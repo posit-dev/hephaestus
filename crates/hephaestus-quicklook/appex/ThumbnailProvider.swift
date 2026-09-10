@@ -31,7 +31,7 @@ final class ThumbnailProvider: QLThumbnailProvider {
         do {
             let plot = try PlotDocument.read(at: request.fileURL)
             // The reply's size carries the plot's aspect: Quick Look accepts a
-            // context smaller than the maximum it asked for and centres it, so
+            // context smaller than the maximum it asked for and centers it, so
             // reporting the true aspect beats filling the box and distorting.
             let box = plot.aspectFit(in: request.maximumSize)
             handler(

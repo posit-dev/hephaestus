@@ -14,23 +14,82 @@ The rendering is not here. Both call
 thumbnailer — so aspect handling, the "solve at the document's natural size"
 choice and the size clamping exist once.
 
-## Read this first: none of it has run
+## Read this first: the thumbnail works, the preview pane does not
 
-**It type-checks against `x86_64-pc-windows-msvc` and has never been built,
-registered or executed.** That target is installed here, so `cargo check` and
-`cargo clippy --target x86_64-pc-windows-msvc` are real checks — they catch
-wrong interface signatures, missing `windows` crate features and borrow
-errors, which is a lot. They prove nothing about whether Explorer loads the
-DLL.
+A first pass on a real Windows machine (#46) got most of the way:
 
-Shell extensions fail the same way Quick Look extensions do: silently. Expect
-to debug by bisection, and see "What to check first" below.
+| | result |
+| --- | --- |
+| `cargo build --release` | builds |
+| `dumpbin /EXPORTS` | all four `Dll*` entry points present |
+| `regsvr32` | succeeds, elevated |
+| rendering outside the shell | works — the thumbnailer CLI wrote its PNG |
+| **`IThumbnailProvider`** | **works.** Medium icons and larger show the plot, like a `.png` |
+| **`IPreviewHandler`** | **"This file can't be previewed"** |
+
+So the parts that were most likely to be wrong are not: the COM plumbing
+loads, the class is found, `IInitializeWithStream` hands over a stream, and
+`vello-hybrid` rasterizes inside Explorer's process. The diagnostics channel
+works too, which is what makes the remaining failure legible — see below.
+
+Development still happens blind, on a host that cannot run any of it:
+
+```sh
+cargo check  --target x86_64-pc-windows-msvc     # works from any host
+cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
+cargo build  --release --target x86_64-pc-windows-msvc   # needs a Windows host or MSVC libs
+```
 
 **`TESTING-WINDOWS.md` is the ordered script to hand to whoever has a Windows
 machine.** It covers the app as well as these extensions, and it leads with the
 one thing that is a *measurement* rather than a check: the IPC transport cost,
-which the viewer's PNG-encoding default rests on and which nobody has
-reproduced.
+which the viewer's PNG-encoding default rests on.
+
+## The preview pane: what is known, and the next experiment
+
+The symptom is Explorer's generic "This file can't be previewed". What makes it
+diagnosable is what came out of DebugView **for the thumbnail**:
+
+```
+[hephaestus] DllGetClassObject: creating a factory for Thumbnail
+[hephaestus] thumbnail: initialized with 10553 bytes
+[hephaestus] thumbnail: rendering at 1280px
+[hephaestus] thumbnail: 1280x597
+```
+
+and, for the preview, **nothing at all** — not even the
+`DllGetClassObject` line, which is the first thing that runs after COM decides
+to create the class. So the DLL is never activated for a preview: the failure
+is upstream of every line of code in `preview.rs`, in how the shell resolves
+the handler. Two candidates, in the order worth testing:
+
+1. **The surrogate.** `HKCR\CLSID\{…4C2B…}\AppID` points at
+   `{534A1E02-…}`, which is what makes `prevhost.exe` host the handler instead
+   of Explorer loading it in-process. If that hosting fails, activation ends
+   before the DLL is touched — which is exactly the silence observed. The
+   decisive test is to remove the AppID and let it load in-process:
+
+   ```powershell
+   reg delete "HKCR\CLSID\{7E1B4C2B-9D3F-4A61-8B52-6C0E9A47D310}" /v AppID /f
+   taskkill /f /im explorer.exe; Start-Process explorer.exe
+   ```
+
+   Any diagnostic line at all after that moves the problem *into* the code and
+   makes it ordinary. Not a fix — hosting in Explorer means a crash takes the
+   desktop with it — but it splits the search space in half.
+2. **The association, not the extension key.** A thumbnail handler is found
+   through `HKCR\.hep\ShellEx`, which is proven to work since thumbnails
+   render. A preview handler is resolved through the file *association*, and
+   during that test `.hep` had no ProgID and no registered application: the
+   extensions were registered by hand with `regsvr32` before the installer had
+   ever run. So the cheap second test is to install the app first, so `.hep`
+   becomes an associated type, and only then look at the preview pane. If that
+   is the answer, the fix is to register the same ShellEx key under the ProgID
+   as well as the extension.
+
+Both are cheap, and one of them is almost certainly it. Until then the
+preview pane is the one piece of this crate that is known not to work, rather
+than merely unverified.
 
 ```sh
 cargo check  --target x86_64-pc-windows-msvc     # works from any host
@@ -126,9 +185,13 @@ In this order, because each rules out everything below it:
    `taskkill /f /im explorer.exe && start explorer.exe`, and for thumbnails
    also clear the cache (Disk Cleanup → Thumbnails, or delete
    `%LocalAppData%\Microsoft\Windows\Explorer\thumbcache_*.db`).
-4. **Watch the surrogate.** `dllhost.exe` / `prevhost.exe` appearing in Task
-   Manager when a `.hep` is selected means the extension is being hosted and
-   the problem is inside it.
+4. **Watch the surrogate — but know what to expect.** A thumbnail handler is
+   loaded *by Explorer itself* unless the class asks to be isolated, so no
+   `dllhost.exe` appears for one and its absence means nothing. Only the
+   preview handler has a surrogate, `prevhost.exe`, and that process is
+   usually already running for some other file type, so its presence means
+   nothing either. The diagnostics channel below is the signal; Task Manager
+   is not.
 5. **Prove the renderer works outside the surrogate first.** `cd
    ../hephaestus-thumbnailer && cargo run --release -- -s 512 -i some.hep -o
    t.png` uses the same rasterizer with no shell involved, which separates

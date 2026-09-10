@@ -12,7 +12,7 @@
 //! `hephaestus` proper; what is here is the boundary.
 //!
 //! **Nothing may unwind across it.** A panic crossing an `extern "C"` frame is
-//! undefined behaviour, and this code runs inside a system extension host, so
+//! undefined behavior, and this code runs inside a system extension host, so
 //! both entry points catch. A document that cannot be read comes back as a
 //! null pointer, which the Swift side reports as a failed preview — Quick Look
 //! then shows its generic icon, which is the right degradation.
@@ -51,7 +51,7 @@ pub struct HepPdf {
     /// Allocated capacity, so the buffer can be reclaimed exactly.
     ///
     /// Carried rather than assumed equal to `len` because reconstructing the
-    /// `Vec` with the wrong capacity is undefined behaviour, and `encode_pdf`
+    /// `Vec` with the wrong capacity is undefined behavior, and `encode_pdf`
     /// makes no promise that the two match.
     pub capacity: usize,
     /// Page width in points, which is also the PDF's MediaBox width.

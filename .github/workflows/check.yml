@@ -587,3 +587,23 @@ jobs:
       - name: cargo clippy, the Explorer shell extensions
         working-directory: crates/hephaestus-explorer
         run: cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
+
+      # The viewer itself, for the same target and the same reason. This is
+      # not redundant with the checks above: the app has platform-gated code
+      # of its own, and a `RunEvent` variant that exists on macOS alone
+      # reached a tester's machine as a compile error because nothing here
+      # ever compiled this crate for Windows. `tauri-winres` needs a resource
+      # compiler for the app's icon and manifest, and the LLVM one will do.
+      - name: Install a resource compiler
+        run: |
+          sudo apt-get install -y llvm
+          sudo ln -sf "$(ls /usr/lib/llvm-*/bin/llvm-rc | tail -1)" /usr/local/bin/llvm-rc
+          llvm-rc /? > /dev/null 2>&1 || llvm-rc --help > /dev/null
+
+      - name: cargo check, the viewer for Windows
+        working-directory: crates/hephaestus-viewer
+        run: cargo check --target x86_64-pc-windows-msvc
+
+      - name: cargo clippy, the viewer for Windows
+        working-directory: crates/hephaestus-viewer
+        run: cargo clippy --target x86_64-pc-windows-msvc -- -D warnings

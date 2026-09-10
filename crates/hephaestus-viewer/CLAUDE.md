@@ -79,6 +79,15 @@ Consequences worth knowing before changing anything here:
   so keeping it would leak a composition and a directory watch.
 - **⌘W is the platform's Close Window**, not an item of ours: letting AppKit do
   it is what makes it behave correctly for a tab inside a group.
+- **Menu accelerators fire on macOS only.** The menu is the *application's*
+  there, so AppKit translates ⌘E before anything else sees it. Elsewhere the
+  menu belongs to the window and the keystroke goes to the webview, which never
+  hands it back to the message loop that would translate it — so Ctrl+E does
+  nothing while File ▸ Export works, which is what a Windows tester saw. The
+  same keys are bound in `ui/app.js` off macOS, routed through the same `act`,
+  and bound *only* off macOS since a second handler would open two dialogs for
+  one ⌘O. Ctrl+N is the exception: a new window is Rust's to open and no
+  command exposes it, so that one is still menu-only.
 - **Menu items go to the focused window only.** A global emit would export
   every open plot on one ⌘E.
 
@@ -182,10 +191,41 @@ about 8 MB, and a 2× display in a modest window is already 14 MB.
 The first frame in a fresh process is 130–220 ms rather than 10, which is
 adapter and device acquisition, not rendering; it is paid once.
 
-**The Windows and Linux figures are still upstream's, not measurements.**
-Nobody working on this crate has had either platform in front of them.
-Reproducing the table above on both is the first thing to do with access, and
-the two env vars exist for exactly that.
+#### What Windows actually reports
+
+A first pass on a Windows machine (#46), same document, **2560×1311**:
+
+| | bytes per frame | render + encode |
+| --- | --- | --- |
+| `RawRgba` | 13.42 MB | 251 ms |
+| `PngFast` | 209 kB | 1410 ms |
+
+**The compression ratio holds — 64×, even better than macOS's 50×** — so the
+premise the seam was built on is confirmed on both platforms: a plot is flat
+color and PNG is the right shape of answer.
+
+**The timings settle nothing yet, and the reason is worth knowing.** Two
+things stand between them and a decision. They are *debug* builds, where the
+`png` crate's deflate runs unoptimized and is the one term that inflates by an
+order of magnitude — which is exactly the term `PngFast` adds. And the trace
+measures **render plus encode, not transfer**, so the raw column is missing the
+IPC cost that is the whole reason `PngFast` exists: at upstream's rate 13.42 MB
+is another ~270 ms that never appears in the number, while 209 kB is ~4 ms.
+Read with both corrections the two are close enough that either could win.
+
+One thing the trace does show plainly: steady-state raw frames cost 110–140 ms
+almost regardless of size, from 0.33 MB to 2.6 MB, so on that machine
+**rendering dominates** and an encoder's cost is added to a larger base than it
+is here.
+
+So the default stays `PngFast` on Windows, and the measurement is still open —
+but it is now *obtainable*, which it was not: a release build sets
+`windows_subsystem = "windows"` and therefore had no stdout for the trace to go
+to, which is why the numbers above are from debug builds. `reattach_console`
+in `src/lib.rs` fixes that, so the same two commands in release now answer the
+question properly.
+
+**Linux is still unmeasured.**
 
 ### Draft frames
 
@@ -272,6 +312,11 @@ So `deliver` uses `try_state` and, when the render thread is not up yet, holds
 the paths in `PendingOpens` (`windows.rs`); the end of `setup` drains them
 after starting the thread and opening the first window. Arguments are
 delivered by the same call, so there is one path rather than two.
+
+The arm carries `#[cfg(target_os = "macos")]` because the variant exists on
+macOS and iOS alone — without it no other platform compiles at all, which is
+how this crate reached a Windows tester as a build error. `cargo check
+--target x86_64-pc-windows-msvc` in CI is the guard.
 
 ### Observing a launch that Launch Services started
 
@@ -428,6 +473,18 @@ is embedded rather than read from disk.
 
 `Cargo.lock` **is committed** here, unlike in the two wasm siblings: this is an
 application, and a reproducible build of one is worth having.
+
+**The Windows bundle config is passed to the bundler, not named after the
+platform.** Tauri merges a `tauri.<platform>.conf.json` into *every* build for
+that platform, and `tauri-build` treats a declared `bundle.resources` path that
+does not exist yet as a hard error — so with the Windows overlay named that
+way, `cargo build` for Windows failed until `hephaestus-explorer`'s DLL had
+been built, which is a build-order dependency between two crates that are
+otherwise independent. A glob does not help; a missing match is the same error.
+So the DLL mapping and the NSIS hook live in
+`packaging/bundle-windows.conf.json`, which `package-windows.ps1` passes with
+`--config`. Packaging gets the resource, an ordinary build does not need it,
+and CI can check the crate for Windows at all.
 
 **A second launch is silent, which is confusing while developing.**
 `tauri-plugin-single-instance` is doing its job: it forwards the new process's

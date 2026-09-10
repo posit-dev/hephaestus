@@ -57,6 +57,16 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 # save performs.
 notify-debouncer-full = "0.7"
 
+# One call apiece, and only to undo something a release build does to itself:
+# `windows_subsystem = "windows"` keeps a console from appearing behind the
+# app, which also silences the trace output. Already in the tree via Tauri.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

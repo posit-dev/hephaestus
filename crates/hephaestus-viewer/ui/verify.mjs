@@ -293,6 +293,28 @@ check('no command takes a document id — the window is the document', () => {
   }
 });
 
+check('every menu item reaches something that handles it', () => {
+  // A menu id is a string agreed on in two files and checked by nobody: Rust
+  // names it, emits it, and the frontend switches on it. A rename on either
+  // side leaves a menu item that silently does nothing. The keyboard fallback
+  // off macOS goes through the same `act`, so this covers it too.
+  const lib = read('src/lib.rs');
+  const app = read('ui/app.js');
+
+  const ids = [...lib.matchAll(/MenuItem::with_id\(\s*app,\s*"([^"]+)"/g)].map((m) => m[1]);
+  assert(ids.length > 0, 'no menu items found in src/lib.rs — has the menu moved?');
+
+  const dispatch = lib.slice(lib.indexOf('fn dispatch_menu'));
+  for (const id of ids) {
+    // Anything Rust acts on itself never reaches the frontend.
+    if (dispatch.includes(`id == "${id}"`)) continue;
+    assert(
+      app.includes(`case '${id}':`),
+      `menu item "${id}" is emitted to the frontend but ui/app.js has no case for it`,
+    );
+  }
+});
+
 check('macOS windows are tabbed together by a shared identifier', () => {
   // The whole of the native tab bar is this: windows sharing a tabbing
   // identifier are grouped by AppKit. Lose it and every document becomes a

@@ -96,7 +96,7 @@ struct PlotDocument {
         let scale = min(target.width / media.width, target.height / media.height)
 
         context.saveGState()
-        // Centre it, so a page whose aspect differs from the target is
+        // Center it, so a page whose aspect differs from the target is
         // letterboxed rather than pinned to a corner.
         context.translateBy(
             x: target.minX + (target.width - media.width * scale) / 2,
@@ -131,7 +131,7 @@ struct PlotDocument {
     /// The largest box with this document's aspect that fits inside `bounds`.
     ///
     /// Quick Look accepts a context smaller than the maximum it asked for and
-    /// centres it, so reporting the true aspect is better than filling the box
+    /// centers it, so reporting the true aspect is better than filling the box
     /// and distorting — or than padding, which would make the thumbnail's
     /// visible edges wrong in Finder's gallery view.
     func aspectFit(in bounds: CGSize) -> CGSize {

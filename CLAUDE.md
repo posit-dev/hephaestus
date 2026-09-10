@@ -105,7 +105,7 @@ about it:
 | --- | --- | --- | --- |
 | macOS | `QLPreviewProvider` | `QLThumbnailProvider` | yes, in Finder |
 | Linux | nothing pluggable exists | a `.thumbnailer` data file | renders; not seen in a file manager |
-| Windows | `IPreviewHandler` — **reflows** | `IThumbnailProvider` | type-checks only |
+| Windows | `IPreviewHandler` — **reflows** | `IThumbnailProvider` | thumbnail yes, in Explorer; preview pane does not appear |
 
 Two asymmetries worth knowing. **Linux is trivial**: a file naming a command
 line, no plugin ABI, no signing — which is also why it is the only one whose
@@ -141,6 +141,14 @@ ones below it, and it leads with the one open *measurement* in the project
 rather than with the untested code: the IPC transport cost that the viewer's
 per-platform frame-encoding default rests on, taken from an upstream benchmark
 nobody here has reproduced.
+
+One pass through it has happened. Everything on Windows works except **the
+preview pane**, which reports that the file cannot be previewed and produces
+no diagnostics at all — so the DLL is never activated and the fault is in how
+the shell resolves the handler rather than in the handler. The two experiments
+that would settle it are in that file's step 8. The transport measurement is
+still open: a release build had no console for the trace to print to, which is
+fixed.
 `ui/verify.mjs` is the counterpart to the wasm clients' `verify-dist.mjs`: Node
 has no DOM, so what it checks is the seam that otherwise fails silently — the
 element ids the code looks up, the commands it invokes, the events it listens

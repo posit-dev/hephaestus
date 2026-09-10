@@ -50,7 +50,7 @@ struct Pane {
     width: u32,
     height: u32,
     /// Painted around the plot, so the pane matches the document rather than
-    /// showing the shell's default grey behind a centred picture.
+    /// showing the shell's default gray behind a centered picture.
     background: COLORREF,
 }
 
@@ -276,7 +276,7 @@ impl PreviewHandler_Impl {
             pane.pixels = bitmap::to_bgra(&rendered.rgba);
             pane.width = rendered.width;
             pane.height = rendered.height;
-            // The plot's own paper colour, read back from the corner pixel so
+            // The plot's own paper color, read back from the corner pixel so
             // the margin matches whatever the document asked for.
             let corner = &rendered.rgba[..4];
             pane.background = COLORREF(
@@ -329,7 +329,7 @@ unsafe extern "system" fn window_proc(
     }
 }
 
-/// Blit the last render, centred, with the plot's own colour around it.
+/// Blit the last render, centered, with the plot's own color around it.
 unsafe fn paint(window: HWND) {
     let pane = GetWindowLongPtrW(window, GWLP_USERDATA) as *const Pane;
     let mut ps = PAINTSTRUCT::default();

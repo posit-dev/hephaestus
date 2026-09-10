@@ -1,18 +1,27 @@
 # Trying this on Windows
 
-None of the Windows code has ever been built, registered or run. It
-type-checks against `x86_64-pc-windows-msvc` from a Mac, which catches wrong
-COM signatures and missing `windows` crate features and nothing else.
+Developed on a Mac, where none of it can run. `cargo check --target
+x86_64-pc-windows-msvc` catches wrong COM signatures and missing `windows`
+crate features and nothing else.
 
-**You are the first person to run it.** These steps are ordered so each one
-rules out everything below it — please work through them in order and stop at
-the first that fails, because a failure at step 3 makes anything you observe at
-step 6 meaningless.
+These steps are ordered so each one rules out everything below it — please work
+through them in order and stop at the first that fails, because a failure at
+step 3 makes anything you observe at step 6 meaningless.
 
 There are two separate things to test and they are independent: **the app**
 (steps 1–3) and **the Explorer shell extensions** (steps 4–8). If you only have
 time for one, step 3 is the most valuable, because it is the only *measurement*
 nobody has been able to take.
+
+## What a first pass already established
+
+One run through this has happened (#46), so a second one has a shorter job.
+Known to work: the app builds and runs, `ui/verify.mjs` passes, the DLL builds
+and exports its four entry points, `regsvr32` succeeds elevated, rendering
+works on the machine, and **thumbnails appear in Explorer**. Known to fail:
+**the preview pane** — see step 8, which now has the two experiments that
+would settle it. Still open: **step 3 in a release build**, which was not
+possible before and is the whole reason a default is a guess.
 
 ---
 
@@ -26,6 +35,9 @@ nobody has been able to take.
 - **WebView2 runtime.** Present on Windows 11 and most Windows 10; the app
   will refuse to start without it.
 - Node 18+, only for `node ui/verify.mjs`.
+- For step 4's `dumpbin`, either a **Developer PowerShell for VS** (which puts
+  it on `PATH`) or the full path under
+  `C:\Program Files\Microsoft Visual Studio\…\VC\Tools\MSVC\…\bin\Hostx64\x64`.
 - An **elevated** PowerShell for steps 5 onward. `regsvr32` writes to
   `HKEY_CLASSES_ROOT` and `HKLM`.
 - [DebugView](https://learn.microsoft.com/sysinternals/downloads/debugview)
@@ -49,7 +61,14 @@ cd crates\hephaestus-viewer
 cargo run --release -- ..\..\examples\document.hep
 ```
 
-Expected: a window with a plot in it, titled `document.hep`.
+Expected: a window with a plot in it, titled `document.hep`. The shell stays
+blocked until you close it — that is `cargo run` waiting, not a hang. Resizing
+should re-lay-out the plot rather than stretch it, and the app should come up
+in whatever light or dark mode the desktop is in.
+
+`.hep` files are not associated with anything until the installer runs in step
+9, so to open a second document use **File ▸ Open** or drag one onto the
+window.
 
 - **Nothing appears / it exits immediately.** Check WebView2 is installed. Also
   check for a leftover process — `Get-Process hephaestus-viewer` — because the
@@ -87,6 +106,16 @@ benchmark (~200 ms per 10 MB, tauri#11915) that nobody here has reproduced.**
 The whole PNG-encoding fallback exists because of that number. If it is wrong,
 a default should change.
 
+**Use a release build, and check that it prints.** The first pass could only
+get numbers out of a debug build, which makes this measurement unusable for
+its purpose: PNG compression is the one term that a debug build inflates by
+roughly an order of magnitude, and it is exactly the term being weighed. The
+reason release printed nothing is fixed — a release build detaches from the
+console so a double-clicked app has no terminal behind it, and it now attaches
+back when `HEPHAESTUS_VIEWER_TRACE` is set. If you still see no `frame …` lines
+in release, **say so and fall back to debug**, because that is a bug in the fix
+rather than something you did.
+
 ```powershell
 cd crates\hephaestus-viewer
 
@@ -117,6 +146,10 @@ frame tab=1 seq=1 2200x1308 @192dpi PngFast 282479 bytes in 17.0ms
 
 For reference, measured on an M-series Mac at 2200×1308: raw 11.5 MB in
 ~10.6 ms, PNG 282 kB in ~17.0 ms — a ~50× compression ratio.
+
+And from the first Windows pass, in a **debug** build at 2560×1311: raw
+13.42 MB in 251 ms, PNG 209 kB in 1410 ms. The 64× ratio is trustworthy and
+matches macOS. The times are not comparable to anything, for the reason above.
 
 ---
 
@@ -228,6 +261,37 @@ repositioning and tick counts changing, not a picture being stretched. This is
 the only preview in the project that reflows, so it is worth looking at
 closely.
 
+**This is the one thing known to fail.** The first pass got "This file can't be
+previewed" and, more usefully, **no diagnostics at all** — not even the
+`DllGetClassObject` line, which runs before anything else in our code. So the
+DLL is never activated for a preview and the problem is in how the shell
+resolves the handler, not in `preview.rs`. Two experiments, either of which
+would settle it:
+
+**8a. Take the surrogate out of the picture.** The class asks to be hosted by
+`prevhost.exe`; if that hosting is what fails, activation ends before the DLL
+is loaded, which is exactly the silence seen. Elevated:
+
+```powershell
+reg delete "HKCR\CLSID\{7E1B4C2B-9D3F-4A61-8B52-6C0E9A47D310}" /v AppID /f
+taskkill /f /im explorer.exe; Start-Process explorer.exe
+```
+
+Then select the file again with DebugView running. **Any** `[hephaestus]` line
+is the answer we need — it moves the fault into code we can read. This is a
+diagnostic, not a fix: in-process hosting means a crash in the handler takes
+the desktop with it, so put the value back afterwards by re-running
+`regsvr32`.
+
+**8b. Install first, then look.** A thumbnail handler is found through
+`HKCR\.hep\ShellEx`, which demonstrably works. A preview handler is resolved
+through the file *association* — and in the first pass `.hep` had no ProgID
+and no registered application, because `regsvr32` had been run by hand before
+the installer ever had. So: do step 9, then come back and try the preview pane
+again. If it works after installing, that is the whole story.
+
+Please report which of the two changed anything, even if neither did.
+
 While you are there: does a fast drag of the divider feel laggy? There is
 deliberately no debounce on re-render, and whether one is needed is an open
 question.
@@ -236,10 +300,14 @@ question.
 
 | symptom | what it means |
 | --- | --- |
-| `dllhost.exe` / `prevhost.exe` never appears in Task Manager | the shell is not loading the class — registration or CLSID problem |
-| surrogate appears, DebugView silent | the DLL loaded but our class was not instantiated |
-| `initialized with N bytes` then nothing | rendering failed inside the surrogate — almost certainly the GPU |
+| DebugView silent for a *thumbnail* | the shell is not loading the class — registration or CLSID problem |
+| DebugView silent for a *preview* | the known failure above; run 8a and 8b |
+| `initialized with N bytes` then nothing | rendering failed inside the host — almost certainly the GPU |
 | `no GPU adapter` | confirms it; see `CLAUDE.md` for the `Windows.Data.Pdf` alternative |
+
+Task Manager is not a useful signal either way: a thumbnail handler is loaded
+by Explorer itself rather than a surrogate, so no `dllhost.exe` appears for
+one, and `prevhost.exe` is usually already running for some other file type.
 
 ---
 
@@ -251,6 +319,9 @@ Only once the pieces work by hand:
 cd crates\hephaestus-viewer
 .\package-windows.ps1
 ```
+
+A fresh PowerShell refuses to run an unsigned local script; the first pass
+needed `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` once.
 
 Then install the NSIS package from `target\release\bundle\nsis\`, and check
 the extensions registered themselves without `regsvr32` being run by hand —
@@ -266,11 +337,12 @@ That is expected and unrelated.
 
 Even a partial run is useful. Most valuable first:
 
-1. **The step 3 numbers**, and how each encoding felt. This is a real
-   measurement replacing a guess.
-2. **Where you stopped**, and the exact error or DebugView tail.
-3. Whether the preview pane reflowed on resize — that is the design claim the
-   whole `IPreviewHandler` exists to make good on.
+1. **The step 3 numbers from a release build**, and how each encoding felt.
+   This is a real measurement replacing a guess, and it is the one thing the
+   first pass could not get.
+2. **Which of 8a and 8b changed the preview pane**, or that neither did. One
+   `[hephaestus]` line where there were none is the whole result.
+3. **Where you stopped**, and the exact error or DebugView tail.
 4. Anything about the *app* (steps 1–2) that felt wrong, especially around
    window management, since Windows gets separate windows where macOS gets
    tabs.

@@ -48,7 +48,7 @@ engine behind two C functions.
 
 ## Nothing may unwind across the boundary
 
-A panic crossing an `extern "C"` frame is undefined behaviour, and this runs
+A panic crossing an `extern "C"` frame is undefined behavior, and this runs
 inside a system extension host, so both entry points wrap their work in
 `catch_unwind`. That is also why `[profile.release]` keeps `panic = "unwind"`:
 `panic = "abort"` would turn a malformed document into a dead extension host.
@@ -145,7 +145,7 @@ rasterized to fit exactly, while a preview has to pick a size and be scaled —
 which is the whole content of the next section.
 
 The reply carries the plot's own aspect rather than filling the box Quick Look
-offered: a smaller context is accepted and centred, so reporting the true
+offered: a smaller context is accepted and centered, so reporting the true
 aspect beats distorting, and beats padding — padding would put the thumbnail's
 visible edges in the wrong place in Finder's gallery view.
 
@@ -189,7 +189,7 @@ proportion to the plot instead of re-wrapping, and tick counts do not adapt to
 the panel. What it does **not** cost is sharpness — the reply is vector PDF, so
 Quick Look scales it cleanly at any size. That is also what previewing a PDF or
 an image does, and no Quick Look panel reflows, so scaling is arguably the
-correct behaviour rather than a limitation to route around.
+correct behavior rather than a limitation to route around.
 
 **Reflow would mean a view-based extension**: `QLIsDataBasedPreview = false`
 and an `NSViewController` as the principal class, which does get real layout

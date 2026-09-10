@@ -6,9 +6,12 @@
 #   hephaestus_explorer.dll   the thumbnail and preview handlers
 #   (the installer hook)      packaging/installer-hooks.nsh, which regsvr32s it
 #
-# `tauri.windows.conf.json` maps the DLL into the install directory and points
-# NSIS at the hook. The DLL has to be built for the same architecture as the
-# Explorer that will load it.
+# `packaging/bundle-windows.conf.json` maps the DLL into the install directory
+# and points NSIS at the hook. It is passed to the bundler here rather than
+# named `tauri.windows.conf.json`, which Tauri would merge into *every* Windows
+# build: declaring a resource that does not exist yet is a hard error, so that
+# spelling made `cargo build` fail until the DLL had been built. The DLL has to
+# be built for the same architecture as the Explorer that will load it.
 #
 #   .\package-windows.ps1
 #   .\package-windows.ps1 -Target aarch64-pc-windows-msvc
@@ -31,11 +34,11 @@ Pop-Location
 
 # The config names the x86_64 path; anything else needs the mapping adjusted.
 if ($Target -ne "x86_64-pc-windows-msvc") {
-    Write-Warning "tauri.windows.conf.json points at the x86_64 DLL; update its resources mapping for $Target."
+    Write-Warning "packaging/bundle-windows.conf.json points at the x86_64 DLL; update its resources mapping for $Target."
 }
 
 Write-Host "==> cargo tauri build --bundles $Bundles"
-cargo tauri build --bundles $Bundles
+cargo tauri build --bundles $Bundles --config packaging/bundle-windows.conf.json
 
 Write-Host @"
 

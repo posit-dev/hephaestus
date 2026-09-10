@@ -15,6 +15,10 @@ import { PlotView } from './view.js';
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const { getCurrentWebview } = window.__TAURI__.webview;
+const { getCurrentWindow } = window.__TAURI__.window;
+
+/** Whether the menu's own accelerators fire, which is macOS only. */
+const APPLE = navigator.userAgent.includes('Mac OS X');
 
 /** Largest side a rasterized export can have, from the crate's own limit. */
 const MAX_EXPORT_PX = 16384;
@@ -317,6 +321,40 @@ window.addEventListener('keydown', (event) => {
     dom.dialog.close();
   }
 });
+
+// The menu's accelerators are drawn on every platform but only *fire* on
+// macOS, where the menu belongs to the application. Elsewhere the menu is the
+// window's, and a keystroke goes to the webview — which never hands it back to
+// the message loop the menu would be translated in, so Ctrl+O does nothing
+// while File ▸ Open works. Binding the same keys here closes the gap through
+// the same `act` the menu routes to. Only off macOS: there the native
+// accelerator already fired, and a second handler would open two dialogs for
+// one ⌘O.
+if (!APPLE) {
+  const SHORTCUTS = { o: 'open', e: 'export', r: 'reload' };
+
+  window.addEventListener('keydown', (event) => {
+    if (!event.ctrlKey || event.altKey || event.metaKey) return;
+    const key = event.key.toLowerCase();
+
+    if (event.shiftKey) {
+      if (key === 'i') {
+        event.preventDefault();
+        act('toggle-dark');
+      }
+      return;
+    }
+    if (SHORTCUTS[key]) {
+      event.preventDefault();
+      act(SHORTCUTS[key]);
+    } else if (key === 'w') {
+      // Closing is the window's own, not a document action, so it does not go
+      // through `act`. Rust closes the document when the window is destroyed.
+      event.preventDefault();
+      getCurrentWindow().close();
+    }
+  });
+}
 
 // ─── Boot ───────────────────────────────────────────────────────────────────
 

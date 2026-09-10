@@ -50,6 +50,8 @@ pub const EVENT_MENU: &str = "menu-action";
 
 /// Build the app and run it until it exits.
 pub fn run() {
+    reattach_console();
+
     // Windows and Linux hand an associated document over as an argument.
     // Collected before the builder so `setup` can open windows for it.
     let launch_paths = paths_from_args(std::env::args_os().skip(1), std::env::current_dir().ok());
@@ -104,11 +106,11 @@ pub fn run() {
         .expect("the app could not be built from tauri.conf.json");
 
     app.run(|app, event| match event {
-        // macOS only: Launch Services sends an Apple Event rather than an
-        // argument. Unlike the previous shape this needs no buffering — the
-        // window is created here and bound to its document before its own
-        // scripts run, so there is nobody to race. Only reachable in a bundled
-        // build.
+        // Launch Services sends an Apple Event rather than an argument, so
+        // this is the only route a Finder double-click takes. The variant
+        // itself exists on macOS and iOS alone, so the arm has to be gated or
+        // no other platform compiles. Only reachable in a bundled build.
+        #[cfg(target_os = "macos")]
         tauri::RunEvent::Opened { urls } => {
             let paths = urls
                 .iter()
@@ -124,6 +126,72 @@ pub fn run() {
         _ => {}
     });
 }
+
+/// Put a Windows release build back in touch with the console that launched
+/// it, when tracing was asked for.
+///
+/// A release build sets `windows_subsystem = "windows"` so double-clicking the
+/// app does not open a console behind it. The cost is that it starts with no
+/// usable standard output either, and every `HEPHAESTUS_VIEWER_TRACE` line
+/// goes nowhere — which is what made the one open measurement in this crate
+/// obtainable in debug builds only. Attaching to the launching shell's console
+/// and pointing the standard handles at it gets the timings back without
+/// giving a double-clicked app a terminal, since a process started from
+/// Explorer has no parent console to attach to and this quietly does nothing.
+#[cfg(windows)]
+fn reattach_console() {
+    use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    if std::env::var_os("HEPHAESTUS_VIEWER_TRACE").is_none() {
+        return;
+    }
+
+    // SAFETY: every call below takes only values from the crate above, and
+    // each reports failure in its return value rather than by any other
+    // effect — so a process with no parent console simply leaves early.
+    unsafe {
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return;
+        }
+        // The attach alone leaves the standard handles as the subsystem left
+        // them, so they have to be aimed at the console explicitly. `CONOUT$`
+        // names it whatever the shell redirected.
+        let name = [
+            b'C' as u16,
+            b'O' as u16,
+            b'N' as u16,
+            b'O' as u16,
+            b'U' as u16,
+            b'T' as u16,
+            b'$' as u16,
+            0,
+        ];
+        let console = CreateFileW(
+            name.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if console == INVALID_HANDLE_VALUE {
+            return;
+        }
+        SetStdHandle(STD_OUTPUT_HANDLE, console);
+        SetStdHandle(STD_ERROR_HANDLE, console);
+    }
+}
+
+/// Nothing to do: every other platform keeps the streams it was started with.
+#[cfg(not(windows))]
+fn reattach_console() {}
 
 /// Open `paths`, each in its own window.
 ///
