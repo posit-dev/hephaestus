@@ -10,21 +10,10 @@
     <!--
       One window, one document. There is no tab strip here on purpose: on
       macOS every window carries the same tabbing identifier, so AppKit draws
-      a real tab bar above this and the window title is the tab's label.
+      a real tab bar above this and the window title is the tab's label. There
+      is no toolbar either — every action lives in the native menu, because a
+      row of HTML buttons is the loudest tell that the window is a browser.
     -->
-    <header id="bar">
-      <div id="actions">
-        <button id="open" type="button" title="Open a plot document (⌘O)">Open…</button>
-        <button id="export" type="button" disabled title="Export the plot (⌘E)">
-          Export…
-        </button>
-      </div>
-      <div id="spacer"></div>
-      <button id="dark" type="button" aria-pressed="false" title="Invert the theme (⇧⌘I)">
-        Invert
-      </button>
-    </header>
-
     <main id="stage">
       <canvas id="plot"></canvas>
 

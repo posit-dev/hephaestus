@@ -31,10 +31,7 @@ const dom = {
   bannerClose: document.getElementById('banner-close'),
   drop: document.getElementById('drop'),
   toast: document.getElementById('toast'),
-  open: document.getElementById('open'),
   openEmpty: document.getElementById('open-empty'),
-  exportButton: document.getElementById('export'),
-  dark: document.getElementById('dark'),
   dialog: document.getElementById('export-dialog'),
   form: document.getElementById('export-form'),
   format: document.getElementById('format'),
@@ -66,7 +63,6 @@ function show(info) {
   current = info;
   dom.empty.hidden = info !== null;
   dom.plot.hidden = info === null;
-  dom.exportButton.disabled = info === null;
 
   if (info === null) {
     view.deactivate();
@@ -111,7 +107,6 @@ async function openPaths(paths) {
 
 async function setDark(next) {
   dark = next;
-  dom.dark.setAttribute('aria-pressed', String(dark));
   try {
     await invoke('set_dark', { dark });
   } catch (error) {
@@ -227,10 +222,7 @@ async function runExport() {
 
 // ─── Wiring ─────────────────────────────────────────────────────────────────
 
-dom.open.addEventListener('click', openDialog);
 dom.openEmpty.addEventListener('click', openDialog);
-dom.exportButton.addEventListener('click', showExport);
-dom.dark.addEventListener('click', () => setDark(!dark));
 dom.bannerClose.addEventListener('click', hideBanner);
 
 dom.cancel.addEventListener('click', () => dom.dialog.close());
@@ -272,7 +264,6 @@ listen('menu-action', (event) => act(event.payload));
 // that has to redraw.
 listen('theme-changed', (event) => {
   dark = Boolean(event.payload);
-  dom.dark.setAttribute('aria-pressed', String(dark));
   view.refresh();
 });
 
@@ -371,7 +362,6 @@ async function boot() {
   }
 
   dark = attachment.dark;
-  dom.dark.setAttribute('aria-pressed', String(dark));
 
   // The plot's theme starts where the desktop is, and stops following it the
   // moment somebody says otherwise: a document's own light or dark is a
