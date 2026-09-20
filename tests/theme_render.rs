@@ -140,8 +140,9 @@ fn default_theme_panel_background_uses_grey92() {
 }
 
 #[test]
-fn default_theme_panel_border_blank_emits_no_panel_outline_stroke() {
-    // Default `panel_border = Blank` — no panel-outline stroke.
+fn default_theme_draws_no_panel_outline_stroke() {
+    // The default `panel_background` states `linewidth_pt = Abs(0)` —
+    // no panel-outline stroke.
     // Any strokes present must come from grids / ticks / axis
     // chrome, not from the panel rect's edge. The test asserts no
     // black 1pt stroke is emitted (the prior pre-theme look).
@@ -161,7 +162,7 @@ fn default_theme_panel_border_blank_emits_no_panel_outline_stroke() {
     });
     assert!(
         !any_ink_1pt,
-        "panel_border = Blank must not emit an ink 1pt stroke around the panel"
+        "a zero-width panel background must not emit an ink 1pt stroke around the panel"
     );
 }
 

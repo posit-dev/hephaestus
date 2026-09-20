@@ -111,6 +111,13 @@ pub struct ExportSpec {
     pub dpi: f64,
     /// JPEG quality, 1–100. Ignored by every other format.
     pub jpeg_quality: u8,
+    /// Compression for the formats that offer a choice: `"none" | "fast" |
+    /// "balanced" | "small"` for PNG, `"none" | "lzw" | "deflate" |
+    /// "packbits"` for TIFF. Absent or unrecognized means the format's
+    /// default. WebP's writer takes no knobs, and the vector formats
+    /// compress nothing.
+    #[serde(default)]
+    pub compression: Option<String>,
     /// Emit SVG text as filled outlines rather than as `<text>` elements.
     /// Loses editability and selectability; gains a file that needs no font.
     pub outline_text: bool,
@@ -227,9 +234,13 @@ pub fn export(
         renderer.render_to_buffer(w, h, background, &mut pixels)?;
 
         let encoded = match spec.format {
-            ExportFormat::Png => {
-                encode_png(w, h, &pixels, PngCompression::Balanced, Some(spec.dpi))
-            }
+            ExportFormat::Png => encode_png(
+                w,
+                h,
+                &pixels,
+                png_compression(spec.compression.as_deref()),
+                Some(spec.dpi),
+            ),
             ExportFormat::Jpeg => encode_jpeg(
                 w,
                 h,
@@ -238,9 +249,13 @@ pub fn export(
                 background,
                 Some(spec.dpi),
             ),
-            ExportFormat::Tiff => {
-                encode_tiff(w, h, &pixels, TiffCompression::Deflate, Some(spec.dpi))
-            }
+            ExportFormat::Tiff => encode_tiff(
+                w,
+                h,
+                &pixels,
+                tiff_compression(spec.compression.as_deref()),
+                Some(spec.dpi),
+            ),
             ExportFormat::Webp => encode_webp(w, h, &pixels, Some(spec.dpi)),
             ExportFormat::Svg | ExportFormat::Pdf => unreachable!("not a raster format"),
         }
@@ -308,4 +323,24 @@ pub fn export(
 /// Turn a backend's warning list into text the export report can carry.
 fn describe<W: std::fmt::Debug>(warnings: &[W]) -> Vec<String> {
     warnings.iter().map(|w| format!("{w:?}")).collect()
+}
+
+/// PNG compression from the spec's spelling, defaulting to `Balanced`.
+fn png_compression(name: Option<&str>) -> PngCompression {
+    match name {
+        Some("none") => PngCompression::None,
+        Some("fast") => PngCompression::Fast,
+        Some("small") => PngCompression::Small,
+        _ => PngCompression::Balanced,
+    }
+}
+
+/// TIFF compression from the spec's spelling, defaulting to `Deflate`.
+fn tiff_compression(name: Option<&str>) -> TiffCompression {
+    match name {
+        Some("none") => TiffCompression::None,
+        Some("lzw") => TiffCompression::Lzw,
+        Some("packbits") => TiffCompression::Packbits,
+        _ => TiffCompression::Deflate,
+    }
 }

@@ -327,7 +327,7 @@ only way to see anything was temporary instrumentation writing to a file.
 
 ```sh
 open --env HEPHAESTUS_VIEWER_TRACE=1 --stderr /tmp/launch.log \
-     -a "…/Hephaestus Viewer.app" some.hep
+     -a "…/HEP Editor.app" some.hep
 cat /tmp/launch.log        # a frame line means the document loaded
 ```
 
@@ -337,7 +337,7 @@ frames), so a frame in the first case is evidence the document arrived rather
 than evidence the app started.
 
 Note that `open` on a file whose handler is already running is the *second*
-double-click, which always worked — `pkill -f "Hephaestus Viewer.app"` between
+double-click, which always worked — `pkill -f "HEP Editor.app"` between
 runs or the interesting case is skipped entirely.
 
 `ui/verify.mjs` checks that `deliver` still uses `try_state`, still buffers,
@@ -599,17 +599,18 @@ icon <source.png>`, which regenerates the whole set.
   is the missing half of the theme editor below — an editor with nowhere to
   save to is a toy — and it belongs in the parent crate beside `document/`
   rather than here.
-- **Theme editor with click-to-edit.** The plumbing exists: build the renderer
-  `with_picking` and a click becomes `hits_at(x, y)`, whose scope chain is a
-  typed `PlotPath` (`composition → plot? → region → axis|legend|geom → part →
-  item`). Chrome is recorded through `ScopeMode::Target`, so a title and an
-  axis label are hittable today. The work is mapping a `PlotPart` to the theme
-  fields that style it, plus the editor UI; re-rendering after an edit is just
-  another frame. Picking costs CPU per draw (~7 ms per 100k marks) whether or
-  not anything is queried, so it should be opt-in per tab rather than always
-  on. Persisting an edit needs the theme format above, or `document-write` and
-  `write_composition` — at which point the viewer quietly becomes a light
-  editor, so scope it deliberately.
+- ~~Theme editor with click-to-edit~~ **Built.** The sidebar
+  (`ui/theme.js`, View ▸ Toggle Theme Panel) shows the theme as a tree with
+  inheritance chains, fuzzy filter, and per-field editors; edits go back as
+  whole-theme JSON over `set_theme` (the core crate's `serde` feature) and
+  re-render live, and File ▸ Save writes them into the `.hep` with
+  `write_composition` (temp file + rename). Click-to-edit runs on a second
+  CPU-only `PickIndexScene<RecordingScene>` recorded during `Worker::draw` —
+  not `with_picking` on the GPU scene, so the pick index is a per-document
+  store rather than state in a shared renderer — and a hit becomes a theme
+  path through `plot::pick::theme_path`. One cost to know: every frame pays
+  a vector replay for the index. If that shows up in profiles, recording
+  could become conditional on the sidebar being open.
 - **Hover tooltips and zoom/pan.** Tooltips want `with_picking` on the render
   thread and a `pick_at` command; the index answers from the frame on screen,
   so there is nothing to read back.

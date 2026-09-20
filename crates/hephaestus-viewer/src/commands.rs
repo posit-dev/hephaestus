@@ -26,7 +26,7 @@ use crate::channel::{Attachment, FrameSpec, OpenOutcome, Render, Request};
 use crate::error::ViewerError;
 use crate::render::export::{ExportFormat, ExportReport, ExportSpec};
 use crate::render::frame;
-use crate::windows::{self, WindowMap};
+use crate::windows::{self, DirtyTabs, Quitting, WindowMap};
 
 /// Broadcast when the theme is inverted, so every window redraws.
 ///
@@ -196,6 +196,210 @@ pub async fn export_document(
         .await
 }
 
+/// Read this window's document's theme as JSON, for the sidebar to render.
+///
+/// Always the un-inverted theme the document carries: dark mode is a display
+/// mode the window is in, not a fact about the file, so the sidebar edits the
+/// one theme regardless of which mode is on screen.
+#[tauri::command]
+pub async fn get_theme(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::GetTheme { tab, scope, reply })
+        .await
+}
+
+/// The document's editable scopes — patches and nested compositions in
+/// walk order — for the sidebar's scope switcher.
+#[tauri::command]
+pub async fn list_scopes(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    render.ask(|reply| Request::ListScopes { tab, reply }).await
+}
+
+/// A patch's on-canvas bounds in CSS pixels — `[x, y, width, height]` —
+/// for the sidebar's scope highlight. `None` when no frame has been drawn
+/// yet, or the geometry has moved since the last one.
+#[tauri::command]
+pub async fn scope_rect(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    id: String,
+) -> Result<Option<[f64; 4]>, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::ScopeRect { tab, id, reply })
+        .await
+}
+
+/// Every label on canvas — including the active scope's injected
+/// placeholders — in CSS pixels, for the label-edit mode's overlay. `None`
+/// when no frame has been drawn yet, or the geometry has moved since the
+/// last one.
+#[tauri::command]
+pub async fn label_slots(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+) -> Result<Option<serde_json::Value>, ViewerError> {
+    let tab = tab_for(&window)?;
+    render.ask(|reply| Request::LabelSlots { tab, reply }).await
+}
+
+/// Enter, move or leave label-edit mode: while on, the given scope's unset
+/// label slots render with placeholder text, so an empty label is laid out
+/// and clickable where it will live. `scope` is `null` for the document;
+/// `on: false` ignores it.
+#[tauri::command]
+pub async fn set_label_placeholders(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    on: bool,
+    scope: Option<String>,
+) -> Result<(), ViewerError> {
+    let tab = tab_for(&window)?;
+    let scope = if on { Some(scope) } else { None };
+    render
+        .ask(|reply| Request::SetLabelPlaceholders { tab, scope, reply })
+        .await
+}
+
+/// The document's label text — title, subtitle, caption, axis titles and
+/// legend titles — for the sidebar's Labels section.
+#[tauri::command]
+pub async fn get_labels(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::GetLabels { tab, scope, reply })
+        .await
+}
+
+/// Replace this window's document's labels with what the sidebar edited.
+///
+/// `labels` is the JSON shape [`get_labels`] answers, minus the
+/// display-only fields; the render thread recomputes which level each
+/// label belongs to (root chrome vs the single plot) from the document's
+/// structure, so a stale frontend can't write a label to the wrong one.
+/// `dirty` drives the window title's unsaved-edits star, as in
+/// [`set_theme`].
+#[tauri::command]
+pub async fn set_labels(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+    labels: serde_json::Value,
+    dirty: bool,
+) -> Result<(), ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::SetLabels {
+            tab,
+            scope,
+            labels,
+            dirty,
+            reply,
+        })
+        .await
+}
+
+/// The system font families, for the sidebar's family picker.
+///
+/// Window-independent: the list is a fact about the machine, not the
+/// document, so it takes no state and touches no render thread.
+#[tauri::command]
+pub async fn list_fonts() -> Vec<String> {
+    let mut collection = fontique::Collection::new(fontique::CollectionOptions::default());
+    let mut names: Vec<String> = collection.family_names().map(str::to_owned).collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names.dedup();
+    names
+}
+
+/// Replace this window's document's theme with what the sidebar edited.
+///
+/// `theme` is a full theme encoded as JSON, built by re-serializing
+/// [`get_theme`]'s answer with the sidebar's edits applied. The sidebar's
+/// schema exposes neither `rich_text` nor `locale`; `rich_text` round-trips
+/// untouched with the rest of the JSON, while the render thread carries
+/// `locale` over from the document's current theme before installing the
+/// rest. Only this window redraws: unlike [`set_dark`], an edited theme
+/// belongs to the one document it was edited on, so nothing is broadcast.
+#[tauri::command]
+pub async fn set_theme(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+    theme: serde_json::Value,
+    dirty: bool,
+) -> Result<(), ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::SetTheme {
+            tab,
+            scope,
+            theme,
+            dirty,
+            reply,
+        })
+        .await
+}
+
+/// Map a click on the canvas to whatever is under it.
+///
+/// `x` and `y` are CSS pixels relative to the canvas element, as a pointer
+/// event on the frontend reports them — not device pixels, and not adjusted
+/// for a draft frame's half resolution; the render thread has kept what it
+/// needs to make that adjustment itself. Answers `{path, patch}` — the
+/// theme-tree path for the sidebar to filter to, and the patch the click
+/// landed in for its scope switcher — with either field null when the hit
+/// doesn't carry it, and `null` altogether when nothing is there to name:
+/// no frame drawn yet, the click missed everything, or a stale index.
+#[tauri::command]
+pub async fn pick_theme_element(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    x: f64,
+    y: f64,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::PickTheme { tab, x, y, reply })
+        .await
+}
+
+/// Write this window's document back to the file it was opened from.
+///
+/// Unlike [`export_document`], there is no dialog: a save always targets the
+/// document's own path, the same way a text editor's ⌘S does.
+#[tauri::command]
+pub async fn save_document(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+) -> Result<(), ViewerError> {
+    let tab = tab_for(&window)?;
+    render.ask(|reply| Request::Save { tab, reply }).await
+}
+
+/// This window's document, or the error every theme and save command reports
+/// when there isn't one.
+fn tab_for(window: &WebviewWindow) -> Result<crate::channel::TabId, ViewerError> {
+    window
+        .app_handle()
+        .state::<WindowMap>()
+        .tab_for(window.label())
+        .ok_or_else(|| ViewerError::Rejected("this window has no document open".into()))
+}
+
 /// The document's own name carrying the target format's extension.
 ///
 /// A save dialog pre-filled with `plot.hep` when PNG was asked for is how a
@@ -206,4 +410,39 @@ fn default_file_name(suggested: &str, format: ExportFormat) -> String {
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_else(|| "plot".to_string());
     format!("{stem}.{}", format.extension())
+}
+
+/// The close sheet's Cancel: stand down a quit in progress, if any.
+///
+/// Unlike the other commands this waits on nothing — but the module's every
+/// command is `async` (see the module doc), and this keeps that rule from
+/// growing an exception over a lock.
+#[tauri::command]
+pub async fn cancel_quit(app: AppHandle) {
+    app.state::<Quitting>().cancel();
+}
+
+/// The close sheet's Don't Save or successful Save, asked *before* the
+/// window goes away — after a `destroy()` the webview is gone and the IPC
+/// would never arrive. If a quit is in progress and no *other* document is
+/// dirty (this window's tab may still be on the list), let the quit through
+/// and answer `true`, in which case the exit itself tears the window down;
+/// otherwise answer `false` and the frontend destroys its own window. A held
+/// close aborts a quit outright (see [`Quitting`]), so the sheet's answers
+/// have to re-ask for it; with several dirty windows, each answer comes here
+/// and only the last finds the slate clean.
+#[tauri::command]
+pub async fn quit_if_clean(app: AppHandle, window: WebviewWindow) -> Result<bool, ViewerError> {
+    if !app.state::<Quitting>().is_quitting() {
+        return Ok(false);
+    }
+    let tab = app.state::<WindowMap>().tab_for(window.label());
+    if app.state::<DirtyTabs>().any_except(tab) {
+        return Ok(false);
+    }
+    if let Some(render) = app.try_state::<Render>() {
+        let _ = render.send(Request::Shutdown);
+    }
+    app.exit(0);
+    Ok(true)
 }

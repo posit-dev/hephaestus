@@ -26,11 +26,26 @@ native Rust core that reads documents and rasterizes them on the GPU through
   updates. A file caught mid-write is retried; a file this build genuinely
   cannot read leaves the last good plot on screen and says why.
 - **Exports** to PNG, JPEG, TIFF, WebP, SVG and PDF, at a size in inches,
-  millimeters, points or pixels. Raster files declare their resolution, so they
-  claim the physical size they were rendered for. SVG comes out editable —
+  millimeters, points or pixels — the dialog opens at the view's own
+  physical size at 300 dpi, so the default export matches what is on
+  screen, at print resolution — and with the format's own settings: PNG
+  and TIFF compression, JPEG quality, SVG text handling. Raster files
+  declare their resolution, so they claim the physical size they were
+  rendered for. SVG comes out editable —
   real `<text>` elements — and PDF comes out with its fonts embedded.
 - **Inverts the theme**, following the desktop's light or dark setting until
   told otherwise.
+- **Edits the theme and the labels.** One sidebar, two editors switched by
+  tabs — View ▸ Theme Editor (⌘J) and View ▸ Label Editor (⌘L). The theme
+  tree restyles every element live — colors, fonts, spacing, line work —
+  and clicking part of the plot filters the tree to what was clicked.
+  Label text is edited on the canvas itself: every visible label gets a
+  click-to-edit outline, and the active scope's empty slots render as
+  placeholder text laid out like the real label, so a caption can be added
+  where none exists; the Labels tab also lists the same slots as text
+  fields. Edits are undoable (⌘Z / ⇧⌘Z), the window title carries a `*`
+  while they're unsaved, File ▸ Save (⌘S) writes them back to the `.hep`,
+  and closing a dirty window asks first — Save, Don't Save or Cancel.
 
 ## Building
 
@@ -43,6 +58,11 @@ node ui/verify.mjs                         # the frontend, and its seam with Rus
 
 HEPHAESTUS_VIEWER_TRACE=1 cargo run --release -- plot.hep   # what each frame costs
 ```
+
+Note that a bare `cargo tauri build` recreates the `.app` from scratch and
+thereby drops the embedded Quick Look extensions — use `./package-macos.sh`
+for any build you intend to install, or previews and thumbnails silently stop
+working.
 
 The Tauri CLI is not needed for any of the above — the frontend is plain ES
 modules with no build step. It *is* needed to produce an installable bundle,

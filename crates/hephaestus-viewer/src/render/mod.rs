@@ -23,13 +23,17 @@ use std::sync::mpsc;
 use hephaestus::backend::hybrid::HybridRenderer;
 use hephaestus::backend::MAX_TEXTURE_DIMENSION;
 use hephaestus::geometry::Size;
+use hephaestus::pick::PickIndexScene;
+use hephaestus::plot::theme::{Theme, ThemePart};
 use hephaestus::png::{encode_png, PngCompression};
+use hephaestus::scene::recording::RecordingScene;
 use hephaestus::scene::SceneBuilder;
 use hephaestus::Renderer;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::channel::{Attachment, FrameSpec, OpenFailure, OpenOutcome, Request, TabId, TabInfo};
 use crate::error::{retryable, ViewerError};
+use crate::render::doc::LabelEdits;
 use crate::watch::{self, Watch};
 use doc::OpenDoc;
 use frame::{Encoding, FrameHeader, FrameStatus, FLAG_DRAFT, HEADER_LEN};
@@ -162,6 +166,117 @@ impl Worker {
                     }));
                 }
                 Request::Reload { tab, attempt } => self.reload(tab, attempt),
+                Request::GetTheme { tab, scope, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| doc.theme_json_for(scope.as_deref()));
+                    let _ = reply.send(result);
+                }
+                Request::SetTheme {
+                    tab,
+                    scope,
+                    theme,
+                    dirty,
+                    reply,
+                } => {
+                    let result = self.set_theme(tab, scope, theme, dirty);
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::GetLabels { tab, scope, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| doc.labels_json_for(scope.as_deref()));
+                    let _ = reply.send(result);
+                }
+                Request::SetLabels {
+                    tab,
+                    scope,
+                    labels,
+                    dirty,
+                    reply,
+                } => {
+                    let result = self.set_labels(tab, scope, labels, dirty);
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::PickTheme { tab, x, y, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| match doc.pick_at(x, y) {
+                            Some((path, patch)) => {
+                                serde_json::json!({ "path": path, "patch": patch })
+                            }
+                            None => serde_json::Value::Null,
+                        });
+                    let _ = reply.send(result);
+                }
+                Request::ListScopes { tab, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| {
+                            serde_json::to_value(doc.comp.scope_tree())
+                                .expect("ScopeEntry serializes infallibly")
+                        });
+                    let _ = reply.send(result);
+                }
+                Request::ScopeRect { tab, id, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .map(|doc| doc.scope_rect_css(&id))
+                        .ok_or(ViewerError::NoSuchTab(tab.0));
+                    let _ = reply.send(result);
+                }
+                Request::LabelSlots { tab, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| {
+                            doc.label_slots_css().map(|slots| {
+                                serde_json::to_value(slots).expect("LabelSlots serializes")
+                            })
+                        });
+                    let _ = reply.send(result);
+                }
+                Request::SetLabelPlaceholders { tab, scope, reply } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| doc.set_label_placeholders(scope));
+                    let _ = reply.send(result);
+                }
+                Request::Save { tab, reply } => {
+                    let result = match self.docs.iter_mut().find(|doc| doc.id == tab) {
+                        Some(doc) => doc.save(),
+                        None => Err(ViewerError::NoSuchTab(tab.0)),
+                    };
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
                 Request::Shutdown => return true,
             }
         }
@@ -219,11 +334,115 @@ impl Worker {
         }
     }
 
+    /// Replace one document's base theme with `theme`, decoded from JSON.
+    ///
+    /// `locale` is carried over from the document's current theme rather
+    /// than taken from `theme`: it isn't part of the schema the sidebar
+    /// edits, and the sidebar re-sends only what it loaded — `locale`
+    /// included, unless a stale frontend drops it. (`rich_text` needs no
+    /// such care: it serializes now, and a sidebar that doesn't edit it
+    /// round-trips it untouched.)
+    fn set_theme(
+        &mut self,
+        tab: TabId,
+        scope: Option<String>,
+        theme: serde_json::Value,
+        dirty: bool,
+    ) -> Result<(), ViewerError> {
+        let doc = self
+            .docs
+            .iter_mut()
+            .find(|doc| doc.id == tab)
+            .ok_or(ViewerError::NoSuchTab(tab.0))?;
+
+        match scope {
+            None => {
+                let mut theme: Theme = serde_json::from_value(theme)
+                    .map_err(|e| ViewerError::Rejected(format!("not a valid theme: {e}")))?;
+                theme.locale = doc.base_theme().locale.clone();
+
+                doc.set_base_theme(theme);
+            }
+            Some(patch) => {
+                // Null clears the patch's override; anything else must be a
+                // ThemePart — the sparse, all-optional mirror of a Theme.
+                let part: Option<ThemePart> = if theme.is_null() {
+                    None
+                } else {
+                    Some(serde_json::from_value(theme.clone()).map_err(|e| {
+                        let payload = theme.to_string();
+                        let payload = payload.chars().take(500).collect::<String>();
+                        ViewerError::Rejected(format!(
+                            "not a valid theme part: {e} — payload: {payload}"
+                        ))
+                    })?)
+                };
+                doc.set_patch_theme(&patch, part)?;
+            }
+        }
+        // The install marks dirty unconditionally; the sidebar knows
+        // better — an undo back to the saved theme is not an unsaved edit.
+        doc.dirty = dirty;
+        Ok(())
+    }
+
+    /// Replace one document's labels with the sidebar's edits.
+    ///
+    /// Routing — root chrome versus the single plot — is recomputed from
+    /// the document's own structure inside [`LabelEdits`], so the JSON
+    /// carries text only. As with [`Self::set_theme`], the sidebar's
+    /// `dirty` wins over the unconditional mark the install makes.
+    fn set_labels(
+        &mut self,
+        tab: TabId,
+        scope: Option<String>,
+        labels: serde_json::Value,
+        dirty: bool,
+    ) -> Result<(), ViewerError> {
+        let doc = self
+            .docs
+            .iter_mut()
+            .find(|doc| doc.id == tab)
+            .ok_or(ViewerError::NoSuchTab(tab.0))?;
+
+        doc.set_labels_for(scope.as_deref(), LabelEdits::from_json(&labels)?)?;
+        doc.dirty = dirty;
+        Ok(())
+    }
+
     /// Switch every open document between its theme and the inverted form.
     fn set_dark(&mut self, dark: bool) {
         self.dark = dark;
         for doc in &mut self.docs {
             doc.set_dark(dark);
+        }
+    }
+
+    /// Reflect a document's unsaved edits — theme or labels — in its
+    /// window's title.
+    ///
+    /// The star is the only dirty indicator: the sidebar carries no save
+    /// button of its own, so the title bar is where an altered document
+    /// says so. A no-op for a document no window is showing.
+    fn retitle(&self, tab: TabId) {
+        let Some(doc) = self.docs.iter().find(|doc| doc.id == tab) else {
+            return;
+        };
+        // The close-confirm reads its copy on the main thread, and needs it
+        // even while no window is showing the document — see DirtyTabs.
+        self.app
+            .state::<crate::windows::DirtyTabs>()
+            .set(tab, doc.dirty);
+        let Some(label) = crate::windows::label_showing(&self.app, tab) else {
+            return;
+        };
+        if let Some(window) = self.app.get_webview_window(&label) {
+            let title = doc.title();
+            let _ = window.set_title(&if doc.dirty {
+                format!("{title} *")
+            } else {
+                title
+            });
         }
     }
 
@@ -284,6 +503,16 @@ impl Worker {
         let size = Size::new(f64::from(width), f64::from(height));
         renderer.scene().clear();
         doc.comp.render(renderer.scene(), size, dpi);
+
+        // A second, CPU-only recording of the same composition purely to
+        // build a hit index for `PickTheme` to query later. Harmless to
+        // record every frame, drawn or not: the layout only re-solves when
+        // the size or dpi actually changed (which it did not, four lines up),
+        // so this is a vector replay of an already-solved layout rather than
+        // a second layout pass.
+        let mut pick_scene = PickIndexScene::new(RecordingScene::new(), true);
+        doc.comp.render(&mut pick_scene, size, dpi);
+        doc.record_pick(pick_scene, spec);
 
         let mut header = FrameHeader {
             flags: self.encoding.flag() | if spec.draft { FLAG_DRAFT } else { 0 },
@@ -373,6 +602,8 @@ impl Worker {
             Ok(()) => {
                 let info = tab_info(&self.docs[index]);
                 let _ = self.app.emit(EVENT_RELOADED, info);
+                // A reload discards any edits in flight, so the star goes.
+                self.retitle(tab);
             }
             Err(error) => {
                 let again = match &error {

@@ -33,6 +33,7 @@ pub const DEFAULT_LEGEND_GAP_PT: f64 = 10.0;
 
 /// The full theme.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Theme {
     /// Semantic color anchors. Every chrome color resolves through
     /// this.
@@ -79,10 +80,12 @@ pub struct Theme {
     pub plot_padding: Margin,
 
     // ── Panel chrome ───────────────────────────────────────────────
-    /// Panel background — the plotting area's fill.
+    /// Panel background and border — one rect element, drawn in two
+    /// passes: the fill paints the plotting area beneath the grid
+    /// lines, the border (`color` / `linewidth_pt` / `linetype`)
+    /// strokes the same outline over them. No border by default —
+    /// `linewidth_pt` resolves to 0.
     pub panel_background: Element<RectElement>,
-    /// Panel border — outline drawn around the panel. Fill is ignored.
-    pub panel_border: Element<RectElement>,
     /// Major grid lines, per channel.
     pub panel_grid_major: PerChannel<LineElement>,
     /// Minor grid lines, per channel.
@@ -136,7 +139,17 @@ pub struct Theme {
     /// slot uses the same defaults for `strong` / `em` / headings /
     /// list items / etc.
     ///
+    /// The `serde` default keeps JSON written before the sheet became
+    /// serializable — which omitted the field — readable.
+    #[cfg_attr(feature = "serde", serde(default = "Theme::default_rich_text"))]
     pub rich_text: std::sync::Arc<crate::text::rich::RichTextStyleSheet>,
+}
+
+impl Theme {
+    #[cfg(feature = "serde")]
+    fn default_rich_text() -> Arc<crate::text::rich::RichTextStyleSheet> {
+        Arc::new(crate::text::rich::RichTextStyleSheet::new())
+    }
 }
 
 impl Default for Theme {
@@ -252,7 +265,6 @@ impl Default for Theme {
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()
             }),
-            panel_border: Element::Blank,
             // White grid lines on the grey panel — the signature
             // theme_gray look. Major at the base linewidth, minor
             // at half.
@@ -369,6 +381,7 @@ impl Theme {
 /// per-`Plot` overrides applied on top of the composition's theme at
 /// render time.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ThemePart {
     /// Optional palette override (replaces wholesale).
     pub palette: Option<Palette>,
@@ -394,10 +407,8 @@ pub struct ThemePart {
     /// Optional plot-padding override.
     pub plot_padding: Option<Margin>,
 
-    /// Optional panel-background override.
+    /// Optional panel-background (and border) override.
     pub panel_background: Option<Element<RectElement>>,
-    /// Optional panel-border override.
-    pub panel_border: Option<Element<RectElement>>,
     /// Optional major-grid override.
     pub panel_grid_major: Option<PerChannel<LineElement>>,
     /// Optional minor-grid override.
@@ -411,6 +422,7 @@ pub struct ThemePart {
     /// Optional named legend variants — merged into the existing map
     /// (a variant key in `part` replaces the entry of the same name
     /// in `self`).
+    #[cfg_attr(feature = "serde", serde(default))]
     pub legend_variants: HashMap<String, LegendTheme>,
     /// Optional legend-spacing override.
     pub legend_spacing: Option<Length>,
@@ -432,7 +444,6 @@ pub struct ThemePart {
     /// Optional rich-text style-sheet override (replaces the whole
     /// sheet). Chrome slots and text geoms that opt into markdown
     /// resolve their selectors through it.
-    ///
     pub rich_text: Option<std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
 }
 
@@ -459,7 +470,6 @@ impl ThemePart {
         set_field!(plot_margin);
         set_field!(plot_padding);
         set_field!(panel_background);
-        set_field!(panel_border);
         set_field!(panel_grid_major);
         set_field!(panel_grid_minor);
         set_field!(axis);

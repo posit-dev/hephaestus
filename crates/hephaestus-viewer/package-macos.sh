@@ -24,7 +24,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 IDENTITY="${1:-${HEPHAESTUS_SIGN_IDENTITY:--}}"
-APP="target/release/bundle/macos/Hephaestus Viewer.app"
+APP="target/release/bundle/macos/HEP Editor.app"
 APPEX_DIR="../hephaestus-quicklook/target"
 # Two of them: an app extension declares exactly one extension point, and the
 # space-bar preview and the Finder thumbnail are different points.

@@ -19,6 +19,7 @@ use super::{LineElement, TextElement};
 
 /// Where the axis title sits relative to the panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum TitleLocation {
     /// Title sits in the outer chrome slot, beyond the tick labels,
     /// on the side of the panel the axis draws against. The default
@@ -41,6 +42,7 @@ pub enum TitleLocation {
 /// the three-layer cascade in [`PerAxis::resolve`], any remaining
 /// `None` falls back to [`axis_concrete_defaults`].
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct AxisTheme {
     /// Axis title. For plot axes, this is the axis's textual label;
     /// for legends, the legend's overall title sits elsewhere
@@ -67,10 +69,13 @@ pub struct AxisTheme {
     /// to).
     pub tick_gap: Option<Length>,
     /// Gap between the outer edge of the tick-label rail and the
-    /// near edge of the axis title. Distinct from the title element's
-    /// `margin` (which controls space around the title in its own
-    /// local frame) so polar / rotated chrome can position the
-    /// title at a known rail-distance regardless of orientation.
+    /// near edge of the axis title. Applies in both title locations:
+    /// an `Outside` title's slot grows by the gap, an `Inside`
+    /// title's strip shifts inward off the panel edge by it. Distinct
+    /// from the title element's `margin` (which controls space around
+    /// the title in its own local frame) so polar / rotated chrome can
+    /// position the title at a known rail-distance regardless of
+    /// orientation.
     pub title_gap: Option<Length>,
     /// Where the axis title sits relative to the panel.
     pub title_location: Option<TitleLocation>,
@@ -144,6 +149,7 @@ fn build_axis_concrete_defaults() -> AxisTheme {
 /// Resolution walks `by_channel_side[ch][side]` → `by_channel[ch]`
 /// → `all`, per `AxisTheme` field independently.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PerAxis {
     /// Applies to every axis.
     pub all: AxisTheme,

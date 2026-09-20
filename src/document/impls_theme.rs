@@ -25,9 +25,12 @@ use super::codec::{Decode, Reader};
 use super::codec::{Encode, Writer};
 #[cfg(feature = "document-read")]
 use super::DocumentError;
+use std::collections::HashMap;
+
 use crate::brush::Sampling;
 use crate::plot::geom::ImageFit;
 use crate::plot::theme::legend::Direction as LegendDirection;
+use crate::plot::theme::Palette;
 use crate::plot::theme::{
     AlignTo, AxisTheme, BarTheme, Element, FontFamily, FontFeature, FontSpec, FontStyle,
     FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme, LegendTheme,
@@ -35,6 +38,8 @@ use crate::plot::theme::{
     ShapeDefaults, Sided, TextDefaults, TextElement, TextFitDefaults, Theme, ThemePart,
     TitleLocation,
 };
+use crate::scales::locale::Locale;
+use crate::style_vocab::{Length, Margin};
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
     FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextStyleSheet, StyleDelta, StyleField,
@@ -444,7 +449,7 @@ impl Decode for std::sync::Arc<RichTextStyleSheet> {
 // ─── Theme ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    record Theme {
+    record ThemeWire {
         palette,
         text,
         line,
@@ -473,7 +478,7 @@ impl_codec! {
         rich_text,
     }
 
-    record ThemePart {
+    record ThemePartWire {
         palette,
         text,
         line,
@@ -503,12 +508,333 @@ impl_codec! {
     }
 }
 
+// ─── Theme / ThemePart ───────────────────────────────────────────────────────
+//
+// `panel_border` merged into `panel_background`: the one rect element
+// supplies both draw passes (fill beneath the grid lines, stroke over
+// them). The document format keeps the old field so documents written
+// before the merge still read — and documents written after it still
+// draw their outline in older builds:
+//
+// - A writer derives the slot from the background's stroke fields:
+//   `Blank` when no border would draw, a stroke-only `Set` otherwise.
+//   (A border the background leaves to the cascade — `linewidth_pt`
+//   `None` — is stated explicitly by the draw pass's affirmative-width
+//   rule, so the placeholder's `Blank` never hides one.)
+// - A reader folds the slot back into the background: the border's
+//   stroke fields (`color`, `linewidth_pt`, `linetype`) win where set,
+//   `Blank` forces the linewidth to 0 (the old "no border"), and
+//   `Inherit` leaves the background untouched. Fill and corner radius
+//   always stay with the background — the old border pass read its
+//   radius from there too.
+//
+// `ThemeWire` / `ThemePartWire` exist to hold that field layout; they
+// are the format, and their field order must not change.
+
+/// `Theme` as the document format lays it out: the current tree plus
+/// the retired `panel_border` slot. Field order is the format.
+#[derive(Clone)]
+struct ThemeWire {
+    palette: Palette,
+    text: TextElement,
+    line: LineElement,
+    rect: RectElement,
+    plot_title: Element<TextElement>,
+    plot_subtitle: Element<TextElement>,
+    plot_caption: Element<TextElement>,
+    plot_text_align_to: AlignTo,
+    plot_background: Element<RectElement>,
+    plot_margin: Margin,
+    plot_padding: Margin,
+    panel_background: Element<RectElement>,
+    panel_border: Element<RectElement>,
+    panel_grid_major: PerChannel<LineElement>,
+    panel_grid_minor: PerChannel<LineElement>,
+    axis: PerAxis,
+    legend: LegendTheme,
+    legend_variants: HashMap<String, LegendTheme>,
+    legend_spacing: Length,
+    legend_gap: Length,
+    strip_background: Sided<RectElement>,
+    strip_text: Sided<TextElement>,
+    strip_padding: Margin,
+    geom: GeomTheme,
+    locale: Locale,
+    rich_text: std::sync::Arc<RichTextStyleSheet>,
+}
+
+/// `ThemePart` as the document format lays it out — see [`ThemeWire`].
+#[derive(Clone)]
+struct ThemePartWire {
+    palette: Option<Palette>,
+    text: Option<TextElement>,
+    line: Option<LineElement>,
+    rect: Option<RectElement>,
+    plot_title: Option<Element<TextElement>>,
+    plot_subtitle: Option<Element<TextElement>>,
+    plot_caption: Option<Element<TextElement>>,
+    plot_text_align_to: Option<AlignTo>,
+    plot_background: Option<Element<RectElement>>,
+    plot_margin: Option<Margin>,
+    plot_padding: Option<Margin>,
+    panel_background: Option<Element<RectElement>>,
+    panel_border: Option<Element<RectElement>>,
+    panel_grid_major: Option<PerChannel<LineElement>>,
+    panel_grid_minor: Option<PerChannel<LineElement>>,
+    axis: Option<PerAxis>,
+    legend: Option<LegendTheme>,
+    legend_variants: HashMap<String, LegendTheme>,
+    legend_spacing: Option<Length>,
+    legend_gap: Option<Length>,
+    strip_background: Option<Sided<RectElement>>,
+    strip_text: Option<Sided<TextElement>>,
+    strip_padding: Option<Margin>,
+    geom: Option<GeomTheme>,
+    locale: Option<Locale>,
+    rich_text: Option<std::sync::Arc<RichTextStyleSheet>>,
+}
+
+/// What a writer puts in the `panel_border` slot: `Blank` when the
+/// background draws no outline, a stroke-only copy otherwise, so a
+/// pre-merge reader strokes the same outline the merged element would.
+#[cfg(feature = "document-write")]
+fn panel_border_placeholder(background: &Element<RectElement>) -> Element<RectElement> {
+    match background {
+        Element::Set(r) if r.linewidth_pt.is_some_and(|l| l.resolve(1.0) > 0.0) => {
+            Element::Set(RectElement {
+                color: r.color.clone(),
+                linewidth_pt: r.linewidth_pt,
+                linetype: r.linetype.clone(),
+                ..RectElement::default()
+            })
+        }
+        _ => Element::Blank,
+    }
+}
+
+/// Fold a document's `panel_border` slot back into its
+/// `panel_background`. See the section comment for the rule.
+#[cfg(feature = "document-read")]
+fn migrate_panel_border(
+    background: Element<RectElement>,
+    border: Element<RectElement>,
+) -> Element<RectElement> {
+    match border {
+        Element::Inherit => background,
+        Element::Blank => match background {
+            Element::Set(mut r) => {
+                r.linewidth_pt = Some(Length::Abs(0.0));
+                Element::Set(r)
+            }
+            // `Inherit` keeps its fill semantics through the element
+            // chain; the width override materializes the "no border".
+            Element::Inherit => Element::Set(RectElement {
+                linewidth_pt: Some(Length::Abs(0.0)),
+                ..RectElement::default()
+            }),
+            Element::Blank => Element::Blank,
+        },
+        Element::Set(b) => {
+            let mut r = match background {
+                Element::Set(r) => r,
+                _ => RectElement::default(),
+            };
+            if b.color.is_some() {
+                r.color = b.color;
+            }
+            if b.linewidth_pt.is_some() {
+                r.linewidth_pt = b.linewidth_pt;
+            }
+            if b.linetype.is_some() {
+                r.linetype = b.linetype;
+            }
+            Element::Set(r)
+        }
+    }
+}
+
+/// Part-level form of [`migrate_panel_border`]: `None` means the part
+/// had no opinion, and a present border materializes the merge.
+#[cfg(feature = "document-read")]
+fn migrate_panel_border_part(
+    background: Option<Element<RectElement>>,
+    border: Option<Element<RectElement>>,
+) -> Option<Element<RectElement>> {
+    let border = border?;
+    Some(migrate_panel_border(
+        background.unwrap_or(Element::Inherit),
+        border,
+    ))
+}
+
+#[cfg(feature = "document-write")]
+impl From<&Theme> for ThemeWire {
+    fn from(t: &Theme) -> Self {
+        Self {
+            palette: t.palette,
+            text: t.text.clone(),
+            line: t.line.clone(),
+            rect: t.rect.clone(),
+            plot_title: t.plot_title.clone(),
+            plot_subtitle: t.plot_subtitle.clone(),
+            plot_caption: t.plot_caption.clone(),
+            plot_text_align_to: t.plot_text_align_to,
+            plot_background: t.plot_background.clone(),
+            plot_margin: t.plot_margin,
+            plot_padding: t.plot_padding,
+            panel_background: t.panel_background.clone(),
+            panel_border: panel_border_placeholder(&t.panel_background),
+            panel_grid_major: t.panel_grid_major.clone(),
+            panel_grid_minor: t.panel_grid_minor.clone(),
+            axis: t.axis.clone(),
+            legend: t.legend.clone(),
+            legend_variants: t.legend_variants.clone(),
+            legend_spacing: t.legend_spacing,
+            legend_gap: t.legend_gap,
+            strip_background: t.strip_background.clone(),
+            strip_text: t.strip_text.clone(),
+            strip_padding: t.strip_padding,
+            geom: t.geom.clone(),
+            locale: t.locale.clone(),
+            rich_text: t.rich_text.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl From<ThemeWire> for Theme {
+    fn from(w: ThemeWire) -> Self {
+        Self {
+            palette: w.palette,
+            text: w.text,
+            line: w.line,
+            rect: w.rect,
+            plot_title: w.plot_title,
+            plot_subtitle: w.plot_subtitle,
+            plot_caption: w.plot_caption,
+            plot_text_align_to: w.plot_text_align_to,
+            plot_background: w.plot_background,
+            plot_margin: w.plot_margin,
+            plot_padding: w.plot_padding,
+            panel_background: migrate_panel_border(w.panel_background, w.panel_border),
+            panel_grid_major: w.panel_grid_major,
+            panel_grid_minor: w.panel_grid_minor,
+            axis: w.axis,
+            legend: w.legend,
+            legend_variants: w.legend_variants,
+            legend_spacing: w.legend_spacing,
+            legend_gap: w.legend_gap,
+            strip_background: w.strip_background,
+            strip_text: w.strip_text,
+            strip_padding: w.strip_padding,
+            geom: w.geom,
+            locale: w.locale,
+            rich_text: w.rich_text,
+        }
+    }
+}
+
+#[cfg(feature = "document-write")]
+impl From<&ThemePart> for ThemePartWire {
+    fn from(p: &ThemePart) -> Self {
+        Self {
+            palette: p.palette,
+            text: p.text.clone(),
+            line: p.line.clone(),
+            rect: p.rect.clone(),
+            plot_title: p.plot_title.clone(),
+            plot_subtitle: p.plot_subtitle.clone(),
+            plot_caption: p.plot_caption.clone(),
+            plot_text_align_to: p.plot_text_align_to,
+            plot_background: p.plot_background.clone(),
+            plot_margin: p.plot_margin,
+            plot_padding: p.plot_padding,
+            panel_background: p.panel_background.clone(),
+            panel_border: p.panel_background.as_ref().map(panel_border_placeholder),
+            panel_grid_major: p.panel_grid_major.clone(),
+            panel_grid_minor: p.panel_grid_minor.clone(),
+            axis: p.axis.clone(),
+            legend: p.legend.clone(),
+            legend_variants: p.legend_variants.clone(),
+            legend_spacing: p.legend_spacing,
+            legend_gap: p.legend_gap,
+            strip_background: p.strip_background.clone(),
+            strip_text: p.strip_text.clone(),
+            strip_padding: p.strip_padding,
+            geom: p.geom.clone(),
+            locale: p.locale.clone(),
+            rich_text: p.rich_text.clone(),
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl From<ThemePartWire> for ThemePart {
+    fn from(w: ThemePartWire) -> Self {
+        Self {
+            palette: w.palette,
+            text: w.text,
+            line: w.line,
+            rect: w.rect,
+            plot_title: w.plot_title,
+            plot_subtitle: w.plot_subtitle,
+            plot_caption: w.plot_caption,
+            plot_text_align_to: w.plot_text_align_to,
+            plot_background: w.plot_background,
+            plot_margin: w.plot_margin,
+            plot_padding: w.plot_padding,
+            panel_background: migrate_panel_border_part(w.panel_background, w.panel_border),
+            panel_grid_major: w.panel_grid_major,
+            panel_grid_minor: w.panel_grid_minor,
+            axis: w.axis,
+            legend: w.legend,
+            legend_variants: w.legend_variants,
+            legend_spacing: w.legend_spacing,
+            legend_gap: w.legend_gap,
+            strip_background: w.strip_background,
+            strip_text: w.strip_text,
+            strip_padding: w.strip_padding,
+            geom: w.geom,
+            locale: w.locale,
+            rich_text: w.rich_text,
+        }
+    }
+}
+
+#[cfg(feature = "document-write")]
+impl Encode for Theme {
+    fn encode(&self, w: &mut Writer) {
+        ThemeWire::from(self).encode(w);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for Theme {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        ThemeWire::decode(r).map(Theme::from)
+    }
+}
+
+#[cfg(feature = "document-write")]
+impl Encode for ThemePart {
+    fn encode(&self, w: &mut Writer) {
+        ThemePartWire::from(self).encode(w);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for ThemePart {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        ThemePartWire::decode(r).map(ThemePart::from)
+    }
+}
+
 #[cfg(all(test, feature = "document-read", feature = "document-write"))]
 mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use crate::style_vocab::{HAlign, Length, Margin, VAlign};
+    use crate::style_vocab::{HAlign, Length, Margin, ThemeColor, VAlign};
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -556,7 +882,7 @@ mod tests {
             margin: Some(Margin::all(Length::Abs(4.0))),
             ..TextElement::default()
         });
-        theme.panel_border = Element::Blank;
+        theme.plot_background = Element::Blank;
         theme.legend_variants.insert(
             "compact".to_string(),
             LegendTheme {
@@ -583,6 +909,60 @@ mod tests {
     #[test]
     fn an_empty_theme_part_round_trips() {
         assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+    }
+
+    /// A bordered panel writes its stroke into the retired
+    /// `panel_border` slot and reads back identically.
+    #[test]
+    fn a_bordered_panel_round_trips() {
+        let mut theme = Theme::default();
+        if let Element::Set(bg) = &mut theme.panel_background {
+            bg.color = Some(ThemeColor::Accent);
+            bg.linewidth_pt = Some(Length::Abs(1.5));
+        }
+        assert_eq!(roundtrip(&theme), theme);
+    }
+
+    /// The pre-merge format's separate border element folds into the
+    /// background on read: its stroke fields win, `Blank` forces the
+    /// width to 0, `Inherit` leaves the background untouched.
+    #[test]
+    fn a_retired_panel_border_migrates_into_the_background() {
+        let base = || match Theme::default().panel_background {
+            Element::Set(r) => r,
+            _ => unreachable!("the default panel background is Set"),
+        };
+        let border = || {
+            Element::Set(RectElement {
+                color: Some(ThemeColor::Accent),
+                linewidth_pt: Some(Length::Abs(2.0)),
+                ..RectElement::default()
+            })
+        };
+
+        // A set border supplies the stroke; the fill stays.
+        let merged = migrate_panel_border(Element::Set(base()), border());
+        let Element::Set(r) = merged else {
+            panic!("a Set background stays Set")
+        };
+        assert_eq!(r.color, Some(ThemeColor::Accent));
+        assert_eq!(r.linewidth_pt, Some(Length::Abs(2.0)));
+        assert!(r.fill.is_some());
+
+        // Blank forces no border; Inherit changes nothing.
+        let Element::Set(r) = migrate_panel_border(Element::Set(base()), Element::Blank) else {
+            panic!("a Set background stays Set")
+        };
+        assert_eq!(r.linewidth_pt, Some(Length::Abs(0.0)));
+        let bg = Element::Set(base());
+        assert_eq!(migrate_panel_border(bg.clone(), Element::Inherit), bg);
+
+        // A blank background with a set border becomes stroke-only.
+        let Element::Set(r) = migrate_panel_border(Element::Blank, border()) else {
+            panic!("a border materializes the element")
+        };
+        assert!(r.fill.is_none());
+        assert_eq!(r.linewidth_pt, Some(Length::Abs(2.0)));
     }
 
     #[test]

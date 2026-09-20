@@ -136,6 +136,16 @@ the whole of it: the sandbox, plus user-selected read-only. Nothing else is
 needed, since the renderer touches no network, writes nothing and opens no
 device.
 
+A consequence worth remembering: the extension may read the previewed file and
+nothing beside it, so a markdown `![](sibling.png)` can only draw when the
+document *embeds* the image. The viewer embeds on save (and resolves locations
+against the document's directory, via `ImageRegistry::set_base_dir`), but a
+`.hep` written with `embed_images` off shows broken-image placeholders here by
+design, not by bug. Embedding is also why the build enables `png`: output
+doesn't need it (a PDF takes raw samples) but *decoding the embedded images*
+does, and dropping the codec from this build once cost every preview its
+pictures.
+
 ## Preview and thumbnail differ in one interesting way
 
 **The thumbnail is told what size to render; the preview is not.**
@@ -245,6 +255,32 @@ text is not, which is the right degradation.
 Note that **`qlmanage -t` is no use either** — for this type it prints nothing,
 writes nothing and exits 0. Use the tool above.
 
+## The `public.image` trap (thumbnails silently dead)
+
+If the thumbnail daemon never launches the extension — the log shows
+`ThumbnailsAgent` launching `com.apple.quicklook.thumbnail.ImageExtension`
+instead, and `QLThumbnailGenerator` answers `QLThumbnailErrorDomain` 0 over an
+underlying 102 — check the UTI's conformance, not the extension. A UTI
+declared `public.image` (or a stale declaration of one still in the Launch
+Services database) makes Quick Look route thumbnail requests to Apple's
+built-in image extension, which fails on non-image data; the document's own
+provider is never tried. Previews are unaffected, which is what makes the
+split so confusing. `.hep` conforms to `public.data`; it once declared
+`public.image`, and what kept the poisoning alive was copies of the app inside
+**mounted DMG images** (tauri's staging volumes, left mounted by interrupted
+builds) re-registering the old declaration.
+
+Diagnosis and cure, in order: `mdls -name kMDItemContentTypeTree file.hep`;
+`lsregister -dump | grep -A6 "type id:.*dev.posit.hephaestus.plot"` and look
+for `public.image`; `lsregister -u` every app copy carrying it (check
+`mount | grep dmg` for stale volumes and detach them); `lsregister -gc`. A
+control experiment isolates the extension from the routing: a minimal
+red-square `QLThumbnailProvider` for a fresh UTI (worked instantly on a
+machine where `.hep` thumbnails were dead, and broke when its own UTI was
+re-registered as `public.image` — permanently, until the database record was
+gone). Last resort is `lsregister -delete` plus a reboot, which rebuilds the
+whole database.
+
 ## What *can* be checked from a script
 
 ```sh
@@ -257,7 +293,7 @@ HEPHAESTUS_QL_DIAG=1 ./build-appex.sh   # …with the diagnostic channel
 and against a packaged app:
 
 ```sh
-APP=".../Hephaestus Viewer.app"
+APP=".../HEP Editor.app"
 # the type is declared and the system agrees
 mdls -name kMDItemContentType /path/to/plot.hep      # dev.posit.hephaestus.plot
 # both extensions registered, parented to the app, on the right points

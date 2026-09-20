@@ -37,6 +37,7 @@ fn spec(format: ExportFormat) -> ExportSpec {
         unit: SizeUnit::In,
         dpi: 300.0,
         jpeg_quality: 90,
+        compression: None,
         outline_text: false,
         embed_fonts: false,
     }

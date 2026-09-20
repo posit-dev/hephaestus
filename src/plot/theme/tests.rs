@@ -173,6 +173,15 @@ fn theme_part_merges_legend_variants_additively() {
     assert!(merged.legend_variants.contains_key("b"));
 }
 
+#[cfg(feature = "serde")]
+#[test]
+fn theme_part_deserializes_from_sparse_json() {
+    // Patch-scoped edits send only the fields being overridden.
+    let part: ThemePart = serde_json::from_str("{}").expect("empty part deserializes");
+    assert_eq!(part, ThemePart::default());
+    assert!(part.legend_variants.is_empty());
+}
+
 #[test]
 fn font_spec_cascade_per_field() {
     let parent = FontSpec {
@@ -327,4 +336,124 @@ fn text_concrete_defaults_leaves_text_stroke_unset() {
     // The width, by contrast, has a concrete fallback so a resolved
     // outline color always has a pen to draw with.
     assert_eq!(d.text_linewidth_pt, Some(Length::Abs(DEFAULT_LINEWIDTH_PT)));
+}
+
+/// JSON round-trip tests for the `serde` feature. Comparisons run on
+/// `serde_json::Value`s (rather than the `Theme`s themselves) so a
+/// field's reconstructed form — a fresh `Arc` for `rich_text` — doesn't
+/// need `PartialEq` at the pointer level.
+#[cfg(all(test, feature = "serde"))]
+mod serde_roundtrip {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::scales::value::LinetypeStep;
+    use crate::text::rich::length::{pt, LengthSpec};
+    use crate::text::rich::style::{RichTextStyleSheet, StyleDelta};
+
+    #[track_caller]
+    fn assert_roundtrips(theme: &Theme) {
+        let json = serde_json::to_value(theme).expect("theme serializes");
+        let back: Theme = serde_json::from_value(json.clone()).expect("theme deserializes");
+        let json_back = serde_json::to_value(&back).expect("round-tripped theme serializes");
+        assert_eq!(json, json_back);
+    }
+
+    #[test]
+    fn default_theme_roundtrips() {
+        assert_roundtrips(&Theme::default());
+    }
+
+    #[test]
+    fn dark_theme_roundtrips() {
+        assert_roundtrips(&Theme::dark());
+    }
+
+    #[test]
+    fn minimal_theme_roundtrips() {
+        assert_roundtrips(&Theme::minimal());
+    }
+
+    #[test]
+    fn classic_theme_roundtrips() {
+        assert_roundtrips(&Theme::classic());
+    }
+
+    #[test]
+    fn bw_theme_roundtrips() {
+        assert_roundtrips(&Theme::bw());
+    }
+
+    #[test]
+    fn void_theme_roundtrips() {
+        assert_roundtrips(&Theme::void());
+    }
+
+    #[test]
+    fn hand_modified_theme_roundtrips() {
+        let mut theme = Theme::default();
+        // An `Element::Blank`.
+        theme.plot_background = Element::Blank;
+        // A `PerChannel` `by_channel` override.
+        theme.panel_grid_major.by_channel[0] = Element::Set(LineElement {
+            color: Some(ThemeColor::Accent),
+            linewidth_pt: Some(Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+        // A `Length::Rel`.
+        theme.legend_spacing = Length::Rel(1.5);
+        assert_roundtrips(&theme);
+    }
+
+    /// A sheet with every tricky `StyleDelta` field shape: the
+    /// `Arc<[LinetypeStep]>` border, a `LengthSpec`, and a feature
+    /// setting (`[u8; 4]` tag).
+    #[test]
+    fn rich_text_sheet_roundtrips() {
+        let mut sheet = RichTextStyleSheet::new();
+        sheet.set(
+            "blockquote",
+            StyleDelta {
+                family: Some("monospace".into()),
+                size: Some(LengthSpec::Relative(0.9)),
+                indent: Some(pt(12.0)),
+                border_type: Some(Arc::from(vec![
+                    LinetypeStep::Dash(4.0),
+                    LinetypeStep::Gap(2.0),
+                ])),
+                ..StyleDelta::empty()
+            },
+        );
+        let json = serde_json::to_value(&sheet).expect("sheet serializes");
+        let back: RichTextStyleSheet = serde_json::from_value(json).expect("sheet deserializes");
+        assert_eq!(sheet, back);
+    }
+
+    #[test]
+    fn theme_with_custom_sheet_roundtrips() {
+        let mut sheet = RichTextStyleSheet::new();
+        sheet.set(
+            "code",
+            StyleDelta {
+                family: Some("monospace".into()),
+                ..StyleDelta::empty()
+            },
+        );
+        let mut theme = Theme::default();
+        theme.rich_text = Arc::new(sheet);
+        assert_roundtrips(&theme);
+    }
+
+    /// JSON written before the sheet became serializable omitted the
+    /// field entirely; it must still read.
+    #[test]
+    fn theme_json_without_rich_text_still_reads() {
+        let mut json = serde_json::to_value(&Theme::default()).expect("theme serializes");
+        json.as_object_mut().unwrap().remove("rich_text");
+        let theme: Theme = serde_json::from_value(json).expect("theme deserializes");
+        assert_eq!(
+            theme.rich_text.iter().count(),
+            Theme::default().rich_text.iter().count()
+        );
+    }
 }

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Hephaestus Viewer</title>
+    <title>HEP Editor</title>
     <link rel="stylesheet" href="style.css" />
   </head>
   <body>
@@ -16,6 +16,15 @@
     -->
     <main id="stage">
       <canvas id="plot"></canvas>
+      <div id="label-layer" hidden></div>
+      <!-- Frames the patch the theme sidebar is scoped to. Positioned from
+           Rust's layout answer; hidden whenever the document scope is up. -->
+      <div id="scope-highlight" hidden>
+        <div class="dim top"></div>
+        <div class="dim bottom"></div>
+        <div class="dim left"></div>
+        <div class="dim right"></div>
+      </div>
 
       <div id="empty">
         <p class="headline">No document open</p>
@@ -30,6 +39,32 @@
 
       <div id="drop" hidden><span>Drop to open</span></div>
     </main>
+
+    <!-- The editing sidebar. Lives beside the stage rather than over it, so
+         the canvas's ResizeObserver drives the shrink and the plot simply
+         re-renders narrower. Two editors share the one panel, switched by
+         the tabs up top: the theme tree, and the labels (edited in place on
+         the canvas, with the same slots listed here as fields). -->
+    <aside id="theme-panel" hidden>
+      <div id="theme-head">
+        <div id="panel-tabs" role="tablist">
+          <button id="tab-theme" type="button" role="tab" aria-selected="true">Theme</button>
+          <button id="tab-labels" type="button" role="tab" aria-selected="false">Labels</button>
+        </div>
+        <!-- Which layer the tree edits: the document theme, or one patch's
+             override. Hidden for single-patch documents. -->
+        <select id="theme-scope" hidden title="Editing scope"></select>
+        <input id="theme-filter" type="search" placeholder="Filter elements" />
+      </div>
+      <div id="theme-tree" role="tree"></div>
+      <div id="labels-view" hidden>
+        <p id="labels-hint">
+          Click a label on the canvas to edit it in place. The selected scope's
+          empty slots show placeholder text where the label would go.
+        </p>
+        <div id="labels-list"></div>
+      </div>
+    </aside>
 
     <dialog id="export-dialog">
       <form id="export-form" method="dialog">
@@ -47,6 +82,8 @@
           </select>
         </label>
 
+        <!-- Size and resolution together: for a raster, pixels =
+             size × dpi; for px units the dpi *sets* the size. -->
         <div class="row">
           <label>
             Width
@@ -65,17 +102,24 @@
               <option value="px">pixels</option>
             </select>
           </label>
+          <label id="dpi-field">
+            Resolution (dpi)
+            <input id="dpi" type="number" min="1" max="2400" step="1" value="300" />
+          </label>
         </div>
 
-        <label id="dpi-field">
-          Resolution (dpi)
-          <input id="dpi" type="number" min="1" max="2400" step="1" value="300" />
-        </label>
-
-        <label id="quality-field" hidden>
-          JPEG quality
-          <input id="quality" type="number" min="1" max="100" step="1" value="90" />
-        </label>
+        <!-- Per-format codec settings: at most one of these shows, and
+             which one follows the format. -->
+        <div class="row">
+          <label id="compression-field" hidden>
+            Compression
+            <select id="compression"></select>
+          </label>
+          <label id="quality-field" hidden>
+            JPEG quality
+            <input id="quality" type="number" min="1" max="100" step="1" value="90" />
+          </label>
+        </div>
 
         <fieldset id="svg-fields" hidden>
           <legend>SVG text</legend>
@@ -94,6 +138,28 @@
         <menu>
           <button id="export-cancel" type="button">Cancel</button>
           <button id="export-go" type="submit" value="export">Export…</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- Shown when a close lands on a dirty document: Save keeps the edits
+         and closes, Don't Save closes without them, Cancel keeps the window.
+         The platform's keys hold — Return saves, Escape or ⌘. cancels, ⌘D
+         discards. -->
+    <dialog id="close-dialog">
+      <form id="close-form" method="dialog">
+        <h2 id="close-heading">Do you want to save the changes to this document?</h2>
+        <p id="close-message">Your changes will be lost if you don't save them.</p>
+        <menu>
+          <button id="close-discard" type="button">Don't Save</button>
+          <button id="close-cancel" type="button">Cancel</button>
+          <!-- autofocus, not a script focus(): a programmatically focused
+               button never matches :focus-visible again (WebKit bug 236782),
+               which is what left Don't Save ringless when the dialog's
+               focusing steps picked it as the first focusable element. The
+               declarative attribute keeps the default action holding the
+               ring, as the platform's sheet does. -->
+          <button id="close-save" type="submit" value="save" autofocus>Save</button>
         </menu>
       </form>
     </dialog>

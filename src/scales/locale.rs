@@ -26,6 +26,7 @@ use std::borrow::Cow;
 /// values that cost no allocation while a tag obtained at runtime owns
 /// itself.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Locale {
     tag: Cow<'static, str>,
 }

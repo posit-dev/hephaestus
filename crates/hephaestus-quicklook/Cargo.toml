@@ -28,12 +28,15 @@ crate-type = ["staticlib", "rlib"]
 # none of the plot's fonts.
 #
 # Deliberately absent: every rasterizing backend (an appex has no business
-# opening a GPU device), `png` (a PDF takes raw samples; only a *bitmap* colour
-# glyph would want it, and a plot preview can lose emoji), and
-# `document-write`.
+# opening a GPU device) and `document-write`. `png` earns its place not for
+# output — a PDF takes raw samples — but for *input*: a document embeds the
+# images its markdown names as PNG, and without the codec the read skips
+# them, which the sandbox then makes unrecoverable (the extension may read
+# the previewed file and nothing beside it).
 hephaestus = { path = "../..", default-features = false, features = [
     "document-read",
     "pdf",
+    "png",
 ] }
 
 [profile.release]

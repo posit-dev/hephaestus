@@ -14,6 +14,7 @@ use super::RectElement;
 
 /// Direction in which keys / bar flow within a legend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Direction {
     /// Pick direction from the legend's placement side: `Horizontal`
     /// for Top / Bottom (key stacks form a row beneath the title),
@@ -58,6 +59,7 @@ pub enum ResolvedDirection {
 /// Theme for the discrete-key portion of a legend (standard legend).
 /// Symmetric with [`BarTheme`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct KeyTheme {
     /// Frame around each key cell — fill + border combined.
     /// `RectElement` carries both `fill` (`Option<ThemeColor>`) and
@@ -108,6 +110,7 @@ impl Default for KeyTheme {
 /// Theme for the bar portion of a legend (colorbar + binned).
 /// Symmetric with [`KeyTheme`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct BarTheme {
     /// Bar dimension along the legend's [`Direction`], pt.
     pub length: Length,
@@ -140,6 +143,7 @@ impl Default for BarTheme {
 /// Theme for a complete legend — overall framing, an axis-like
 /// component, plus the type-specific [`KeyTheme`] and [`BarTheme`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LegendTheme {
     /// Background rect around the whole legend.
     pub background: Element<RectElement>,

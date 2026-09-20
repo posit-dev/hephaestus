@@ -33,7 +33,7 @@ function rustSources(dir = 'src') {
   return out;
 }
 
-const MODULES = ['ui/app.js', 'ui/view.js', 'ui/frame.js'];
+const MODULES = ['ui/app.js', 'ui/view.js', 'ui/frame.js', 'ui/theme.js'];
 
 const failures = [];
 const checks = [];
@@ -350,6 +350,102 @@ check('the capability matches the labels windows are actually given', () => {
     `capabilities/default.json matches ${JSON.stringify(capability.windows)}, ` +
       `which does not cover labels like ${prefix}1`,
   );
+});
+
+check('appendChild is never handed a string', () => {
+  // appendChild takes a Node; a string throws HierarchyRequestError in a real
+  // DOM. In the theme panel that exception escaped render() before the apply
+  // timer was scheduled, so every edit made with the filter active — which is
+  // every edit after a pick — silently never reached Rust. Text belongs in
+  // createTextNode or an element's textContent.
+  for (const module of MODULES) {
+    const source = read(module);
+    // Match per line: a single-line call's argument is captured whole, a
+    // multi-line call's first line captures empty and is always safe.
+    for (const match of source.matchAll(/appendChild\((.*)/g)) {
+      const argument = match[1].trim();
+      assert(
+        !/\.slice\(|^['"`]/.test(argument),
+        `${module} passes ${argument} to appendChild, which throws on a string`,
+      );
+    }
+  }
+});
+
+check('the override box is never hidden on an inheriting row', () => {
+  // .field.inheriting hides the row's value control; an unqualified `input`
+  // selector once hid the override checkbox too, and every inherited field
+  // became read-only. Any rule hiding inputs there must exempt .override.
+  const css = read('ui/style.css');
+  for (const match of css.matchAll(/\.field\.inheriting[^{]*\{/g)) {
+    const selector = match[0];
+    if (!/input|select/.test(selector)) continue;
+    assert(
+      selector.includes(':not(.override)'),
+      `${selector.trim()} hides the override box on inheriting rows`,
+    );
+  }
+});
+
+check('defaultFor seeds a value for every field type with a null fallback', () => {
+  // Checking an override box calls defaultFor(field, inherited); when the
+  // inherited value is null — as it is for the font sub-fields, whose
+  // CONCRETE defaults are null — the switch's default branch returned null,
+  // so the field stayed unset and the box unchecked itself on re-render.
+  const source = read('ui/theme.js');
+  const body = source.slice(source.indexOf('function defaultFor'));
+  for (const type of ['fontfamily', 'weight', 'fontstyle']) {
+    assert(
+      body.includes(`case '${type}':`),
+      `defaultFor has no case for '${type}', so its override box can never stick`,
+    );
+  }
+});
+
+check('the rich-text editor covers every StyleDelta field it does not deliberately omit', () => {
+  // The sidebar's richtext node edits StyleDelta entries field by field, so
+  // a field added to the struct on the Rust side silently vanishes from the
+  // UI unless RICH_TEXT_FIELDS lists it — or the omission is deliberate.
+  const source = read('ui/theme.js');
+  const start = source.indexOf('const RICH_TEXT_FIELDS');
+  const block = source.slice(start, source.indexOf('];', start));
+  const covered = new Set([...block.matchAll(/key: '([a-z_]+)'/g)].map((m) => m[1]));
+  const omitted = new Set(['features', 'skip_inherit']);
+  const styleDeltaFields = [
+    'family',
+    'weight',
+    'italic',
+    'width',
+    'size',
+    'color',
+    'tracking',
+    'underline',
+    'strikethrough',
+    'baseline',
+    'text_stroke',
+    'text_stroke_width',
+    'features',
+    'lineheight',
+    'align',
+    'text_direction',
+    'indent',
+    'hanging',
+    'margin',
+    'padding',
+    'background',
+    'border_color',
+    'border_width',
+    'border_radius',
+    'border_type',
+    'bullet',
+    'skip_inherit',
+  ];
+  for (const field of styleDeltaFields) {
+    assert(
+      covered.has(field) || omitted.has(field),
+      `StyleDelta.${field} is neither editable in RICH_TEXT_FIELDS nor deliberately omitted`,
+    );
+  }
 });
 
 // ─── Reporting ──────────────────────────────────────────────────────────────

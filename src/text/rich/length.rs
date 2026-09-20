@@ -28,6 +28,7 @@ use crate::style_vocab::Length;
 /// A length in marquee's four-way model. See the module docs for what
 /// each variant measures against.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LengthSpec {
     /// Absolute points.
     Pt(f64),
@@ -106,6 +107,7 @@ pub const fn rem(m: f64) -> LengthSpec {
 
 /// Four-sided spacing, each side an independent [`LengthSpec`].
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RichMargin {
     /// Top edge.
     pub top: LengthSpec,
@@ -187,6 +189,7 @@ pub fn swap_lr(sides: [f64; 4], is_rtl: bool) -> [f64; 4] {
 /// Line height, which measures against the font size by default rather
 /// than against the parent's line height.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LineHeightSpec {
     /// Multiple of the element's own font size — the CSS
     /// `line-height: 1.6` reading.
@@ -314,6 +317,7 @@ impl StyleField {
 /// parent — marquee's `skip_inherit`, which is how `sup` inside `sup`
 /// stops shrinking without number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FieldSet(u32);
 
 impl FieldSet {

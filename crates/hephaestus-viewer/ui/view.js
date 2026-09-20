@@ -38,8 +38,9 @@ const BASE_DPI = 96;
 const SETTLE_MS = 150;
 
 export class PlotView {
-  constructor(canvas, { onError } = {}) {
+  constructor(canvas, { onError, onFrame } = {}) {
     this.onError = onError;
+    this.onFrame = onFrame;
 
     this.canvas = canvas;
     // A bare canvas reports 300×150, which would be a first frame at the
@@ -112,6 +113,13 @@ export class PlotView {
   refresh() {
     this.invalidate();
     if (this.active) this.#request(false);
+  }
+
+  /** The size the view draws at — device pixels, and the dpi they are drawn
+   *  for (`96 × devicePixelRatio`) — or `null` before the first observation.
+   *  `width / dpi` is the physical size on screen, in inches. */
+  get size() {
+    return this.want;
   }
 
   #observed(entries) {
@@ -214,6 +222,9 @@ export class PlotView {
     }
 
     await paint(this.canvas, this.context, bytes, header);
+    // A new frame is new geometry — anything positioned from the layout
+    // (the theme sidebar's scope highlight) re-queries against it.
+    this.onFrame?.();
     // Recorded from the header rather than from what was asked for, since a
     // draft comes back at half the size the request named.
     this.shown = {

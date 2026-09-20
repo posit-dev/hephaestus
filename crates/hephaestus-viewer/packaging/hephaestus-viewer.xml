@@ -11,7 +11,7 @@
 -->
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="application/x-hephaestus-plot">
-    <comment>Hephaestus plot document</comment>
+    <comment>HEP plot document</comment>
     <glob pattern="*.hep"/>
     <magic priority="60">
       <match type="string" value="HEPHPLOT" offset="0"/>

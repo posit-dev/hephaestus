@@ -157,6 +157,112 @@ pub enum Request {
     /// `attempt` counts retries of a read that failed in a way that suggests
     /// the file was mid-write; see [`crate::error::retryable`].
     Reload { tab: TabId, attempt: u8 },
+    /// Read this window's document's theme back out as JSON, for the sidebar
+    /// to render.
+    ///
+    /// Always the un-inverted theme the document carries — dark mode is a
+    /// display mode, not a fact about the file — so a window in dark mode and
+    /// one in light mode showing the same document see the same tree.
+    GetTheme {
+        tab: TabId,
+        /// `None` for the document theme, `Some(patch_id)` for a patch's
+        /// override layer (answered as `{document, override}`).
+        scope: Option<String>,
+        reply: Reply<serde_json::Value>,
+    },
+    /// Report the document's label text, for the sidebar's Labels section.
+    ///
+    /// `scope` is as in [`Request::GetTheme`]: a patch's labels are its first
+    /// plot's own; legend titles belong to the document scope only.
+    GetLabels {
+        tab: TabId,
+        scope: Option<String>,
+        reply: Reply<serde_json::Value>,
+    },
+    /// Replace this document's labels with what the sidebar edited.
+    ///
+    /// `labels` is the Labels-section JSON the sidebar manages; the render
+    /// thread routes each label to the root chrome or the single plot.
+    /// `dirty` is the sidebar's own saved-vs-edited comparison, as with
+    /// [`Request::SetTheme`].
+    SetLabels {
+        tab: TabId,
+        scope: Option<String>,
+        labels: serde_json::Value,
+        dirty: bool,
+        reply: Reply<()>,
+    },
+    /// Replace this document's theme with what the sidebar edited.
+    ///
+    /// `theme` is a full [`hephaestus::plot::theme::Theme`] encoded as JSON;
+    /// the render thread deserializes it, carries the previous theme's
+    /// `rich_text` and `locale` across (neither round-trips, or needs to —
+    /// see [`crate::commands::set_theme`]), and installs the result as the
+    /// document's new base theme. Only this document's window redraws:
+    /// unlike [`Request::SetDark`], an edited theme belongs to one document.
+    SetTheme {
+        tab: TabId,
+        /// `None` installs `theme` as the document's base theme; `Some(patch)`
+        /// treats it as a `ThemePart` JSON (or null, to clear) layered over
+        /// the document theme on every plot of that patch.
+        scope: Option<String>,
+        theme: serde_json::Value,
+        /// Whether `theme` differs from what's on disk, per the sidebar's
+        /// own bookkeeping — undoing every edit back to the saved theme
+        /// clears the dirty star even though a theme was installed.
+        dirty: bool,
+        reply: Reply<()>,
+    },
+    /// Map a click on the canvas to the theme-tree path of whatever is
+    /// under it, for the sidebar to filter to.
+    ///
+    /// `x` and `y` are CSS pixels relative to the canvas element — what a
+    /// pointer event hands the frontend — not device pixels. The render
+    /// thread has kept the last frame's [`FrameSpec`] alongside the hit
+    /// index it built while drawing that frame, and scales by it; a click
+    /// against a since-superseded frame (a resize mid-flight, a reload)
+    /// answers `None` rather than a path that no longer means what it did.
+    PickTheme {
+        tab: TabId,
+        x: f64,
+        y: f64,
+        /// `{path, patch}` when anything is under the point — either field
+        /// null when the hit doesn't carry it — `Null` when nothing is.
+        reply: Reply<serde_json::Value>,
+    },
+    /// List the document's editable scopes (patches and nested
+    /// compositions) for the sidebar's scope switcher.
+    ListScopes {
+        tab: TabId,
+        reply: Reply<serde_json::Value>,
+    },
+    /// A patch's on-canvas bounds in CSS pixels, for the scope highlight
+    /// overlay. `None` until a frame has been drawn, and after any edit —
+    /// the same validity window [`Request::PickTheme`] answers in.
+    ScopeRect {
+        tab: TabId,
+        id: String,
+        reply: Reply<Option<[f64; 4]>>,
+    },
+    /// Every label on canvas — including the active scope's injected
+    /// placeholders — in CSS pixels, for the label-edit mode's overlay.
+    /// Same validity window as [`Request::PickTheme`]: `None` until a frame
+    /// is drawn and after any edit.
+    LabelSlots {
+        tab: TabId,
+        reply: Reply<Option<serde_json::Value>>,
+    },
+    /// Enter, move or leave label-edit mode: which scope's unset label
+    /// slots carry injected placeholder text. `Some(None)` is the document
+    /// scope, `Some(Some(id))` a patch, `None` off.
+    SetLabelPlaceholders {
+        tab: TabId,
+        scope: Option<Option<String>>,
+        reply: Reply<()>,
+    },
+    /// Write this document's current theme back to the file it was opened
+    /// from.
+    Save { tab: TabId, reply: Reply<()> },
     /// Drop everything and end the thread.
     Shutdown,
 }

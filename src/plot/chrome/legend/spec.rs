@@ -325,6 +325,14 @@ impl Legend {
         self.title = Some(t.into());
         self
     }
+    /// The legend title, or `None` when the legend carries none.
+    pub fn title_ref(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+    /// Replace or clear the legend title after construction.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
+    }
     /// Append a key to a [`LegendBody::Stack`] legend. No-op on
     /// colorbar legends.
     pub fn key(mut self, k: LegendKeySpec) -> Self {

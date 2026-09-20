@@ -43,6 +43,7 @@ use crate::color::{lerp_color, rgb, Color, ColorSpace};
 /// (NaN ≠ NaN); use [`Value::key_eq`](crate::scales::value::Value::key_eq) / `key_hash` for the canonicalised
 /// diff-friendly comparison.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LinetypeStep {
     /// Stroke a segment of this length (in pt) along the line, then
     /// advance the cursor by the same amount.
@@ -66,6 +67,7 @@ impl LinetypeStep {
 
 /// A measurement that's either absolute or relative to a parent.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Length {
     /// Absolute size in pt.
     Abs(f64),
@@ -119,6 +121,7 @@ impl Default for Length {
 /// the element's `size_pt` for text margins, or a fixed pt for
 /// container padding).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Margin {
     /// Top edge length.
     pub top: Length,
@@ -211,6 +214,7 @@ impl Default for Margin {
 /// - `accent` — highlight anchor (default fill color for geoms when
 ///   no fill channel is bound; legend / strip accents).
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Palette {
     /// Background anchor.
     pub paper: Color,
@@ -245,6 +249,7 @@ impl Default for Palette {
 /// A colour expressed in palette terms. Resolved to a concrete `Color`
 /// at draw time against the effective theme's [`Palette`].
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ThemeColor {
     /// A concrete colour locked to its literal value regardless of
     /// palette.
@@ -315,6 +320,7 @@ impl ThemeColor {
 /// Horizontal alignment — for text justification within a slot, and
 /// for `hjust`-style anchor positioning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum HAlign {
     /// Align with the start edge (left in left-to-right scripts).
     #[default]
@@ -329,6 +335,7 @@ pub enum HAlign {
 
 /// Vertical alignment — for text baseline positioning within a slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum VAlign {
     /// Align with the top edge of the slot.
     Top,
@@ -386,6 +393,7 @@ pub enum FontStyleKind {
 
 /// OpenType feature setting (4-byte tag + `u16` value).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FontFeatureSetting {
     /// OpenType feature tag — e.g. `*b"liga"`.
     pub tag: [u8; 4],

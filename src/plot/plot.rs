@@ -677,6 +677,30 @@ impl Plot {
         self.dirty = true;
     }
 
+    /// Replace the subtitle text. Flips the plot's dirty flag.
+    pub fn set_subtitle(&mut self, s: impl Into<String>) {
+        self.subtitle = Some(s.into());
+        self.dirty = true;
+    }
+
+    /// Clear the subtitle. Flips the plot's dirty flag.
+    pub fn clear_subtitle(&mut self) {
+        self.subtitle = None;
+        self.dirty = true;
+    }
+
+    /// Replace the caption text. Flips the plot's dirty flag.
+    pub fn set_caption(&mut self, s: impl Into<String>) {
+        self.caption = Some(s.into());
+        self.dirty = true;
+    }
+
+    /// Clear the caption. Flips the plot's dirty flag.
+    pub fn clear_caption(&mut self) {
+        self.caption = None;
+        self.dirty = true;
+    }
+
     /// Install (or replace) a channel → scale-name binding. Flips the
     /// plot's dirty flag.
     pub fn set_binding(&mut self, channel: impl Into<String>, scale_name: impl Into<String>) {
@@ -1292,6 +1316,35 @@ impl Plot {
     /// Borrow the attached axes in insertion order.
     pub fn axes(&self) -> &[crate::plot::chrome::axis::Axis] {
         &self.axes
+    }
+
+    /// The title of the cartesian axis placed on `side`, if the plot has
+    /// one.
+    pub fn axis_title_at(&self, side: AxisSide) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|axis| {
+                matches!(
+                    axis.placement(),
+                    crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+                )
+            })
+            .and_then(|axis| axis.title_ref())
+    }
+
+    /// Set or clear the title of the cartesian axis placed on `side`.
+    /// Flips the plot's dirty flag when such an axis exists; a side with
+    /// no cartesian axis is a no-op.
+    pub fn set_axis_title(&mut self, side: AxisSide, text: Option<String>) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| {
+            matches!(
+                axis.placement(),
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+            )
+        }) {
+            axis.set_title(text);
+            self.dirty = true;
+        }
     }
 
     /// Remove all attached axes.
@@ -2142,6 +2195,34 @@ impl Plot {
                 TitleLocation::Outside => {
                     let slot = cartesian_axis_title_slot(side);
                     if let Some(rect) = layout.get(&self.patch_id, slot) {
+                        // `axis_title_cell` grows the slot by the resolved
+                        // title gap; insetting the panel-facing edge by the
+                        // same amount leaves the gap between the rail's
+                        // labels and the title.
+                        let gap_px = crate::plot::chrome::linear_axis::pt_to_px(
+                            resolved
+                                .title_gap
+                                .resolve(crate::plot::theme::DEFAULT_TITLE_GAP_PT),
+                            dpi,
+                        );
+                        let rect = match side {
+                            AxisSide::Bottom => Rect {
+                                y0: rect.y0 + gap_px,
+                                ..rect
+                            },
+                            AxisSide::Top => Rect {
+                                y1: rect.y1 - gap_px,
+                                ..rect
+                            },
+                            AxisSide::Left => Rect {
+                                x1: rect.x1 - gap_px,
+                                ..rect
+                            },
+                            AxisSide::Right => Rect {
+                                x0: rect.x0 + gap_px,
+                                ..rect
+                            },
+                        };
                         scene.push_pick_scope(&crate::plot::pick::region_scope(slot));
                         scene.push_pick_scope(&crate::plot::pick::axis_scope(
                             axis.id(),
@@ -2232,22 +2313,29 @@ impl Plot {
                     );
                     let (mt, mr, mb, ml) = margin.resolve(root_pt);
                     let pt_to_px = dpi / 72.0;
+                    // The gap still separates the title from the tick
+                    // text — the rail is outside the panel, the title
+                    // inside, so the strip shifts inward by the gap.
+                    let gap_px = resolved
+                        .title_gap
+                        .resolve(crate::plot::theme::DEFAULT_TITLE_GAP_PT)
+                        * pt_to_px;
                     let strip_rect = match side {
                         AxisSide::Bottom => {
                             let h = rotated_h + (mt + mb) * pt_to_px;
-                            Rect::new(panel.x0, panel.y1 - h, panel.x1, panel.y1)
+                            Rect::new(panel.x0, panel.y1 - gap_px - h, panel.x1, panel.y1 - gap_px)
                         }
                         AxisSide::Top => {
                             let h = rotated_h + (mt + mb) * pt_to_px;
-                            Rect::new(panel.x0, panel.y0, panel.x1, panel.y0 + h)
+                            Rect::new(panel.x0, panel.y0 + gap_px, panel.x1, panel.y0 + gap_px + h)
                         }
                         AxisSide::Left => {
                             let w = rotated_w + (ml + mr) * pt_to_px;
-                            Rect::new(panel.x0, panel.y0, panel.x0 + w, panel.y1)
+                            Rect::new(panel.x0 + gap_px, panel.y0, panel.x0 + gap_px + w, panel.y1)
                         }
                         AxisSide::Right => {
                             let w = rotated_w + (ml + mr) * pt_to_px;
-                            Rect::new(panel.x1 - w, panel.y0, panel.x1, panel.y1)
+                            Rect::new(panel.x1 - gap_px - w, panel.y0, panel.x1 - gap_px, panel.y1)
                         }
                     };
                     // Use the layout-aware draw helper so the title

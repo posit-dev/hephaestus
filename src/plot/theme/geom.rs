@@ -29,6 +29,7 @@ use super::palette::ThemeColor;
 /// Per-geom default style values. Read at draw time when a channel
 /// binding doesn't supply the value.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct GeomTheme {
     /// Defaults for `PointGeom`.
     pub point: PointDefaults,
@@ -89,6 +90,7 @@ impl Default for GeomTheme {
 
 /// Defaults for [`PointGeom`](crate::plot::geom::PointGeom).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PointDefaults {
     /// Marker diameter in pt when no `"size"` channel is bound.
     pub size_pt: f64,
@@ -123,6 +125,7 @@ impl Default for PointDefaults {
 
 /// Defaults for a stroke-only geom — line, segment, B-spline.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LineDefaults {
     /// Stroke colour when no `"stroke"` channel is bound. Named
     /// `stroke` to match the channel name used throughout the API.
@@ -152,6 +155,7 @@ impl Default for LineDefaults {
 /// ribbon. Carries both fill and stroke defaults; either can be
 /// `None` to suppress that piece of the rendering.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ShapeDefaults {
     /// Default fill color when no `"fill"` channel is bound.
     /// `None` = no fill rendered.
@@ -184,6 +188,7 @@ impl Default for ShapeDefaults {
 /// Defaults for [`TextGeom`](crate::plot::geom::TextGeom) and
 /// [`TextPathGeom`](crate::plot::geom::TextPathGeom).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextDefaults {
     /// Font size in pt when no `"size"` channel is bound.
     pub size_pt: f64,
@@ -258,6 +263,7 @@ impl Default for TextDefaults {
 
 /// Defaults for [`TextFitGeom`](crate::plot::geom::TextFitGeom).
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextFitDefaults {
     /// Lower bound on the auto-fit font size in pt.
     pub min_font_pt: f64,
@@ -326,6 +332,7 @@ impl Default for TextFitDefaults {
 /// its box, how an aspect mismatch is resolved, how it is filtered, and
 /// how opaque it is.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ImageDefaults {
     /// `"anchor_x"` fallback (0 = left, 0.5 = center, 1 = right).
     pub anchor_x: f64,

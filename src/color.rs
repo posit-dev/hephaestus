@@ -14,6 +14,7 @@ pub use peniko::Color;
 /// encoded channel values directly, which is cheaper but darkens and
 /// desaturates through the middle of a hue transition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ColorSpace {
     /// Perceptually uniform rectangular space. The default for data-driven
     /// color: equal steps in the domain produce equal-looking steps of

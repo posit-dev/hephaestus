@@ -13,6 +13,7 @@ pub use peniko::{
 /// itself exposes Low/Medium/High; we deliberately expose only the two modes
 /// both backends implement natively.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Sampling {
     Nearest,
     Bilinear,

@@ -5,7 +5,7 @@
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleDisplayName</key>
-  <string>Hephaestus Plot Preview</string>
+  <string>HEP Plot Preview</string>
   <key>CFBundleExecutable</key>
   <string>HephaestusQuickLook</string>
   <key>CFBundleIdentifier</key>

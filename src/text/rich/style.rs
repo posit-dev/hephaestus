@@ -29,6 +29,28 @@ use crate::scales::value::LinetypeStep;
 use crate::style_vocab::{HAlign, ThemeColor};
 use crate::text::{FontFeatureSetting, TextStyle};
 
+/// Serde adapter for `Option<Arc<[T]>>` fields: serde's own impls stop
+/// at sized `T`, so the slice crosses the wire as a plain sequence.
+#[cfg(feature = "serde")]
+mod arc_slice {
+    use std::sync::Arc;
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<T: Serialize, S: Serializer>(
+        value: &Option<Arc<[T]>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value.as_deref().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Arc<[T]>>, D::Error> {
+        Ok(Option::<Vec<T>>::deserialize(deserializer)?.map(Into::into))
+    }
+}
+
 // ─── Direction ──────────────────────────────────────────────────────────────
 
 /// Block-axis writing direction.
@@ -48,6 +70,7 @@ use crate::text::{FontFeatureSetting, TextStyle};
 /// interpretation even when parley infers the opposite; the source
 /// text still shapes exactly as it would under `Auto`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Direction {
     /// Read the direction from parley's own UBA output on the block's
     /// text. Default.
@@ -72,6 +95,10 @@ pub enum Direction {
 /// selectors (`paragraph`, `list_item`, `block_quote`, `h1`..`h6`,
 /// `code_block`).
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+// Every field is optional in hand-written markup too: a delta states
+// only what it changes.
+#[cfg_attr(feature = "serde", serde(default))]
 pub struct StyleDelta {
     // ── Glyph-level ──
     /// Font family. Overrides `families` from the base style entirely.
@@ -153,6 +180,9 @@ pub struct StyleDelta {
     /// drawn on block borders (they're stripped to `Gap`); use them
     /// only when your linetype is shared with a line-geom channel and
     /// needs to survive both contexts.
+    // serde has no `Deserialize` for `Arc<[T]>`; a Vec crosses the wire
+    // and converts on the way in.
+    #[cfg_attr(feature = "serde", serde(with = "arc_slice"))]
     pub border_type: Option<Arc<[LinetypeStep]>>,
     /// Per-nesting-depth bullet markers for list items. `None`
     /// inherits; `Some(vec![])` suppresses the bullet at every depth;
@@ -517,6 +547,7 @@ impl ResolvedStyle {
 /// live cache has already seen would leave stale entries. Build a new
 /// sheet instead.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RichTextStyleSheet {
     entries: HashMap<String, StyleDelta>,
 }

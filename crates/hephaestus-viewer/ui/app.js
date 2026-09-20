@@ -11,6 +11,7 @@
 // window rather than taking it as an argument.
 
 import { PlotView } from './view.js';
+import { ThemePanel } from './theme.js';
 
 const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
@@ -23,6 +24,25 @@ const APPLE = navigator.userAgent.includes('Mac OS X');
 /** Largest side a rasterized export can have, from the crate's own limit. */
 const MAX_EXPORT_PX = 16384;
 
+/** Compression choices per format, default first — these are the core
+ *  writers' own options (`PngCompression`, `TiffCompression`). WebP's
+ *  writer takes no knobs and the vector formats compress nothing, so
+ *  neither gets the row. */
+const COMPRESSION = {
+  png: [
+    ['balanced', 'Balanced (default)'],
+    ['fast', 'Fast'],
+    ['small', 'Small'],
+    ['none', 'None'],
+  ],
+  tiff: [
+    ['deflate', 'Deflate (default)'],
+    ['lzw', 'LZW'],
+    ['packbits', 'PackBits'],
+    ['none', 'None'],
+  ],
+};
+
 const dom = {
   plot: document.getElementById('plot'),
   empty: document.getElementById('empty'),
@@ -34,6 +54,11 @@ const dom = {
   openEmpty: document.getElementById('open-empty'),
   dialog: document.getElementById('export-dialog'),
   form: document.getElementById('export-form'),
+  closeDialog: document.getElementById('close-dialog'),
+  closeHeading: document.getElementById('close-heading'),
+  closeForm: document.getElementById('close-form'),
+  closeDiscard: document.getElementById('close-discard'),
+  closeCancel: document.getElementById('close-cancel'),
   format: document.getElementById('format'),
   width: document.getElementById('width'),
   height: document.getElementById('height'),
@@ -42,6 +67,8 @@ const dom = {
   dpiField: document.getElementById('dpi-field'),
   quality: document.getElementById('quality'),
   qualityField: document.getElementById('quality-field'),
+  compression: document.getElementById('compression'),
+  compressionField: document.getElementById('compression-field'),
   svgFields: document.getElementById('svg-fields'),
   outlineText: document.getElementById('outline-text'),
   embedFonts: document.getElementById('embed-fonts'),
@@ -54,7 +81,39 @@ let current = null;
 let dark = false;
 let toastTimer = null;
 
-const view = new PlotView(dom.plot, { onError: (text) => warn(text) });
+const view = new PlotView(dom.plot, {
+  onError: (text) => warn(text),
+  // A fresh frame is fresh geometry: the scope highlight and the label
+  // overlays re-query their rects against it.
+  onFrame: () => {
+    themePanel.updateHighlight();
+    themePanel.refreshLabelSlots();
+  },
+});
+
+const themePanel = new ThemePanel({
+  refreshView: () => view.refresh(),
+  // Live edit: send the whole theme and labels back and redraw. Both are
+  // small — a few KB of JSON — so there is no per-field patch protocol.
+  onApply: async (theme, labels) => {
+    // Await the install: refresh() must not race the render thread, or the
+    // frame can be drawn against the document that was just replaced.
+    try {
+      // `dirty` keeps the title's star honest: undoing every edit back to
+      // the saved state clears it, even though set_* was called.
+      const dirty = themePanel.isDirty;
+      const scope = themePanel.scopeParam();
+      await Promise.all([
+        invoke('set_theme', { scope, theme, dirty }),
+        invoke('set_labels', { scope, labels, dirty }),
+      ]);
+    } catch (error) {
+      warn(String(error));
+      return;
+    }
+    view.refresh();
+  },
+});
 
 // ─── The document ───────────────────────────────────────────────────────────
 
@@ -66,6 +125,7 @@ function show(info) {
 
   if (info === null) {
     view.deactivate();
+    themePanel.clear();
     hideBanner();
     return;
   }
@@ -73,6 +133,7 @@ function show(info) {
   else hideBanner();
   view.invalidate();
   view.activate();
+  themePanel.load({ fresh: true });
 }
 
 /**
@@ -114,6 +175,47 @@ async function setDark(next) {
   }
 }
 
+/** Write the document back with the edited theme (⌘S / the Save menu item).
+ *  Answers whether the save happened — the close-confirm flow only closes
+ *  when it did. */
+async function saveTheme() {
+  try {
+    await invoke('save_document');
+    themePanel.markSaved();
+    toast('Saved.');
+    return true;
+  } catch (error) {
+    warn(String(error));
+    return false;
+  }
+}
+
+/**
+ * A click on the plot with the theme editor open filters the sidebar to the
+ * element under the cursor. Rust holds the pick index for the frame on
+ * screen, so the coordinates go over as CSS pixels and are scaled there.
+ */
+dom.plot.addEventListener('click', async (event) => {
+  if (!themePanel.visible || current === null) return;
+  // In label-edit mode a bare-canvas click activates the scope under the
+  // cursor; the slot overlays handle their own clicks.
+  if (themePanel.labelEdit) {
+    themePanel.handleEditClick(event.offsetX, event.offsetY);
+    return;
+  }
+  try {
+    const hit = await invoke('pick_theme_element', { x: event.offsetX, y: event.offsetY });
+    if (!hit) return;
+    // The click names both what was hit and where it lives: scope the
+    // sidebar to that patch, then filter to the element within it.
+    if (hit.patch) await themePanel.setScope(hit.patch);
+    if (hit.path) themePanel.focusPath(hit.path);
+  } catch {
+    // A stale or absent pick index answers null; anything else is not worth
+    // a banner.
+  }
+});
+
 // ─── Reporting ──────────────────────────────────────────────────────────────
 
 function warn(text) {
@@ -141,9 +243,18 @@ function toast(text) {
 function showExport() {
   if (current === null) return;
 
-  // The writer's own size is the best default there is: it is what the plot
-  // was composed for. Hints are in points.
-  if (current.hint_width && current.hint_height) {
+  // The default is what is on screen, at print resolution: device pixels
+  // divided by the screen's dpi (96 × devicePixelRatio, per view.js) keeps
+  // the physical size, and 300 dpi then renders that size sharper than the
+  // screen does.
+  if (view.size) {
+    dom.unit.value = 'in';
+    dom.dpi.value = '300';
+    dom.width.value = (view.size.width / view.size.dpi).toFixed(2);
+    dom.height.value = (view.size.height / view.size.dpi).toFixed(2);
+  } else if (current.hint_width && current.hint_height) {
+    // No frame yet: the writer's own size is the fallback — it is what the
+    // plot was composed for. Hints are in points.
     dom.unit.value = 'in';
     dom.width.value = (current.hint_width / 72).toFixed(2);
     dom.height.value = (current.hint_height / 72).toFixed(2);
@@ -160,6 +271,21 @@ function syncExportFields() {
 
   dom.qualityField.hidden = format !== 'jpeg';
   dom.svgFields.hidden = format !== 'svg';
+  // The compression choices belong to the format, so repopulate only when
+  // it changes — this runs on every size-field keystroke, and a rebuild
+  // would reset the choice each time. The default sits first.
+  const choices = COMPRESSION[format];
+  dom.compressionField.hidden = !choices;
+  if (choices && dom.compression.dataset.format !== format) {
+    dom.compression.dataset.format = format;
+    dom.compression.textContent = '';
+    for (const [value, label] of choices) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      dom.compression.appendChild(option);
+    }
+  }
   // A vector file has no resolution of its own, so dpi is only asked for when
   // it is what turns a pixel count into a size.
   dom.dpiField.hidden = !raster && !pixelUnit;
@@ -199,6 +325,7 @@ async function runExport() {
     unit: dom.unit.value,
     dpi: Number(dom.dpi.value) || 96,
     jpeg_quality: Number(dom.quality.value) || 90,
+    compression: dom.compressionField.hidden ? null : dom.compression.value,
     outline_text: dom.outlineText.checked,
     embed_fonts: dom.embedFonts.checked,
   };
@@ -251,6 +378,21 @@ function act(id) {
     case 'reload':
       view.refresh();
       break;
+    case 'save':
+      saveTheme();
+      break;
+    case 'toggle-theme-panel':
+      themePanel.toggleMode('theme');
+      break;
+    case 'toggle-label-panel':
+      themePanel.toggleMode('labels');
+      break;
+    case 'undo':
+      themePanel.undo();
+      break;
+    case 'redo':
+      themePanel.redo();
+      break;
     default:
       break;
   }
@@ -270,11 +412,62 @@ listen('theme-changed', (event) => {
 // This window was empty and has been given a document.
 listen('document-bound', (event) => show(event.payload));
 
+// Rust held a close on a dirty document and asks here, because the choice
+// may be "save", which only this window's edit state can do honestly. Don't
+// Save and a successful Save destroy the window outright — `close()` would
+// only come back through this same question.
+listen('confirm-close', () => {
+  if (current === null || dom.closeDialog.open) return;
+  dom.closeHeading.textContent = `Do you want to save the changes to "${current.title}"?`;
+  dom.closeDialog.showModal();
+});
+
+dom.closeCancel.addEventListener('click', () => {
+  dom.closeDialog.close();
+  // If the held close was a quit asking, Cancel stands it down.
+  invoke('cancel_quit');
+});
+
+// Don't Save and a successful Save report *before* going away — after
+// destroy() this webview is dead and the invoke would never reach Rust. When
+// the held close was a quit asking, the quit resumes once no other dirty
+// document remains, and the exit itself tears the window down; otherwise the
+// window destroys itself.
+const resolveClose = async () => {
+  if (!(await invoke('quit_if_clean'))) getCurrentWindow().destroy();
+};
+
+dom.closeDiscard.addEventListener('click', () => {
+  dom.closeDialog.close();
+  resolveClose();
+});
+
+dom.closeForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  saveTheme().then((saved) => {
+    // A failed save keeps the window; the banner says why.
+    if (!saved) return;
+    dom.closeDialog.close();
+    resolveClose();
+  });
+});
+
+// ⌘D is Don't Save, as in every macOS save sheet. Escape cancelling is the
+// dialog element's own.
+dom.closeDialog.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'd') {
+    event.preventDefault();
+    dom.closeDiscard.click();
+  }
+});
+
 listen('document-reloaded', (event) => {
   if (current === null || event.payload.id !== current.id) return;
   current = event.payload;
   hideBanner();
   view.refresh();
+  // The file on disk wins over any edits in flight — in every scope.
+  themePanel.load({ fresh: true });
 });
 
 listen('document-reload-failed', (event) => {
@@ -307,9 +500,11 @@ window.addEventListener('contextmenu', (event) => event.preventDefault());
 
 // ⌘. dismisses a sheet on macOS, which `<dialog>` does not do for itself.
 window.addEventListener('keydown', (event) => {
-  if (event.key === '.' && (event.metaKey || event.ctrlKey) && dom.dialog.open) {
+  if (event.key !== '.' || !(event.metaKey || event.ctrlKey)) return;
+  const sheet = [dom.dialog, dom.closeDialog].find((dialog) => dialog.open);
+  if (sheet) {
     event.preventDefault();
-    dom.dialog.close();
+    sheet.close();
   }
 });
 
@@ -322,12 +517,24 @@ window.addEventListener('keydown', (event) => {
 // accelerator already fired, and a second handler would open two dialogs for
 // one ⌘O.
 if (!APPLE) {
-  const SHORTCUTS = { o: 'open', e: 'export', r: 'reload' };
+  const SHORTCUTS = {
+    o: 'open',
+    e: 'export',
+    r: 'reload',
+    s: 'save',
+    j: 'toggle-theme-panel',
+    l: 'toggle-label-panel',
+  };
 
   window.addEventListener('keydown', (event) => {
     if (!event.ctrlKey || event.altKey || event.metaKey) return;
     const key = event.key.toLowerCase();
 
+    if (key === 'z') {
+      event.preventDefault();
+      act(event.shiftKey ? 'redo' : 'undo');
+      return;
+    }
     if (event.shiftKey) {
       if (key === 'i') {
         event.preventDefault();

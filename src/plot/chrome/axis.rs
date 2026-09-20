@@ -152,6 +152,11 @@ impl Axis {
     pub fn title_ref(&self) -> Option<&str> {
         self.title.as_deref()
     }
+
+    /// Replace or clear the axis's title after construction.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
+    }
 }
 
 // ─── AxisMeasure ─────────────────────────────────────────────────────────────

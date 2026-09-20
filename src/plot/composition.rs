@@ -96,6 +96,35 @@ pub(crate) enum ElementTemplate {
     Composition(Box<CompositionTemplate>),
 }
 
+/// One entry in [`PlotComposition::scope_tree`]: a patch or a nested
+/// composition, in template walk order.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ScopeEntry {
+    /// Patch or composition id.
+    pub id: String,
+    /// What the entry addresses.
+    pub kind: ScopeKind,
+    /// Nesting depth below the root composition (0 = top level).
+    pub depth: usize,
+    /// Display label: the first attached plot's title when it has one,
+    /// the id otherwise.
+    pub label: String,
+    /// How many plots are attached (always 0 for compositions).
+    pub plot_count: usize,
+}
+
+/// What a [`ScopeEntry`] addresses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ScopeKind {
+    /// A named patch — an editable scope (theme override, labels).
+    Patch,
+    /// A nested composition — grouping only; it owns chrome but no
+    /// theme of its own.
+    Composition,
+}
+
 impl CompositionTemplate {
     /// Capture the shape of a `Composition` into a clone-friendly
     /// description. The walker visits every placement; nested
@@ -355,8 +384,17 @@ fn wire_merged_patch(
         }
     }
 
-    // Emit one cell per region with a max-merged measure.
-    let mut patch = apply_plot_chrome(Patch::new(id), comp_theme);
+    // Emit one cell per region with a max-merged measure. Patch chrome
+    // (margin / padding / background) is patch-level: plots stacked in
+    // one patch share its anatomy, so the first plot's effective theme
+    // — composition theme plus its override, if any — speaks for the
+    // patch. (The viewer writes one override to every plot of a patch,
+    // so a diverging later plot is out of contract anyway.)
+    let chrome_theme = match plots.first().and_then(Plot::theme_override_ref) {
+        Some(part) => comp_theme.merge(part),
+        None => comp_theme.clone(),
+    };
+    let mut patch = apply_plot_chrome(Patch::new(id), &chrome_theme);
     // Cross-plot aspect agreement: every plot that has an opinion
     // on the panel aspect (polar projections, today) contributes
     // its `desired_panel_aspect`. If all opinions agree on the
@@ -930,6 +968,84 @@ impl PlotComposition {
         self.root_chrome_mut().title = None;
     }
 
+    /// The composition's title, if any.
+    pub fn title_ref(&self) -> Option<&str> {
+        self.chrome
+            .get(&self.root_id)
+            .and_then(|c| c.title.as_deref())
+    }
+
+    /// The composition's subtitle, if any.
+    pub fn subtitle_ref(&self) -> Option<&str> {
+        self.chrome
+            .get(&self.root_id)
+            .and_then(|c| c.subtitle.as_deref())
+    }
+
+    /// The composition's caption, if any.
+    pub fn caption_ref(&self) -> Option<&str> {
+        self.chrome
+            .get(&self.root_id)
+            .and_then(|c| c.caption.as_deref())
+    }
+
+    /// Replace the composition's subtitle. Flags the layout dirty.
+    pub fn set_subtitle(&mut self, s: impl Into<String>) {
+        self.root_chrome_mut().subtitle = Some(s.into());
+    }
+
+    /// Clear the composition's subtitle, releasing its chrome row.
+    /// Flags the layout dirty.
+    pub fn clear_subtitle(&mut self) {
+        self.root_chrome_mut().subtitle = None;
+    }
+
+    /// Replace the composition's caption. Flags the layout dirty.
+    pub fn set_caption(&mut self, s: impl Into<String>) {
+        self.root_chrome_mut().caption = Some(s.into());
+    }
+
+    /// Clear the composition's caption, releasing its chrome row. Flags
+    /// the layout dirty.
+    pub fn clear_caption(&mut self) {
+        self.root_chrome_mut().caption = None;
+    }
+
+    /// Borrow the composition's only plot, when there is exactly one
+    /// across every patch. `None` for an empty or multi-plot
+    /// composition — callers routing an edit to "the plot" have no
+    /// single target then.
+    pub fn single_plot(&self) -> Option<&Plot> {
+        let mut plots = self.plots_in_order();
+        match (plots.next(), plots.next()) {
+            (Some(plot), None) => Some(plot),
+            _ => None,
+        }
+    }
+
+    /// Borrow the composition's only plot mutably, flagging the layout
+    /// and the plot dirty. `None` exactly when [`Self::single_plot`] is.
+    pub fn single_plot_mut(&mut self) -> Option<&mut Plot> {
+        let mut target: Option<(String, usize)> = None;
+        for id in &self.plot_order {
+            let Some(list) = self.plots.get(id) else {
+                continue;
+            };
+            for (index, _) in list.iter().enumerate() {
+                if target.is_some() {
+                    return None;
+                }
+                target = Some((id.clone(), index));
+            }
+        }
+        let (id, index) = target?;
+        self.layout_dirty = true;
+        if let Some(dirty) = self.plot_dirty.get_mut(&id) {
+            *dirty = true;
+        }
+        self.plots.get_mut(&id)?.get_mut(index)
+    }
+
     /// Set a shared axis title on `side` — one label for the whole
     /// facet grid rather than one per plot. Each side holds at most one
     /// title; calling again with the same side replaces it.
@@ -1040,6 +1156,27 @@ impl PlotComposition {
         self.root_chrome_mut().legends.clear();
     }
 
+    /// The composition's legends as `(index, domain scale, title)`
+    /// triples in attach order — the label editor's view of the legend
+    /// ring. The index addresses [`Self::set_legend_title`].
+    pub fn legend_labels(&self) -> Vec<(usize, &str, Option<&str>)> {
+        self.legends()
+            .iter()
+            .enumerate()
+            .map(|(index, legend)| (index, legend.domain_scale.as_str(), legend.title.as_deref()))
+            .collect()
+    }
+
+    /// Set or clear the title of the composition's `index`-th legend, in
+    /// attach order as [`Self::legend_labels`] reports. Flags the layout
+    /// dirty; an out-of-range index is a no-op.
+    pub fn set_legend_title(&mut self, index: usize, title: Option<String>) {
+        let chrome = self.root_chrome_mut();
+        if let Some(legend) = chrome.legends.get_mut(index) {
+            legend.title = title;
+        }
+    }
+
     /// Replace the registry backing composition-level legend key
     /// glyphs. Per-plot legends resolve through their own plot's
     /// registry. Chainable builder form of
@@ -1099,6 +1236,24 @@ impl PlotComposition {
     /// Borrow the composition-level image register.
     pub fn image_registry_ref(&self) -> &crate::image_registry::ImageRegistry {
         &self.images
+    }
+
+    /// Set the directory relative image locations resolve against, on
+    /// this register and every plot's. A document reader calls this with
+    /// the document's own directory, so a markdown `![](logo.png)` means
+    /// "next to the file" rather than "next to the process".
+    pub fn set_image_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.image_registry_mut().set_base_dir(dir.clone());
+        let targets: Vec<(String, usize)> = self
+            .plots
+            .iter()
+            .flat_map(|(id, list)| (0..list.len()).map(move |index| (id.clone(), index)))
+            .collect();
+        for (id, index) in targets {
+            self.update_plot_at(&id, index, |p| {
+                p.image_registry_mut().set_base_dir(dir.clone());
+            });
+        }
     }
 
     // ── Scale registry ────────────────────────────────────────────────
@@ -1243,6 +1398,65 @@ impl PlotComposition {
             self.plot_dirty.insert(patch_id.to_string(), true);
             self.layout_dirty = true;
         }
+    }
+
+    /// Walk the template and list every addressable scope — patches and
+    /// nested compositions — in placement order, with nesting depth.
+    /// This is the structural view the template's privacy otherwise
+    /// denies outside crates; spacers are omitted.
+    pub fn scope_tree(&self) -> Vec<ScopeEntry> {
+        fn walk(
+            template: &CompositionTemplate,
+            depth: usize,
+            plots: &HashMap<String, Vec<Plot>>,
+            out: &mut Vec<ScopeEntry>,
+        ) {
+            for placement in &template.placements {
+                match &placement.element {
+                    ElementTemplate::NamedPatch(id) => {
+                        let list = plots.get(id.as_str());
+                        let label = list
+                            .and_then(|v| v.first())
+                            .and_then(|p| p.title_ref())
+                            .unwrap_or(id.as_str())
+                            .to_string();
+                        out.push(ScopeEntry {
+                            id: id.clone(),
+                            kind: ScopeKind::Patch,
+                            depth,
+                            label,
+                            plot_count: list.map_or(0, Vec::len),
+                        });
+                    }
+                    ElementTemplate::Spacer => {}
+                    ElementTemplate::Composition(nested) => {
+                        let id = nested.id.clone().unwrap_or_default();
+                        out.push(ScopeEntry {
+                            label: if id.is_empty() {
+                                "(composition)".into()
+                            } else {
+                                id.clone()
+                            },
+                            id,
+                            kind: ScopeKind::Composition,
+                            depth,
+                            plot_count: 0,
+                        });
+                        walk(nested, depth + 1, plots, out);
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.template, 0, &self.plots, &mut out);
+        out
+    }
+
+    /// The most recently solved layout, if a render has happened.
+    /// Query it for region rects — e.g. a patch's bounds via
+    /// [`CompositionLayout::bounds_of`].
+    pub fn last_layout(&self) -> Option<&CompositionLayout> {
+        self.last_layout.as_ref()
     }
 
     // ── Render ────────────────────────────────────────────────────────
@@ -1544,6 +1758,84 @@ mod tests {
     }
 
     #[test]
+    fn subtitle_and_caption_mutators_round_trip() {
+        let mut view = PlotComposition::new(&comp_two());
+        assert_eq!(view.title_ref(), None);
+        assert_eq!(view.subtitle_ref(), None);
+        assert_eq!(view.caption_ref(), None);
+
+        view.set_title("title");
+        view.set_subtitle("sub");
+        view.set_caption("cap");
+        assert_eq!(view.title_ref(), Some("title"));
+        assert_eq!(view.subtitle_ref(), Some("sub"));
+        assert_eq!(view.caption_ref(), Some("cap"));
+
+        view.clear_title();
+        view.clear_subtitle();
+        view.clear_caption();
+        assert_eq!(view.title_ref(), None);
+        assert_eq!(view.subtitle_ref(), None);
+        assert_eq!(view.caption_ref(), None);
+    }
+
+    #[test]
+    fn single_plot_is_some_exactly_when_one_plot_is_attached() {
+        let mut view = PlotComposition::new(&comp_two());
+        assert!(view.single_plot().is_none());
+        assert!(view.single_plot_mut().is_none());
+
+        view.attach_plot(Plot::new(&comp_two(), "a"));
+        assert!(view.single_plot().is_some());
+
+        view.attach_plot(Plot::new(&comp_two(), "b"));
+        assert!(view.single_plot().is_none());
+        assert!(view.single_plot_mut().is_none());
+    }
+
+    #[test]
+    fn a_plot_axis_title_edits_through_single_plot_mut() {
+        let mut view = PlotComposition::new(&comp_two());
+        let mut plot = Plot::new(&comp_two(), "a");
+        plot.add_axis(crate::plot::chrome::axis::Axis::rail(
+            "x",
+            crate::plot::chrome::axis::AxisPlacement::Cartesian(AxisSide::Bottom),
+        ));
+        view.attach_plot(plot);
+
+        let plot = view.single_plot_mut().expect("one plot attached");
+        assert_eq!(plot.axis_title_at(AxisSide::Bottom), None);
+        plot.set_axis_title(AxisSide::Bottom, Some("shared x".to_string()));
+        assert_eq!(plot.axis_title_at(AxisSide::Bottom), Some("shared x"));
+        // No axis on Top: setting one is a no-op rather than a new axis.
+        plot.set_axis_title(AxisSide::Top, Some("ignored".to_string()));
+        assert_eq!(plot.axis_title_at(AxisSide::Top), None);
+        plot.set_axis_title(AxisSide::Bottom, None);
+        assert_eq!(plot.axis_title_at(AxisSide::Bottom), None);
+    }
+
+    #[test]
+    fn legend_titles_edit_in_place_by_index() {
+        let mut view = PlotComposition::new(&comp_two());
+        view.add_legend(crate::plot::chrome::legend::Legend::new("color").title("old"));
+        view.add_legend(crate::plot::chrome::legend::Legend::colorbar("size"));
+
+        let labels = view.legend_labels();
+        assert_eq!(labels.len(), 2);
+        assert_eq!(labels[0], (0, "color", Some("old")));
+        assert_eq!(labels[1], (1, "size", None));
+
+        view.set_legend_title(1, Some("Sized".to_string()));
+        view.set_legend_title(0, None);
+        // Out of range is a no-op, not a panic.
+        view.set_legend_title(9, Some("ignored".to_string()));
+
+        let labels = view.legend_labels();
+        assert_eq!(labels[0], (0, "color", None));
+        assert_eq!(labels[1], (1, "size", Some("Sized")));
+    }
+
+    #[test]
     fn attach_numbers_plots_within_their_patch() {
         let mut view = PlotComposition::new(&comp_two());
         view.attach_plot(Plot::new(&comp_two(), "a"));
@@ -1808,19 +2100,19 @@ mod tests {
     /// them when they don't.
     #[test]
     fn the_panel_frame_follows_the_clip_flag() {
-        use crate::plot::theme::{Element, Length, RectElement, Theme, ThemeColor};
+        use crate::plot::theme::{Element, Length, Theme, ThemeColor};
         use crate::scene::recording::Op;
 
         // A panel border at a width nothing else in the plot uses, so
         // the outline stroke is identifiable among the ops.
         const BORDER_PT: f64 = 3.5;
-        let bordered = || Theme {
-            panel_border: Element::Set(RectElement {
-                color: Some(ThemeColor::Ink),
-                linewidth_pt: Some(Length::Abs(BORDER_PT)),
-                ..Default::default()
-            }),
-            ..Theme::default()
+        let bordered = || {
+            let mut theme = Theme::default();
+            if let Element::Set(bg) = &mut theme.panel_background {
+                bg.color = Some(ThemeColor::Ink);
+                bg.linewidth_pt = Some(Length::Abs(BORDER_PT));
+            }
+            theme
         };
         // (outlines before the geom, outlines after it)
         let outlines = |clip: bool| {
@@ -2404,6 +2696,111 @@ mod tests {
         assert!(layout
             .get(ROOT_COMPOSITION_ID, crate::composition::Slot::Title)
             .is_some());
+    }
+
+    // ── scope_tree / last_layout ──
+
+    #[test]
+    fn scope_tree_walks_patches_and_nested_compositions_in_order() {
+        let inner = || {
+            Composition::empty(1, 2)
+                .id("inner")
+                .place(1, 1, Span::cell(), CompPatch::new("b"))
+                .place(1, 2, Span::cell(), CompPatch::new("c"))
+        };
+        let root = || {
+            Composition::empty(1, 2)
+                .place(1, 1, Span::cell(), CompPatch::new("a"))
+                .place(1, 2, Span::cell(), inner())
+        };
+        let mut view = PlotComposition::new(&root());
+        view.attach_plot(Plot::new(&root(), "a"));
+        let mut titled = Plot::new(&root(), "b");
+        titled.set_title("Minard");
+        view.attach_plot(titled);
+
+        let tree = view.scope_tree();
+        let summary: Vec<_> = tree
+            .iter()
+            .map(|e| {
+                (
+                    e.id.as_str(),
+                    e.kind,
+                    e.depth,
+                    e.label.as_str(),
+                    e.plot_count,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("a", ScopeKind::Patch, 0, "a", 1),
+                ("inner", ScopeKind::Composition, 0, "inner", 0),
+                ("b", ScopeKind::Patch, 1, "Minard", 1),
+                ("c", ScopeKind::Patch, 1, "c", 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn bounds_of_unions_a_patchs_regions() {
+        let mut view = PlotComposition::new(&comp_two())
+            .with_plot(Plot::new(&comp_two(), "a").title("Titled"));
+        assert!(view.last_layout().is_none());
+
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+
+        let layout = view.last_layout().expect("render caches the layout");
+        let panel = layout.get("a", Slot::Panel).unwrap();
+        let bounds = layout.bounds_of("a").unwrap();
+        // The union covers the panel and reaches past it (the title
+        // sits above), while staying inside the canvas.
+        assert!(bounds.x0 <= panel.x0 && bounds.y0 <= panel.y0);
+        assert!(bounds.x1 >= panel.x1 && bounds.y1 >= panel.y1);
+        assert!(bounds.y0 < panel.y0, "the title row is above the panel");
+        assert!(bounds_of_contains(layout));
+        assert!(layout.bounds_of("nope").is_none());
+    }
+
+    fn bounds_of_contains(layout: &CompositionLayout) -> bool {
+        let b = layout.bounds_of("a").unwrap();
+        (0.0..=400.0).contains(&b.x0) && b.x1 <= 400.0 && b.y1 <= 300.0
+    }
+
+    #[test]
+    fn a_plots_theme_override_sizes_its_patchs_chrome() {
+        use crate::plot::theme::{Length, Margin, ThemePart};
+
+        // A single patch in a 1×1 grid: no shared row/column tracks, so
+        // the override's insets land entirely on this patch's panel.
+        let comp = || Composition::empty(1, 1).place(1, 1, Span::cell(), CompPatch::new("a"));
+        let panel_width = |override_part: Option<ThemePart>| {
+            let plot = Plot::new(&comp(), "a");
+            let plot = match override_part {
+                Some(part) => plot.theme_override(part),
+                None => plot,
+            };
+            let mut view = PlotComposition::new(&comp()).with_plot(plot);
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+            let layout = view.last_layout().expect("render caches the layout");
+            layout.get("a", Slot::Panel).unwrap().width()
+        };
+
+        let baseline = panel_width(None);
+        let inset = panel_width(Some(ThemePart {
+            plot_margin: Some(Margin::all(Length::Abs(40.0))),
+            plot_padding: Some(Margin::all(Length::Abs(40.0))),
+            ..ThemePart::default()
+        }));
+        // 80pt of extra insets per side at 96dpi ≈ 213px total, less the
+        // default 5.5pt padding the baseline already carried (≈15px).
+        assert!(
+            baseline - inset > 150.0,
+            "override should shrink the panel: baseline={baseline} inset={inset}"
+        );
     }
 
     // ── validate() ──

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Hephaestus Viewer",
+  "productName": "HEP Editor",
   "identifier": "dev.posit.hephaestus.viewer",
   "build": {
     "frontendDist": "./ui"
@@ -26,15 +26,15 @@
         "ext": [
           "hep"
         ],
-        "name": "Hephaestus plot document",
-        "description": "Hephaestus plot document",
+        "name": "HEP plot document",
+        "description": "HEP plot document",
         "mimeType": "application/x-hephaestus-plot",
-        "role": "Viewer",
+        "role": "Editor",
         "rank": "Owner",
         "exportedType": {
           "identifier": "dev.posit.hephaestus.plot",
           "conformsTo": [
-            "public.image"
+            "public.data"
           ]
         },
         "contentTypes": [

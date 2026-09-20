@@ -14,8 +14,9 @@
 //! they are showing ([`crate::commands::attach`]) and there is never a moment
 //! where a document has arrived and there is nobody to tell.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Emitter, Manager, Runtime, WebviewUrl, WebviewWindowBuilder};
@@ -41,6 +42,105 @@ const MIN_SIZE: (f64, f64) = (480.0, 360.0);
 /// document already knows through [`crate::commands::attach`]; this is for the
 /// other order, where a window that was empty is given one.
 pub const EVENT_BOUND: &str = "document-bound";
+
+/// Emitted to a window whose close was held because its document is dirty.
+///
+/// The answer — save, discard or cancel — is the frontend's to give: saving
+/// needs the window's own edit state, and discarding still wants a word with
+/// the user first. The payload says whether the close came from a quit (see
+/// [`Quitting`]).
+pub const EVENT_CONFIRM_CLOSE: &str = "confirm-close";
+
+/// The `confirm-close` payload.
+#[derive(Clone, serde::Serialize)]
+pub struct ConfirmClose {
+    /// Whether the held close was a quit asking, so the sheet's answer can
+    /// resume the quit (Don't Save, a successful Save) or abort it (Cancel).
+    pub quit: bool,
+}
+
+/// Whether a quit is in progress.
+///
+/// macOS delivers ⌘Q as an `ExitRequested` followed by a `CloseRequested` per
+/// window, and a dirty window holding its close *aborts the quit* — the
+/// frontend destroying that window afterwards does not resume it. So the quit
+/// is remembered here: the sheet's Don't Save and successful Save destroy
+/// their window and then call [`crate::commands::quit_if_clean`], which lets
+/// the quit through once no dirty document remains, and Cancel calls
+/// [`crate::commands::cancel_quit`] to stand it down. With several dirty
+/// windows each sheet answers for itself; the last one through lets the quit
+/// happen.
+#[derive(Default)]
+pub struct Quitting(AtomicBool);
+
+impl Quitting {
+    /// Note that a quit was asked for.
+    pub fn begin(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Stand a remembered quit down, on the sheet's Cancel.
+    pub fn cancel(&self) {
+        self.0.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a quit is in progress.
+    pub fn is_quitting(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Which documents carry unsaved edits, mirrored off the render thread.
+///
+/// `dirty` lives with the document, and the document lives on the
+/// render thread — which a `CloseRequested` handler cannot wait for, since
+/// it may be mid-frame and the answer is due immediately. The render thread
+/// keeps this mirror current through `retitle`, the one place every dirty
+/// transition already passes through, so the close handler's read is a
+/// mutex rather than a round-trip.
+#[derive(Default)]
+pub struct DirtyTabs {
+    dirty: Mutex<HashSet<TabId>>,
+}
+
+impl DirtyTabs {
+    /// Record `tab`'s dirty state.
+    pub fn set(&self, tab: TabId, dirty: bool) {
+        let Ok(mut set) = self.dirty.lock() else {
+            return;
+        };
+        if dirty {
+            set.insert(tab);
+        } else {
+            set.remove(&tab);
+        }
+    }
+
+    /// Whether `tab` has unsaved edits.
+    pub fn is_dirty(&self, tab: TabId) -> bool {
+        self.dirty
+            .lock()
+            .map(|set| set.contains(&tab))
+            .unwrap_or(false)
+    }
+
+    /// Drop `tab`, on the document's close.
+    pub fn forget(&self, tab: TabId) {
+        if let Ok(mut set) = self.dirty.lock() {
+            set.remove(&tab);
+        }
+    }
+
+    /// Whether any document *but* `except` is dirty — the condition a
+    /// resumed quit waits on, asked before the answering window has gone
+    /// away, when its own tab may still be on the list.
+    pub fn any_except(&self, except: Option<TabId>) -> bool {
+        self.dirty
+            .lock()
+            .map(|set| set.iter().any(|tab| Some(*tab) != except))
+            .unwrap_or(false)
+    }
+}
 
 /// Paths that arrived before the app was ready to open them.
 ///
@@ -179,12 +279,29 @@ pub fn open_window<R: Runtime>(app: &AppHandle<R>, document: Option<&TabInfo>) -
     let handle = app.clone();
     let owned = label.clone();
     window.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
-            if let Some(tab) = handle.state::<WindowMap>().forget(&owned) {
-                if let Some(render) = handle.try_state::<Render>() {
-                    let _ = render.send(Request::Close { tab });
+        match event {
+            // A dirty document asks before going away: hold the close and
+            // let the window put up the save sheet. The frontend destroys
+            // the window itself once the choice is made, which skips this
+            // event and so cannot re-ask.
+            tauri::WindowEvent::CloseRequested { api, .. } => {
+                let tab = handle.state::<WindowMap>().tab_for(&owned);
+                let dirty = tab.is_some_and(|tab| handle.state::<DirtyTabs>().is_dirty(tab));
+                if dirty {
+                    api.prevent_close();
+                    let quit = handle.state::<Quitting>().is_quitting();
+                    let _ = handle.emit_to(&owned, EVENT_CONFIRM_CLOSE, ConfirmClose { quit });
                 }
             }
+            tauri::WindowEvent::Destroyed => {
+                if let Some(tab) = handle.state::<WindowMap>().forget(&owned) {
+                    handle.state::<DirtyTabs>().forget(tab);
+                    if let Some(render) = handle.try_state::<Render>() {
+                        let _ = render.send(Request::Close { tab });
+                    }
+                }
+            }
+            _ => {}
         }
     });
 
@@ -228,7 +345,7 @@ pub fn present<R: Runtime>(app: &AppHandle<R>, asking: Option<&str>, documents: 
 }
 
 /// The label of the window showing `tab`, if any.
-fn label_showing<R: Runtime>(app: &AppHandle<R>, tab: TabId) -> Option<String> {
+pub(crate) fn label_showing<R: Runtime>(app: &AppHandle<R>, tab: TabId) -> Option<String> {
     let map = app.state::<WindowMap>();
     app.webview_windows()
         .keys()
@@ -240,13 +357,26 @@ fn label_showing<R: Runtime>(app: &AppHandle<R>, tab: TabId) -> Option<String> {
 fn title_for(document: Option<&TabInfo>) -> String {
     match document {
         Some(info) => info.title.clone(),
-        None => "Hephaestus Viewer".to_string(),
+        None => "HEP Editor".to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dirty_tabs_mirror_the_render_thread() {
+        let tabs = DirtyTabs::default();
+        assert!(!tabs.is_dirty(TabId(1)));
+        tabs.set(TabId(1), true);
+        assert!(tabs.is_dirty(TabId(1)));
+        tabs.set(TabId(1), false);
+        assert!(!tabs.is_dirty(TabId(1)));
+        tabs.set(TabId(2), true);
+        tabs.forget(TabId(2));
+        assert!(!tabs.is_dirty(TabId(2)));
+    }
 
     #[test]
     fn early_paths_are_held_until_drained() {

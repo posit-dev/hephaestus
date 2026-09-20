@@ -28,7 +28,6 @@ impl Theme {
     pub fn minimal() -> Self {
         let mut t = Theme::default();
         t.palette.paper = rgb(1.0, 1.0, 1.0);
-        t.panel_border = Element::Blank;
         t.panel_grid_minor = PerChannel {
             all: Element::Blank,
             by_channel: [Element::Inherit, Element::Inherit],
@@ -42,7 +41,6 @@ impl Theme {
     pub fn classic() -> Self {
         let mut t = Theme::default();
         t.palette.paper = rgb(1.0, 1.0, 1.0);
-        t.panel_border = Element::Blank;
         t.panel_grid_major = PerChannel {
             all: Element::Blank,
             by_channel: [Element::Inherit, Element::Inherit],
@@ -83,7 +81,6 @@ impl Theme {
         let mut t = Theme::default();
         t.palette.paper = rgb(1.0, 1.0, 1.0);
         t.panel_background = Element::Blank;
-        t.panel_border = Element::Blank;
         t.panel_grid_major = PerChannel {
             all: Element::Blank,
             by_channel: [Element::Inherit, Element::Inherit],

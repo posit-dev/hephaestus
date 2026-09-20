@@ -37,7 +37,7 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 
 use channel::{Render, Request};
-use windows::{PendingOpens, WindowMap};
+use windows::{DirtyTabs, PendingOpens, Quitting, WindowMap};
 
 /// Emitted to the focused window when a menu item it owns the meaning of is
 /// chosen. The payload is the item's id.
@@ -66,6 +66,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(WindowMap::default())
         .manage(PendingOpens::default())
+        .manage(DirtyTabs::default())
+        .manage(Quitting::default())
         .setup(move |app| {
             let handle = app.handle().clone();
             app.manage(Render::new(render::spawn(handle)));
@@ -101,6 +103,19 @@ pub fn run() {
             commands::render_frame,
             commands::set_dark,
             commands::export_document,
+            commands::get_theme,
+            commands::get_labels,
+            commands::list_scopes,
+            commands::scope_rect,
+            commands::label_slots,
+            commands::set_label_placeholders,
+            commands::list_fonts,
+            commands::set_theme,
+            commands::set_labels,
+            commands::pick_theme_element,
+            commands::save_document,
+            commands::cancel_quit,
+            commands::quit_if_clean,
         ])
         .build(tauri::generate_context!())
         .expect("the app could not be built from tauri.conf.json");
@@ -119,6 +134,15 @@ pub fn run() {
             deliver(app, paths);
         }
         tauri::RunEvent::ExitRequested { .. } => {
+            // Remember the quit: a dirty window holding its close aborts it,
+            // and the save sheet's answer resumes or stands it down (see
+            // `windows::Quitting`). The render thread is *not* shut down here
+            // — if a sheet cancels the quit the app keeps running and needs
+            // it — so Shutdown goes out on Exit instead, which only fires
+            // once the quit truly happens.
+            app.state::<Quitting>().begin();
+        }
+        tauri::RunEvent::Exit => {
             if let Some(render) = app.try_state::<Render>() {
                 let _ = render.send(Request::Shutdown);
             }
@@ -258,6 +282,25 @@ fn dispatch_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         windows::open_window(app, None);
         return;
     }
+    if id == "quit" {
+        // The quit must go through us: tao implements no
+        // `applicationShouldTerminate`, so a macOS terminate — the platform's
+        // own Quit item, ⌘Q — emits no `ExitRequested` and nobody would ever
+        // learn a quit was asking. Ours is a plain item instead: remember
+        // the quit, then close every window. The dirty ones hold their close
+        // and put up their sheets, whose answers (`quit_if_clean`) let the
+        // quit through once no dirty document remains; with nothing dirty,
+        // the last window's destruction exits on its own. One gap stays:
+        // quitting from the Dock menu is still AppKit's own terminate.
+        app.state::<Quitting>().begin();
+        let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
+        for label in labels {
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.close();
+            }
+        }
+        return;
+    }
     if let Some(label) = focused_label(app) {
         let _ = app.emit_to(label, EVENT_MENU, id);
     }
@@ -303,6 +346,7 @@ fn resolve(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
 fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let new_window = MenuItem::with_id(app, "new-window", "New Window", true, Some("CmdOrCtrl+N"))?;
     let open = MenuItem::with_id(app, "open", "Open…", true, Some("CmdOrCtrl+O"))?;
+    let save = MenuItem::with_id(app, "save", "Save", true, Some("CmdOrCtrl+S"))?;
     let export = MenuItem::with_id(app, "export", "Export…", true, Some("CmdOrCtrl+E"))?;
     let reload = MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?;
     let toggle_dark = MenuItem::with_id(
@@ -312,6 +356,22 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+Shift+I"),
     )?;
+    let toggle_theme_panel = MenuItem::with_id(
+        app,
+        "toggle-theme-panel",
+        "Theme Editor",
+        true,
+        Some("CmdOrCtrl+J"),
+    )?;
+    let toggle_label_panel = MenuItem::with_id(
+        app,
+        "toggle-label-panel",
+        "Label Editor",
+        true,
+        Some("CmdOrCtrl+L"),
+    )?;
+    let undo = MenuItem::with_id(app, "undo", "Undo", true, Some("CmdOrCtrl+Z"))?;
+    let redo = MenuItem::with_id(app, "redo", "Redo", true, Some("CmdOrCtrl+Shift+Z"))?;
 
     let file = Submenu::with_items(
         app,
@@ -321,6 +381,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &new_window,
             &open,
             &PredefinedMenuItem::separator(app)?,
+            &save,
             &export,
             &PredefinedMenuItem::separator(app)?,
             &reload,
@@ -331,13 +392,21 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         ],
     )?;
 
-    let view = Submenu::with_items(app, "View", true, &[&toggle_dark])?;
+    let view = Submenu::with_items(
+        app,
+        "View",
+        true,
+        &[&toggle_dark, &toggle_theme_panel, &toggle_label_panel],
+    )?;
 
     let edit = Submenu::with_items(
         app,
         "Edit",
         true,
         &[
+            &undo,
+            &redo,
+            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::copy(app, None)?,
             &PredefinedMenuItem::select_all(app, None)?,
         ],
@@ -373,7 +442,10 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
                     &PredefinedMenuItem::hide(app, None)?,
                     &PredefinedMenuItem::hide_others(app, None)?,
                     &PredefinedMenuItem::separator(app)?,
-                    &PredefinedMenuItem::quit(app, None)?,
+                    // Not the platform's own Quit item: a terminate reaches
+                    // nobody here (see dispatch_menu's "quit" arm), so the
+                    // item is ours and the OS only lends it the shortcut.
+                    &MenuItem::with_id(app, "quit", "Quit", true, Some("CmdOrCtrl+Q"))?,
                 ],
             )?,
             &file,

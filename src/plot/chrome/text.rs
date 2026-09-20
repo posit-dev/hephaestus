@@ -527,7 +527,8 @@ pub(crate) fn effective_text(
 /// (Left/Right) wrap the shaped run in a [`RotatedAxisTitleMeasure`]
 /// so the slot's column width reflects the rotated text's footprint
 /// (one font line height) rather than the natural string width.
-/// Horizontal sides reuse the unrotated `TextRun` measure directly.
+/// Both orientations add the resolved `title_gap` to the slot's
+/// panel-facing thickness; the draw pass insets by the same amount.
 pub(crate) fn axis_title_cell(
     title: &str,
     side: AxisSide,
@@ -541,14 +542,45 @@ pub(crate) fn axis_title_cell(
     let Some(el) = resolved.title else {
         return Cell::empty();
     };
+    // The gap sits between the rail's labels and the title's near edge.
+    // Reserving it in the slot's thickness keeps the draw pass — which
+    // insets the rect on the panel-facing side by the same amount —
+    // inside its cell.
+    let gap_px = crate::plot::chrome::linear_axis::pt_to_px(
+        resolved
+            .title_gap
+            .resolve(crate::plot::theme::DEFAULT_TITLE_GAP_PT),
+        dpi,
+    );
     let style = text_style_from(&el, root_pt);
     let run = measure_for_element(title, &el, &style, dpi, theme, images);
     if side.is_vertical() {
         Cell::measured(RotatedAxisTitleMeasure {
-            rotated_w: run.height_at(f64::INFINITY, dpi),
+            rotated_w: run.height_at(f64::INFINITY, dpi) + gap_px,
         })
     } else {
-        Cell::measured_boxed(run)
+        Cell::measured(GappedTitleMeasure { inner: run, gap_px })
+    }
+}
+
+/// A horizontal axis title: the text's measure plus `title_gap` on the
+/// rail-facing edge. The width pass delegates straight through.
+struct GappedTitleMeasure {
+    inner: Box<dyn crate::layout::Measure>,
+    gap_px: f64,
+}
+
+impl crate::layout::Measure for GappedTitleMeasure {
+    fn width_hint(&self, dpi: f64) -> crate::layout::WidthHint {
+        self.inner.width_hint(dpi)
+    }
+
+    fn height_at(&self, width: f64, dpi: f64) -> f64 {
+        self.inner.height_at(width, dpi) + self.gap_px
+    }
+
+    fn width_at(&self, height: f64, dpi: f64) -> f64 {
+        self.inner.width_at(height, dpi)
     }
 }
 
@@ -1059,6 +1091,53 @@ mod tests {
             "baselines differ: {} vs {}",
             plain.baseline_offset(),
             rich.baseline_offset()
+        );
+    }
+
+    /// `title_gap` reserves room between the rail's labels and the
+    /// title: the slot's panel-facing thickness grows by exactly the
+    /// gap, whichever the orientation.
+    #[test]
+    fn the_axis_title_gap_grows_its_slot() {
+        use crate::layout::WidthHint;
+        use crate::style_vocab::Length;
+
+        let images = crate::image_registry::no_images();
+        let base = Theme::default();
+        let mut wide = base.clone();
+        wide.axis.all.title_gap = Some(Length::Abs(30.0));
+
+        let expect = crate::plot::chrome::linear_axis::pt_to_px(30.0, DPI)
+            - crate::plot::chrome::linear_axis::pt_to_px(
+                crate::plot::theme::DEFAULT_TITLE_GAP_PT,
+                DPI,
+            );
+
+        // Horizontal side: the gap adds to the title row's height.
+        let height = |theme: &Theme| {
+            axis_title_cell("Mileage", AxisSide::Bottom, theme, DPI, &images)
+                .into_measure()
+                .height_at(200.0, DPI)
+        };
+        let gained = height(&wide) - height(&base);
+        assert!(
+            (gained - expect).abs() < 1e-9,
+            "bottom title slot grew by {gained}, expected {expect}"
+        );
+
+        // Vertical side: the gap adds to the title column's width.
+        let width =
+            |theme: &Theme| match axis_title_cell("Mileage", AxisSide::Left, theme, DPI, &images)
+                .into_measure()
+                .width_hint(DPI)
+            {
+                WidthHint::Min(w) => w,
+                other => panic!("axis title columns are height-independent, got {other:?}"),
+            };
+        let gained = width(&wide) - width(&base);
+        assert!(
+            (gained - expect).abs() < 1e-9,
+            "left title slot grew by {gained}, expected {expect}"
         );
     }
 }

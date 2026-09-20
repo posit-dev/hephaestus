@@ -12,6 +12,7 @@ use super::element::Element;
 /// channel (no per-side distinction). Used for grid lines, which span
 /// the panel and aren't anchored to a particular side.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct PerChannel<T> {
     /// Applies to both channels unless overridden by `by_channel[i]`.
     pub all: Element<T>,
@@ -63,6 +64,7 @@ impl<T: Default> Default for PerChannel<T> {
 /// - Polar:     ch 0 side 0 = outer perimeter, side 1 = inner;
 ///   ch 1 side 0 = primary spoke,   side 1 = secondary.
 #[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Sided<T> {
     /// Applies to every (channel, side) unless overridden.
     pub all: Element<T>,

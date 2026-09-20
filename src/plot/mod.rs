@@ -38,7 +38,7 @@ pub use crate::image_registry;
 pub use crate::image_registry::ImageRegistry;
 pub use chrome::axis::{Axis, AxisId, AxisPlacement, PolarRing};
 pub use chrome::legend::{Legend, LegendId, LegendKeySpec};
-pub use composition::{PlotComposition, ValidationIssue};
+pub use composition::{PlotComposition, ScopeEntry, ScopeKind, ValidationIssue};
 pub use diff::{diff_columns, diff_positional, KeyIndex};
 pub use geom::{
     linetype, BSplineGeom, BuildableGeom, Channel, ChannelDecl, EllipseGeom, ExpectedOutput, Geom,

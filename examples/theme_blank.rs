@@ -51,7 +51,6 @@ fn main() {
     // the render path so the drawing for that piece is skipped
     // entirely.
     let theme = Theme {
-        panel_border: Element::Blank,
         panel_grid_minor: PerChannel {
             all: Element::Blank,
             by_channel: [Element::Inherit, Element::Inherit],

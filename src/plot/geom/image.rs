@@ -139,6 +139,7 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
 /// Also the type of [`ImageDefaults::fit`](crate::plot::theme::ImageDefaults::fit),
 /// which is what a row with no `"fit"` channel resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageFit {
     /// Fill the box on both axes, distorting the image.
     Stretch,

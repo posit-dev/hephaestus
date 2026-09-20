@@ -170,6 +170,7 @@ fn every_raster_format_writes_a_recognizable_file() {
             unit: SizeUnit::In,
             dpi: 96.0,
             jpeg_quality: 90,
+            compression: None,
             outline_text: false,
             embed_fonts: false,
         };
@@ -204,6 +205,7 @@ fn png_export_declares_its_resolution() {
         unit: SizeUnit::In,
         dpi: 300.0,
         jpeg_quality: 90,
+        compression: None,
         outline_text: false,
         embed_fonts: false,
     };
@@ -227,4 +229,62 @@ fn png_export_declares_its_resolution() {
         (11800..=11815).contains(&pixels_per_metre),
         "pHYs says {pixels_per_metre} px/m, which is not 300 dpi"
     );
+}
+
+/// The full `Worker::draw` path — GPU renderer plus pick recording — across
+/// repeated theme edits, checking the picture actually changes each time.
+#[test]
+fn repeated_theme_edits_redraw() {
+    use hephaestus::pick::PickIndexScene;
+    use hephaestus::scene::recording::RecordingScene;
+    use hephaestus_viewer::channel::FrameSpec;
+
+    let mut doc = fixture_doc(false);
+    let mut renderer = HybridRenderer::new().expect("a working wgpu adapter");
+
+    let (width, height) = (800u32, 600u32);
+    let size = Size::new(f64::from(width), f64::from(height));
+    let mut previous = None;
+
+    let edits = [
+        serde_json::json!("Blank"),
+        serde_json::json!({ "Set": { "fill": "Accent" } }),
+        serde_json::json!("Inherit"),
+    ];
+    for (i, edit) in edits.iter().enumerate() {
+        // The sidebar's loop: theme out as JSON, edited, handed back.
+        let mut json = doc.theme_json();
+        json["panel_background"] = edit.clone();
+        let mut theme: hephaestus::plot::theme::Theme =
+            serde_json::from_value(json).expect("edit decodes");
+        theme.rich_text = doc.base_theme().rich_text.clone();
+        theme.locale = doc.base_theme().locale.clone();
+        doc.set_base_theme(theme);
+
+        renderer.scene().clear();
+        doc.comp.render(renderer.scene(), size, 96.0);
+
+        // The pick recording `Worker::draw` makes alongside the frame.
+        let mut pick_scene = PickIndexScene::new(RecordingScene::new(), true);
+        doc.comp.render(&mut pick_scene, size, 96.0);
+        doc.record_pick(
+            pick_scene,
+            FrameSpec {
+                width,
+                height,
+                dpi: 96.0,
+                draft: false,
+                seq: 1,
+            },
+        );
+
+        let mut pixels = vec![0u8; (width as usize) * (height as usize) * 4];
+        renderer
+            .render_to_buffer(width, height, doc.background(), &mut pixels)
+            .expect("render to buffer");
+        if let Some(previous) = previous {
+            assert_ne!(pixels, previous, "edit {i} changed nothing on screen");
+        }
+        previous = Some(pixels);
+    }
 }

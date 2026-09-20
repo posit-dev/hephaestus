@@ -18,20 +18,23 @@ rust-version = "1.88"
 [workspace]
 
 [dependencies]
-# What a viewer needs: read documents, rasterize them, and write every format
-# it can export to. `vello-hybrid` rather than `vello` because it puts no
-# ceiling on draw count, which is the whole reason a 100k-mark plot renders at
-# all; it implies `png`, which the raster export and the PNG frame encoding
-# both want anyway. `svg` and `pdf` add no crate that is not already in the
-# tree (`skrifa` via parley, `flate2` via png), and `jpeg` / `tiff` / `webp`
-# cost only their codecs, so export covers every format the crate writes.
+# What a viewer needs: read documents, rasterize them, write every format it
+# can export to, and — now the theme sidebar can edit a document's theme and
+# save it back — write a `.hep` too. `vello-hybrid` rather than `vello`
+# because it puts no ceiling on draw count, which is the whole reason a
+# 100k-mark plot renders at all; it implies `png`, which the raster export and
+# the PNG frame encoding both want anyway. `svg` and `pdf` add no crate that is
+# not already in the tree (`skrifa` via parley, `flate2` via png), and `jpeg` /
+# `tiff` / `webp` cost only their codecs, so export covers every format the
+# crate writes. `serde` derives `Serialize`/`Deserialize` for the theme types
+# the sidebar reads and writes as JSON.
 #
 # Deliberately absent: `vello` (a second rasterizer, with a draw cap),
-# `window` / `canvas` / `webgl` (Tauri owns the window), `document-write`
-# (a viewer reads; see the theme-editor note in CLAUDE.md), `google-fonts`
-# (a desktop enumerates its own).
+# `window` / `canvas` / `webgl` (Tauri owns the window), `google-fonts` (a
+# desktop enumerates its own).
 hephaestus = { path = "../..", default-features = false, features = [
     "document-read",
+    "document-write",
     "vello-hybrid",
     "png",
     "jpeg",
@@ -39,9 +42,13 @@ hephaestus = { path = "../..", default-features = false, features = [
     "webp",
     "svg",
     "pdf",
+    "serde",
 ] }
 
 tauri = { version = "2", features = [] }
+# System font enumeration for the theme sidebar's family picker. The same
+# version parley uses, so it adds nothing to the tree.
+fontique = "0.9"
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }

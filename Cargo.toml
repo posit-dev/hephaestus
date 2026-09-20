@@ -115,6 +115,12 @@ webp = ["dep:image-webp"]
 # registers them with the running font context. Synchronous network call
 # on cache miss; cache hits are offline.
 google-fonts = ["dep:ureq", "dep:directories"]
+# JSON (and any other serde-based format) round-tripping for the plot
+# theme system. `peniko/serde` transitively enables `kurbo/serde` and
+# `color/serde`, which covers `Color` (= `peniko::Color`) and the
+# `Cap` / `Join` re-exports from `kurbo` in `src/stroke.rs` — no
+# derives needed for those.
+serde = ["dep:serde", "peniko/serde"]
 # Read images named by an `http(s)` URL rather than a filesystem path. The
 # fetch is synchronous on first use and memoized for the process, like the
 # `google-fonts` lookup it mirrors; unlike that one there is no on-disk cache,
@@ -194,6 +200,10 @@ pdf = ["dep:skrifa", "dep:flate2"]
 kurbo = "0.13"
 peniko = "0.6"
 thiserror = "2"
+# Feature-gated JSON (de)serialization support for the plot theme
+# system. `rc` lets `Arc<T>` fields (e.g. `Theme::rich_text`,
+# `LineElement::linetype`) round-trip without a custom shim.
+serde = { version = "1", optional = true, features = ["derive", "rc"] }
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -606,6 +616,9 @@ required-features = ["vello", "document-read", "png"]
 [[example]]
 name = "document_svg"
 required-features = ["document-read", "svg"]
+
+[dev-dependencies]
+serde_json = "1"
 
 [[test]]
 name = "smoke"

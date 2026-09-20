@@ -28,6 +28,7 @@ use super::palette::ThemeColor;
 /// the nearest `Set`; `Blank` hides the element (no draw call
 /// emitted); `Set` overrides with a concrete value.
 #[derive(Debug, Clone, PartialEq, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Element<T> {
     /// Walk up the inheritance chain.
     #[default]
@@ -84,6 +85,7 @@ pub use crate::style_vocab::{HAlign, VAlign};
 /// Which region a plot-level text slot (title / subtitle / caption)
 /// aligns to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum AlignTo {
     /// Align to the panel column only — a centered title sits over
     /// the plotting area regardless of left-axis chrome width. The
@@ -117,6 +119,7 @@ pub enum AlignTo {
 /// Absolute `Degrees` ignores the surface and rotates the text as
 /// a single straight string by the given angle.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Rotation {
     /// Absolute rotation in degrees, applied around the text's
     /// anchor. Positive = counterclockwise. Renders as a single
@@ -166,6 +169,7 @@ impl Rotation {
 /// parent chain. After cascading, callers fall through to
 /// [`text_concrete_defaults`] for any remaining `None`s.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct TextElement {
     /// Font specification. Each `FontSpec` field cascades
     /// independently — a child can override weight while inheriting
@@ -307,6 +311,7 @@ fn build_text_concrete_defaults() -> TextElement {
 /// parent chain. After cascading, callers fall through to
 /// [`line_concrete_defaults`] for any remaining `None`s.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct LineElement {
     /// Stroke colour.
     pub color: Option<ThemeColor>,
@@ -369,6 +374,7 @@ fn build_line_concrete_defaults() -> LineElement {
 /// `Some(Some(...))` — the inner `Option` carries the
 /// transparent-vs-paper distinction.
 #[derive(Debug, Clone, Default, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct RectElement {
     /// Fill colour. Cascade resolves through layers per-field; the
     /// final resolved `Option<ThemeColor>` is `None` → no fill (the

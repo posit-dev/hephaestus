@@ -161,7 +161,8 @@ pub(crate) fn draw_panel_chrome(
 
 /// Stroke the panel outline — the boundary of the plotting area, and
 /// the same path the geoms are clipped against when they are clipped.
-/// `theme.panel_border` set to `Element::Blank` skips it.
+/// The stroke fields of `theme.panel_background` supply the pen;
+/// `Element::Blank`, or a resolved `linewidth_pt` of 0, skips it.
 pub(crate) fn draw_panel_outline(
     scene: &mut dyn SceneBuilder,
     projection: &Projection,
@@ -173,9 +174,17 @@ pub(crate) fn draw_panel_outline(
     if panel.x1 <= panel.x0 || panel.y1 <= panel.y0 {
         return;
     }
-    let Some(border) = theme.panel_border.as_set() else {
+    let Some(border) = theme.panel_background.as_set() else {
         return;
     };
+    // The border draws only when its width is stated affirmatively,
+    // somewhere in the element's chain. Falling through to the rect
+    // concrete default here (1pt ink) would box every panel that
+    // merely sets a fill.
+    let width = border.linewidth_pt.map_or(0.0, |l| l.resolve(1.0));
+    if width <= 0.0 {
+        return;
+    }
     let outline_path = panel_outline_path(
         projection,
         panel,
