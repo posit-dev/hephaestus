@@ -41,6 +41,20 @@ pub trait SceneBuilder {
         pick_id: PickId,
     );
 
+    /// Record where a retained rich-text run was placed, so a host
+    /// that edits text in place can find the very layout the user is
+    /// looking at. `to_device` maps run-local coordinates to device
+    /// pixels (the anchor and caller transform already folded in).
+    ///
+    /// Default: ignore — drawing is unaffected. Only scene wrappers
+    /// that build a pick index override this.
+    fn record_rich_label(
+        &mut self,
+        _run: &std::rc::Rc<crate::text::rich::RichTextRun>,
+        _to_device: Affine,
+    ) {
+    }
+
     /// Stroke `path` with `brush`. See [`Self::fill`] for `pick_id` semantics.
     fn stroke(
         &mut self,

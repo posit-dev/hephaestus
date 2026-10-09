@@ -78,6 +78,11 @@ body {
 #stage {
   flex: 1 1 auto;
   min-width: 0;
+  /* Column flow so the canvas simply fills the stage: it flexes smaller
+     when the sidebar opens and its ResizeObserver asks for a frame at the
+     new size. */
+  display: flex;
+  flex-direction: column;
 }
 
 /* Buttons are left to the platform: a border, background or padding here
@@ -121,10 +126,9 @@ button {
 }
 
 #plot {
-  position: absolute;
-  inset: 0;
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
-  height: 100%;
   display: block;
 }
 
@@ -153,36 +157,145 @@ button {
   background: color-mix(in srgb, AccentColor 12%, transparent);
 }
 
-/* A placeholder is real text on the canvas; the box veils it to read as a
-   stand-in and frames it as an affordance. */
-.label-slot.placeholder {
-  border: 1px dashed color-mix(in srgb, AccentColor 60%, transparent);
-  background: color-mix(in srgb, Canvas 55%, transparent);
-}
-
-.label-slot.placeholder:hover {
-  background: color-mix(in srgb, AccentColor 14%, Canvas);
-}
-
-.label-editor {
-  position: absolute;
-  pointer-events: auto;
-  box-sizing: border-box;
-  resize: none;
-  overflow: hidden;
-  font: 13px/1.3 system-ui, sans-serif;
-  padding: 2px 4px;
-  border: 1px solid #0a64d2;
-  border-color: AccentColor;
-  border-radius: 3px;
-  background: Canvas;
-  color: CanvasText;
-  box-shadow: 0 2px 10px rgb(0 0 0 / 0.25);
-  z-index: 4;
-}
+/* A placeholder's stand-in is drawn by the renderer itself (greyed,
+   italic, underlined) — the overlay box is only its click target and
+   carries no paint of its own. */
 
 #plot[hidden] {
   display: none;
+}
+
+/* ─── In-render label editing ─────────────────────────────────────────── */
+
+/* The format bar: the Labels tab's formatting controls, reflecting the
+   style at the in-render session's caret. Sections stack vertically,
+   each with a heading; related buttons sit in segmented groups that
+   borrow the Theme/Labels tabbar look. */
+#format-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+#format-bar .bar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#format-bar .bar-heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+}
+
+#format-bar .bar-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Segmented control, mirroring #panel-tabs. */
+#format-bar .btn-group {
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#format-bar button {
+  min-width: 26px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+#format-bar .btn-group button {
+  border-radius: 0;
+  background: var(--control);
+  /* Fixed height keeps the groups level: without it the sub/sup
+     glyphs inflate their buttons' line boxes. */
+  height: 23px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#format-bar .btn-group sub,
+#format-bar .btn-group sup {
+  line-height: 0;
+}
+
+#format-bar .btn-group button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+#format-bar button:hover {
+  background: color-mix(in srgb, CanvasText 10%, transparent);
+}
+
+#format-bar button[aria-pressed="true"] {
+  background: color-mix(in srgb, AccentColor 25%, transparent);
+}
+
+/* Row labels ("Color", "Size") share a width so the controls align;
+   the value readout beside each control is the same muted size. */
+#format-bar .bar-label {
+  min-width: 3.2em;
+  font-size: 12px;
+  color: color-mix(in srgb, CanvasText 75%, transparent);
+}
+
+#format-bar .bar-value {
+  font-size: 11px;
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Only the size field is styled; the colour swatch keeps its native
+   OS look. */
+#format-bar input[type="number"] {
+  width: 3.6em;
+  padding: 1px 2px;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 5px;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+}
+
+/* The slot being edited in render: its overlay box steps back so the
+   painted caret and selection are unobstructed. */
+.label-slot.editing {
+  border-color: transparent;
+  background: none;
+}
+
+/* The hidden input that captures text and IME for the in-render editor.
+   Invisible but focusable; positioned on the caret so the IME candidate
+   window lands where the user is typing. */
+#label-input {
+  position: absolute;
+  z-index: 4;
+  width: 2px;
+  height: 1em;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: transparent;
+  opacity: 0.01;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
 }
 
 #empty {
@@ -499,8 +612,8 @@ button {
   padding: 4px 0 12px;
 }
 
-/* The Labels tab's list half: the same slots the canvas overlay marks, as
-   text fields. */
+/* The Labels tab: a hint plus the formatting controls for the label the
+   in-render session is editing. The labels themselves live on the canvas. */
 #labels-view {
   flex: 1 1 auto;
   overflow-y: auto;
@@ -518,24 +631,6 @@ button {
   margin: 0;
   font-size: 11px;
   color: var(--ink-dim);
-}
-
-.labels-row {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.labels-name {
-  font-size: 11px;
-  color: var(--ink-dim);
-}
-
-/* Layout only: border/background paint would flip the textarea off the
-   platform's rendering into a generic box. */
-.labels-input {
-  font: inherit;
-  resize: vertical;
 }
 
 /* A tree node. Sections and element parents indent their children; the

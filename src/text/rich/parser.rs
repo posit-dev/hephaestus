@@ -217,17 +217,74 @@ pub enum RichEvent {
 ///    (with strikethrough, sup, sub, and math extensions enabled) and
 ///    layer on the `{selector body}` inline-span post-pass.
 pub fn parse(source: &str) -> Vec<RichEvent> {
+    parse_with_spans(source).events
+}
+
+/// The event stream plus, for each event, the byte range of the source
+/// it was translated from.
+///
+/// Ranges are best-effort rather than exact grammar spans: leaf events
+/// (`Text`, `Code`, breaks) cover the source characters their payload
+/// came from — including any escape backslash that produced them, so a
+/// run of text always maps to one contiguous slice — and synthetic
+/// events (span boundaries, div fences, replays) cover the characters
+/// that spell the construct. Editing uses these to map a shaped glyph
+/// back to the markdown that produced it; they are not a re-serialiser.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Parsed {
+    /// The event stream, as [`parse`] yields it.
+    pub events: Vec<RichEvent>,
+    /// Source byte range per event, parallel to `events`.
+    pub spans: Vec<std::ops::Range<usize>>,
+}
+
+/// [`parse`], keeping the source range of every event.
+pub fn parse_with_spans(source: &str) -> Parsed {
     let chunks = split_divs(source);
 
-    let mut out: Vec<RichEvent> = Vec::new();
+    let mut sink = Sink::default();
     for chunk in chunks {
         match chunk {
-            DivChunk::DivStart(class) => out.push(RichEvent::DivStart { class }),
-            DivChunk::DivEnd => out.push(RichEvent::DivEnd),
-            DivChunk::Markdown(md) => translate_chunk(&md, &mut out),
+            DivChunk::DivStart { class, range } => {
+                sink.push_abs(RichEvent::DivStart { class }, range)
+            }
+            DivChunk::DivEnd { range } => sink.push_abs(RichEvent::DivEnd, range),
+            DivChunk::Markdown { text, base } => translate_chunk(&text, base, &mut sink),
         }
     }
-    out
+    Parsed {
+        events: sink.events,
+        spans: sink.spans,
+    }
+}
+
+/// Collects events and their source ranges. `base` is the byte offset
+/// of the chunk currently being translated, so [`Sink::push`] takes
+/// chunk-local ranges; fence events pushed between chunks use
+/// [`Sink::push_abs`] with already-absolute ranges.
+#[derive(Default)]
+struct Sink {
+    events: Vec<RichEvent>,
+    spans: Vec<std::ops::Range<usize>>,
+    base: usize,
+}
+
+impl Sink {
+    fn push(&mut self, event: RichEvent, local: std::ops::Range<usize>) {
+        self.spans
+            .push((self.base + local.start)..(self.base + local.end));
+        self.events.push(event);
+    }
+
+    fn push_abs(&mut self, event: RichEvent, range: std::ops::Range<usize>) {
+        self.spans.push(range);
+        self.events.push(event);
+    }
+
+    fn replace(&mut self, idx: usize, event: RichEvent, local: std::ops::Range<usize>) {
+        self.spans[idx] = (self.base + local.start)..(self.base + local.end);
+        self.events[idx] = event;
+    }
 }
 
 /// An inline span whose `{head` has been seen but whose `}` hasn't.
@@ -239,12 +296,15 @@ struct OpenSpan {
     /// The source characters the head consumed, replayed as literal
     /// text when the span turns out to be unclosed.
     head: String,
+    /// Chunk-local byte range the head occupied.
+    head_range: std::ops::Range<usize>,
 }
 
-fn translate_chunk(md: &str, out: &mut Vec<RichEvent>) {
+fn translate_chunk(md: &str, base: usize, sink: &mut Sink) {
     if md.is_empty() {
         return;
     }
+    sink.base = base;
     let mut opts = Options::empty();
     opts.insert(Options::ENABLE_STRIKETHROUGH);
     opts.insert(Options::ENABLE_SUPERSCRIPT);
@@ -257,12 +317,12 @@ fn translate_chunk(md: &str, out: &mut Vec<RichEvent>) {
         image_depth: 0,
     };
     for (event, range) in Parser::new_ext(md, opts).into_offset_iter() {
-        translate_event(event, range, md, out, &mut state);
+        translate_event(event, range, md, sink, &mut state);
     }
     // A span left open at end of chunk was never a span — replay its
     // head as the literal text it spells.
     for open in state.spans {
-        out[open.event_idx] = RichEvent::Text(open.head);
+        sink.replace(open.event_idx, RichEvent::Text(open.head), open.head_range);
     }
 }
 
@@ -285,12 +345,18 @@ struct ChunkState {
 /// One piece of the source, produced by [`split_divs`].
 enum DivChunk {
     /// Markdown to be parsed by pulldown-cmark. May be empty (skipped
-    /// downstream).
-    Markdown(String),
-    /// Opening fence — emit a synthetic `DivStart`.
-    DivStart(String),
-    /// Closing fence — emit a synthetic `DivEnd`.
-    DivEnd,
+    /// downstream). `base` is the byte offset the chunk starts at in
+    /// the original source, so event ranges stay absolute.
+    Markdown { text: String, base: usize },
+    /// Opening fence — emit a synthetic `DivStart`. The range covers
+    /// the fence line.
+    DivStart {
+        class: String,
+        range: std::ops::Range<usize>,
+    },
+    /// Closing fence — emit a synthetic `DivEnd`. Empty range for the
+    /// synthetic closes appended at end of input.
+    DivEnd { range: std::ops::Range<usize> },
 }
 
 /// Scan `source` line-by-line for `:::class` / `:::` fenced-div
@@ -316,6 +382,8 @@ enum DivChunk {
 fn split_divs(source: &str) -> Vec<DivChunk> {
     let mut out: Vec<DivChunk> = Vec::new();
     let mut current = String::new();
+    // Byte offset in `source` where `current`'s first line began.
+    let mut current_base = 0;
     let mut depth: usize = 0;
     let mut line_start: usize = 0;
     let bytes = source.as_bytes();
@@ -331,19 +399,33 @@ fn split_divs(source: &str) -> Vec<DivChunk> {
             match classified {
                 DivLine::Open(class) => {
                     if !current.is_empty() {
-                        out.push(DivChunk::Markdown(std::mem::take(&mut current)));
+                        out.push(DivChunk::Markdown {
+                            text: std::mem::take(&mut current),
+                            base: current_base,
+                        });
                     }
-                    out.push(DivChunk::DivStart(class));
+                    out.push(DivChunk::DivStart {
+                        class,
+                        range: line_start..i,
+                    });
                     depth += 1;
                 }
                 DivLine::Close => {
                     depth -= 1;
                     if !current.is_empty() {
-                        out.push(DivChunk::Markdown(std::mem::take(&mut current)));
+                        out.push(DivChunk::Markdown {
+                            text: std::mem::take(&mut current),
+                            base: current_base,
+                        });
                     }
-                    out.push(DivChunk::DivEnd);
+                    out.push(DivChunk::DivEnd {
+                        range: line_start..i,
+                    });
                 }
                 DivLine::Body => {
+                    if current.is_empty() {
+                        current_base = line_start;
+                    }
                     current.push_str(line);
                     if i < source.len() {
                         current.push('\n');
@@ -355,10 +437,15 @@ fn split_divs(source: &str) -> Vec<DivChunk> {
         i += 1;
     }
     if !current.is_empty() {
-        out.push(DivChunk::Markdown(current));
+        out.push(DivChunk::Markdown {
+            text: current,
+            base: current_base,
+        });
     }
     for _ in 0..depth {
-        out.push(DivChunk::DivEnd);
+        out.push(DivChunk::DivEnd {
+            range: source.len()..source.len(),
+        });
     }
     out
 }
@@ -397,7 +484,7 @@ fn translate_event(
     event: Event<'_>,
     range: std::ops::Range<usize>,
     md: &str,
-    out: &mut Vec<RichEvent>,
+    sink: &mut Sink,
     state: &mut ChunkState,
 ) {
     // Inside an image tag nothing but the tag's own boundaries
@@ -414,46 +501,55 @@ fn translate_event(
     match event {
         Event::Start(Tag::Image { dest_url, .. }) => {
             state.image_depth += 1;
-            out.push(RichEvent::Image {
-                dest: dest_url.into_string(),
-            });
+            sink.push(
+                RichEvent::Image {
+                    dest: dest_url.into_string(),
+                },
+                range,
+            );
         }
         Event::Start(Tag::Emphasis) => {
             // CommonMark forbids intraword `_`, so the byte at the
             // tag's start is always the opening delimiter.
             let underscore = md.as_bytes().get(range.start) == Some(&b'_');
             state.emphasis_underscore.push(underscore);
-            out.push(if underscore {
-                RichEvent::UnderlineStart
-            } else {
-                RichEvent::EmphasisStart
-            });
+            sink.push(
+                if underscore {
+                    RichEvent::UnderlineStart
+                } else {
+                    RichEvent::EmphasisStart
+                },
+                range,
+            );
         }
         Event::End(TagEnd::Emphasis) => {
             let underscore = state.emphasis_underscore.pop().unwrap_or(false);
-            out.push(if underscore {
-                RichEvent::UnderlineEnd
-            } else {
-                RichEvent::EmphasisEnd
-            });
+            sink.push(
+                if underscore {
+                    RichEvent::UnderlineEnd
+                } else {
+                    RichEvent::EmphasisEnd
+                },
+                range,
+            );
         }
         Event::Start(tag) => {
             if matches!(tag, Tag::CodeBlock(_)) {
                 state.code_block_depth += 1;
             }
-            translate_start_tag(tag, out);
+            translate_start_tag(tag, sink, range);
         }
         Event::End(tag) => {
             if matches!(tag, TagEnd::CodeBlock) {
                 state.code_block_depth = state.code_block_depth.saturating_sub(1);
             }
-            translate_end_tag(tag, out);
+            translate_end_tag(tag, sink, range);
         }
         Event::Text(s) => {
             if state.code_block_depth > 0 {
                 // Inside a code block: `{`, `~`, `^`, etc. are all
                 // literal — no inline-span pre-pass.
-                out.push(RichEvent::Text(s.into_string()));
+                sink.push(RichEvent::Text(s.into_string()), range);
                 return;
             }
             // pulldown reports an escaped character as its own text
@@ -464,50 +560,72 @@ fn translate_event(
             let escaped_head = range.start > 0 && md.as_bytes()[range.start - 1] == b'\\';
             if escaped_head && !s.is_empty() {
                 let head_end = next_char_boundary(&s, 0);
-                out.push(RichEvent::Text(s[..head_end].to_string()));
-                scan_text_for_spans(&s[head_end..], out, &mut state.spans);
+                // The emitted piece covers the backslash too, so the
+                // run still maps to one contiguous source slice.
+                sink.push(
+                    RichEvent::Text(s[..head_end].to_string()),
+                    (range.start - 1)..(range.start + head_end),
+                );
+                scan_text_for_spans(
+                    &s[head_end..],
+                    range.start + head_end,
+                    sink,
+                    &mut state.spans,
+                );
             } else {
-                scan_text_for_spans(&s, out, &mut state.spans);
+                scan_text_for_spans(&s, range.start, sink, &mut state.spans);
             }
         }
-        Event::Code(s) => out.push(RichEvent::Code(s.into_string())),
-        Event::InlineMath(s) => out.push(RichEvent::InlineMath(s.into_string())),
-        Event::DisplayMath(s) => out.push(RichEvent::DisplayMath(s.into_string())),
-        Event::SoftBreak => out.push(RichEvent::SoftBreak),
-        Event::HardBreak => out.push(RichEvent::HardBreak),
-        Event::Rule => out.push(RichEvent::Rule),
+        Event::Code(s) => sink.push(RichEvent::Code(s.into_string()), range),
+        Event::InlineMath(s) => sink.push(RichEvent::InlineMath(s.into_string()), range),
+        Event::DisplayMath(s) => sink.push(RichEvent::DisplayMath(s.into_string()), range),
+        Event::SoftBreak => sink.push(RichEvent::SoftBreak, range),
+        Event::HardBreak => sink.push(RichEvent::HardBreak, range),
+        Event::Rule => sink.push(RichEvent::Rule, range),
         // Raw HTML renders as the characters that spell it — there is
         // no HTML renderer behind this pipeline, and dropping the
         // markup would silently lose content.
-        Event::Html(s) | Event::InlineHtml(s) => out.push(RichEvent::Text(s.into_string())),
+        Event::Html(s) | Event::InlineHtml(s) => sink.push(RichEvent::Text(s.into_string()), range),
         // Footnote references and task-list markers have no visual
         // vocabulary here yet.
         Event::FootnoteReference(_) | Event::TaskListMarker(_) => {}
     }
 }
 
-fn translate_start_tag(tag: Tag<'_>, out: &mut Vec<RichEvent>) {
+fn translate_start_tag(tag: Tag<'_>, sink: &mut Sink, range: std::ops::Range<usize>) {
     match tag {
-        Tag::Paragraph => out.push(RichEvent::ParagraphStart),
-        Tag::Heading { level, .. } => out.push(RichEvent::HeadingStart {
-            level: heading_level_to_u8(level),
-        }),
-        Tag::BlockQuote(_) => out.push(RichEvent::BlockQuoteStart),
-        Tag::List(start) => out.push(RichEvent::ListStart {
-            ordered: start.is_some(),
-            start: start.unwrap_or(1),
-        }),
-        Tag::Item => out.push(RichEvent::ItemStart),
-        Tag::CodeBlock(kind) => out.push(RichEvent::CodeBlockStart {
-            lang: code_block_lang(kind),
-        }),
-        Tag::Strong => out.push(RichEvent::StrongStart),
-        Tag::Strikethrough => out.push(RichEvent::StrikethroughStart),
-        Tag::Superscript => out.push(RichEvent::SuperscriptStart),
-        Tag::Subscript => out.push(RichEvent::SubscriptStart),
-        Tag::Link { dest_url, .. } => out.push(RichEvent::LinkStart {
-            dest: dest_url.into_string(),
-        }),
+        Tag::Paragraph => sink.push(RichEvent::ParagraphStart, range),
+        Tag::Heading { level, .. } => sink.push(
+            RichEvent::HeadingStart {
+                level: heading_level_to_u8(level),
+            },
+            range,
+        ),
+        Tag::BlockQuote(_) => sink.push(RichEvent::BlockQuoteStart, range),
+        Tag::List(start) => sink.push(
+            RichEvent::ListStart {
+                ordered: start.is_some(),
+                start: start.unwrap_or(1),
+            },
+            range,
+        ),
+        Tag::Item => sink.push(RichEvent::ItemStart, range),
+        Tag::CodeBlock(kind) => sink.push(
+            RichEvent::CodeBlockStart {
+                lang: code_block_lang(kind),
+            },
+            range,
+        ),
+        Tag::Strong => sink.push(RichEvent::StrongStart, range),
+        Tag::Strikethrough => sink.push(RichEvent::StrikethroughStart, range),
+        Tag::Superscript => sink.push(RichEvent::SuperscriptStart, range),
+        Tag::Subscript => sink.push(RichEvent::SubscriptStart, range),
+        Tag::Link { dest_url, .. } => sink.push(
+            RichEvent::LinkStart {
+                dest: dest_url.into_string(),
+            },
+            range,
+        ),
         // Ignored / out-of-scope tags: HtmlBlock, FootnoteDefinition,
         // DefinitionList (+ friends), Table (+ friends),
         // MetadataBlock. `Emphasis` and `Image` are handled by the
@@ -517,21 +635,24 @@ fn translate_start_tag(tag: Tag<'_>, out: &mut Vec<RichEvent>) {
     }
 }
 
-fn translate_end_tag(tag: TagEnd, out: &mut Vec<RichEvent>) {
+fn translate_end_tag(tag: TagEnd, sink: &mut Sink, range: std::ops::Range<usize>) {
     match tag {
-        TagEnd::Paragraph => out.push(RichEvent::ParagraphEnd),
-        TagEnd::Heading(level) => out.push(RichEvent::HeadingEnd {
-            level: heading_level_to_u8(level),
-        }),
-        TagEnd::BlockQuote(_) => out.push(RichEvent::BlockQuoteEnd),
-        TagEnd::List(_) => out.push(RichEvent::ListEnd),
-        TagEnd::Item => out.push(RichEvent::ItemEnd),
-        TagEnd::CodeBlock => out.push(RichEvent::CodeBlockEnd),
-        TagEnd::Strong => out.push(RichEvent::StrongEnd),
-        TagEnd::Strikethrough => out.push(RichEvent::StrikethroughEnd),
-        TagEnd::Superscript => out.push(RichEvent::SuperscriptEnd),
-        TagEnd::Subscript => out.push(RichEvent::SubscriptEnd),
-        TagEnd::Link => out.push(RichEvent::LinkEnd),
+        TagEnd::Paragraph => sink.push(RichEvent::ParagraphEnd, range),
+        TagEnd::Heading(level) => sink.push(
+            RichEvent::HeadingEnd {
+                level: heading_level_to_u8(level),
+            },
+            range,
+        ),
+        TagEnd::BlockQuote(_) => sink.push(RichEvent::BlockQuoteEnd, range),
+        TagEnd::List(_) => sink.push(RichEvent::ListEnd, range),
+        TagEnd::Item => sink.push(RichEvent::ItemEnd, range),
+        TagEnd::CodeBlock => sink.push(RichEvent::CodeBlockEnd, range),
+        TagEnd::Strong => sink.push(RichEvent::StrongEnd, range),
+        TagEnd::Strikethrough => sink.push(RichEvent::StrikethroughEnd, range),
+        TagEnd::Superscript => sink.push(RichEvent::SuperscriptEnd, range),
+        TagEnd::Subscript => sink.push(RichEvent::SubscriptEnd, range),
+        TagEnd::Link => sink.push(RichEvent::LinkEnd, range),
         _ => {}
     }
 }
@@ -575,9 +696,16 @@ fn code_block_lang(kind: pulldown_cmark::CodeBlockKind<'_>) -> Option<String> {
 /// Non-span text is coalesced into a single `Text` event per contiguous
 /// run — one call to this function may emit any number of alternating
 /// text-run and span-start events.
-fn scan_text_for_spans(s: &str, out: &mut Vec<RichEvent>, spans: &mut Vec<OpenSpan>) {
+/// `base` is the chunk-local byte offset `s` starts at, so emitted
+/// events can record where their characters came from. A flushed text
+/// run's range spans from its first to its last character — contiguous
+/// even when escapes (`{{`, `\{`) sit inside, since the escape
+/// characters are part of the slice.
+fn scan_text_for_spans(s: &str, base: usize, sink: &mut Sink, spans: &mut Vec<OpenSpan>) {
     let bytes = s.as_bytes();
     let mut buf = String::new();
+    // Chunk-local index where the buffered run's first character sits.
+    let mut buf_start = 0;
     let mut i = 0;
     while i < s.len() {
         let b = bytes[i];
@@ -588,11 +716,17 @@ fn scan_text_for_spans(s: &str, out: &mut Vec<RichEvent>, spans: &mut Vec<OpenSp
         // `{.red {.17 x}}`), and `{{` opens a span whose selector is
         // itself a brace, which falls back to literal.
         if spans.is_empty() && b == b'{' && i + 1 < s.len() && bytes[i + 1] == b'{' {
+            if buf.is_empty() {
+                buf_start = i;
+            }
             buf.push('{');
             i += 2;
             continue;
         }
         if spans.is_empty() && b == b'}' && i + 1 < s.len() && bytes[i + 1] == b'}' {
+            if buf.is_empty() {
+                buf_start = i;
+            }
             buf.push('}');
             i += 2;
             continue;
@@ -601,17 +735,27 @@ fn scan_text_for_spans(s: &str, out: &mut Vec<RichEvent>, spans: &mut Vec<OpenSp
             match parse_selector_head(s, i + 1) {
                 Some((selector, body_start)) => {
                     if !buf.is_empty() {
-                        out.push(RichEvent::Text(std::mem::take(&mut buf)));
+                        sink.push(
+                            RichEvent::Text(std::mem::take(&mut buf)),
+                            (base + buf_start)..(base + i),
+                        );
                     }
-                    out.push(RichEvent::SpanStart { selector });
+                    sink.push(
+                        RichEvent::SpanStart { selector },
+                        (base + i)..(base + body_start),
+                    );
                     spans.push(OpenSpan {
-                        event_idx: out.len() - 1,
+                        event_idx: sink.events.len() - 1,
                         head: s[i..body_start].to_string(),
+                        head_range: (base + i)..(base + body_start),
                     });
                     i = body_start;
                 }
                 // No selector we recognise — the brace is prose.
                 None => {
+                    if buf.is_empty() {
+                        buf_start = i;
+                    }
                     buf.push('{');
                     i += 1;
                 }
@@ -620,9 +764,12 @@ fn scan_text_for_spans(s: &str, out: &mut Vec<RichEvent>, spans: &mut Vec<OpenSp
         }
         if b == b'}' && !spans.is_empty() {
             if !buf.is_empty() {
-                out.push(RichEvent::Text(std::mem::take(&mut buf)));
+                sink.push(
+                    RichEvent::Text(std::mem::take(&mut buf)),
+                    (base + buf_start)..(base + i),
+                );
             }
-            out.push(RichEvent::SpanEnd);
+            sink.push(RichEvent::SpanEnd, (base + i)..(base + i + 1));
             spans.pop();
             i += 1;
             continue;
@@ -630,12 +777,15 @@ fn scan_text_for_spans(s: &str, out: &mut Vec<RichEvent>, spans: &mut Vec<OpenSp
         // A stray `}` outside any span falls through to the literal
         // text-append branch below.
         // Multi-byte UTF-8 char — copy the whole codepoint into buf.
+        if buf.is_empty() {
+            buf_start = i;
+        }
         let ch_end = next_char_boundary(s, i);
         buf.push_str(&s[i..ch_end]);
         i = ch_end;
     }
     if !buf.is_empty() {
-        out.push(RichEvent::Text(buf));
+        sink.push(RichEvent::Text(buf), (base + buf_start)..(base + s.len()));
     }
 }
 

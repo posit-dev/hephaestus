@@ -329,6 +329,17 @@ impl PickIndex {
         })
     }
 
+    /// The scope path a node names — for the scene wrapper pairing its
+    /// side-recorded rich labels with the paths queries report.
+    pub(crate) fn scope_path(&self, node: ScopeNode) -> PickPath<'_> {
+        PickPath::new(&self.scopes, node)
+    }
+
+    /// The scope node a drawing is currently inside.
+    pub(crate) fn current_scope(&self) -> ScopeNode {
+        self.scopes.current()
+    }
+
     /// Every hit whose bounds intersect `rect`, topmost first.
     ///
     /// Bounds-level: a mark whose box clips the rect but whose geometry

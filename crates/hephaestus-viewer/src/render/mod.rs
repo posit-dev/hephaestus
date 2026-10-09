@@ -15,6 +15,7 @@
 pub mod doc;
 pub mod export;
 pub mod frame;
+pub mod session;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -267,6 +268,38 @@ impl Worker {
                         .map(|doc| doc.set_label_placeholders(scope));
                     let _ = reply.send(result);
                 }
+                Request::LabelEditBegin {
+                    tab,
+                    scope,
+                    field,
+                    reply,
+                } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| doc.begin_label_session(scope, field));
+                    let _ = reply.send(result);
+                }
+                Request::LabelEditOp { tab, op, reply } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| doc.session_op(op));
+                    let _ = reply.send(result);
+                }
+                Request::LabelEditEnd { tab, commit, reply } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .map(|doc| doc.end_label_session(commit));
+                    let _ = reply.send(result);
+                }
                 Request::Save { tab, reply } => {
                     let result = match self.docs.iter_mut().find(|doc| doc.id == tab) {
                         Some(doc) => doc.save(),
@@ -513,6 +546,41 @@ impl Worker {
         let mut pick_scene = PickIndexScene::new(RecordingScene::new(), true);
         doc.comp.render(&mut pick_scene, size, dpi);
         doc.record_pick(pick_scene, spec);
+        // The session reads its label's retained layout off the frame
+        // just recorded.
+        doc.refresh_session();
+
+        // In-render label editing: paint the selection and caret over
+        // the plot, straight into the scene about to be rasterised.
+        if let Some((selection, cursor)) = doc.session_overlay() {
+            use hephaestus::brush::Brush;
+            use hephaestus::geometry::{Affine, Shape};
+            use hephaestus::path::FillRule;
+            use hephaestus::pick::PickId;
+            use hephaestus::scene::SceneBuilder as _;
+            let accent = doc.base_theme().palette.accent;
+            let scene = renderer.scene();
+            for rect in selection {
+                scene.fill(
+                    FillRule::NonZero,
+                    Affine::IDENTITY,
+                    &Brush::Solid(accent.with_alpha(0.3)),
+                    None,
+                    &rect.to_path(0.1),
+                    PickId::Skip,
+                );
+            }
+            if let Some(rect) = cursor {
+                scene.fill(
+                    FillRule::NonZero,
+                    Affine::IDENTITY,
+                    &Brush::Solid(accent),
+                    None,
+                    &rect.to_path(0.1),
+                    PickId::Skip,
+                );
+            }
+        }
 
         let mut header = FrameHeader {
             flags: self.encoding.flag() | if spec.draft { FLAG_DRAFT } else { 0 },

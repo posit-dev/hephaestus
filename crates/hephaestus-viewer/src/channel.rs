@@ -260,6 +260,29 @@ pub enum Request {
         scope: Option<Option<String>>,
         reply: Reply<()>,
     },
+    /// Open an in-render editing session on a label slot. `true` when
+    /// the slot was drawn as markdown on the last frame and the session
+    /// could bind to its retained layout.
+    LabelEditBegin {
+        tab: TabId,
+        scope: Option<String>,
+        field: Vec<serde_json::Value>,
+        reply: Reply<bool>,
+    },
+    /// Apply one editing operation to the open session; answers the
+    /// session state (`None` when no session is open).
+    LabelEditOp {
+        tab: TabId,
+        op: crate::render::session::LabelOp,
+        reply: Reply<Option<serde_json::Value>>,
+    },
+    /// Close the open session. Commit answers the final text; cancel
+    /// restores the original and answers `None`.
+    LabelEditEnd {
+        tab: TabId,
+        commit: bool,
+        reply: Reply<Option<String>>,
+    },
     /// Write this document's current theme back to the file it was opened
     /// from.
     Save { tab: TabId, reply: Reply<()> },

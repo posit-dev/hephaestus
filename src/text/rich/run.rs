@@ -48,8 +48,8 @@ use super::anchor::LayoutBounds;
 use super::block::{compute_block_paints, BlockPaint};
 use super::draw::marker_x_range;
 use super::image::ObjectLayout;
-use super::parser::parse;
-use super::reduce::{reduce, BaselineRun, Block, BlockKind, InlineRun, LinkRun};
+use super::parser::parse_with_spans;
+use super::reduce::{reduce_with_spans, BaselineRun, Block, BlockKind, InlineRun, LinkRun};
 use super::shape::shape_run;
 use super::style::{ResolvedStyle, RichTextStyleSheet};
 use super::wrap::EdgeSpacing;
@@ -285,6 +285,17 @@ pub(crate) struct Derived {
     pub(crate) ink_bottom: f32,
 }
 
+/// How many empty paragraphs a source's trailing whitespace implies.
+/// Pulldown drops a paragraph with no content, but to an editor each
+/// trailing blank line is a real paragraph — it reserves its line and
+/// holds the caret. A single trailing newline is a soft break and
+/// opens nothing.
+fn trailing_blank_paragraphs(source: &str) -> usize {
+    let tail = &source[source.trim_end().len()..];
+    let newlines = tail.bytes().filter(|b| *b == b'\n').count();
+    newlines / 2
+}
+
 // ─── RichTextRun ────────────────────────────────────────────────────────────
 
 /// Shaped rich text — a stack of per-block parley layouts plus the
@@ -327,6 +338,10 @@ pub struct RichTextRun {
     /// Stable identity for this shaped run, so every pass over it at
     /// one position agrees on which block the glyphs belong to.
     pub(crate) group: crate::scene::TextGroup,
+    /// Source + flattened text + source-mapped runs, for the editing
+    /// facade (`edit.rs`). Empty for runs built before the facade
+    /// existed (tests constructing by hand).
+    pub(crate) edit: super::edit::EditMap,
 }
 
 impl RichTextRun {
@@ -432,10 +447,45 @@ impl RichTextRun {
         width: RichTextWidth,
         images: &ImageRegistry,
     ) -> Self {
-        let events = parse(source);
+        let parsed = parse_with_spans(source);
         let base = ResolvedStyle::from_base(base_style);
-        let runs = reduce(&events, sheet, &base);
-        let r = shape_run(runs, base_style, base_brush, palette, dpi, images);
+        let mut runs = reduce_with_spans(&parsed.events, Some(&parsed.spans), sheet, &base);
+        // An editor's trailing blank lines: pulldown drops a paragraph
+        // that has no content, but the line still has to exist — it is
+        // the space the paragraph will occupy once typed into, and the
+        // place the caret lands. Re-add one empty paragraph per
+        // trailing blank line, styled like any top-level paragraph.
+        let trailing = trailing_blank_paragraphs(source);
+        if trailing > 0 {
+            let root = match sheet.get("base") {
+                Some(d) => base.apply(d, &base, base.size_pt),
+                None => base.clone(),
+            };
+            let paragraph = match sheet.get("paragraph") {
+                Some(d) => root.apply(d, &root, base.size_pt),
+                None => root,
+            };
+            for _ in 0..trailing {
+                if !runs.text.is_empty() {
+                    runs.text.push_str("\n\n");
+                }
+                let at = runs.text.len();
+                runs.blocks.push(Block {
+                    range: at..at,
+                    source: source.len()..source.len(),
+                    kind: BlockKind::Paragraph,
+                    depth: 0,
+                    style: paragraph.clone(),
+                });
+            }
+        }
+        let edit = super::edit::EditMap {
+            source: source.to_string(),
+            text: runs.text.clone(),
+            inlines: runs.inline.clone(),
+        };
+        let mut r = shape_run(runs, base_style, base_brush, palette, dpi, images);
+        r.edit = edit;
         if let RichTextWidth::Fixed(px) = width {
             r.set_max_width(px, HAlign::Start);
         }

@@ -56,6 +56,7 @@ pub mod block;
 mod border;
 pub mod cache;
 pub mod draw;
+pub mod edit;
 pub mod flat;
 mod image;
 pub mod length;
@@ -72,12 +73,13 @@ mod tests;
 pub use anchor::{AnchorOffsets, HAnchor, LayoutBounds, RichAnchor, VAnchor};
 pub use block::{BlockBorder, BlockPaint};
 pub use cache::{RichKey, RichShapeCache};
-pub use draw::draw_rich_text;
+pub use draw::{draw_rich_text, rich_text_to_device};
+pub use edit::{EditMove, InlineStyleFlags, RichTextPos};
 pub use flat::{flatten_rich_run, RichFlatGlyph, RichFlatRule, RichFlatText};
 pub use length::{
     em, pt, relative, rem, FieldSet, LengthSpec, LineHeightSpec, RichMargin, StyleField,
 };
-pub use parser::{parse, RichEvent, Selector};
+pub use parser::{parse, parse_with_spans, Parsed, RichEvent, Selector};
 pub use reduce::{reduce, BaselineRun, Block, BlockKind, BuiltRuns, InlineObject, InlineRun};
 pub use run::{RichBrush, RichTextRun, RichTextWidth};
 pub use style::{css_color, Direction, ResolvedStyle, RichTextStyleSheet, StyleDelta};

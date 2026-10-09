@@ -252,6 +252,59 @@ pub async fn label_slots(
     render.ask(|reply| Request::LabelSlots { tab, reply }).await
 }
 
+/// Open an in-render editing session on a label slot. `field` is the
+/// Labels-JSON path — `["title"]`, `["axis","left"]`,
+/// `["legends",2,"title"]`. `true` when the slot was drawn as markdown
+/// on the last frame and the session bound to its retained layout; a
+/// `false` answer means the slot's theme element needs `markdown: true`
+/// and a fresh frame first.
+#[tauri::command]
+pub async fn label_edit_begin(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+    field: Vec<serde_json::Value>,
+) -> Result<bool, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::LabelEditBegin {
+            tab,
+            scope,
+            field,
+            reply,
+        })
+        .await
+}
+
+/// Apply one editing operation to the open session; answers the
+/// session state (working text, caret rect, toolbar style), or `null`
+/// when no session is open.
+#[tauri::command]
+pub async fn label_edit_op(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    op: crate::render::session::LabelOp,
+) -> Result<Option<serde_json::Value>, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::LabelEditOp { tab, op, reply })
+        .await
+}
+
+/// Close the open session. Commit answers the final text; cancel
+/// restores the original text and answers `null`.
+#[tauri::command]
+pub async fn label_edit_end(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    commit: bool,
+) -> Result<Option<String>, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::LabelEditEnd { tab, commit, reply })
+        .await
+}
+
 /// Enter, move or leave label-edit mode: while on, the given scope's unset
 /// label slots render with placeholder text, so an empty label is laid out
 /// and clickable where it will live. `scope` is `null` for the document;

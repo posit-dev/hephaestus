@@ -28,6 +28,34 @@ pub struct PickIndexScene<S> {
     inner: S,
     index: PickIndex,
     enabled: bool,
+    /// Rich-text labels drawn this frame, retained for in-place
+    /// editing. Held here rather than in the index because `Rc` would
+    /// break the index's `Send`; this scene is thread-confined by the
+    /// hosts that use it.
+    rich_labels: Vec<RichLabel>,
+}
+
+// `Debug` by hand: `RichTextRun` has none.
+impl std::fmt::Debug for RichLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RichLabel")
+            .field("scope", &self.scope)
+            .field("to_device", &self.to_device)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A drawn rich-text label whose layout is retained for in-place
+/// editing.
+struct RichLabel {
+    /// Scope node the label was drawn inside — the same identity a
+    /// [`Hit`](crate::pick::Hit) carries.
+    scope: crate::pick::scope::ScopeNode,
+    /// The shaped run, retained.
+    run: std::rc::Rc<crate::text::rich::RichTextRun>,
+    /// Run-local → device-px transform (anchor and caller transform
+    /// folded in).
+    to_device: Affine,
 }
 
 impl<S: SceneBuilder> PickIndexScene<S> {
@@ -39,7 +67,25 @@ impl<S: SceneBuilder> PickIndexScene<S> {
             inner,
             index: PickIndex::new(),
             enabled,
+            rich_labels: Vec::new(),
         }
+    }
+
+    /// The rich-text labels drawn this frame, in draw order: scope
+    /// path, retained layout, and run-local → device-px transform.
+    /// Empty on scenes created with `enabled: false`.
+    pub fn rich_labels(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            crate::pick::PickPath<'_>,
+            &std::rc::Rc<crate::text::rich::RichTextRun>,
+            Affine,
+        ),
+    > + '_ {
+        self.rich_labels
+            .iter()
+            .map(|l| (self.index.scope_path(l.scope), &l.run, l.to_device))
     }
 
     /// The index built by the most recent drawing.
@@ -97,6 +143,7 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
     fn clear(&mut self) {
         self.inner.clear();
         self.index.clear();
+        self.rich_labels.clear();
     }
 
     fn fill(
@@ -186,5 +233,19 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
             self.index.pop_scope();
         }
         self.inner.pop_pick_scope();
+    }
+
+    fn record_rich_label(
+        &mut self,
+        run: &std::rc::Rc<crate::text::rich::RichTextRun>,
+        to_device: Affine,
+    ) {
+        if self.enabled {
+            self.rich_labels.push(RichLabel {
+                scope: self.index.current_scope(),
+                run: run.clone(),
+                to_device,
+            });
+        }
     }
 }

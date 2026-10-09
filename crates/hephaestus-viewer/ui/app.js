@@ -196,13 +196,20 @@ async function saveTheme() {
  * screen, so the coordinates go over as CSS pixels and are scaled there.
  */
 dom.plot.addEventListener('click', async (event) => {
-  if (!themePanel.visible || current === null) return;
-  // In label-edit mode a bare-canvas click activates the scope under the
-  // cursor; the slot overlays handle their own clicks.
+  if (current === null) return;
+  // In label-edit mode a bare-canvas click commits any open editing
+  // session, then activates the scope under the cursor; the slot
+  // overlays handle their own clicks. Label-edit mode stands alone —
+  // the sidebar need not be open for it.
   if (themePanel.labelEdit) {
+    if (themePanel.session) {
+      themePanel.endLabelSession(true);
+      return;
+    }
     themePanel.handleEditClick(event.offsetX, event.offsetY);
     return;
   }
+  if (!themePanel.visible) return;
   try {
     const hit = await invoke('pick_theme_element', { x: event.offsetX, y: event.offsetY });
     if (!hit) return;

@@ -85,6 +85,12 @@ pub struct InlineObject {
 pub struct InlineRun {
     /// Byte range into [`BuiltRuns::text`].
     pub range: Range<usize>,
+    /// Byte range into the markdown source this run's text came from —
+    /// what lets an editor map a shaped glyph back to the characters
+    /// that produced it. Best-effort: contiguous but possibly covering
+    /// markdown sigils (escape backslashes, span heads). Empty when
+    /// the stream was reduced without source spans.
+    pub source: Range<usize>,
     /// Resolved style — every active span's delta already cascaded in,
     /// lengths in points.
     pub style: ResolvedStyle,
@@ -123,6 +129,9 @@ pub struct BaselineRun {
 pub struct Block {
     /// Byte range in [`BuiltRuns::text`] that this block covers.
     pub range: Range<usize>,
+    /// Byte range into the markdown source, from the block's opening
+    /// event to its closing one. Empty when reduced without spans.
+    pub source: Range<usize>,
     /// What kind of block.
     pub kind: BlockKind,
     /// Depth of the block's containing div stack at the time of
@@ -235,6 +244,20 @@ fn block_image_events(events: &[RichEvent]) -> Vec<bool> {
 }
 
 pub fn reduce(events: &[RichEvent], sheet: &RichTextStyleSheet, base: &ResolvedStyle) -> BuiltRuns {
+    reduce_with_spans(events, None, sheet, base)
+}
+
+/// [`reduce`], additionally recording each run's and block's source
+/// byte range. `spans` is the parallel range vector from
+/// [`crate::text::rich::parser::parse_with_spans`]; pass `None` (or use
+/// [`reduce`]) when no source is in play — every `source` field then
+/// comes out empty.
+pub fn reduce_with_spans(
+    events: &[RichEvent],
+    spans: Option<&[Range<usize>]>,
+    sheet: &RichTextStyleSheet,
+    base: &ResolvedStyle,
+) -> BuiltRuns {
     // The document root is the caller's base style with the sheet's
     // `base` selector applied, so a sheet can set run-wide line height
     // or tracking without every block repeating it.
@@ -259,9 +282,11 @@ pub fn reduce(events: &[RichEvent], sheet: &RichTextStyleSheet, base: &ResolvedS
         list_stack: Vec::new(),
         item_body_pending: false,
         synthetic_paragraph_open: false,
+        cur_source: 0..0,
     };
     let block_images = block_image_events(events);
     for (i, e) in events.iter().enumerate() {
+        r.cur_source = spans.and_then(|s| s.get(i).cloned()).unwrap_or(0..0);
         r.consume(e, sheet, block_images[i]);
     }
     r.finish()
@@ -303,12 +328,18 @@ struct Reducer {
     /// block stack. Cleared when a nested container start or
     /// `ItemEnd` closes it.
     synthetic_paragraph_open: bool,
+    /// Source byte range of the event currently being consumed —
+    /// `0..0` when reducing without spans. Read by `push_text` /
+    /// `open_block` / `close_block` to fill the `source` fields.
+    cur_source: Range<usize>,
 }
 
 /// One frame on the block stack.
 struct BlockFrame {
     /// Byte offset in the output text where this block begins.
     start: usize,
+    /// Source byte offset of the event that opened this block.
+    source_start: usize,
     kind: BlockKind,
     /// Depth of the block-container stack when this block opened
     /// (0 for top-level).
@@ -563,6 +594,7 @@ impl Reducer {
         let style = self.resolve_class("hr", sheet);
         self.blocks.push(Block {
             range: start..start,
+            source: self.cur_source.clone(),
             kind: BlockKind::Rule,
             depth: self.container_depth(),
             style,
@@ -622,6 +654,7 @@ impl Reducer {
         self.push_style(style.for_inline());
         self.block_stack.push(BlockFrame {
             start,
+            source_start: self.cur_source.start,
             kind,
             depth,
             style,
@@ -659,6 +692,7 @@ impl Reducer {
             let end = self.text.len();
             self.blocks.push(Block {
                 range: frame.start..end,
+                source: frame.source_start..self.cur_source.end,
                 kind: frame.kind,
                 depth: frame.depth,
                 style: frame.style,
@@ -812,14 +846,19 @@ impl Reducer {
         // If the last run carries the same style and abuts `start`,
         // extend it rather than opening a second run.
         let style = self.top().clone();
+        let src = self.cur_source.clone();
         if let Some(last) = self.inline.last_mut() {
-            if last.range.end == start && last.style == style {
+            // Coalesce only when the merged run would still map to one
+            // contiguous source slice.
+            if last.range.end == start && last.style == style && last.source.end == src.start {
                 last.range.end = end;
+                last.source.end = src.end;
                 return;
             }
         }
         self.inline.push(InlineRun {
             range: start..end,
+            source: src,
             style,
         });
     }

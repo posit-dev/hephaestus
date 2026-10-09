@@ -552,6 +552,7 @@ pub(super) fn legend_text_styles(
     dpi: f64,
     root_pt: f64,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    title_placeholder: bool,
 ) -> LegendTextStyles {
     let palette = &theme.palette;
     let paint = |merged: crate::plot::theme::TextElement| {
@@ -570,6 +571,14 @@ pub(super) fn legend_text_styles(
         }
     };
     let (title, label) = legend_text_elements(lt, &theme.text);
+    // A stand-in title paints the ghost styling, never the real ink.
+    let title = title.map(|el| {
+        if title_placeholder {
+            crate::plot::chrome::text::placeholder_text_el(&el)
+        } else {
+            el
+        }
+    });
     LegendTextStyles {
         title: title.map(paint),
         label: label.map(paint),
@@ -694,12 +703,16 @@ fn render_stack_body(
     };
 
     let padding = measure.padding_px;
-    let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
+    let (title_text, is_title_placeholder) = match legend.title_or_placeholder() {
+        Some((t, ph)) => (Some(t), ph),
+        None => (None, false),
+    };
+    let title_gap = if title_text.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
         0.0
     };
-    let styles = legend_text_styles(lt, theme, dpi, root_pt, images);
+    let styles = legend_text_styles(lt, theme, dpi, root_pt, images, is_title_placeholder);
 
     let entries = domain.breaks(DEFAULT_BREAK_COUNT);
     let entries: Vec<&Value> = entries
@@ -724,7 +737,7 @@ fn render_stack_body(
     let entries_x = title_x;
     let entries_y = title_y + measure.title_h_px + title_gap;
 
-    if let (Some(title), Some(paint)) = (&legend.title, &styles.title) {
+    if let (Some(title), Some(paint)) = (title_text, &styles.title) {
         let run = ChromeRun::shape(title, &paint.style, dpi, paint.rich.as_ref());
         scene.push_pick_scope(&part_scope(PlotPart::LegendTitle));
         run.draw(

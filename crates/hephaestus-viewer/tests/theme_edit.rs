@@ -339,6 +339,105 @@ fn label_slots_report_drawn_labels_and_placeholders() {
 }
 
 #[test]
+fn a_session_on_a_placeholder_keeps_its_layout_space() {
+    let (mut doc, path) = two_patch_doc();
+
+    // Sessions bind only to markdown-drawn slots.
+    let mut theme = doc.base_theme().clone();
+    theme.plot_title = Element::Set(hephaestus::plot::theme::TextElement {
+        markdown: Some(true),
+        ..Default::default()
+    });
+    doc.set_base_theme(theme);
+
+    doc.set_label_placeholders(Some(None));
+    record_frame(&mut doc, 800, 600, 96.0);
+    let before = doc.label_slots_css().unwrap();
+    let before = before
+        .labels
+        .iter()
+        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
+        .expect("the document title placeholder was drawn")
+        .rect;
+
+    // Opening the session empties the slot; the first write-through (any
+    // op) applies that, and the invisible sentinel takes over the space.
+    assert!(doc.begin_label_session(None, vec![serde_json::json!("title")]));
+    doc.session_op(hephaestus_viewer::render::session::LabelOp::Preedit {
+        text: String::new(),
+    })
+    .expect("the session is open");
+    record_frame(&mut doc, 800, 600, 96.0);
+
+    // The canvas holds the invisible stand-in: the label itself is
+    // untouched (placeholders never borrow the real slot), but the title
+    // band is still solved and reserved.
+    assert_eq!(doc.comp.title_ref(), None);
+    let during = doc.label_slots_css().unwrap();
+    let during = during
+        .labels
+        .iter()
+        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
+        .expect("the session's slot still draws — the space is reserved");
+    // label_slots reports placeholder slots by their sentinel word; the
+    // session's slot is no exception. What matters is the geometry: the
+    // slot rect unions drawn ink, so its width shrinks with the
+    // invisible stand-in — but the band the layout reserves (top and
+    // height) is unchanged, and the ink stays centred in it.
+    assert_eq!(during.rect[1], before[1], "same band top");
+    assert_eq!(during.rect[3], before[3], "same band height");
+    let centre = |r: [f64; 4]| r[0] + r[2] / 2.0;
+    assert!(
+        (centre(during.rect) - centre(before)).abs() < 5.0,
+        "the invisible stand-in keeps the label's centre"
+    );
+
+    // Ending the session with the slot still empty restores the placeholder.
+    doc.end_label_session(true);
+    record_frame(&mut doc, 800, 600, 96.0);
+    let after = doc.label_slots_css().unwrap();
+    let after = after
+        .labels
+        .iter()
+        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
+        .expect("the placeholder returns");
+    assert!(after.placeholder);
+    assert_eq!(after.text.as_deref(), Some("Title"));
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn typing_ahead_of_the_frame_does_not_crash() {
+    use hephaestus_viewer::render::session::LabelOp;
+    let (mut doc, path) = two_patch_doc();
+    let mut theme = doc.base_theme().clone();
+    theme.plot_title = Element::Set(hephaestus::plot::theme::TextElement {
+        markdown: Some(true),
+        ..Default::default()
+    });
+    doc.set_base_theme(theme);
+    doc.set_label_placeholders(Some(None));
+    record_frame(&mut doc, 800, 600, 96.0);
+
+    // Each op is answered against the *previous* frame's layout — the
+    // frame carrying the edit is drawn after. Typing past the stale
+    // run's mapped source end must not slice out of bounds (this
+    // crashed the render thread on the second keystroke).
+    assert!(doc.begin_label_session(None, vec![serde_json::json!("title")]));
+    for ch in ["H", "e", "l", "l", "o"] {
+        doc.session_op(LabelOp::InsertText { text: ch.into() })
+            .expect("session alive");
+        record_frame(&mut doc, 800, 600, 96.0);
+        doc.refresh_session();
+        assert!(doc.session_overlay().is_some());
+    }
+    assert_eq!(doc.comp.title_ref(), Some("Hello"));
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn a_patch_scope_injects_placeholders_onto_its_own_plot() {
     let (mut doc, path) = two_patch_doc();
     doc.set_label_placeholders(Some(Some("a".to_string())));
@@ -372,4 +471,3 @@ fn a_patch_scope_injects_placeholders_onto_its_own_plot() {
 
     let _ = std::fs::remove_file(path);
 }
-

@@ -79,9 +79,9 @@ pub struct LabelSlots {
     pub labels: Vec<LabelSlot>,
 }
 
-/// The text an injected placeholder carries, by Labels-JSON pointer. Real
-/// layout needs real words: a sentinel shapes like the label it stands in
-/// for.
+/// The stand-in text an injected placeholder carries, by Labels-JSON
+/// pointer. Real layout needs real words: a sentinel shapes like the label
+/// it stands in for.
 fn sentinel_for(pointer: &str) -> &'static str {
     match pointer {
         "/title" => "Title",
@@ -94,6 +94,46 @@ fn sentinel_for(pointer: &str) -> &'static str {
 
 /// The stored text of one label field — patch scopes read their own edit
 /// layer first. `pointer` leads with `/`.
+/// The editable slot a pick path's label part names, if it is one:
+/// `(scope, field)` with the patch-scope routing shared by
+/// [`OpenDoc::label_slots_css`] and session lookup — patch-scoped
+/// labels edit the first plot of the patch, so only that plot's
+/// copies of a label are offered.
+fn slot_identity(
+    path: &PlotPath,
+    legend_index: &HashMap<String, usize>,
+) -> Option<(Option<String>, serde_json::Value)> {
+    let part = path.part()?;
+    let plot_scope = match path.plot() {
+        Some((_, index)) if index != 0 => None,
+        Some((id, _)) => Some(Some(id.to_string())),
+        None => Some(None),
+    };
+    let side_name = |slot| match theme_channel_side(slot) {
+        Some((0, 0)) => Some("bottom"),
+        Some((0, _)) => Some("top"),
+        Some((1, 0)) => Some("left"),
+        Some((1, _)) => Some("right"),
+        _ => None,
+    };
+    match part {
+        PlotPart::Title => Some((plot_scope?, serde_json::json!(["title"]))),
+        PlotPart::Subtitle => Some((plot_scope?, serde_json::json!(["subtitle"]))),
+        PlotPart::Caption => Some((plot_scope?, serde_json::json!(["caption"]))),
+        PlotPart::AxisTitle => {
+            let side = side_name(path.region()?)?;
+            Some((plot_scope?, serde_json::json!(["axis", side])))
+        }
+        // Legend titles belong to the document scope, wherever the
+        // legend block happens to be drawn.
+        PlotPart::LegendTitle => {
+            let index = *legend_index.get(path.scale()?)?;
+            Some((None, serde_json::json!(["legends", index, "title"])))
+        }
+        _ => None,
+    }
+}
+
 fn text_of(doc: &OpenDoc, scope: Option<&str>, pointer: &str) -> Option<String> {
     let labels = doc.labels_json_for(scope).ok()?;
     labels
@@ -114,6 +154,50 @@ fn field_pointer(field: &[serde_json::Value]) -> String {
         .collect::<Vec<_>>()
         .join("/");
     format!("/{joined}")
+}
+
+/// Set the value at a Labels-JSON path — the inverse of
+/// [`field_pointer`]: strings are object keys, numbers array indices;
+/// intermediate containers are created as needed.
+fn set_json_pointer(
+    root: &mut serde_json::Value,
+    field: &[serde_json::Value],
+    value: serde_json::Value,
+) {
+    use serde_json::Value;
+    fn set(slot: &mut Value, path: &[Value], value: Value) {
+        match path {
+            [] => *slot = value,
+            [head, rest @ ..] => match head {
+                Value::String(key) => {
+                    if !slot.is_object() {
+                        *slot = Value::Object(serde_json::Map::new());
+                    }
+                    set(
+                        slot.as_object_mut()
+                            .expect("just ensured")
+                            .entry(key.clone())
+                            .or_insert(Value::Null),
+                        rest,
+                        value,
+                    );
+                }
+                Value::Number(n) => {
+                    let index = n.as_u64().unwrap_or(0) as usize;
+                    if !slot.is_array() {
+                        *slot = Value::Array(Vec::new());
+                    }
+                    let arr = slot.as_array_mut().expect("just ensured");
+                    if arr.len() <= index {
+                        arr.resize(index + 1, Value::Null);
+                    }
+                    set(&mut arr[index], rest, value);
+                }
+                _ => {}
+            },
+        }
+    }
+    set(root, field, value);
 }
 
 /// The text content of a document's labels, as the sidebar last set it.
@@ -398,17 +482,23 @@ pub struct OpenDoc {
     pick: Option<PickState>,
     /// Label-edit mode's placeholder scope: `Some(None)` is the document
     /// scope, `Some(Some(id))` a patch, `None` off. While set, the scope's
-    /// unset label slots carry injected sentinel text on the composition,
-    /// so an empty label gets real layout, styling and pick geometry — the
+    /// unset label slots carry placeholder stand-ins on the composition —
+    /// drawn greyed, italic and underlined by hephaestus itself — so an
+    /// empty label gets real layout, styling and pick geometry, and the
     /// user clicks the placeholder exactly where the label will live.
-    /// Never part of [`Self::save`], which replays real edits only.
+    /// Placeholder slots are separate from the labels proper: they can
+    /// never leak into [`Self::save`].
     placeholder_scope: Option<Option<String>>,
-    /// Labels-JSON pointers of the slots currently holding sentinel text —
-    /// what [`Self::clear_placeholders`] strips back out.
+    /// Labels-JSON pointers of the slots currently holding placeholder
+    /// stand-ins — what [`Self::label_slots_css`] flags as placeholders.
     /// Which scope each pointer was injected for — the document scope's
-    /// sentinel and a patch's own label share pointers like `/title`, so
+    /// stand-in and a patch's own label share pointers like `/title`, so
     /// the scope is part of the identity.
     injected: Vec<(Option<String>, String)>,
+    /// The open in-render label editing session, if any. Edits write
+    /// through to the labels on every keystroke; the session only adds
+    /// cursor/selection state and the retained layout on top.
+    pub session: Option<super::session::LabelSession>,
 }
 
 impl OpenDoc {
@@ -436,6 +526,7 @@ impl OpenDoc {
             pick: None,
             placeholder_scope: None,
             injected: Vec::new(),
+            session: None,
         };
         // Markdown image locations read relative to the document, not
         // the process.
@@ -650,9 +741,8 @@ impl OpenDoc {
         scope: Option<&str>,
         labels: LabelEdits,
     ) -> Result<(), ViewerError> {
-        // Clear before applying: a placeholder slot holds sentinel text,
-        // and the edit may legitimately set that very word — stripping by
-        // value afterwards could not tell them apart.
+        // Recompute the placeholders around the edit: a slot the edit
+        // fills keeps no stand-in, and its `injected` entry goes stale.
         self.clear_placeholders();
         match scope {
             None => {
@@ -674,8 +764,8 @@ impl OpenDoc {
 
     /// Enter, move or leave label-edit mode. `Some(None)` injects the
     /// document scope's placeholders, `Some(Some(id))` a patch's, `None`
-    /// strips them back out. Injection mutates the composition's labels,
-    /// so the recorded frame's geometry is invalidated either way.
+    /// strips them back out. Either way the stand-ins change what the
+    /// composition draws, so the recorded frame's geometry is invalidated.
     pub fn set_label_placeholders(&mut self, scope: Option<Option<String>>) {
         self.clear_placeholders();
         self.placeholder_scope = scope;
@@ -683,66 +773,54 @@ impl OpenDoc {
         self.pick = None;
     }
 
-    /// Strip every injected sentinel back out. Clearing runs before any
-    /// new label edit is applied (see [`Self::set_labels_for`]), so the
-    /// slots this touches still hold exactly the sentinels injected into
-    /// them.
+    /// Strip every placeholder stand-in back out. Placeholders live in
+    /// their own slots on the composition, so clearing never touches a
+    /// real label — every slot of the active scope can simply be zeroed.
     fn clear_placeholders(&mut self) {
         if self.injected.is_empty() {
             return;
         }
-        let injected = std::mem::take(&mut self.injected);
-        let strip = |pointer: &str, slot: &mut Option<String>| {
-            if injected.iter().any(|(_, p)| p == pointer) {
-                *slot = None;
+        self.injected.clear();
+        fn clear_plot(plot: &mut hephaestus::plot::Plot) {
+            plot.set_title_placeholder(None);
+            plot.set_subtitle_placeholder(None);
+            plot.set_caption_placeholder(None);
+            for side in TITLE_SIDES {
+                plot.set_axis_title_placeholder(side, None);
             }
-        };
-
+        }
         match self.placeholder_scope.clone().flatten() {
             None => {
-                let mut current = LabelEdits::read(&self.comp);
-                strip("/title", &mut current.title);
-                strip("/subtitle", &mut current.subtitle);
-                strip("/caption", &mut current.caption);
-                for (side, slot) in ["left", "right", "bottom", "top"]
-                    .into_iter()
-                    .zip(&mut current.axis_titles)
-                {
-                    strip(&format!("/axis/{side}"), slot);
+                self.comp.set_title_placeholder(None);
+                self.comp.set_subtitle_placeholder(None);
+                self.comp.set_caption_placeholder(None);
+                for side in TITLE_SIDES {
+                    self.comp.set_axis_title_placeholder(side, None);
                 }
-                for (index, slot) in current.legend_titles.iter_mut().enumerate() {
-                    strip(&format!("/legends/{index}/title"), slot);
+                for index in 0..self.comp.legend_labels().len() {
+                    self.comp.set_legend_title_placeholder(index, None);
                 }
-                current.apply_to(&mut self.comp);
+                // Document-scope placeholders route onto the single plot
+                // when the chrome is silent, exactly like real edits.
+                if let Some(plot) = self.comp.single_plot_mut() {
+                    clear_plot(plot);
+                }
             }
-            Some(patch) => {
-                self.comp.update_plot(&patch, |plot| {
-                    let mut current = LabelEdits::read_plot(plot);
-                    strip("/title", &mut current.title);
-                    strip("/subtitle", &mut current.subtitle);
-                    strip("/caption", &mut current.caption);
-                    for (side, slot) in ["left", "right", "bottom", "top"]
-                        .into_iter()
-                        .zip(&mut current.axis_titles)
-                    {
-                        strip(&format!("/axis/{side}"), slot);
-                    }
-                    current.apply_to_plot(plot);
-                });
-            }
+            Some(patch) => self.comp.update_plot(&patch, clear_plot),
         }
     }
 
-    /// Fill the placeholder scope's unset label slots with sentinel text.
-    /// The fill goes through the same routing as a real edit
-    /// ([`LabelEdits::apply_to`] / [`LabelEdits::apply_to_plot`]), so a
-    /// placeholder lands exactly where the user's text later will —
-    /// including no-op'ing on an axis side no axis sits on.
+    /// Fill the placeholder scope's unset label slots with stand-in text.
+    /// The fill routes exactly like a real edit ([`LabelEdits::apply_to`]
+    /// / [`LabelEdits::apply_to_plot`]) — a placeholder lands where the
+    /// user's text later will, including no-op'ing on an axis side no axis
+    /// sits on — but writes the composition's placeholder slots, so no
+    /// real label string is ever borrowed for a stand-in.
     fn inject_placeholders(&mut self) {
         let Some(scope) = self.placeholder_scope.clone() else {
             return;
         };
-        let mut edits = match &scope {
+        let edits = match &scope {
             None => self.labels.clone(),
             Some(patch) => self
                 .patch_labels
@@ -751,34 +829,132 @@ impl OpenDoc {
                 .or_else(|| self.comp.plot(patch).map(LabelEdits::read_plot))
                 .unwrap_or_default(),
         };
-        let mut injected = Vec::new();
-        let mut fill = |pointer: &str, slot: &mut Option<String>| {
-            if slot.is_none() {
-                *slot = Some(sentinel_for(pointer).to_string());
-                injected.push((scope.clone(), pointer.to_string()));
+        // The slot an editing session is open on gets an invisible
+        // stand-in: painting real words would show text the session
+        // doesn't hold, but leaving the slot empty would collapse the
+        // space the layout reserves for the label. A no-break space
+        // shapes with line height and paints no ink.
+        let session_slot = self
+            .session
+            .as_ref()
+            .map(|s| (s.scope.clone(), field_pointer(&s.field)));
+        let mut injected: Vec<(Option<String>, String)> = Vec::new();
+        let mut text_for = |pointer: &str, filled: bool| -> Option<String> {
+            if filled {
+                return None;
             }
+            let held = session_slot
+                .as_ref()
+                .is_some_and(|(s, p)| *s == scope && p.as_str() == pointer);
+            injected.push((scope.clone(), pointer.to_string()));
+            Some(if held {
+                "\u{A0}".to_string()
+            } else {
+                sentinel_for(pointer).to_string()
+            })
         };
-        fill("/title", &mut edits.title);
-        fill("/subtitle", &mut edits.subtitle);
-        fill("/caption", &mut edits.caption);
-        for (side, slot) in ["left", "right", "bottom", "top"]
-            .into_iter()
-            .zip(&mut edits.axis_titles)
-        {
-            fill(&format!("/axis/{side}"), slot);
-        }
-        if scope.is_none() {
-            for (index, slot) in edits.legend_titles.iter_mut().enumerate() {
-                fill(&format!("/legends/{index}/title"), slot);
+
+        let title = text_for("/title", edits.title.is_some());
+        let subtitle = text_for("/subtitle", edits.subtitle.is_some());
+        let caption = text_for("/caption", edits.caption.is_some());
+        let axis: [Option<String>; 4] = {
+            let mut out: [Option<String>; 4] = Default::default();
+            for (i, side) in ["left", "right", "bottom", "top"].into_iter().enumerate() {
+                out[i] = text_for(&format!("/axis/{side}"), edits.axis_titles[i].is_some());
             }
-        }
-        match &scope {
-            None => edits.apply_to(&mut self.comp),
-            Some(patch) => self
-                .comp
-                .update_plot(patch, |plot| edits.apply_to_plot(plot)),
-        }
+            out
+        };
+        let legends: Vec<Option<String>> = if scope.is_none() {
+            edits
+                .legend_titles
+                .iter()
+                .enumerate()
+                .map(|(index, slot)| text_for(&format!("/legends/{index}/title"), slot.is_some()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         self.injected = injected;
+
+        // Route each stand-in exactly where `LabelEdits::apply_to` would
+        // route the real edit.
+        match &scope {
+            None => {
+                let single = self.comp.single_plot().is_some();
+                for (value, chrome_set, plot_set, use_plot) in [
+                    (
+                        title,
+                        PlotComposition::set_title_placeholder
+                            as fn(&mut PlotComposition, Option<String>),
+                        Plot::set_title_placeholder as fn(&mut Plot, Option<String>),
+                        self.comp.title_ref().is_none(),
+                    ),
+                    (
+                        subtitle,
+                        PlotComposition::set_subtitle_placeholder,
+                        Plot::set_subtitle_placeholder,
+                        self.comp.subtitle_ref().is_none(),
+                    ),
+                    (
+                        caption,
+                        PlotComposition::set_caption_placeholder,
+                        Plot::set_caption_placeholder,
+                        self.comp.caption_ref().is_none(),
+                    ),
+                ] {
+                    let Some(text) = value else { continue };
+                    if single && use_plot {
+                        if let Some(plot) = self.comp.single_plot_mut() {
+                            plot_set(plot, Some(text));
+                            continue;
+                        }
+                    }
+                    chrome_set(&mut self.comp, Some(text));
+                }
+                for (side, value) in TITLE_SIDES.into_iter().zip(axis) {
+                    let Some(text) = value else { continue };
+                    // Mirror `apply_to`: route to the plot only when it has
+                    // a cartesian axis on this side to hold the title.
+                    let plot_has_side = self.comp.single_plot().is_some_and(|plot| {
+                        plot.axes().iter().any(|a| {
+                            matches!(
+                                a.placement(),
+                                hephaestus::plot::chrome::axis::AxisPlacement::Cartesian(s)
+                                    if s == side
+                            )
+                        })
+                    });
+                    if self.comp.axis_title_at(side).is_none() && plot_has_side {
+                        if let Some(plot) = self.comp.single_plot_mut() {
+                            plot.set_axis_title_placeholder(side, Some(text));
+                            continue;
+                        }
+                    }
+                    self.comp.set_axis_title_placeholder(side, Some(text));
+                }
+                for (index, text) in legends.into_iter().enumerate() {
+                    if text.is_some() {
+                        self.comp.set_legend_title_placeholder(index, text);
+                    }
+                }
+            }
+            Some(patch) => self.comp.update_plot(patch, |plot| {
+                if let Some(text) = title {
+                    plot.set_title_placeholder(Some(text));
+                }
+                if let Some(text) = subtitle {
+                    plot.set_subtitle_placeholder(Some(text));
+                }
+                if let Some(text) = caption {
+                    plot.set_caption_placeholder(Some(text));
+                }
+                for (side, text) in TITLE_SIDES.into_iter().zip(axis) {
+                    if text.is_some() {
+                        plot.set_axis_title_placeholder(side, text);
+                    }
+                }
+            }),
+        }
     }
 
     /// A patch's on-canvas bounds in CSS pixels, for the sidebar's scope
@@ -808,7 +984,7 @@ impl OpenDoc {
     /// patch title report their own scopes with no routing logic here.
     /// Injected placeholders are drawn labels like any other — the
     /// `placeholder` flag is what tells them apart, matched on the
-    /// sentinel text rather than on any bookkeeping of where they landed.
+    /// injection bookkeeping rather than on where they landed.
     ///
     /// Answers within the same validity window as [`Self::pick_theme_at`].
     pub fn label_slots_css(&self) -> Option<LabelSlots> {
@@ -839,39 +1015,8 @@ impl OpenDoc {
         let mut bounds: HashMap<(Option<String>, String), Rect> = HashMap::new();
         for (raw, rect) in pick.scene.index().scan() {
             let path = PlotPath::new(raw);
-            let part = match path.part() {
-                Some(part) => part,
-                None => continue,
-            };
-            // Patch-scoped labels edit the first plot of the patch, so only
-            // that plot's copies of a label are offered for editing.
-            let plot_scope = match path.plot() {
-                Some((_, index)) if index != 0 => None,
-                Some((id, _)) => Some(Some(id.to_string())),
-                None => Some(None),
-            };
-            let side_name = |slot| match theme_channel_side(slot) {
-                Some((0, 0)) => Some("bottom"),
-                Some((0, _)) => Some("top"),
-                Some((1, 0)) => Some("left"),
-                Some((1, _)) => Some("right"),
-                _ => None,
-            };
-            let (scope, field) = match part {
-                PlotPart::Title => (plot_scope?, serde_json::json!(["title"])),
-                PlotPart::Subtitle => (plot_scope?, serde_json::json!(["subtitle"])),
-                PlotPart::Caption => (plot_scope?, serde_json::json!(["caption"])),
-                PlotPart::AxisTitle => {
-                    let side = side_name(path.region()?)?;
-                    (plot_scope?, serde_json::json!(["axis", side]))
-                }
-                // Legend titles belong to the document scope, wherever the
-                // legend block happens to be drawn.
-                PlotPart::LegendTitle => {
-                    let index = *legend_index.get(path.scale()?)?;
-                    (None, serde_json::json!(["legends", index, "title"]))
-                }
-                _ => continue,
+            let Some((scope, field)) = slot_identity(&path, &legend_index) else {
+                continue;
             };
             let key = (scope.clone(), field.to_string());
             if !bounds.contains_key(&key) {
@@ -999,6 +1144,162 @@ impl OpenDoc {
             .iter()
             .find_map(|hit| PlotPath::new(hit.path).plot().map(|(id, _)| id.to_string()));
         Some((theme, patch))
+    }
+
+    // ─── In-render label editing session ─────────────────────────────
+
+    /// Open a session on a label slot. Succeeds only when the slot was
+    /// drawn as markdown on the last frame — the retained layout is
+    /// what the cursor hit-tests against — so a plain-text slot first
+    /// needs its theme element's `markdown` flag set and a frame drawn;
+    /// the frontend owns that retry.
+    pub fn begin_label_session(
+        &mut self,
+        scope: Option<String>,
+        field: Vec<serde_json::Value>,
+    ) -> bool {
+        let pointer = field_pointer(&field);
+        // A placeholder slot's sentinel is layout stand-in, not content:
+        // the session opens empty — typing fills the slot — and cancel
+        // restores the empty slot, which re-earns its sentinel once the
+        // session ends.
+        let is_placeholder = self
+            .injected
+            .iter()
+            .any(|(s, p)| *s == scope && *p == pointer);
+        let text = if is_placeholder {
+            String::new()
+        } else {
+            text_of(self, scope.as_deref(), &pointer).unwrap_or_default()
+        };
+        self.session = Some(super::session::LabelSession::new(scope, field, text));
+        self.refresh_session();
+        match &self.session {
+            Some(session) if session.has_layout() => true,
+            _ => {
+                self.session = None;
+                false
+            }
+        }
+    }
+
+    /// Apply one editing operation and write the result through to the
+    /// document's labels — the same write the sidebar performs, so the
+    /// next frame is the preview. Answers the session's state, or
+    /// `None` when no session is open (or the write failed, which ends
+    /// it).
+    pub fn session_op(&mut self, op: super::session::LabelOp) -> Option<serde_json::Value> {
+        let session = self.session.as_mut()?;
+        session.apply(op);
+        if self.session_write_through().is_err() {
+            self.session = None;
+            return None;
+        }
+        let session = self.session.as_ref()?;
+        serde_json::to_value(session.state()).ok()
+    }
+
+    /// Close the session. Commit keeps the written-through text (the
+    /// answer carries it, for the frontend's undo bookkeeping); cancel
+    /// restores the text the session opened with.
+    pub fn end_label_session(&mut self, commit: bool) -> Option<String> {
+        let session = self.session.take()?;
+        // The session's slot was withheld from placeholder injection; an
+        // emptied slot earns its sentinel back now the session is gone.
+        // Geometry moves either way, so the pick index is dropped.
+        self.clear_placeholders();
+        self.inject_placeholders();
+        self.pick = None;
+        if commit {
+            Some(session.source().to_string())
+        } else {
+            let _ =
+                self.write_label_text(session.scope.as_deref(), &session.field, session.original());
+            None
+        }
+    }
+
+    /// Re-acquire the session's retained layout after a frame — the
+    /// geometry every cursor answer and overlay paint reads. Called
+    /// from the draw path right after [`Self::record_pick`].
+    pub fn refresh_session(&mut self) {
+        let Self {
+            session,
+            pick,
+            comp,
+            ..
+        } = self;
+        let Some(session) = session.as_mut() else {
+            return;
+        };
+        let Some(pick) = pick else { return };
+        if pick.generation != self.generation {
+            return;
+        }
+        let scale = (pick.spec.dpi / 96.0) * if pick.spec.draft { 0.5 } else { 1.0 };
+        let legend_index: HashMap<String, usize> = comp
+            .legend_labels()
+            .into_iter()
+            .map(|(i, scale, _)| (scale.to_string(), i))
+            .collect();
+        let want = (session.scope.clone(), session.field.clone());
+        for (path, run, to_device) in pick.scene.rich_labels() {
+            let path = PlotPath::new(path);
+            let Some(identity) = slot_identity(&path, &legend_index) else {
+                continue;
+            };
+            if identity.0 == want.0 && identity.1 == serde_json::Value::from(want.1.clone()) {
+                session.refresh(run.clone(), to_device, scale);
+                return;
+            }
+        }
+    }
+
+    /// What the draw path paints over the plot while a session is open:
+    /// selection rectangles and the caret, in device px.
+    pub fn session_overlay(&self) -> Option<(Vec<Rect>, Option<Rect>)> {
+        let session = self.session.as_ref()?;
+        let cursor = if session.cursor_visible() {
+            session.cursor_rect_device(2.0)
+        } else {
+            None
+        };
+        Some((session.selection_rects_device(), cursor))
+    }
+
+    /// Write the session's working text into the labels.
+    fn session_write_through(&mut self) -> Result<(), ViewerError> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(());
+        };
+        let (scope, field, source) = (
+            session.scope.clone(),
+            session.field.clone(),
+            session.source().to_string(),
+        );
+        self.write_label_text(scope.as_deref(), &field, &source)
+    }
+
+    /// Replace one label's text — the session's write-through, shared
+    /// by commit (via the per-op path) and cancel.
+    fn write_label_text(
+        &mut self,
+        scope: Option<&str>,
+        field: &[serde_json::Value],
+        text: &str,
+    ) -> Result<(), ViewerError> {
+        let mut json = self.labels_json_for(scope)?;
+        set_json_pointer(
+            &mut json,
+            field,
+            if text.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(text.to_string())
+            },
+        );
+        let edits = LabelEdits::from_json(&json)?;
+        self.set_labels_for(scope, edits)
     }
 
     /// Write the document's current theme back to [`Self::path`].

@@ -162,6 +162,11 @@ pub struct Plot {
     title: Option<String>,
     subtitle: Option<String>,
     caption: Option<String>,
+    /// Stand-in text shown (greyed, italic, underlined) while the matching
+    /// label slot is unset — viewer chrome, never document state.
+    title_placeholder: Option<String>,
+    subtitle_placeholder: Option<String>,
+    caption_placeholder: Option<String>,
 
     shapes: ShapeRegistry,
     /// Behind an `Arc` so the chrome layer can carry it into every
@@ -297,6 +302,9 @@ impl Plot {
             title: None,
             subtitle: None,
             caption: None,
+            title_placeholder: None,
+            subtitle_placeholder: None,
+            caption_placeholder: None,
             shapes: ShapeRegistry::with_builtins(),
             images: std::sync::Arc::new(ImageRegistry::new()),
             axes: Vec::new(),
@@ -699,6 +707,55 @@ impl Plot {
     pub fn clear_caption(&mut self) {
         self.caption = None;
         self.dirty = true;
+    }
+
+    /// Set or clear the stand-in text shown while the title is unset. A
+    /// placeholder participates in layout exactly like the real label but
+    /// renders greyed, italic and underlined; it is viewer chrome, never
+    /// written to a document. Flips the plot's dirty flag.
+    pub fn set_title_placeholder(&mut self, text: Option<String>) {
+        self.title_placeholder = text;
+        self.dirty = true;
+    }
+
+    /// Set or clear the subtitle's placeholder stand-in. Flips the plot's
+    /// dirty flag.
+    pub fn set_subtitle_placeholder(&mut self, text: Option<String>) {
+        self.subtitle_placeholder = text;
+        self.dirty = true;
+    }
+
+    /// Set or clear the caption's placeholder stand-in. Flips the plot's
+    /// dirty flag.
+    pub fn set_caption_placeholder(&mut self, text: Option<String>) {
+        self.caption_placeholder = text;
+        self.dirty = true;
+    }
+
+    /// Set or clear the placeholder stand-in for the title of the
+    /// cartesian axis on `side` — [`Self::set_axis_title`]'s ghost.
+    /// Flips the dirty flag when such an axis exists.
+    pub fn set_axis_title_placeholder(&mut self, side: AxisSide, text: Option<String>) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| {
+            matches!(
+                axis.placement(),
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+            )
+        }) {
+            axis.set_title_placeholder(text);
+            self.dirty = true;
+        }
+    }
+
+    /// The text a label slot renders, and whether it is the placeholder
+    /// stand-in rather than the real label.
+    pub(crate) fn slot_text<'a>(
+        real: &'a Option<String>,
+        placeholder: &'a Option<String>,
+    ) -> Option<(&'a str, bool)> {
+        real.as_deref()
+            .map(|t| (t, false))
+            .or_else(|| placeholder.as_deref().map(|t| (t, true)))
     }
 
     /// Install (or replace) a channel → scale-name binding. Flips the
@@ -1440,11 +1497,30 @@ impl Plot {
         // semantic as ggplot2's `plot.title.position`.
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (
+                Slot::Title,
+                Self::slot_text(&self.title, &self.title_placeholder),
+                &theme.plot_title,
+            ),
+            (
+                Slot::Subtitle,
+                Self::slot_text(&self.subtitle, &self.subtitle_placeholder),
+                &theme.plot_subtitle,
+            ),
+            (
+                Slot::Caption,
+                Self::slot_text(&self.caption, &self.caption_placeholder),
+                &theme.plot_caption,
+            ),
         ] {
-            if let (Some(t), Some(el)) = (text_opt, effective_text(theme_slot, &theme.text)) {
+            if let (Some((t, is_placeholder)), Some(el)) =
+                (text_opt, effective_text(theme_slot, &theme.text))
+            {
+                let el = if is_placeholder {
+                    crate::plot::chrome::text::placeholder_text_el(&el)
+                } else {
+                    el
+                };
                 let (r, c, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
                 patch = patch.place_at(
                     slot.name(),
@@ -1536,7 +1612,7 @@ impl Plot {
                     // theme places the title `Inside` the panel — that
                     // path draws the title against the panel rect at
                     // draw time and reserves no outer chrome space.
-                    if let Some(title) = axis.title_ref() {
+                    if let Some((title, is_placeholder)) = axis.title_or_placeholder() {
                         let (ch, side_idx) =
                             crate::plot::chrome::axis::axis_side_to_channel_side(side);
                         let resolved = theme.resolved_axis(ch, side_idx);
@@ -1545,8 +1621,17 @@ impl Plot {
                             crate::plot::theme::TitleLocation::Outside
                         ) {
                             let slot = cartesian_axis_title_slot(side);
-                            patch = patch
-                                .slot(slot, axis_title_cell(title, side, theme, dpi, &self.images));
+                            patch = patch.slot(
+                                slot,
+                                axis_title_cell(
+                                    title,
+                                    side,
+                                    theme,
+                                    dpi,
+                                    &self.images,
+                                    is_placeholder,
+                                ),
+                            );
                         }
                     }
                 }
@@ -2095,20 +2180,37 @@ impl Plot {
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         let entries: [(
             Slot,
-            Option<&String>,
+            Option<(&str, bool)>,
             &crate::plot::theme::Element<crate::plot::theme::TextElement>,
         ); 3] = [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (
+                Slot::Title,
+                Self::slot_text(&self.title, &self.title_placeholder),
+                &theme.plot_title,
+            ),
+            (
+                Slot::Subtitle,
+                Self::slot_text(&self.subtitle, &self.subtitle_placeholder),
+                &theme.plot_subtitle,
+            ),
+            (
+                Slot::Caption,
+                Self::slot_text(&self.caption, &self.caption_placeholder),
+                &theme.plot_caption,
+            ),
         ];
         for (slot, text, theme_slot) in entries {
-            let (Some(text), Some(rect), Some(el)) = (
+            let (Some((text, is_placeholder)), Some(rect), Some(el)) = (
                 text,
                 layout.get(&self.patch_id, slot),
                 effective_text(theme_slot, &theme.text),
             ) else {
                 continue;
+            };
+            let el = if is_placeholder {
+                crate::plot::chrome::text::placeholder_text_el(&el)
+            } else {
+                el
             };
             scene.push_pick_scope(&crate::plot::pick::region_scope(slot));
             scene.push_pick_scope(&crate::plot::pick::part_scope(
@@ -2162,7 +2264,7 @@ impl Plot {
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         let text_defaults = text_concrete_defaults();
         for axis in &self.axes {
-            let Some(title) = axis.title_ref() else {
+            let Some((title, is_placeholder)) = axis.title_or_placeholder() else {
                 continue;
             };
             let AxisPlacement::Cartesian(side) = axis.placement() else {
@@ -2174,6 +2276,11 @@ impl Plot {
                 continue;
             }
             let Some(el) = resolved.title else { continue };
+            let el = if is_placeholder {
+                crate::plot::chrome::text::placeholder_text_el(&el)
+            } else {
+                el
+            };
             let style = text_style_from(&el, root_pt);
             let color = el
                 .color

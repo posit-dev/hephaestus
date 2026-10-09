@@ -15,8 +15,17 @@
       row of HTML buttons is the loudest tell that the window is a browser.
     -->
     <main id="stage">
+      <!-- Label-editing chrome: the hidden input that captures keystrokes
+           and IME for the in-render editor. The text, caret and selection
+           the user sees are painted by Rust into the frame itself; the
+           formatting controls live in the sidebar's Labels tab. -->
       <canvas id="plot"></canvas>
       <div id="label-layer" hidden></div>
+      <!-- Focusable-but-invisible: it exists so keystrokes, dead keys,
+           IME composition, and paste have somewhere to go. Positioned on
+           the caret so the IME candidate window lands correctly. -->
+      <textarea id="label-input" tabindex="-1" autocapitalize="off" autocomplete="off"
+        autocorrect="off" spellcheck="false" aria-label="Label text"></textarea>
       <!-- Frames the patch the theme sidebar is scoped to. Positioned from
            Rust's layout answer; hidden whenever the document scope is up. -->
       <div id="scope-highlight" hidden>
@@ -43,8 +52,9 @@
     <!-- The editing sidebar. Lives beside the stage rather than over it, so
          the canvas's ResizeObserver drives the shrink and the plot simply
          re-renders narrower. Two editors share the one panel, switched by
-         the tabs up top: the theme tree, and the labels (edited in place on
-         the canvas, with the same slots listed here as fields). -->
+         the tabs up top: the theme tree, and label editing — the labels
+         themselves are edited in place on the canvas; the tab carries the
+         formatting controls for the label being edited. -->
     <aside id="theme-panel" hidden>
       <div id="theme-head">
         <div id="panel-tabs" role="tablist">
@@ -62,7 +72,56 @@
           Click a label on the canvas to edit it in place. The selected scope's
           empty slots show placeholder text where the label would go.
         </p>
-        <div id="labels-list"></div>
+        <div id="format-bar" role="toolbar" aria-label="Label formatting">
+          <section class="bar-section" aria-labelledby="bar-heading-typography">
+            <h3 class="bar-heading" id="bar-heading-typography">Typography</h3>
+            <div class="bar-row">
+              <div class="btn-group" role="group" aria-label="Emphasis">
+                <button type="button" data-format="bold" title="Bold (⌘B)" aria-pressed="false"><b>B</b></button>
+                <button type="button" data-format="italic" title="Italic (⌘I)" aria-pressed="false"><i>I</i></button>
+                <button type="button" data-format="underline" title="Underline (⌘U)" aria-pressed="false"><u>U</u></button>
+                <button type="button" data-format="strikethrough" title="Strikethrough (⌘⇧X)" aria-pressed="false"><s>S</s></button>
+              </div>
+              <div class="btn-group" role="group" aria-label="Script and code">
+                <button type="button" data-format="subscript" title="Subscript" aria-pressed="false">x<sub>2</sub></button>
+                <button type="button" data-format="superscript" title="Superscript" aria-pressed="false">x<sup>2</sup></button>
+                <button type="button" data-format="code" title="Code" aria-pressed="false"><code>&lt;/&gt;</code></button>
+              </div>
+            </div>
+            <div class="bar-row">
+              <label class="bar-label" for="color-swatch">Color</label>
+              <button type="button" id="color-toggle" title="Color text on/off" aria-pressed="false"><b>A</b></button>
+              <!-- Native swatch: keep unstyled so it uses the OS look. -->
+              <input type="color" id="color-swatch" value="#c0392b" />
+              <span id="color-hex" class="bar-value">#c0392b</span>
+            </div>
+            <div class="bar-row">
+              <label class="bar-label" for="size-input">Size</label>
+              <input type="number" id="size-input" data-style="size" min="1" max="200" step="1" placeholder="auto" />
+              <span class="bar-value">pt</span>
+            </div>
+          </section>
+          <section class="bar-section" aria-labelledby="bar-heading-blocks">
+            <h3 class="bar-heading" id="bar-heading-blocks">Blocks</h3>
+            <div class="bar-row">
+              <div class="btn-group" role="group" aria-label="Headings">
+                <button type="button" data-block='{"heading":1}' title="Heading 1">H1</button>
+                <button type="button" data-block='{"heading":2}' title="Heading 2">H2</button>
+                <button type="button" data-block='{"heading":3}' title="Heading 3">H3</button>
+                <button type="button" data-block='{"heading":4}' title="Heading 4">H4</button>
+                <button type="button" data-block='{"heading":5}' title="Heading 5">H5</button>
+                <button type="button" data-block='{"heading":6}' title="Heading 6">H6</button>
+              </div>
+              <div class="btn-group" role="group" aria-label="Lists and other blocks">
+                <button type="button" data-block='"bullet_list"' title="Bullet list">•&hairsp;—</button>
+                <button type="button" data-block='"ordered_list"' title="Numbered list">1.</button>
+                <button type="button" data-block='"quote"' title="Block quote">&gt;</button>
+                <button type="button" data-block='"code_block"' title="Code block">```</button>
+                <button type="button" data-block='"horizontal_rule"' title="Horizontal rule">―</button>
+              </div>
+            </div>
+          </section>
+        </div>
       </div>
     </aside>
 

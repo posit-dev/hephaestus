@@ -803,6 +803,15 @@ function deleteAt(obj, loc) {
 
 /** A human name for a label field path, for placeholder affordances and
  *  editor placeholders: ["axis","left"] → "Axis title (left)". */
+/** Two slots are the same one when scope and Labels-JSON path agree. */
+function sameField(a, b) {
+  return (
+    (a.scope ?? null) === (b.scope ?? null) &&
+    a.field.length === b.field.length &&
+    a.field.every((part, i) => part === b.field[i])
+  );
+}
+
 function slotLabel(field) {
   const names = { title: 'Title', subtitle: 'Subtitle', caption: 'Caption' };
   if (field[0] === 'axis') return `Axis title (${field[1]})`;
@@ -951,26 +960,78 @@ export class ThemePanel {
     this.scopeSelect.addEventListener('change', () => this.setScope(this.scopeSelect.value));
     this.highlight = document.getElementById('scope-highlight');
 
-    // Two editors share the panel, switched by the tabs up top: the theme
-    // tree, and the labels. The labels tab *is* label-edit mode — while it
-    // is up, the canvas carries the click-to-edit outlines and the active
-    // scope's placeholders.
+    // The two editors share the one sidebar, switched by the tabs up top;
+    // the visible tab *is* the mode. The Labels tab turns label-edit mode
+    // on: the canvas carries the click-to-edit outlines and the active
+    // scope's placeholders, and the tab holds the formatting controls for
+    // the label being edited.
+    this.labelLayer = document.getElementById('label-layer');
     this.mode = 'theme';
     this.tabTheme = document.getElementById('tab-theme');
     this.tabLabels = document.getElementById('tab-labels');
     this.labelsView = document.getElementById('labels-view');
-    this.labelsList = document.getElementById('labels-list');
     this.tabTheme.addEventListener('click', () => this.setMode('theme'));
     this.tabLabels.addEventListener('click', () => this.setMode('labels'));
-
-    this.labelLayer = document.getElementById('label-layer');
-    this.labelEdit = false;
     // The slot whose editor is open.
     this.editingSlot = null;
+    // The open in-render editing session: `{ slot }` while Rust holds
+    // the text, selection and caret. Null when no label is being
+    // edited.
+    this.session = null;
+    this.formatBar = document.getElementById('format-bar');
+    this.labelInput = document.getElementById('label-input');
+    // Promises waiting for the next drawn frame, resolved by
+    // refreshLabelSlots — the session's markdown-enable retry needs to
+    // know when a fresh frame (and its retained layout) has landed.
+    this.frameWaiters = [];
+    this.wireLabelInput();
+    for (const button of this.formatBar.querySelectorAll('button[data-format]')) {
+      // Keep focus on the hidden input: a button that takes focus would
+      // blur-commit the session mid-format.
+      button.addEventListener('mousedown', (event) => event.preventDefault());
+      button.addEventListener('click', () => {
+        this.sessionOp({ kind: 'format', format: button.dataset.format });
+      });
+    }
+    for (const button of this.formatBar.querySelectorAll('button[data-block]')) {
+      button.addEventListener('mousedown', (event) => event.preventDefault());
+      button.addEventListener('click', () => {
+        this.sessionOp({ kind: 'format', format: JSON.parse(button.dataset.block) });
+      });
+    }
+    // Text colour: a toggle button turns the colour on/off (applying
+    // the swatch's value; a caret or selection already wearing that
+    // colour loses it), the swatch beside it picks the value and
+    // recolours live while colour is active. The swatch must take
+    // focus, so the label input's blur guard exempts the format bar;
+    // focus returns to the session after each pick.
+    this.colorToggle = this.formatBar.querySelector('#color-toggle');
+    this.colorSwatch = this.formatBar.querySelector('#color-swatch');
+    this.colorHex = this.formatBar.querySelector('#color-hex');
+    this.colorToggle.addEventListener('mousedown', (event) => event.preventDefault());
+    this.colorToggle.addEventListener('click', () => {
+      this.sessionOp({ kind: 'format', format: { color: this.colorSwatch.value } });
+    });
+    this.colorSwatch.addEventListener('input', () => {
+      this.colorHex.textContent = this.colorSwatch.value;
+      if (this.lastLabelState?.style.color) {
+        this.sessionOp({ kind: 'format', format: { color: this.colorSwatch.value } });
+      }
+    });
+    this.colorSwatch.addEventListener('change', () => this.labelInput.focus());
+    const sizePicker = this.formatBar.querySelector('input[data-style="size"]');
+    sizePicker.addEventListener('change', () => {
+      const size = parseFloat(sizePicker.value);
+      if (Number.isFinite(size) && size > 0) {
+        this.sessionOp({ kind: 'format', format: { size } });
+      }
+      sizePicker.value = '';
+      this.labelInput.focus();
+    });
     document.addEventListener('keydown', (event) => {
       if (!this.labelEdit || event.key !== 'Escape') return;
-      // An open editor stops propagation on Escape (it commits instead),
-      // so reaching here means no editor is open: back to the theme tab.
+      // An open session stops propagation on Escape (it commits instead),
+      // so reaching here means no session is open: leave label-edit mode.
       this.setMode('theme');
       event.stopPropagation();
     });
@@ -994,6 +1055,11 @@ export class ThemePanel {
 
   get visible() {
     return !this.root.hidden;
+  }
+
+  /** Label-edit mode is the Labels tab showing. */
+  get labelEdit() {
+    return this.visible && this.mode === 'labels';
   }
 
   /** The menu items are per-editor toggles (View ▸ Theme Editor ⌘J, View ▸
@@ -1169,21 +1235,31 @@ export class ThemePanel {
 
   // ─── Label-edit mode ──────────────────────────────────────────────────
   //
-  // The labels editor, shown by the sidebar's Labels tab (View ▸ Label
-  // Editor, ⌘L): the canvas shows every existing label as a clickable
-  // outline and every empty slot of the *active* scope as a placeholder,
-  // and the sidebar lists the same slots as text fields. Scope follows the
-  // click — clicking another patch's label (or bare panel, via app.js's
-  // canvas click) activates that scope first, so overlapping composition-
-  // and patch-level slots never compete on screen.
+  // The label editor (View ▸ Label Editor, ⌘L) is chrome on the canvas,
+  // not a panel: every existing label gets a clickable outline, every
+  // empty slot of the *active* scope a placeholder, and the format bar
+  // shows above the plot. Scope follows the click — clicking another
+  // patch's label (or bare panel, via app.js's canvas click) activates
+  // that scope first, so overlapping composition- and patch-level slots
+  // never compete on screen.
 
-  /** Switch which editor the sidebar shows. Entering the labels tab turns
+  /** Enter or leave label-edit mode. Entering renders the active scope's
+   *  unset slots with placeholder text, laid out and styled like the real
+   *  thing — the overlay only marks them. Leaving commits any open
+   *  editing session. */
+  /** Switch which editor the sidebar shows. Entering the Labels tab turns
    *  label-edit mode on: the active scope's unset slots render with
    *  placeholder text, laid out and styled like the real thing — the
-   *  overlay only marks them. */
+   *  overlay marks them. Leaving the tab commits any open session. */
   async setMode(mode) {
     if (mode === this.mode) return;
-    if (mode === 'labels' && this.theme === null) return;
+    if (mode === 'labels' && this.theme === null) {
+      // The sidebar may never have been opened; label editing needs the
+      // same theme and labels model its edits write through.
+      await this.load();
+      if (this.theme === null) return;
+    }
+    if (mode === 'theme' && this.session) await this.endLabelSession(true);
     this.mode = mode;
     const labels = mode === 'labels';
     this.tabTheme.setAttribute('aria-selected', String(!labels));
@@ -1191,7 +1267,6 @@ export class ThemePanel {
     this.filter.hidden = labels;
     this.tree.hidden = labels;
     this.labelsView.hidden = !labels;
-    this.labelEdit = labels;
     this.editingSlot = null;
     this.labelLayer.textContent = '';
     this.labelLayer.hidden = !labels;
@@ -1217,7 +1292,13 @@ export class ThemePanel {
    *  overlay. Called on every frame (app.js's onFrame) — geometry moves
    *  when the layout does. No-op outside label-edit mode. */
   async refreshLabelSlots() {
+    const waiters = this.frameWaiters.splice(0);
+    for (const resolve of waiters) resolve();
     if (!this.labelEdit || this.theme === null) return;
+    // A frame arriving mid-session doesn't rebuild the overlay: the boxes
+    // under the cursor (and the editing slot's bare look) are kept as the
+    // session opened them — openLabelSession does that one rebuild.
+    if (this.editingSlot) return;
     let slots = null;
     try {
       slots = await invoke('label_slots');
@@ -1229,13 +1310,12 @@ export class ThemePanel {
     this.renderLabelSlots(slots ?? { labels: [] });
   }
 
-  /** Draw the overlay boxes: outlines over existing labels, dashed
-   *  placeholders at the active scope's empty slots. A frame that arrives
-   *  while the editor is open is skipped — rebuilding the layer would
-   *  yank the input out from under a half-typed label. */
+  /** Draw the overlay boxes: click targets over every label, including
+   *  the active scope's placeholders (which hephaestus itself renders).
+   *  The slot a session is open on wears the bare `editing` look — no
+   *  veil, no border — so only Rust's painted caret and selection mark
+   *  it. */
   renderLabelSlots(slots) {
-    if (this.editingSlot) return;
-    this.renderLabelsList(slots);
     this.labelLayer.textContent = '';
     const canvas = document.getElementById('plot');
     const ox = canvas.offsetLeft;
@@ -1247,91 +1327,322 @@ export class ThemePanel {
       box.style.height = `${Math.max(rect[3], 14)}px`;
     };
     for (const slot of slots.labels) {
-      // Placeholders are real text on the canvas — the box only marks
-      // them, so it stays empty and veiled rather than repeating the word.
-      const box = el('div', slot.placeholder ? 'label-slot placeholder' : 'label-slot');
+      // Placeholders need no overlay presentation: hephaestus draws the
+      // stand-in itself, greyed, italic and underlined. The box is just
+      // the click target.
+      const editing = this.session && sameField(this.session.slot, slot);
+      const box = el(
+        'div',
+        `label-slot${slot.placeholder ? ' placeholder' : ''}${editing ? ' editing' : ''}`,
+      );
       place(box, slot.rect);
       box.title = slot.placeholder ? `Add ${slotLabel(slot.field).toLowerCase()}` : (slot.text ?? '');
-      box.addEventListener('click', (event) => {
+      box.addEventListener('mousedown', (event) => {
+        event.preventDefault();
         event.stopPropagation();
-        this.openLabelEditor(slot, box);
+        // Checked at event time: the overlay isn't rebuilt while a
+        // session is open, so `editing` above is only paint.
+        if (this.session && sameField(this.session.slot, slot)) {
+          this.sessionPointer(event, slot);
+        } else {
+          this.openLabelSession(slot);
+        }
       });
       this.labelLayer.appendChild(box);
     }
   }
 
-  /** The sidebar half of the labels tab: the active scope's slots as text
-   *  fields — the same slots the canvas overlay marks. Rebuilt from each
-   *  frame's slot answer, except while one of its own fields has focus. */
-  renderLabelsList(slots) {
-    if (this.labelsList.contains(document.activeElement)) return;
-    this.labelsList.textContent = '';
-    const mine = slots.labels.filter((slot) => (slot.scope ?? 'document') === this.scope);
-    for (const slot of mine) {
-      const row = el('label', 'labels-row');
-      row.appendChild(el('span', 'labels-name', slotLabel(slot.field)));
-      const input = el('textarea', 'labels-input');
-      input.rows = 1;
-      input.value = slot.placeholder ? '' : (slot.text ?? '');
-      input.placeholder = slot.placeholder ? (slot.text ?? slotLabel(slot.field)) : '';
-      // Live preview: every keystroke goes through editLabel — the undo
-      // history coalesces the burst into one step and the debounced apply
-      // repaints once typing pauses. The focus guard above keeps frame
-      // rebuilds from yanking the field mid-word.
-      input.addEventListener('input', () => {
-        const text = input.value.trim() === '' ? null : input.value;
-        this.editLabel(slot.field, text);
+  /** Mouse work inside the slot being edited: click places the caret,
+   *  drag extends, double/triple-click selects the word / line. The
+   *  coordinates are CSS px over the canvas, which is what the session
+   *  speaks. */
+  sessionPointer(event, slot) {
+    const canvas = document.getElementById('plot');
+    const rect = canvas.getBoundingClientRect();
+    const point = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const mode = event.detail >= 3 ? 'line' : event.detail === 2 ? 'word' : 'char';
+    this.sessionOp({ kind: 'select', ...point, mode, extend: event.shiftKey });
+    if (mode !== 'char') return;
+    // Drag-to-select: track until mouseup.
+    const move = (e) => {
+      this.sessionOp({
+        kind: 'select',
+        x: e.clientX - rect.left,
+        y: e.clientY - rect.top,
+        mode: 'char',
+        extend: true,
       });
-      row.appendChild(input);
-      this.labelsList.appendChild(row);
+    };
+    const up = () => {
+      window.removeEventListener('mousemove', move);
+      window.removeEventListener('mouseup', up);
+    };
+    window.addEventListener('mousemove', move);
+    window.addEventListener('mouseup', up);
+  }
+
+  // ─── In-render editing session ──────────────────────────────────────
+  //
+  // Clicking a label opens a session on the render thread: Rust owns the
+  // working text, the selection and the caret, paints them into the frame
+  // itself, and writes every edit through to the document's labels. The
+  // DOM's only part is the invisible #label-input, which exists so
+  // keystrokes, dead keys, IME composition and paste have somewhere to
+  // go, and the format bar along the top.
+
+  /** A promise for the next drawn frame (its retained layouts are what
+   *  a session binds to). */
+  nextFrame() {
+    return new Promise((resolve) => this.frameWaiters.push(resolve));
+  }
+
+  /** The theme-JSON location of the element that styles a slot — where
+   *  `markdown: true` goes when a session formats a plain-text label. */
+  slotThemePath(slot) {
+    const [head, rest] = [slot.field[0], slot.field[1]];
+    switch (head) {
+      case 'title':
+        return ['plot_title'];
+      case 'subtitle':
+        return ['plot_subtitle'];
+      case 'caption':
+        return ['plot_caption'];
+      case 'axis': {
+        const side = { bottom: [0, 0], top: [0, 1], left: [1, 0], right: [1, 1] }[rest];
+        return side ? ['axis', 'by_channel_side', side[0], side[1], 'title'] : null;
+      }
+      case 'legends':
+        return ['legend', 'title'];
+      default:
+        return null;
     }
   }
 
-  /** Open the in-place text editor over a slot's box. Enter inserts a
-   *  newline; Escape commits (as does clicking away). */
-  openLabelEditor(slot, box) {
-    this.editingSlot = slot;
-    const input = el('textarea', 'label-editor');
-    input.rows = 1;
-    // A placeholder's sentinel is stand-in text, not content — the editor
-    // starts empty and shows it as the grey hint instead.
-    input.value = slot.placeholder ? '' : (slot.text ?? '');
-    input.placeholder = slot.text ?? slotLabel(slot.field);
-    input.style.left = box.style.left;
-    input.style.top = box.style.top;
-    input.style.minWidth = box.style.width;
-    input.style.width = `${Math.max(parseFloat(box.style.width), 160)}px`;
-    this.labelLayer.appendChild(input);
-    const grow = () => {
-      input.style.height = 'auto';
-      input.style.height = `${input.scrollHeight}px`;
-    };
-    input.addEventListener('input', grow);
-    input.focus();
-    input.select();
-    grow();
-    input.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
-        event.stopPropagation();
-        input.blur();
-      }
-    });
-    input.addEventListener('blur', () => {
-      const value = input.value;
-      input.remove();
-      this.editingSlot = null;
-      if (!this.labelEdit) return;
-      const text = value.trim() === '' ? null : value;
-      if (text !== (slot.text ?? null)) this.commitLabel(slot, text);
-    });
+  /** Set `markdown: true` on the slot's theme element (keeping any
+   *  other overrides), apply, and wait for the frame that draws the
+   *  label through the rich pipeline. */
+  async ensureSlotMarkdown(slot) {
+    const loc = this.slotThemePath(slot);
+    if (!loc) return;
+    const current = getAt(this.theme, loc);
+    const next =
+      current && typeof current === 'object' && 'Set' in current
+        ? { Set: { ...current.Set, markdown: true } }
+        : { Set: { markdown: true } };
+    this.edit(loc, next);
+    this.applyNow();
+    await this.nextFrame();
   }
 
-  /** Commit an edited label: switch to the slot's scope if the click
-   *  crossed one, then write through the same path the sidebar used. */
-  async commitLabel(slot, text) {
+  /** Open a session on a slot. The first begin can fail when the slot
+   *  still draws as plain text — no retained rich layout to bind to —
+   *  in which case we flip its element's markdown flag and retry
+   *  against the next frame. */
+  async openLabelSession(slot) {
+    if (this.session) await this.endLabelSession(true);
+    this.editingSlot = slot;
+    const args = { scope: slot.scope ?? null, field: slot.field };
+    let ok = await invoke('label_edit_begin', args).catch(() => false);
+    if (!ok) {
+      await this.ensureSlotMarkdown(slot);
+      ok = await invoke('label_edit_begin', args).catch(() => false);
+    }
+    if (!ok) {
+      this.editingSlot = null;
+      return;
+    }
     const scope = slot.scope ?? 'document';
     if (scope !== this.scope) await this.setScope(scope);
-    this.editLabel(slot.field, text);
+    this.session = { slot };
+    // Rebuild the overlay once so the editing slot takes the bare
+    // `editing` look; frame refreshes skip the rebuild while the session
+    // is open (see refreshLabelSlots).
+    const slots = await invoke('label_slots').catch(() => null);
+    if (this.session && slots) this.renderLabelSlots(slots);
+    // The caret blink lives on the frames: Rust reports the visible
+    // phase per frame, so a steady refresh makes it pulse.
+    this.blinkTimer = setInterval(() => this.refreshView(), 560);
+    this.labelInput.value = '';
+    this.labelInput.focus();
+    // A no-op preedit answers the initial state: the caret rect the
+    // input should sit at and the style the bar should show.
+    await this.sessionOp({ kind: 'preedit', text: '' });
+  }
+
+  /** Send one op to the session and reflect the answer: sidebar model,
+   *  undo history, format-bar toggles, input placement, and a repaint
+   *  (the frame is the editor's rendering). */
+  async sessionOp(op) {
+    if (!this.session) return null;
+    let state;
+    try {
+      state = await invoke('label_edit_op', { op });
+    } catch {
+      state = null;
+    }
+    if (state === null) {
+      // The session is gone (reload, failed write) — drop the UI too.
+      this.endLabelSessionUI();
+      return null;
+    }
+    const slot = this.session.slot;
+    this.editLabel(slot.field, state.text === '' ? null : state.text);
+    this.syncFormatBar(state);
+    this.placeInput(state.cursor);
+    this.refreshView();
+    return state;
+  }
+
+  /** Commit (or with `commit: false` roll back) and close the session. */
+  async endLabelSession(commit) {
+    if (!this.session) return;
+    try {
+      await invoke('label_edit_end', { commit });
+    } catch {
+      // Already gone; the UI side closes regardless.
+    }
+    this.endLabelSessionUI();
+    this.refreshView();
+  }
+
+  /** The DOM half of closing a session. The format bar stays as it is: it
+   *  belongs to the Labels tab, not the session. */
+  endLabelSessionUI() {
+    this.session = null;
+    this.editingSlot = null;
+    clearInterval(this.blinkTimer);
+    this.blinkTimer = null;
+    this.labelInput.blur();
+    // Restore the full overlay (the editing slot regains its outline) on
+    // the next frame.
+    if (this.labelEdit) this.refreshLabelSlots();
+  }
+
+  /** Caret rect (CSS px over the canvas) → the hidden input's position,
+   *  so the IME candidate window opens at the caret. */
+  placeInput(cursor) {
+    if (!cursor) return;
+    const canvas = document.getElementById('plot');
+    this.labelInput.style.left = `${canvas.offsetLeft + cursor[0]}px`;
+    this.labelInput.style.top = `${canvas.offsetTop + cursor[1]}px`;
+    this.labelInput.style.height = `${Math.max(cursor[3], 14)}px`;
+  }
+
+  /** Reflect the caret's style in the bar's toggles. */
+  syncFormatBar(state) {
+    this.lastLabelState = state;
+    for (const button of this.formatBar.querySelectorAll('button[data-format]')) {
+      button.setAttribute('aria-pressed', String(Boolean(state.style[button.dataset.format])));
+    }
+    this.colorToggle.setAttribute('aria-pressed', String(Boolean(state.style.color)));
+  }
+
+  /** Keystrokes, IME and paste for the session, captured by the hidden
+   *  input. Everything visible is painted by Rust; the input's own
+   *  content is always reset to empty. */
+  wireLabelInput() {
+    const input = this.labelInput;
+
+    input.addEventListener('beforeinput', (event) => {
+      if (!this.session) return;
+      event.preventDefault();
+      switch (event.inputType) {
+        case 'insertText':
+          this.sessionOp({ kind: 'insert_text', text: event.data ?? '' });
+          break;
+        case 'insertParagraph':
+        case 'insertLineBreak':
+          // Paragraph break; a list or quote line continues its marker.
+          this.sessionOp({ kind: 'insert_paragraph' });
+          break;
+        case 'deleteContentBackward':
+          this.sessionOp({ kind: 'delete_backward' });
+          break;
+        case 'deleteContentForward':
+          this.sessionOp({ kind: 'delete_forward' });
+          break;
+        // Composition commits arrive on compositionend; pastes on the
+        // paste event.
+        default:
+          break;
+      }
+    });
+
+    input.addEventListener('keydown', (event) => {
+      if (!this.session) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        this.endLabelSession(true);
+        return;
+      }
+      if (event.isComposing) return;
+      if (event.key === 'Backspace' || event.key === 'Delete') {
+        // Handled at the key, not beforeinput: the input is always empty,
+        // and WebKit fires no deleteContent* beforeinput when there is
+        // nothing in the field to delete.
+        event.preventDefault();
+        this.sessionOp({
+          kind: event.key === 'Backspace' ? 'delete_backward' : 'delete_forward',
+        });
+        return;
+      }
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod) {
+        const format = { b: 'bold', i: 'italic', u: 'underline' }[event.key.toLowerCase()];
+        if (format) {
+          event.preventDefault();
+          this.sessionOp({ kind: 'format', format });
+          return;
+        }
+        if (event.shiftKey && event.key.toLowerCase() === 'x') {
+          event.preventDefault();
+          this.sessionOp({ kind: 'format', format: 'strikethrough' });
+          return;
+        }
+      }
+      const dir = {
+        ArrowLeft: mod ? 'line_start' : event.altKey ? 'word_left' : 'left',
+        ArrowRight: mod ? 'line_end' : event.altKey ? 'word_right' : 'right',
+        ArrowUp: mod ? 'document_start' : 'up',
+        ArrowDown: mod ? 'document_end' : 'down',
+        Home: 'line_start',
+        End: 'line_end',
+      }[event.key];
+      if (dir) {
+        event.preventDefault();
+        this.sessionOp({ kind: 'move', dir, extend: event.shiftKey });
+      }
+    });
+
+    input.addEventListener('compositionupdate', (event) => {
+      if (this.session) this.sessionOp({ kind: 'preedit', text: event.data ?? '' });
+    });
+    input.addEventListener('compositionend', (event) => {
+      if (!this.session) return;
+      // The paired insertFromComposition beforeinput is suppressed
+      // above; the committed string lands here.
+      this.sessionOp({ kind: 'preedit', text: '' });
+      if (event.data) this.sessionOp({ kind: 'insert_text', text: event.data });
+    });
+
+    input.addEventListener('paste', (event) => {
+      if (!this.session) return;
+      event.preventDefault();
+      const text = event.clipboardData?.getData('text/plain') ?? '';
+      if (text) this.sessionOp({ kind: 'insert_text', text });
+    });
+
+    // Clicking away — anywhere the input's blur reaches — commits.
+    // Focus landing inside the format bar (the colour/size pickers)
+    // is not clicking away, so the session survives it.
+    input.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (this.session && !this.formatBar.contains(document.activeElement)) {
+          this.endLabelSession(true);
+        }
+      });
+    });
   }
 
   /** A bare-canvas click in label-edit mode (app.js routes it here):
@@ -2074,6 +2385,7 @@ export class ThemePanel {
     this.theme = entry.theme;
     this.labels = entry.labels;
     this.applyNow();
+    this.resyncSession();
   }
 
   redo() {
@@ -2084,6 +2396,30 @@ export class ThemePanel {
     this.theme = entry.theme;
     this.labels = entry.labels;
     this.applyNow();
+    this.resyncSession();
+  }
+
+  /** Undo/redo replaced the document's labels; an open editing session
+   *  still holds its pre-undo working text, and the next keystroke would
+   *  write it back. Resync the session's source from the restored label.
+   *  Bypasses sessionOp: the document already holds this text, and
+   *  editLabel would push a history entry that forks away the redo stack. */
+  async resyncSession() {
+    if (!this.session) return;
+    const slot = this.session.slot;
+    const value = getAt(this.labels, slot.field);
+    const text = typeof value === 'string' ? value : '';
+    const state = await invoke('label_edit_op', {
+      op: { kind: 'set_text', text },
+    }).catch(() => null);
+    if (state === null) {
+      // The session is gone — drop the UI too.
+      this.endLabelSessionUI();
+      return;
+    }
+    this.syncFormatBar(state);
+    this.placeInput(state.cursor);
+    this.refreshView();
   }
 
   /** Undo/redo apply without the throttle: the step should show at once. */

@@ -35,15 +35,23 @@ native Rust core that reads documents and rasterizes them on the GPU through
   real `<text>` elements — and PDF comes out with its fonts embedded.
 - **Inverts the theme**, following the desktop's light or dark setting until
   told otherwise.
-- **Edits the theme and the labels.** One sidebar, two editors switched by
-  tabs — View ▸ Theme Editor (⌘J) and View ▸ Label Editor (⌘L). The theme
+- **Edits the theme and the labels.** The sidebar shares one panel between
+  two tabs — View ▸ Theme Editor (⌘J) opens it on Theme, View ▸ Label
+  Editor (⌘L) on Labels; the visible tab is the mode. The theme
   tree restyles every element live — colors, fonts, spacing, line work —
   and clicking part of the plot filters the tree to what was clicked.
-  Label text is edited on the canvas itself: every visible label gets a
-  click-to-edit outline, and the active scope's empty slots render as
-  placeholder text laid out like the real label, so a caption can be added
-  where none exists; the Labels tab also lists the same slots as text
-  fields. Edits are undoable (⌘Z / ⇧⌘Z), the window title carries a `*`
+  Label text is edited in the render itself: clicking a label places a
+  blinking caret in the actual typeset text — painted into the frame by
+  the renderer, not an overlay — with click/drag and double-/triple-click
+  selection, and the Labels tab's format bar for bold, italic,
+  underline, strikethrough, code, headings, lists and block quotes. The
+  formatting edits the label's markdown source (flipping the theme
+  element's `markdown` flag on first use), so every keystroke re-renders
+  the real typography. The active scope's empty slots render as
+  placeholder text — drawn by hephaestus itself, greyed, italic and
+  underlined, and laid out like the real label — so a caption can be
+  added where none exists. Edits are undoable (⌘Z / ⇧⌘Z), the window
+  title carries a `*`
   while they're unsaved, File ▸ Save (⌘S) writes them back to the `.hep`,
   and closing a dirty window asks first — Save, Don't Save or Cancel.
 

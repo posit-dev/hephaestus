@@ -489,9 +489,16 @@ pub(crate) struct CompositionChrome {
     pub(crate) title: Option<String>,
     pub(crate) subtitle: Option<String>,
     pub(crate) caption: Option<String>,
+    /// Stand-in text shown (greyed, italic, underlined) while the matching
+    /// label slot is unset — viewer chrome, never document state.
+    pub(crate) title_placeholder: Option<String>,
+    pub(crate) subtitle_placeholder: Option<String>,
+    pub(crate) caption_placeholder: Option<String>,
     /// Axis titles by side, indexed as by
     /// [`axis_side_index`](crate::plot::plot::axis_side_index).
     pub(crate) axis_titles: [Option<String>; 4],
+    /// Placeholder stand-ins for the axis-title slots, same indexing.
+    pub(crate) axis_title_placeholders: [Option<String>; 4],
     /// Legends attached to the composition. Same opt-in model as
     /// [`Plot`]: nothing is inferred from the plots' bindings.
     pub(crate) legends: Vec<crate::plot::chrome::legend::Legend>,
@@ -517,11 +524,30 @@ impl CompositionChrome {
         // chooses between spanning the whole composition interior and
         // spanning just the facet band, exactly as it does per plot.
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (
+                Slot::Title,
+                Plot::slot_text(&self.title, &self.title_placeholder),
+                &theme.plot_title,
+            ),
+            (
+                Slot::Subtitle,
+                Plot::slot_text(&self.subtitle, &self.subtitle_placeholder),
+                &theme.plot_subtitle,
+            ),
+            (
+                Slot::Caption,
+                Plot::slot_text(&self.caption, &self.caption_placeholder),
+                &theme.plot_caption,
+            ),
         ] {
-            if let (Some(t), Some(el)) = (text_opt, effective_text(theme_slot, &theme.text)) {
+            if let (Some((t, is_placeholder)), Some(el)) =
+                (text_opt, effective_text(theme_slot, &theme.text))
+            {
+                let el = if is_placeholder {
+                    crate::plot::chrome::text::placeholder_text_el(&el)
+                } else {
+                    el
+                };
                 let (r, col, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
                 c = c.place_at(
                     slot.name(),
@@ -537,10 +563,10 @@ impl CompositionChrome {
         // `TitleLocation::Inside` has nothing to sit against — the
         // title always takes the outer slot.
         for side in AXIS_TITLE_SIDES {
-            if let Some(title) = self.axis_title_at(side) {
+            if let Some((title, is_placeholder)) = self.axis_title_or_placeholder(side) {
                 c = c.slot(
                     cartesian_axis_title_slot(side),
-                    axis_title_cell(title, side, theme, ctx.dpi, ctx.images),
+                    axis_title_cell(title, side, theme, ctx.dpi, ctx.images, is_placeholder),
                 );
             }
         }
@@ -577,6 +603,15 @@ impl CompositionChrome {
         self.axis_titles[super::plot::axis_side_index(side)].as_deref()
     }
 
+    /// The axis-title text to render for `side`, and whether it is the
+    /// placeholder stand-in rather than a real title.
+    fn axis_title_or_placeholder(&self, side: AxisSide) -> Option<(&str, bool)> {
+        Plot::slot_text(
+            &self.axis_titles[super::plot::axis_side_index(side)],
+            &self.axis_title_placeholders[super::plot::axis_side_index(side)],
+        )
+    }
+
     /// Render this chrome into the rects solved for `comp_id`.
     #[allow(clippy::too_many_arguments)]
     fn draw_into(
@@ -602,16 +637,33 @@ impl CompositionChrome {
         let root_pt = crate::plot::chrome::root_text_pt(theme);
 
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (
+                Slot::Title,
+                Plot::slot_text(&self.title, &self.title_placeholder),
+                &theme.plot_title,
+            ),
+            (
+                Slot::Subtitle,
+                Plot::slot_text(&self.subtitle, &self.subtitle_placeholder),
+                &theme.plot_subtitle,
+            ),
+            (
+                Slot::Caption,
+                Plot::slot_text(&self.caption, &self.caption_placeholder),
+                &theme.plot_caption,
+            ),
         ] {
-            let (Some(text), Some(rect), Some(el)) = (
+            let (Some((text, is_placeholder)), Some(rect), Some(el)) = (
                 text_opt,
                 layout.get(comp_id, slot),
                 effective_text(theme_slot, &theme.text),
             ) else {
                 continue;
+            };
+            let el = if is_placeholder {
+                crate::plot::chrome::text::placeholder_text_el(&el)
+            } else {
+                el
             };
             scene.push_pick_scope(&crate::plot::pick::region_scope(slot));
             scene.push_pick_scope(&crate::plot::pick::part_scope(
@@ -635,12 +687,17 @@ impl CompositionChrome {
 
         let text_defaults = text_concrete_defaults();
         for side in AXIS_TITLE_SIDES {
-            let Some(title) = self.axis_title_at(side) else {
+            let Some((title, is_placeholder)) = self.axis_title_or_placeholder(side) else {
                 continue;
             };
             let (ch, side_idx) = crate::plot::chrome::axis::axis_side_to_channel_side(side);
             let Some(el) = theme.resolved_axis(ch, side_idx).title else {
                 continue;
+            };
+            let el = if is_placeholder {
+                crate::plot::chrome::text::placeholder_text_el(&el)
+            } else {
+                el
             };
             let Some(rect) = layout.get(comp_id, cartesian_axis_title_slot(side)) else {
                 continue;
@@ -1174,6 +1231,43 @@ impl PlotComposition {
         let chrome = self.root_chrome_mut();
         if let Some(legend) = chrome.legends.get_mut(index) {
             legend.title = title;
+        }
+    }
+
+    /// Set or clear the stand-in text shown while the composition's title
+    /// is unset. A placeholder participates in layout exactly like the
+    /// real label but renders greyed, italic and underlined; it is viewer
+    /// chrome, never written to a document. Flags the layout dirty.
+    pub fn set_title_placeholder(&mut self, text: Option<String>) {
+        self.root_chrome_mut().title_placeholder = text;
+    }
+
+    /// Set or clear the subtitle's placeholder stand-in. Flags the layout
+    /// dirty.
+    pub fn set_subtitle_placeholder(&mut self, text: Option<String>) {
+        self.root_chrome_mut().subtitle_placeholder = text;
+    }
+
+    /// Set or clear the caption's placeholder stand-in. Flags the layout
+    /// dirty.
+    pub fn set_caption_placeholder(&mut self, text: Option<String>) {
+        self.root_chrome_mut().caption_placeholder = text;
+    }
+
+    /// Set or clear the placeholder stand-in for the shared axis title on
+    /// `side`. Flags the layout dirty.
+    pub fn set_axis_title_placeholder(&mut self, side: AxisSide, text: Option<String>) {
+        let idx = super::plot::axis_side_index(side);
+        self.root_chrome_mut().axis_title_placeholders[idx] = text;
+    }
+
+    /// Set or clear the placeholder stand-in for the composition's
+    /// `index`-th legend title, in attach order as [`Self::legend_labels`]
+    /// reports. Flags the layout dirty; an out-of-range index is a no-op.
+    pub fn set_legend_title_placeholder(&mut self, index: usize, text: Option<String>) {
+        let chrome = self.root_chrome_mut();
+        if let Some(legend) = chrome.legends.get_mut(index) {
+            legend.title_placeholder = text;
         }
     }
 
@@ -1921,6 +2015,47 @@ mod tests {
         // Should have re-flagged.
         assert!(view.layout_dirty);
         assert!(view.plot_dirty.get("a").copied().unwrap_or(false));
+    }
+
+    #[test]
+    fn a_placeholder_reserves_its_slot_without_claiming_the_label() {
+        let mut view =
+            PlotComposition::new(&comp_two()).with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(
+            view.last_layout
+                .as_ref()
+                .unwrap()
+                .get(ROOT_COMPOSITION_ID, Slot::Title)
+                .is_none(),
+            "no title, no title band"
+        );
+
+        view.set_title_placeholder(Some("Title".to_string()));
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(
+            view.last_layout
+                .as_ref()
+                .unwrap()
+                .get(ROOT_COMPOSITION_ID, Slot::Title)
+                .is_some(),
+            "the placeholder reserves the band"
+        );
+        // …while the label itself stays unset: a placeholder is never
+        // document content.
+        assert_eq!(view.title_ref(), None);
+
+        view.set_title_placeholder(None);
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(
+            view.last_layout
+                .as_ref()
+                .unwrap()
+                .get(ROOT_COMPOSITION_ID, Slot::Title)
+                .is_none(),
+            "clearing the placeholder releases the band"
+        );
     }
 
     #[test]

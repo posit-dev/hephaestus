@@ -523,6 +523,25 @@ pub(crate) fn effective_text(
     }
 }
 
+/// Restyle a resolved text element as a placeholder — the ghost of the
+/// label an empty slot would hold: greyed, italic and underlined, so a
+/// stand-in never reads as real ink. The grey is a palette mix, so it
+/// follows theme inversion. Works on the plain and the markdown draw
+/// path alike, since both resolve through the element.
+pub(crate) fn placeholder_text_el(
+    el: &crate::plot::theme::TextElement,
+) -> crate::plot::theme::TextElement {
+    let mut el = el.clone();
+    el.color = Some(crate::ThemeColor::mix(
+        crate::ThemeColor::Paper,
+        crate::ThemeColor::Ink,
+        0.45,
+    ));
+    el.underline = Some(true);
+    el.font.style = Some(crate::plot::theme::FontStyle::Italic);
+    el
+}
+
 /// Build the `Cell` for a cartesian axis title slot. Vertical sides
 /// (Left/Right) wrap the shaped run in a [`RotatedAxisTitleMeasure`]
 /// so the slot's column width reflects the rotated text's footprint
@@ -535,12 +554,18 @@ pub(crate) fn axis_title_cell(
     theme: &crate::plot::theme::Theme,
     dpi: f64,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    placeholder: bool,
 ) -> Cell {
     let (ch, side_idx) = crate::plot::chrome::axis::axis_side_to_channel_side(side);
     let resolved = theme.resolved_axis(ch, side_idx);
     let root_pt = crate::plot::chrome::root_text_pt(theme);
     let Some(el) = resolved.title else {
         return Cell::empty();
+    };
+    let el = if placeholder {
+        placeholder_text_el(&el)
+    } else {
+        el
     };
     // The gap sits between the rail's labels and the title's near edge.
     // Reserving it in the slot's thickness keeps the draw pass — which
@@ -722,8 +747,15 @@ pub(crate) fn draw_text_element_in_rect(
             _ => None,
         };
         let sheet = outlined_sheet.as_ref().unwrap_or(sheet);
-        let rich =
-            RichTextRun::new_with_images(text, &style, base_brush_col, sheet, palette, dpi, images);
+        let rich = std::rc::Rc::new(RichTextRun::new_with_images(
+            text,
+            &style,
+            base_brush_col,
+            sheet,
+            palette,
+            dpi,
+            images,
+        ));
         rich.set_max_width(along_px as f32, align_h);
         let block_w = rich.content_width();
         // Inked band, not the stacked box — the same quantity
@@ -743,42 +775,36 @@ pub(crate) fn draw_text_element_in_rect(
             VAlign::Middle => 0.5,
             VAlign::Bottom => 1.0,
         };
-        if angle_rad.abs() < 1e-9 {
-            let tx = inset.x0 + (along_px - block_w) * hf;
-            let ty = inset.y0 + (cross_px - block_h) * vf - ink_top;
-            draw_rich_text(
-                scene,
-                &rich,
-                tx,
-                ty,
-                RichAnchor {
-                    h: HAnchor::Left,
-                    v: VAnchor::Top,
-                },
+        let anchor = RichAnchor {
+            h: HAnchor::Left,
+            v: VAnchor::Top,
+        };
+        let (tx, ty, transform) = if angle_rad.abs() < 1e-9 {
+            (
+                inset.x0 + (along_px - block_w) * hf,
+                inset.y0 + (cross_px - block_h) * vf - ink_top,
                 Affine::IDENTITY,
-                pick_id,
-            );
+            )
         } else {
             let centre = Vec2::new((inset.x0 + inset.x1) * 0.5, (inset.y0 + inset.y1) * 0.5);
-            let transform = Affine::translate(centre)
-                * Affine::rotate(angle_rad)
-                * Affine::translate(Vec2::new(
-                    -along_px * 0.5 + (along_px - block_w) * hf,
-                    -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
-                ));
-            draw_rich_text(
-                scene,
-                &rich,
+            (
                 0.0,
                 0.0,
-                RichAnchor {
-                    h: HAnchor::Left,
-                    v: VAnchor::Top,
-                },
-                transform,
-                pick_id,
-            );
-        }
+                Affine::translate(centre)
+                    * Affine::rotate(angle_rad)
+                    * Affine::translate(Vec2::new(
+                        -along_px * 0.5 + (along_px - block_w) * hf,
+                        -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
+                    )),
+            )
+        };
+        // Retain the placement so an in-place editor can find the very
+        // layout on screen.
+        scene.record_rich_label(
+            &rich,
+            crate::text::rich::rich_text_to_device(&rich, tx, ty, anchor, transform),
+        );
+        draw_rich_text(scene, &rich, tx, ty, anchor, transform, pick_id);
         return;
     }
 
@@ -925,41 +951,35 @@ pub(crate) fn draw_axis_title_markdown(
     };
     let resolved_deg = angle.resolve(baseline_deg);
     let theta = (resolved_deg as f64).to_radians();
-    let run = RichTextRun::new_with_images(text, style, fill, sheet, palette, dpi, images);
-    if theta.abs() < 1e-9 {
+    let run = std::rc::Rc::new(RichTextRun::new_with_images(
+        text, style, fill, sheet, palette, dpi, images,
+    ));
+    let anchor = RichAnchor {
+        h: HAnchor::Left,
+        v: VAnchor::Top,
+    };
+    let (x, y, transform) = if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
-        draw_rich_text(
-            scene,
-            &run,
-            rect.x0,
-            rect.y0,
-            RichAnchor {
-                h: HAnchor::Left,
-                v: VAnchor::Top,
-            },
-            Affine::IDENTITY,
-            pid,
-        );
+        (rect.x0, rect.y0, Affine::IDENTITY)
     } else {
         let w = run.natural_width();
         let h = run.natural_height();
-        let transform = Affine::translate(Vec2::new(cx, cy))
-            * Affine::rotate(theta)
-            * Affine::translate(Vec2::new(-w * 0.5, -h * 0.5));
-        draw_rich_text(
-            scene,
-            &run,
+        (
             0.0,
             0.0,
-            RichAnchor {
-                h: HAnchor::Left,
-                v: VAnchor::Top,
-            },
-            transform,
-            pid,
-        );
-    }
+            Affine::translate(Vec2::new(cx, cy))
+                * Affine::rotate(theta)
+                * Affine::translate(Vec2::new(-w * 0.5, -h * 0.5)),
+        )
+    };
+    // Retain the placement so an in-place editor can find the very
+    // layout on screen.
+    scene.record_rich_label(
+        &run,
+        crate::text::rich::rich_text_to_device(&run, x, y, anchor, transform),
+    );
+    draw_rich_text(scene, &run, x, y, anchor, transform, pid);
 }
 
 // ─── BoxMeasure shim ─────────────────────────────────────────────────────────
@@ -1015,6 +1035,29 @@ mod tests {
         };
         rich_chrome_for(&el, theme, DPI, &crate::image_registry::no_images())
             .expect("markdown is on")
+    }
+
+    /// The placeholder restyle greys, italicizes and underlines — a
+    /// stand-in never reads as real ink, on either draw pipeline.
+    #[test]
+    fn placeholder_styling_greys_italicizes_underlines() {
+        let el = TextElement::default();
+        let ph = placeholder_text_el(&el);
+        assert_eq!(ph.underline, Some(true));
+        assert!(matches!(
+            ph.font.style,
+            Some(crate::plot::theme::FontStyle::Italic)
+        ));
+        let grey = ph
+            .color
+            .expect("placeholder sets a color")
+            .resolve(&crate::Palette::default());
+        for c in &grey.components[0..3] {
+            assert!(
+                *c > 0.01 && *c < 0.99,
+                "placeholder grey sits between paper and ink, got {grey:?}"
+            );
+        }
     }
 
     /// A slot that leaves `markdown` unset gets no context, so it
@@ -1115,7 +1158,7 @@ mod tests {
 
         // Horizontal side: the gap adds to the title row's height.
         let height = |theme: &Theme| {
-            axis_title_cell("Mileage", AxisSide::Bottom, theme, DPI, &images)
+            axis_title_cell("Mileage", AxisSide::Bottom, theme, DPI, &images, false)
                 .into_measure()
                 .height_at(200.0, DPI)
         };
@@ -1126,14 +1169,20 @@ mod tests {
         );
 
         // Vertical side: the gap adds to the title column's width.
-        let width =
-            |theme: &Theme| match axis_title_cell("Mileage", AxisSide::Left, theme, DPI, &images)
-                .into_measure()
-                .width_hint(DPI)
-            {
-                WidthHint::Min(w) => w,
-                other => panic!("axis title columns are height-independent, got {other:?}"),
-            };
+        let width = |theme: &Theme| match axis_title_cell(
+            "Mileage",
+            AxisSide::Left,
+            theme,
+            DPI,
+            &images,
+            false,
+        )
+        .into_measure()
+        .width_hint(DPI)
+        {
+            WidthHint::Min(w) => w,
+            other => panic!("axis title columns are height-independent, got {other:?}"),
+        };
         let gained = width(&wide) - width(&base);
         assert!(
             (gained - expect).abs() < 1e-9,

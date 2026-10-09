@@ -123,6 +123,16 @@ impl LegendMeasure {
         // resolves here too: a slot that parses its text has to be
         // measured through the same pipeline that paints it.
         let (title_el, label_el) = legend_text_elements(lt, &theme.text);
+        // A stand-in title measures with the ghost styling it draws
+        // with, so the reserved space matches the ink.
+        let is_title_placeholder = matches!(legend.title_or_placeholder(), Some((_, true)));
+        let title_el = title_el.map(|el| {
+            if is_title_placeholder {
+                crate::plot::chrome::text::placeholder_text_el(&el)
+            } else {
+                el
+            }
+        });
         let label_rich = label_el
             .as_ref()
             .and_then(|el| crate::plot::chrome::text::rich_chrome_for(el, theme, dpi, images));
@@ -269,8 +279,8 @@ impl LegendMeasure {
             },
         };
 
-        let (title_w_px, title_h_px) = match (&legend.title, title_style.as_ref()) {
-            (Some(text), Some(style)) if !text.is_empty() => {
+        let (title_w_px, title_h_px) = match (legend.title_or_placeholder(), title_style.as_ref()) {
+            (Some((text, _)), Some(style)) if !text.is_empty() => {
                 let run = ChromeRun::shape(text, style, dpi, title_rich.as_ref());
                 let h = run.line_box_height();
                 // Titles render unwrapped — the natural width is the
