@@ -128,10 +128,10 @@ impl_codec! {
     }
 
     record LineElement { color, linewidth_pt, linetype, cap, join }
-    // `border_widths_pt` arrived with the major-3 bump, so no
+    // The per-side border fields arrived with the major-3 bump, so no
     // same-major document can be short here and no short-record
     // tolerance is needed — unlike `AxisTheme`, which grew mid-major.
-    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt }
+    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes }
 }
 
 // ─── Axis ────────────────────────────────────────────────────────────────────
@@ -239,7 +239,7 @@ impl_codec! {
     record TableCellTheme { text, background }
     record TableHeading { all, spanner, column_label, stub_head }
     record RegionRules { horizontal, vertical, frame }
-    record TableRules { all, header, labels, stub, body, footer }
+    record TableRules { all, header, labels, stub, body, footer, row_group }
     record TableTheme {
         title,
         subtitle,
@@ -691,6 +691,18 @@ mod tests {
         }));
         assert_roundtrip(PerChannel::<LineElement>::default());
         assert_roundtrip(Sided::<RectElement>::default());
+        assert_roundtrip(RectElement {
+            color: Some(crate::plot::theme::ThemeColor::Ink),
+            border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
+            border_colors: Some([
+                Some(crate::plot::theme::ThemeColor::Accent),
+                None,
+                None,
+                None,
+            ]),
+            border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
+            ..RectElement::default()
+        });
     }
 
     #[test]

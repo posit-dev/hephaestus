@@ -428,6 +428,16 @@ impl ChromeRun {
         }
     }
 
+    /// Font descender of the last line, in pixels — the allocation the
+    /// `geom_label`-style padding rebalance moves from below the
+    /// baseline to above the ascender.
+    pub(crate) fn last_line_descender(&self) -> f64 {
+        match self {
+            ChromeRun::Plain(r) => r.last_line_descender(),
+            ChromeRun::Rich(r) => r.last_line_descender(),
+        }
+    }
+
     /// Height of the visible band — ascender top to descender bottom.
     pub(crate) fn inked_height(&self) -> f64 {
         match self {

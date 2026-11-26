@@ -24,7 +24,7 @@ use crate::plot::Table;
 
 impl_codec! {
     record TableColumn { width, role }
-    record TableRow { role }
+    record TableRow { role, group }
 
     enum TableColumnRole {
         0 => Body,

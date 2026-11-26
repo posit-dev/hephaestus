@@ -90,7 +90,9 @@ pub struct RegionRules {
 /// themselves without special cases. Where two regions meet, both
 /// facing sides compete per segment — the wider claim wins, and ties
 /// break by specificity: `labels` > `header` > `stub` > `body` >
-/// `footer` > `all`.
+/// `footer` > `all`. The stub is the one region whose rules do not
+/// cascade over `all` directly: they cascade through `body` first,
+/// so the body's frame encloses the stub column.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableRules {
     /// The whole-table region. Its `frame` is the box around every
@@ -102,12 +104,30 @@ pub struct TableRules {
     pub header: RegionRules,
     /// The column-label block: spanners, column labels, the stub head.
     pub labels: RegionRules,
-    /// The stub column.
+    /// The stub column. Cascades through `body` rather than directly
+    /// over `all` — the stub is the body's child, so a body frame side
+    /// (e.g. the table's bottom rule) runs under the stub column too
+    /// without being set twice.
     pub stub: RegionRules,
     /// Body rows: data cells, row groups, summaries and footnotes.
     pub body: RegionRules,
     /// The caption.
     pub footer: RegionRules,
+    /// The row-group separator. Not a region — row groups stay inside
+    /// the body region so the body box encloses them. Group
+    /// membership is structural: rows are tagged with a group id
+    /// ([`Table::row_group`]), and this slot claims every boundary
+    /// where two different groups meet — a group against ungrouped
+    /// rows carries no row-group rule — across the full gridded
+    /// width, so it spills over the stub column with no
+    /// separate stub setting, and fires identically whether the group
+    /// is labelled by a full-width [`TableCellKind::RowGroup`] cell
+    /// or a stub-placed one. An interior rule like any other, it
+    /// cascades over `all.horizontal`.
+    ///
+    /// [`Table::row_group`]: crate::plot::Table::row_group
+    /// [`TableCellKind::RowGroup`]: crate::plot::TableCellKind::RowGroup
+    pub row_group: Element<LineElement>,
 }
 
 /// A rule-bearing region of a table, for [`TableRules::region`].
@@ -170,6 +190,8 @@ pub enum RulePosition {
     Frame(RuleRegion, FrameSide),
     /// A region's interior separators.
     Interior(RuleRegion, InteriorOrientation),
+    /// A boundary between two row groups.
+    RowGroup,
 }
 
 /// A fully cascaded rule — color, width and dash, ready to stroke.
@@ -391,23 +413,6 @@ impl Default for TableTheme {
                     }),
                     ..RegionRules::default()
                 },
-                stub: RegionRules {
-                    frame: Element::Set(RectElement {
-                        color: Some(ThemeColor::Ink),
-                        linewidth_pt: Some(Length::Abs(1.0)),
-                        // The bottom edge under the stub column,
-                        // continuing the body's bottom rule; nothing
-                        // else.
-                        border_widths_pt: Some([
-                            Some(Length::Abs(0.0)),
-                            Some(Length::Abs(0.0)),
-                            None,
-                            Some(Length::Abs(0.0)),
-                        ]),
-                        ..RectElement::default()
-                    }),
-                    ..RegionRules::default()
-                },
                 body: RegionRules {
                     frame: Element::Set(RectElement {
                         color: Some(ThemeColor::Ink),
@@ -565,23 +570,31 @@ impl TableTheme {
     }
 
     /// Resolve a region's interior separators, cascading the region
-    /// slot over `all`'s. `None` means no rule is drawn there.
+    /// slot over `all`'s — through `body`'s for the stub, whose rules
+    /// are the body's child. `None` means no rule is drawn there.
     pub fn resolved_interior(
         &self,
         region: RuleRegion,
         orientation: InteriorOrientation,
     ) -> Option<LineElement> {
-        let (parent, slot) = match orientation {
+        let (all, body, slot) = match orientation {
             InteriorOrientation::Horizontal => (
                 &self.rules.all.horizontal,
+                &self.rules.body.horizontal,
                 &self.rules.region(region).horizontal,
             ),
             InteriorOrientation::Vertical => (
                 &self.rules.all.vertical,
+                &self.rules.body.vertical,
                 &self.rules.region(region).vertical,
             ),
         };
-        cascade_layers([parent, slot]).map(|l| l.cascade(&line_concrete_defaults()))
+        let layers: &[&Element<LineElement>] = if region == RuleRegion::Stub {
+            &[all, body, slot]
+        } else {
+            &[all, slot]
+        };
+        cascade_layers(layers.iter().copied()).map(|l| l.cascade(&line_concrete_defaults()))
     }
 
     /// Resolve any rule position to a concrete stroke. `None` means no
@@ -590,6 +603,16 @@ impl TableTheme {
     pub fn resolved_rule(&self, position: RulePosition) -> Option<ResolvedRule> {
         match position {
             RulePosition::Frame(region, side) => self.resolved_frame_side(region, side),
+            RulePosition::RowGroup => {
+                cascade_layers([&self.rules.all.horizontal, &self.rules.row_group]).map(|line| {
+                    let line = line.cascade(&line_concrete_defaults());
+                    ResolvedRule {
+                        color: line.color.expect("line defaults set a color"),
+                        linewidth_pt: line.linewidth_pt.expect("line defaults set a width"),
+                        linetype: line.linetype,
+                    }
+                })
+            }
             RulePosition::Interior(region, orientation) => self
                 .resolved_interior(region, orientation)
                 .map(|line| ResolvedRule {
@@ -601,18 +624,43 @@ impl TableTheme {
     }
 
     /// Resolve one side of a region's frame, cascading the region
-    /// slot over `all`'s frame. `None` means no rule is drawn there;
-    /// a side whose width resolves to zero is not drawn either.
+    /// slot over `all`'s frame — through `body`'s for the stub, whose
+    /// rules are the body's child. `None` means no rule is drawn
+    /// there; a side whose width resolves to zero is not drawn either.
     pub fn resolved_frame_side(&self, region: RuleRegion, side: FrameSide) -> Option<ResolvedRule> {
-        let rect = cascade_layers([&self.rules.all.frame, &self.rules.region(region).frame])?;
+        let (all, body, slot) = (
+            &self.rules.all.frame,
+            &self.rules.body.frame,
+            &self.rules.region(region).frame,
+        );
+        let layers: &[&Element<RectElement>] = if region == RuleRegion::Stub {
+            &[all, body, slot]
+        } else {
+            &[all, slot]
+        };
+        Self::resolve_rect_side(layers.iter().copied(), side)
+    }
+
+    /// Per-side resolution for a rect-backed rule slot, least
+    /// specific layer first: the side's `border_widths_pt` entry over
+    /// the rect's `linewidth_pt` over the concrete defaults.
+    fn resolve_rect_side<'a>(
+        layers: impl IntoIterator<Item = &'a Element<RectElement>>,
+        side: FrameSide,
+    ) -> Option<ResolvedRule> {
+        let rect = cascade_layers(layers)?;
         let defaults = line_concrete_defaults();
-        let linewidth_pt = rect.side_widths_pt()[side.index()]
+        let i = side.index();
+        let linewidth_pt = rect.side_widths_pt()[i]
             .or(defaults.linewidth_pt)
             .expect("line defaults set a width");
         Some(ResolvedRule {
-            color: rect.color.or(defaults.color).expect("defaults set a color"),
+            color: rect.side_colors()[i]
+                .clone()
+                .or(defaults.color)
+                .expect("defaults set a color"),
             linewidth_pt,
-            linetype: rect.linetype.or(defaults.linetype),
+            linetype: rect.side_linetypes()[i].clone().or(defaults.linetype),
         })
     }
 

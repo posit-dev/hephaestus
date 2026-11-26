@@ -335,6 +335,73 @@ fn text_element_cascade_merges_outline_fields_independently() {
 }
 
 #[test]
+fn rect_element_per_side_border_fields_fall_back_to_the_scalars() {
+    use std::sync::Arc;
+    let el = RectElement {
+        color: Some(ThemeColor::Ink),
+        linewidth_pt: Some(Length::Abs(1.0)),
+        linetype: Some(Arc::from([])),
+        border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
+        border_colors: Some([Some(ThemeColor::Accent), None, None, None]),
+        border_linetypes: None,
+        ..RectElement::default()
+    };
+    assert_eq!(el.side_widths_pt()[0], Some(Length::Abs(2.0)));
+    assert_eq!(el.side_widths_pt()[1], Some(Length::Abs(1.0)));
+    assert_eq!(el.side_colors()[0], Some(ThemeColor::Accent));
+    assert_eq!(el.side_colors()[3], Some(ThemeColor::Ink));
+    assert!(el.side_linetypes().iter().all(|l| l.is_some()));
+}
+
+#[test]
+fn rect_element_cascade_reanchors_per_side_fields_on_a_child_scalar() {
+    // The parent zeroes a side and colors another; a child that sets
+    // its own scalar color resolves its `None` sides against that
+    // color, not against the parent's per-side colors — but a child
+    // without a scalar inherits the parent's sides.
+    let parent = RectElement {
+        color: Some(ThemeColor::Ink),
+        border_colors: Some([
+            Some(ThemeColor::Accent),
+            Some(ThemeColor::Paper),
+            None,
+            None,
+        ]),
+        ..RectElement::default()
+    };
+    let child_scalar = RectElement {
+        color: Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+        border_colors: Some([None, Some(ThemeColor::Ink), None, None]),
+        ..RectElement::default()
+    };
+    let merged = child_scalar.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        [
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+        ]
+    );
+
+    let child_quiet = RectElement {
+        border_colors: Some([None, Some(ThemeColor::Ink), None, None]),
+        ..RectElement::default()
+    };
+    let merged = child_quiet.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        [
+            Some(ThemeColor::Accent),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Ink),
+        ]
+    );
+}
+
+#[test]
 fn text_concrete_defaults_leaves_text_stroke_unset() {
     let d = text_concrete_defaults();
     // `None` is the terminal "fill only" value — a concrete color here

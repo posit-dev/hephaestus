@@ -96,6 +96,14 @@ pub enum TableColumnRole {
 pub struct TableRow {
     /// The row's structural role.
     pub role: TableRowRole,
+    /// The row's row-group membership. Rows sharing a tag form one
+    /// group, and the `row_group` rule claims the boundaries where
+    /// two different groups meet — a group against ungrouped rows
+    /// (the heading above, an ungrouped stretch, the table's end)
+    /// carries no row-group rule. `None` opts the row out of
+    /// grouping. This is the one blessing a render reads; `role`
+    /// stays inert.
+    pub group: Option<u32>,
 }
 
 /// The structural role of a grid row.
@@ -252,6 +260,19 @@ impl Table {
     /// [`Table::row_role`] with [`TableRowRole::Footer`].
     pub fn footer_row(self, row: usize) -> Self {
         self.row_role(row, TableRowRole::Footer)
+    }
+
+    /// Tag grid row `row` as belonging to row group `group`. Rows
+    /// sharing a tag form one group; the `row_group` rule claims the
+    /// boundaries where two different groups meet. A consumer tagging
+    /// rows should also place the group's label — a full-width
+    /// [`TableCellKind::RowGroup`] cell or a stub-placed one —
+    /// itself; the tag only drives the rule.
+    pub fn row_group(mut self, row: usize, group: u32) -> Self {
+        self.rows
+            .resize_with(self.rows.len().max(row + 1), TableRow::default);
+        self.rows[row].group = Some(group);
+        self
     }
 
     /// Install a sparse theme override merged over the composition's
@@ -707,15 +728,30 @@ impl Table {
         // some theme layer or aesthetic set one.
         let border_of = |cell: &SolvedCell| {
             let bg = cell.background.as_ref()?;
-            let color = bg.color.clone()?;
-            let widths = bg.side_widths_pt().map(|w| {
+            let colors = bg.side_colors();
+            // A side without a color claims nothing — the per-side
+            // form of the scalar "a border exists only where a color
+            // is set".
+            let mut widths = bg.side_widths_pt().map(|w| {
                 w.map(|l| l.resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT) * pt_to_px)
                     .unwrap_or(0.0)
             });
+            for (w, c) in widths.iter_mut().zip(&colors) {
+                if c.is_none() {
+                    *w = 0.0;
+                }
+            }
             if widths.iter().all(|&w| w <= 0.0) {
                 return None;
             }
-            Some((widths, color.resolve(&theme.palette), bg.linetype.clone()))
+            Some((
+                widths,
+                colors.map(|c| {
+                    c.map(|c| c.resolve(&theme.palette))
+                        .unwrap_or(crate::color::Color::TRANSPARENT)
+                }),
+                bg.side_linetypes(),
+            ))
         };
         let borders: Vec<_> = solved.cells.iter().map(border_of).collect();
 
@@ -756,7 +792,39 @@ impl Table {
                 .reduce(|a, b| a.union(b))
         };
         let labels_box = region_box(RuleRegion::Labels);
+        let stub_box = region_box(RuleRegion::Stub);
         let body_box = region_box(RuleRegion::Body);
+        // The gridded extent the row-group separator spans.
+        let gridded_box = [labels_box, stub_box, body_box]
+            .into_iter()
+            .flatten()
+            .reduce(|a, b| a.union(b));
+
+        // Row-group boundaries, from the rows' group tags: a y where
+        // two *different* groups meet — a group against ungrouped
+        // rows (the heading above, an ungrouped stretch, the table's
+        // end) carries no row-group rule. Keyed by the boundary's y
+        // in bits — row tops are cell edges, so they appear verbatim
+        // in the edge walk below.
+        let mut row_tops: std::collections::HashMap<u16, f64> = std::collections::HashMap::new();
+        for c in &solved.cells {
+            row_tops
+                .entry(c.row)
+                .and_modify(|t| *t = t.min(c.rect.y0))
+                .or_insert(c.rect.y0);
+        }
+        let tag = |row: u16| self.rows.get(row as usize).and_then(|r| r.group);
+        let mut boundaries: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        for (&row, &top) in &row_tops {
+            if row == 0 {
+                continue;
+            }
+            if let (Some(above), Some(below)) = (tag(row - 1), tag(row)) {
+                if above != below {
+                    boundaries.insert(top.to_bits());
+                }
+            }
+        }
 
         let mut h_segments: Vec<(EdgeStyle, f64, f64, f64)> = Vec::new();
         let mut v_segments: Vec<(EdgeStyle, f64, f64, f64)> = Vec::new();
@@ -791,11 +859,18 @@ impl Table {
                 .flat_map(|&i| [solved.cells[i].rect.x0, solved.cells[i].rect.x1])
                 .collect();
             // The whole-table box runs the full table width, whatever
-            // the cells abutting it.
+            // the cells abutting it; a row-group boundary likewise
+            // spans the gridded extent.
             let on_box_top = bbox.is_some_and(|b| y == b.y0);
             let on_box_bottom = bbox.is_some_and(|b| y == b.y1);
             if let Some(b) = bbox.filter(|_| on_box_top || on_box_bottom) {
                 cuts.extend([b.x0, b.x1]);
+            }
+            let row_group_boundary = boundaries.contains(&y.to_bits());
+            if row_group_boundary {
+                if let Some(g) = gridded_box {
+                    cuts.extend([g.x0, g.x1]);
+                }
             }
             cuts.sort_by(f64::total_cmp);
             cuts.dedup();
@@ -844,6 +919,19 @@ impl Table {
                 );
 
                 best = None;
+                // The row-group separator claims every segment of a
+                // tag boundary, across the gridded width — whatever
+                // labels the group, and wherever the label sits.
+                // Claimed first so it wins ties over the interior
+                // rule it pre-empts.
+                const ROW_GROUP_RULE: u8 = 3;
+                if row_group_boundary && gridded_box.is_some_and(|g| x0 >= g.x0 && x1 <= g.x1) {
+                    consider!(
+                        rule_width(RulePosition::RowGroup),
+                        ROW_GROUP_RULE,
+                        EdgeStyle::Rule(RulePosition::RowGroup),
+                    );
+                }
                 // Same region on both sides: the region's interior
                 // rule. A boundary: each side's facing frame side.
                 match (above_region, below_region) {
@@ -890,7 +978,7 @@ impl Table {
                 // The adjacent cells' border claims, bottom side of
                 // the cells above and top side of the cells below.
                 for &i in above.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, color, linetype)) = &borders[i] {
+                    if let Some((widths, colors, linetypes)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -901,16 +989,16 @@ impl Table {
                             widths[2],
                             rank,
                             EdgeStyle::Cell {
-                                color: *color,
+                                color: colors[2],
                                 width_px: widths[2],
-                                linetype: linetype.clone(),
+                                linetype: linetypes[2].clone(),
                                 kind,
                             },
                         );
                     }
                 }
                 for &i in below.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, color, linetype)) = &borders[i] {
+                    if let Some((widths, colors, linetypes)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -921,9 +1009,9 @@ impl Table {
                             widths[0],
                             rank,
                             EdgeStyle::Cell {
-                                color: *color,
+                                color: colors[0],
                                 width_px: widths[0],
-                                linetype: linetype.clone(),
+                                linetype: linetypes[0].clone(),
                                 kind,
                             },
                         );
@@ -1056,7 +1144,7 @@ impl Table {
                 // Right side of the left cells, left side of the
                 // right cells.
                 for &i in left.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, color, linetype)) = &borders[i] {
+                    if let Some((widths, colors, linetypes)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -1067,16 +1155,16 @@ impl Table {
                             widths[1],
                             rank,
                             EdgeStyle::Cell {
-                                color: *color,
+                                color: colors[1],
                                 width_px: widths[1],
-                                linetype: linetype.clone(),
+                                linetype: linetypes[1].clone(),
                                 kind,
                             },
                         );
                     }
                 }
                 for &i in right.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, color, linetype)) = &borders[i] {
+                    if let Some((widths, colors, linetypes)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -1087,9 +1175,9 @@ impl Table {
                             widths[3],
                             rank,
                             EdgeStyle::Cell {
-                                color: *color,
+                                color: colors[3],
                                 width_px: widths[3],
-                                linetype: linetype.clone(),
+                                linetype: linetypes[3].clone(),
                                 kind,
                             },
                         );
@@ -1201,6 +1289,7 @@ impl Table {
         let rule_order = |style: &EdgeStyle| -> u8 {
             match style {
                 EdgeStyle::Rule(RulePosition::Interior(_, InteriorOrientation::Horizontal)) => 0,
+                EdgeStyle::Rule(RulePosition::RowGroup) => 0,
                 EdgeStyle::Rule(RulePosition::Interior(_, InteriorOrientation::Vertical)) => 1,
                 EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Labels, _)) => 2,
                 EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Header, _)) => 3,
@@ -1318,7 +1407,11 @@ pub enum TableCellKind {
         /// 0-based body row ordinal.
         row: usize,
     },
-    /// A full-width group label above a group of body rows.
+    /// A group label, whether a full-width row above the group or a
+    /// stub-column cell rowspanned over the group's rows. The
+    /// row-group rule doesn't follow the label: it claims the
+    /// boundaries between rows tagged with different groups (see
+    /// [`Table::row_group`]).
     RowGroup,
     /// A summary value, drawn after the body.
     Summary {
@@ -1797,6 +1890,7 @@ impl TableCell {
         let Some(el) = text_el else {
             return StyledCell {
                 kind: self.kind,
+                row: self.row,
                 run: None,
                 background,
                 align: HAlign::Start,
@@ -1821,8 +1915,19 @@ impl TableCell {
         let outline = text_outline_from(&el, &theme.palette, dpi);
         let rich = rich_chrome_for(&el, theme, dpi, images);
         let run = ChromeRun::shape(&self.text, &style, dpi, rich.as_ref());
+        // The `geom_label` padding rebalance: the top padding bumps up
+        // to at least the last line's descender and the bottom shrinks
+        // by the same amount, so the descender allocation below the
+        // baseline moves above the ascender. The visible glyphs sit
+        // centred in the cell whether or not the text descends ("men"
+        // balances like "jay"), at the cost of a shallower true
+        // descender's clearance to the cell edge.
+        let descender = run.last_line_descender();
+        let (pt, pr, pb, pl) = padding_px;
+        let padding_px = (pt.max(descender), pr, (pb - descender).max(0.0), pl);
         StyledCell {
             kind: self.kind,
+            row: self.row,
             run: Some(run),
             background,
             align,
@@ -1838,6 +1943,8 @@ impl TableCell {
 /// grid measure and the draw pass consume.
 struct StyledCell {
     kind: TableCellKind,
+    /// The grid row the cell's top edge sits in.
+    row: u16,
     /// `None` when the cascade hid the cell's text — the background
     /// and padding still occupy their space.
     run: Option<ChromeRun>,
@@ -1899,6 +2006,7 @@ impl InnerGrid {
             };
             cells.push(SolvedCell {
                 kind: styled.kind,
+                row: styled.row,
                 rect,
                 run: styled.run,
                 background: styled.background,
@@ -1926,6 +2034,8 @@ impl InnerGrid {
 /// shaped run, and everything the draw pass needs.
 struct SolvedCell {
     rect: Rect,
+    /// The grid row the cell's top edge sits in.
+    row: u16,
     run: Option<ChromeRun>,
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,

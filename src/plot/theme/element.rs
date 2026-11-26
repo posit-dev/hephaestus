@@ -374,17 +374,26 @@ pub struct RectElement {
     /// final resolved `Option<ThemeColor>` is `None` → no fill (the
     /// interior stays transparent), `Some(c)` → fill with `c`.
     pub fill: Option<ThemeColor>,
-    /// Border colour. Ignored when `linewidth_pt` resolves to 0.
+    /// Border colour. Ignored when `linewidth_pt` resolves to 0. A
+    /// `Some` side in `border_colors` overrides it on that side.
     pub color: Option<ThemeColor>,
     /// Border width. `Abs(0.0)` = no border drawn.
     pub linewidth_pt: Option<Length>,
-    /// Border dash pattern. Empty = solid border.
+    /// Border dash pattern. Empty = solid border. A `Some` side in
+    /// `border_linetypes` overrides it on that side.
     pub linetype: Option<Arc<[LinetypeStep]>>,
     /// Per-side border widths, `[top, right, bottom, left]`. A `Some`
     /// side overrides `linewidth_pt` on that side; a `None` side falls
-    /// back to `linewidth_pt`. Color and dash stay shared across
-    /// sides — the same split the markdown block border uses.
+    /// back to `linewidth_pt`.
     pub border_widths_pt: Option<[Option<Length>; 4]>,
+    /// Per-side border colours, `[top, right, bottom, left]`. A `Some`
+    /// side overrides `color` on that side; a `None` side falls back
+    /// to `color`.
+    pub border_colors: Option<[Option<ThemeColor>; 4]>,
+    /// Per-side border dash patterns, `[top, right, bottom, left]`. A
+    /// `Some` side overrides `linetype` on that side; a `None` side
+    /// falls back to `linetype`.
+    pub border_linetypes: Option<[Option<Arc<[LinetypeStep]>>; 4]>,
     /// Corner radius. `Abs(0.0)` = sharp corners.
     pub corner_radius: Option<Length>,
 }
@@ -398,10 +407,47 @@ impl RectElement {
             color: self.color.clone().or_else(|| parent.color.clone()),
             linewidth_pt: self.linewidth_pt.or(parent.linewidth_pt),
             linetype: self.linetype.clone().or_else(|| parent.linetype.clone()),
+            // A layer that sets its own `linewidth_pt` re-anchors the
+            // per-side fallback: its `None` sides stay `None` rather
+            // than inheriting the parent's per-side values, so a
+            // parent zeroing a side can't silence a child that set a
+            // width and left the side unset. `side_widths_pt` then
+            // resolves the `None` against the merged `linewidth_pt`,
+            // which is this layer's.
             border_widths_pt: match (&self.border_widths_pt, &parent.border_widths_pt) {
-                (Some(s), Some(p)) => Some(std::array::from_fn(|i| s[i].or(p[i]))),
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].or(if self.linewidth_pt.is_some() {
+                        None
+                    } else {
+                        p[i]
+                    })
+                })),
                 (Some(s), None) => Some(*s),
                 (None, p) => *p,
+            },
+            // Same re-anchor rule as the widths, with `color` /
+            // `linetype` as each side's scalar fallback.
+            border_colors: match (&self.border_colors, &parent.border_colors) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].clone().or(if self.color.is_some() {
+                        None
+                    } else {
+                        p[i].clone()
+                    })
+                })),
+                (Some(s), None) => Some(s.clone()),
+                (None, p) => p.clone(),
+            },
+            border_linetypes: match (&self.border_linetypes, &parent.border_linetypes) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].clone().or(if self.linetype.is_some() {
+                        None
+                    } else {
+                        p[i].clone()
+                    })
+                })),
+                (Some(s), None) => Some(s.clone()),
+                (None, p) => p.clone(),
             },
             corner_radius: self.corner_radius.or(parent.corner_radius),
         }
@@ -416,6 +462,29 @@ impl RectElement {
             None => [self.linewidth_pt; 4],
         }
     }
+
+    /// The effective border colour per side, `[top, right, bottom,
+    /// left]`: `border_colors` where a side is set, `color` elsewhere.
+    pub fn side_colors(&self) -> [Option<ThemeColor>; 4] {
+        match &self.border_colors {
+            Some(per_side) => {
+                std::array::from_fn(|i| per_side[i].clone().or_else(|| self.color.clone()))
+            }
+            None => std::array::from_fn(|_| self.color.clone()),
+        }
+    }
+
+    /// The effective border dash pattern per side, `[top, right,
+    /// bottom, left]`: `border_linetypes` where a side is set,
+    /// `linetype` elsewhere.
+    pub fn side_linetypes(&self) -> [Option<Arc<[LinetypeStep]>>; 4] {
+        match &self.border_linetypes {
+            Some(per_side) => {
+                std::array::from_fn(|i| per_side[i].clone().or_else(|| self.linetype.clone()))
+            }
+            None => std::array::from_fn(|_| self.linetype.clone()),
+        }
+    }
 }
 
 /// Concrete fallback values for a `RectElement` — paper fill, ink
@@ -428,6 +497,8 @@ fn build_rect_concrete_defaults() -> RectElement {
         linewidth_pt: Some(Length::Abs(1.0)),
         linetype: Some(Arc::from([])),
         border_widths_pt: None,
+        border_colors: None,
+        border_linetypes: None,
         corner_radius: Some(Length::Abs(0.0)),
     }
 }

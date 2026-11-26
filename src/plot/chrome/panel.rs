@@ -262,11 +262,12 @@ pub(crate) fn rect_element_corner_radius_px(rect: &RectElement, dpi: f64) -> f64
 }
 
 /// Stroke a [`RectElement`]'s border over an axis-aligned rect,
-/// honoring per-side `border_widths_pt`. A uniform border strokes as
-/// one closed path so `corner_radius` cooperates; mixed per-side
-/// widths group into contiguous same-width polyline chains (T → R →
-/// B → L) with sharp corners, the markdown block border's approach.
-/// A side whose width resolves to 0 is not drawn.
+/// honoring the per-side `border_widths_pt` / `border_colors` /
+/// `border_linetypes`. A border uniform in width, color and dash
+/// strokes as one closed path so `corner_radius` cooperates; mixed
+/// per-side styles group into contiguous same-style polyline chains
+/// (T → R → B → L) with sharp corners, the markdown block border's
+/// approach. A side whose width resolves to 0 is not drawn.
 pub(crate) fn stroke_rect_element_sides(
     scene: &mut dyn SceneBuilder,
     rect: &RectElement,
@@ -276,40 +277,56 @@ pub(crate) fn stroke_rect_element_sides(
 ) {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
-    let uniform = rect.linewidth_pt.or(defaults.linewidth_pt);
     let pt_to_px = dpi / 72.0;
+    // `side_widths_pt` already falls back to `linewidth_pt`; the
+    // concrete default covers a rect that sets neither.
     let widths_px = rect.side_widths_pt().map(|w| {
-        w.or(uniform)
+        w.or(defaults.linewidth_pt)
             .map(|l| l.resolve(1.0) * pt_to_px)
             .unwrap_or(0.0)
     });
     if widths_px.iter().all(|&w| w <= 0.0) {
         return;
     }
-    let color = rect
-        .color
-        .clone()
-        .or(defaults.color)
-        .expect("rect color default");
-    let brush = Brush::Solid(color.resolve(palette));
+    let colors = rect.side_colors().map(|c| {
+        c.or_else(|| defaults.color.clone())
+            .expect("rect color default")
+            .resolve(palette)
+    });
+    let linetypes = rect.side_linetypes().map(|l| {
+        l.or_else(|| defaults.linetype.clone())
+            .expect("rect linetype default")
+    });
+    // The style one side strokes with; contiguous sides sharing one
+    // draw as a single chain.
+    let side_style = |i: usize| (widths_px[i], colors[i], linetypes[i].clone());
 
-    if widths_px.iter().all(|&w| w == widths_px[0]) {
+    if (1..4).all(|i| side_style(i) == side_style(0)) {
         let radius_px = rect_element_corner_radius_px(rect, dpi);
         let path: Path = if radius_px > 0.0 {
             crate::primitives::rounded_rect(area, radius_px)
         } else {
             area.to_path(0.0)
         };
-        let stroke = stroke_from_rect_border(rect, dpi);
-        scene.stroke(&stroke, Affine::IDENTITY, &brush, None, &path, PickId::Skip);
+        let stroke = crate::plot::geom::resolve::build_stroke_for_pattern(
+            widths_px[0],
+            crate::stroke::Cap::Butt,
+            crate::stroke::Join::Miter,
+            &linetypes[0],
+            0.0,
+            dpi,
+        );
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            &Brush::Solid(colors[0]),
+            None,
+            &path,
+            PickId::Skip,
+        );
         return;
     }
 
-    let linetype = rect
-        .linetype
-        .clone()
-        .or(defaults.linetype)
-        .expect("rect linetype default");
     // Side i runs from corner i to corner i+1: T, R, B, L.
     let corners = [
         crate::geometry::Point::new(area.x0, area.y0),
@@ -319,27 +336,34 @@ pub(crate) fn stroke_rect_element_sides(
     ];
     let mut i = 0;
     while i < 4 {
-        let w = widths_px[i];
-        if w <= 0.0 {
+        let style = side_style(i);
+        if style.0 <= 0.0 {
             i += 1;
             continue;
         }
         let mut path = Path::new();
         path.move_to(corners[i]);
         let mut j = i;
-        while j < 4 && widths_px[j] == w {
+        while j < 4 && side_style(j) == style {
             path.line_to(corners[(j + 1) % 4]);
             j += 1;
         }
         let stroke = crate::plot::geom::resolve::build_stroke_for_pattern(
-            w,
+            style.0,
             crate::stroke::Cap::Butt,
             crate::stroke::Join::Miter,
-            &linetype,
+            &style.2,
             0.0,
             dpi,
         );
-        scene.stroke(&stroke, Affine::IDENTITY, &brush, None, &path, PickId::Skip);
+        scene.stroke(
+            &stroke,
+            Affine::IDENTITY,
+            &Brush::Solid(style.1),
+            None,
+            &path,
+            PickId::Skip,
+        );
         i = j;
     }
 }

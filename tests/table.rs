@@ -1431,6 +1431,113 @@ fn a_per_side_cell_border_draws_only_that_side_on_that_cell() {
 }
 
 #[test]
+fn a_body_frame_side_extends_under_the_stub() {
+    // The stub's rules cascade through the body's: a bottom border
+    // set on `body.frame` alone claims the bottom edge under the stub
+    // column too — no stub setting needed. The two region claims come
+    // out identical, so the tie rank (stub over body) decides, and the
+    // two segments abut with the same style.
+    let green = hephaestus::color::Color::from_rgb8(0, 128, 0);
+    let mut view = build();
+    view.update_theme(|theme| {
+        theme.table.rules.body.frame = Element::Set(RectElement {
+            color: Some(ThemeColor::Fixed(green)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.5)),
+            // The bottom side only.
+            border_widths_pt: Some([
+                Some(hephaestus::plot::theme::Length::Abs(0.0)),
+                Some(hephaestus::plot::theme::Length::Abs(0.0)),
+                None,
+                Some(hephaestus::plot::theme::Length::Abs(0.0)),
+            ]),
+            ..RectElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 700, 400);
+    let segments = stroke_segments(&ops);
+    let mut green_bottoms: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, part)| *c == green && bb.height() == 0.0 && part == "table_rule")
+        .map(|(bb, w, _, _)| (bb.x0, bb.x1, bb.y0, *w))
+        .collect();
+    assert_eq!(green_bottoms.len(), 2, "stub and body segments abut");
+    green_bottoms.sort_by(|a, b| f64::total_cmp(&a.0, &b.0));
+    let [stub_seg, body_seg] = [green_bottoms[0], green_bottoms[1]];
+    assert!(
+        (body_seg.0 - stub_seg.1).abs() < 0.5,
+        "the segments abut: {green_bottoms:?}"
+    );
+    assert!(
+        (stub_seg.2 - body_seg.2).abs() < 1e-6,
+        "same y: {green_bottoms:?}"
+    );
+    let px = 2.5 * 96.0 / 72.0;
+    assert!(
+        (stub_seg.3 - px).abs() < 1e-6 && (body_seg.3 - px).abs() < 1e-6,
+        "both drawn at the body's 2.5pt: {green_bottoms:?}"
+    );
+}
+
+#[test]
+fn a_per_side_color_differs_from_the_inherited_frame_color() {
+    // The stub inherits the body's red bottom frame through the
+    // cascade; a per-side `border_colors` on the stub frame turns its
+    // right border blue without recoloring the inherited bottom —
+    // per-side fields fall back to their scalar, not to a sibling
+    // side.
+    let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
+    let blue = hephaestus::color::Color::from_rgb8(0, 0, 255);
+    let zero = hephaestus::plot::theme::Length::Abs(0.0);
+    let mut view = build();
+    view.update_theme(|theme| {
+        theme.table.rules.body.frame = Element::Set(RectElement {
+            color: Some(ThemeColor::Fixed(red)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            border_widths_pt: Some([Some(zero), Some(zero), None, Some(zero)]),
+            ..RectElement::default()
+        });
+        theme.table.rules.stub.frame = Element::Set(RectElement {
+            // The scalar width re-anchors the `None` sides to 2pt —
+            // the right border — while the bottom, left `None` on
+            // every field, inherits the body's red 2pt rule.
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            border_widths_pt: Some([Some(zero), None, None, Some(zero)]),
+            border_colors: Some([None, Some(ThemeColor::Fixed(blue)), None, None]),
+            ..RectElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 700, 400);
+    let segments = stroke_segments(&ops);
+    // The bottom edge is red across its full width, stub segment
+    // included — the stub's per-side color touched the right side
+    // only.
+    let mut red_bottoms: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, part)| *c == red && bb.height() == 0.0 && part == "table_rule")
+        .collect();
+    red_bottoms.sort_by(|a, b| f64::total_cmp(&a.0.y0, &b.0.y0));
+    let bottom_y = red_bottoms
+        .iter()
+        .map(|(bb, _, _, _)| bb.y0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let at_bottom: Vec<_> = red_bottoms
+        .iter()
+        .filter(|(bb, _, _, _)| (bb.y0 - bottom_y).abs() < 0.5)
+        .collect();
+    assert_eq!(at_bottom.len(), 2, "stub and body segments both red");
+    // And the stub's right border is a blue vertical.
+    let blue_verticals: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, part)| *c == blue && bb.width() == 0.0 && part == "table_rule")
+        .collect();
+    assert_eq!(blue_verticals.len(), 1, "one blue stub right border");
+    assert!(
+        (blue_verticals[0].0.y1 - bottom_y).abs() < 0.5,
+        "the blue border meets the red bottom edge"
+    );
+}
+
+#[test]
 fn the_stub_carries_the_separator_as_its_right_border() {
     let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
     let mut view = build();
@@ -1787,4 +1894,286 @@ fn a_region_frame_dashes_via_linetype() {
         .filter(|op| matches!(op, Op::Stroke { stroke, .. } if !stroke.dash_pattern.is_empty()))
         .count();
     assert!(dashed > 0, "the body frame draws dashed");
+}
+
+/// A stub column, one body row, a full-width row group label, two
+/// more body rows. The label row shares its group's tag, so the one
+/// boundary is the label row's top edge.
+fn row_group_table(comp: &hephaestus::composition::Composition) -> Table {
+    use TableCellKind::*;
+    Table::new(comp, "summary")
+        .cells([
+            cell(ColumnLabel, 0, 0, "g"),
+            cell(ColumnLabel, 0, 1, "v"),
+            cell(Stub { row: 0 }, 1, 0, "a"),
+            cell(Body { row: 0 }, 1, 1, "1"),
+            cell(RowGroup, 2, 0, "Group").span(1, 2),
+            cell(Stub { row: 1 }, 3, 0, "b"),
+            cell(Body { row: 1 }, 3, 1, "2"),
+            cell(Stub { row: 2 }, 4, 0, "c"),
+            cell(Body { row: 2 }, 4, 1, "3"),
+        ])
+        .stub_column(0)
+        .row_group(1, 0)
+        .row_group(2, 1)
+        .row_group(3, 1)
+        .row_group(4, 1)
+}
+
+#[test]
+fn the_row_group_separator_spills_across_the_stub_column() {
+    let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut view = PlotComposition::new(&comp()).with_table(row_group_table(&comp()));
+    view.update_theme(|theme| {
+        theme.table.rules.row_group = Element::Set(LineElement {
+            color: Some(ThemeColor::Fixed(red)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    let segments = stroke_segments(&ops);
+    // The full table width, from the labels frame's top rule.
+    let full_width = segments
+        .iter()
+        .filter(|(bb, _, _, part)| part == "table_rule" && bb.height() == 0.0)
+        .map(|(bb, _, _, _)| bb.y0)
+        .fold(f64::INFINITY, f64::min);
+    let (fx0, fx1) = segments
+        .iter()
+        .find(|(bb, _, _, part)| part == "table_rule" && bb.height() == 0.0 && bb.y0 == full_width)
+        .map(|(bb, _, _, _)| (bb.x0, bb.x1))
+        .expect("a labels top rule");
+    let red: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, _)| *c == red && bb.height() == 0.0)
+        .collect();
+    // Three boundaries: the first group's top (at the heading
+    // separator), and one above and below the untagged label row.
+    assert_eq!(
+        red.len(),
+        1,
+        "the one group transition, at the label row's top: {red:?}"
+    );
+    for (bb, w, _, _) in &red {
+        assert!((w - 2.0 * 96.0 / 72.0).abs() < 1e-6, "drawn at 2pt");
+        assert!(
+            (bb.x0 - fx0).abs() < 0.5 && (bb.x1 - fx1).abs() < 0.5,
+            "the separator spans the stub column: {bb:?} vs {fx0}..{fx1}"
+        );
+    }
+}
+
+#[test]
+fn row_group_edges_preempt_the_body_interior_rule() {
+    let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut view = PlotComposition::new(&comp()).with_table(row_group_table(&comp()));
+    view.update_theme(|theme| {
+        theme.table.rules.body.horizontal = Element::Set(LineElement {
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(1.0)),
+            ..LineElement::default()
+        });
+        theme.table.rules.row_group = Element::Set(LineElement {
+            color: Some(ThemeColor::Fixed(red)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    let segments = stroke_segments(&ops);
+    // The group transition carries the 2pt red one; the ordinary
+    // body boundary (rows 3|4) keeps the 1pt ink interior rule.
+    let red_edges: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, part)| *c == red && bb.height() == 0.0 && part == "table_rule")
+        .collect();
+    assert_eq!(red_edges.len(), 1, "the group transition is red");
+    let ink_interior: Vec<_> = segments
+        .iter()
+        .filter(|(bb, w, c, part)| {
+            *c != red
+                && bb.height() == 0.0
+                && part == "table_rule"
+                && (*w - 96.0 / 72.0).abs() < 1e-6
+        })
+        .collect();
+    assert!(
+        ink_interior
+            .iter()
+            .any(|(bb, _, _, _)| bb.y0 > red_edges[0].0.y0
+                && (bb.x0 - red_edges[0].0.x0).abs() > 1.0),
+        "the 1pt interior rule continues between body rows: {ink_interior:?}"
+    );
+}
+
+#[test]
+fn row_group_cascades_over_all_horizontal() {
+    let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut view = PlotComposition::new(&comp()).with_table(row_group_table(&comp()));
+
+    // The boundary above the group label row: the closest rule y
+    // above the label's glyphs.
+    let boundary_y = |ops: &[Op]| {
+        let mut parts: Vec<Option<String>> = Vec::new();
+        let mut label_top = f64::INFINITY;
+        for op in ops {
+            match op {
+                Op::PushPickScope { scope } => parts.push(scope.name().map(str::to_owned)),
+                Op::PopPickScope => {
+                    parts.pop();
+                }
+                Op::DrawGlyphs(run)
+                    if parts
+                        .iter()
+                        .any(|n| n.as_deref() == Some("table_row_group")) =>
+                {
+                    for g in &run.glyphs {
+                        label_top = label_top.min(f64::from(g.y));
+                    }
+                }
+                _ => {}
+            }
+        }
+        stroke_segments(ops)
+            .iter()
+            .filter(|(bb, _, _, part)| part == "table_rule" && bb.height() == 0.0)
+            .map(|(bb, _, _, _)| bb.y0)
+            .filter(|&y| y < label_top)
+            .fold(f64::NEG_INFINITY, f64::max)
+    };
+    // Full gridded width, from the labels frame's top rule.
+    let full_extent = |ops: &[Op]| {
+        let top = stroke_segments(ops)
+            .iter()
+            .filter(|(bb, _, _, part)| part == "table_rule" && bb.height() == 0.0)
+            .map(|(bb, _, _, _)| bb.y0)
+            .fold(f64::INFINITY, f64::min);
+        stroke_segments(ops)
+            .iter()
+            .find(|(bb, _, _, _)| bb.y0 == top)
+            .map(|(bb, _, _, _)| (bb.x0, bb.x1))
+            .expect("a labels top rule")
+    };
+    let spans_at = |ops: &[Op], y: f64| {
+        stroke_segments(ops)
+            .into_iter()
+            .filter(|(bb, _, _, part)| {
+                part == "table_rule" && bb.height() == 0.0 && (bb.y0 - y).abs() < 0.5
+            })
+            .map(|(bb, _, _, _)| (bb.x0, bb.x1))
+            .collect::<Vec<_>>()
+    };
+
+    // Baseline: the label row's top edge carries only the stub
+    // frame's bottom — nothing spans the full width.
+    let ops = draw_calls(&mut view, 500, 300);
+    let y = boundary_y(&ops);
+    let (fx0, fx1) = full_extent(&ops);
+    assert!(
+        spans_at(&ops, y)
+            .iter()
+            .all(|&(x0, x1)| x1 - x0 < fx1 - fx0),
+        "no full-width rule at the boundary yet: {spans_at:?}",
+        spans_at = spans_at(&ops, y)
+    );
+
+    view.update_theme(|theme| {
+        // The shared interior fallback feeds the group separator.
+        theme.table.rules.all.horizontal = Element::Set(LineElement {
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(1.0)),
+            ..LineElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    assert!(
+        spans_at(&ops, y)
+            .iter()
+            .any(|&(x0, x1)| (x0 - fx0).abs() < 0.5 && (x1 - fx1).abs() < 0.5),
+        "the fallback spills the separator full width"
+    );
+
+    view.update_theme(|theme| {
+        theme.table.rules.row_group = Element::Set(LineElement {
+            color: Some(ThemeColor::Fixed(red)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    // The slot beats the fallback on its boundary.
+    let red_here = stroke_segments(&ops)
+        .into_iter()
+        .filter(|(bb, w, c, part)| {
+            *c == red
+                && part == "table_rule"
+                && bb.height() == 0.0
+                && (bb.y0 - y).abs() < 0.5
+                && (*w - 2.0 * 96.0 / 72.0).abs() < 1e-6
+        })
+        .count();
+    assert_eq!(red_here, 1, "the slot wins its boundary");
+}
+
+#[test]
+fn a_stub_placed_group_label_still_draws_the_separator() {
+    use TableCellKind::*;
+    let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary")
+        .cells([
+            cell(ColumnLabel, 0, 0, "g"),
+            cell(ColumnLabel, 0, 1, "v"),
+            cell(Stub { row: 0 }, 1, 0, "a"),
+            cell(Body { row: 0 }, 1, 1, "1"),
+            // The group label lives in the stub column, rowspanned
+            // over its rows — still a RowGroup cell.
+            cell(RowGroup, 2, 0, "G").span(2, 1),
+            cell(Body { row: 1 }, 2, 1, "2"),
+            cell(Body { row: 2 }, 3, 1, "3"),
+        ])
+        .stub_column(0)
+        .row_group(1, 0)
+        .row_group(2, 1)
+        .row_group(3, 1);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    view.update_theme(|theme| {
+        theme.table.rules.row_group = Element::Set(LineElement {
+            color: Some(ThemeColor::Fixed(red)),
+            linewidth_pt: Some(hephaestus::plot::theme::Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    let segments = stroke_segments(&ops);
+    // The full gridded width, from the labels frame's top rule.
+    let labels_top_y = segments
+        .iter()
+        .filter(|(bb, _, _, part)| part == "table_rule" && bb.height() == 0.0)
+        .map(|(bb, _, _, _)| bb.y0)
+        .fold(f64::INFINITY, f64::min);
+    let (fx0, fx1) = segments
+        .iter()
+        .find(|(bb, _, _, part)| {
+            part == "table_rule" && bb.height() == 0.0 && bb.y0 == labels_top_y
+        })
+        .map(|(bb, _, _, _)| (bb.x0, bb.x1))
+        .expect("a labels top rule");
+    let red: Vec<_> = segments
+        .iter()
+        .filter(|(bb, _, c, _)| *c == red && bb.height() == 0.0)
+        .collect();
+    // The one group transition — spanning the stub column even
+    // though the label lives only in it. The heading separator above
+    // the first group is not a group transition and stays put.
+    assert_eq!(red.len(), 1, "the group transition: {red:?}");
+    for (bb, w, _, _) in &red {
+        assert!((w - 2.0 * 96.0 / 72.0).abs() < 1e-6, "drawn at 2pt");
+        assert!(
+            (bb.x0 - fx0).abs() < 0.5 && (bb.x1 - fx1).abs() < 0.5,
+            "the separator spans the stub column: {bb:?} vs {fx0}..{fx1}"
+        );
+    }
 }

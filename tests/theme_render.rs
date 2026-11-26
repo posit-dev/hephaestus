@@ -684,3 +684,50 @@ fn per_side_panel_border_draws_only_the_set_sides() {
     assert!(panel_strokes.iter().any(|&w| (w - 2.0 * pt).abs() < 1e-9));
     assert!(panel_strokes.iter().any(|&w| (w - 4.0 * pt).abs() < 1e-9));
 }
+
+#[test]
+fn per_side_panel_border_colors_group_into_same_style_chains() {
+    // Top red, right and bottom blue, left unset: three strokes — one
+    // red top chain and one blue chain running right → bottom, with
+    // the styles differing only in color.
+    let red = rgb(1.0, 0.0, 0.0);
+    let blue = rgb(0.0, 0.0, 1.0);
+    let theme = Theme {
+        panel_border: Element::Set(RectElement {
+            linewidth_pt: Some(Length::Abs(1.5)),
+            border_widths_pt: Some([None, None, None, Some(Length::Abs(0.0))]),
+            border_colors: Some([
+                Some(ThemeColor::Fixed(red)),
+                Some(ThemeColor::Fixed(blue)),
+                Some(ThemeColor::Fixed(blue)),
+                None,
+            ]),
+            ..RectElement::default()
+        }),
+        ..Theme::default()
+    };
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+
+    let mut colors: Vec<hephaestus::color::Color> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(i, op)| {
+            matches!(op, Op::Stroke { .. })
+                && scene
+                    .scope_at(*i)
+                    .iter()
+                    .any(|s| s.name() == Some("panel_outline"))
+        })
+        .filter_map(|(_, op)| match op {
+            Op::Stroke {
+                brush: hephaestus::brush::Brush::Solid(c),
+                ..
+            } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    colors.sort_by_key(|c| c.to_rgba8().to_u32());
+    assert_eq!(colors, vec![red, blue], "one chain per style");
+}
