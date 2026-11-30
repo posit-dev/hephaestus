@@ -52,7 +52,7 @@ fn baseline_deg(side: AxisSide) -> f32 {
 /// as `None`.
 fn resolved_background(theme: &Theme, side: AxisSide) -> Option<RectElement> {
     let (ch, side_idx) = axis_side_to_channel_side(side);
-    theme.strip_background.resolve(ch, side_idx).cloned()
+    theme.plot.strip_background.resolve(ch, side_idx).cloned()
 }
 
 /// Look up the strip text element for `side`. `Blank` surfaces as
@@ -61,14 +61,14 @@ fn resolved_background(theme: &Theme, side: AxisSide) -> Option<RectElement> {
 /// fields.
 fn resolved_text(theme: &Theme, side: AxisSide) -> Option<TextElement> {
     let (ch, side_idx) = axis_side_to_channel_side(side);
-    theme.strip_text.resolve(ch, side_idx).cloned()
+    theme.plot.strip_text.resolve(ch, side_idx).cloned()
 }
 
-/// Resolve `theme.strip_padding` to a `(top, right, bottom, left)`
+/// Resolve `theme.plot.strip_padding` to a `(top, right, bottom, left)`
 /// tuple in pixels.
 fn strip_padding_px(theme: &Theme, dpi: f64) -> (f64, f64, f64, f64) {
     let root_pt = crate::plot::chrome::root_text_pt(theme);
-    let (mt, mr, mb, ml) = theme.strip_padding.resolve(root_pt);
+    let (mt, mr, mb, ml) = theme.plot.strip_padding.resolve(root_pt);
     (
         pt_to_px(mt, dpi),
         pt_to_px(mr, dpi),
@@ -524,7 +524,10 @@ mod tests {
     /// reads as a plain multiple of the line height.
     fn unpadded_theme() -> Theme {
         Theme {
-            strip_padding: Margin::ZERO,
+            plot: crate::plot::theme::PlotTheme {
+                strip_padding: Margin::ZERO,
+                ..crate::plot::theme::PlotTheme::default()
+            },
             ..Theme::default()
         }
     }
@@ -669,15 +672,19 @@ mod tests {
         // stacks it across the strip's thickness, leaving its position
         // along the panel edge — `align`'s axis — untouched.
         let base = Theme::default()
+            .plot
             .strip_text
             .resolve(0, 0)
             .cloned()
             .expect("strip text");
         let themed = |valign| Theme {
-            strip_text: Sided::new(TextElement {
-                valign: Some(valign),
-                ..base.clone()
-            }),
+            plot: crate::plot::theme::PlotTheme {
+                strip_text: Sided::new(TextElement {
+                    valign: Some(valign),
+                    ..base.clone()
+                }),
+                ..crate::plot::theme::PlotTheme::default()
+            },
             ..Theme::default()
         };
         let text = "Adelie";
@@ -753,10 +760,18 @@ mod tests {
     fn strip_text_margin_thickens_the_slot() {
         let plain = Theme::default();
         let with_margin = Theme {
-            strip_text: Sided::new(TextElement {
-                margin: Some(Margin::all(pt(4.0))),
-                ..plain.strip_text.resolve(0, 0).cloned().expect("strip text")
-            }),
+            plot: crate::plot::theme::PlotTheme {
+                strip_text: Sided::new(TextElement {
+                    margin: Some(Margin::all(pt(4.0))),
+                    ..plain
+                        .plot
+                        .strip_text
+                        .resolve(0, 0)
+                        .cloned()
+                        .expect("strip text")
+                }),
+                ..crate::plot::theme::PlotTheme::default()
+            },
             ..Theme::default()
         };
         let bare = measure("Setosa", AxisSide::Top, &plain).height_at(400.0, DPI);

@@ -1,0 +1,6 @@
+# Spawned threads default to a 2 MiB stack. The document writer's
+# PNG re-encode peaks just past that in a debug build — miniz_oxide's
+# deflate buffers on top of the write path's frames — which overflows
+# test threads in the document suites. Give spawned threads 8 MiB.
+[env]
+RUST_MIN_STACK = "8388608"

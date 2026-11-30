@@ -466,7 +466,7 @@ pub(crate) fn draw_polygon_fill_and_stroke(
             spec.xform,
             spec.pick,
             ctx.shapes,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme.plot.geom.marker_outline_pt,
             ctx.dpi,
         );
     }

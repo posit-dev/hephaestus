@@ -22,7 +22,7 @@ use crate::plot::pick::{item_scope, part_scope, PlotPart};
 use crate::plot::projection::PolarProjection;
 use crate::plot::scale::Scale;
 use crate::plot::theme::{HAlign, Theme};
-use crate::primitives::{segment, PolylineSampler};
+use crate::primitives::PolylineSampler;
 use crate::scales::breaks::DEFAULT_BREAK_COUNT;
 use crate::scales::chrome::AxisSide;
 use crate::scales::value::Value;
@@ -209,13 +209,13 @@ pub fn draw_angular_axis(
         if let Some(minor_brush) = chrome_style.minor_brush.as_ref() {
             scene.push_pick_scope(&part_scope(PlotPart::AxisMinorTick));
             scene.push_pick_scope(&item_scope(break_index as u32));
-            scene.stroke(
+            crate::plot::chrome::panel::stroke_segment_styled(
+                scene,
                 &chrome_style.minor_stroke,
-                Affine::IDENTITY,
+                chrome_style.minor_style,
                 minor_brush,
-                None,
-                &segment(on_ring, tick_end),
-                PickId::Skip,
+                on_ring,
+                tick_end,
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -246,13 +246,13 @@ pub fn draw_angular_axis(
         {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            scene.stroke(
+            crate::plot::chrome::panel::stroke_segment_styled(
+                scene,
                 tick_stroke,
-                Affine::IDENTITY,
+                chrome_style.tick_style,
                 tick_brush,
-                None,
-                &segment(on_ring, tick_end),
-                PickId::Skip,
+                on_ring,
+                tick_end,
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();

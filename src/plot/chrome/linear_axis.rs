@@ -18,7 +18,6 @@
 use crate::brush::Brush;
 use crate::color::{rgb, Color};
 use crate::geometry::{Affine, Point};
-use crate::path::Path;
 use crate::pick::PickId;
 use crate::plot::chrome::text::{ChromeRun, RichChrome};
 use crate::plot::geom::resolve::build_stroke_for_pattern;
@@ -108,10 +107,13 @@ pub(crate) fn px_to_pt(px: f64, dpi: f64) -> f64 {
 pub(crate) struct AxisChromeStyle {
     pub line_brush: Option<Brush>,
     pub line_stroke: Stroke,
+    pub line_style: crate::plot::theme::LineStyle,
     pub tick_brush: Option<Brush>,
     pub tick_stroke: Stroke,
+    pub tick_style: crate::plot::theme::LineStyle,
     pub minor_brush: Option<Brush>,
     pub minor_stroke: Stroke,
+    pub minor_style: crate::plot::theme::LineStyle,
     pub tick_length_px: f64,
     pub minor_tick_length_px: f64,
     pub gap_px: f64,
@@ -164,26 +166,46 @@ impl AxisChromeStyle {
         let line_color =
             |el: &LineElement| -> Color { resolve_line_color(el, &line_defaults).resolve(palette) };
 
-        let (line_brush, line_stroke) = match &resolved.line {
-            Some(el) => (
-                Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
-            ),
-            None => (None, fallback_stroke()),
+        let style_of = |el: &LineElement| {
+            el.style
+                .or(line_defaults.style)
+                .expect("line style default")
         };
-        let (tick_brush, tick_stroke) = match &resolved.ticks {
+        let (line_brush, line_stroke, line_style) = match &resolved.line {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
                 stroke_from_line_element(el, dpi),
+                style_of(el),
             ),
-            None => (None, fallback_stroke()),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
         };
-        let (minor_brush, minor_stroke) = match &resolved.ticks_minor {
+        let (tick_brush, tick_stroke, tick_style) = match &resolved.ticks {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
                 stroke_from_line_element(el, dpi),
+                style_of(el),
             ),
-            None => (None, fallback_stroke()),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
+        };
+        let (minor_brush, minor_stroke, minor_style) = match &resolved.ticks_minor {
+            Some(el) => (
+                Some(mk_brush(line_color(el))),
+                stroke_from_line_element(el, dpi),
+                style_of(el),
+            ),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
         };
 
         let (text_style, text_brush, text_outline, rich, draw_labels) = match &resolved.text {
@@ -218,10 +240,13 @@ impl AxisChromeStyle {
         Self {
             line_brush,
             line_stroke,
+            line_style,
             tick_brush,
             tick_stroke,
+            tick_style,
             minor_brush,
             minor_stroke,
+            minor_style,
             tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT), dpi),
             minor_tick_length_px: pt_to_px(
                 resolved.tick_length_minor.resolve(MINOR_TICK_LENGTH_PT),
@@ -512,7 +537,14 @@ pub(crate) fn draw_linear_axis_at(
     // Baseline.
     if let Some(brush) = &style.line_brush {
         scene.push_pick_scope(&part_scope(PlotPart::AxisLine));
-        stroke_line(scene, &style.line_stroke, brush, start, end);
+        stroke_line(
+            scene,
+            &style.line_stroke,
+            style.line_style,
+            brush,
+            start,
+            end,
+        );
         scene.pop_pick_scope();
     }
 
@@ -532,7 +564,14 @@ pub(crate) fn draw_linear_axis_at(
                 pos.y + style.minor_tick_length_px * ty,
             );
             scene.push_pick_scope(&item_scope(break_index as u32));
-            stroke_line(scene, &style.minor_stroke, brush, pos, tick_end);
+            stroke_line(
+                scene,
+                &style.minor_stroke,
+                style.minor_style,
+                brush,
+                pos,
+                tick_end,
+            );
             scene.pop_pick_scope();
         }
         scene.pop_pick_scope();
@@ -561,7 +600,14 @@ pub(crate) fn draw_linear_axis_at(
         if let Some(tick_brush) = &style.tick_brush {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            stroke_line(scene, &style.tick_stroke, tick_brush, pos, tick_end);
+            stroke_line(
+                scene,
+                &style.tick_stroke,
+                style.tick_style,
+                tick_brush,
+                pos,
+                tick_end,
+            );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
@@ -660,16 +706,15 @@ fn lerp(a: Point, b: Point, t: f64) -> Point {
     Point::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
 }
 
-fn line_path(p0: Point, p1: Point) -> Path {
-    let mut p = Path::new();
-    p.move_to(p0);
-    p.line_to(p1);
-    p
-}
-
-fn stroke_line(scene: &mut dyn SceneBuilder, stroke: &Stroke, brush: &Brush, p0: Point, p1: Point) {
-    let path = line_path(p0, p1);
-    scene.stroke(stroke, Affine::IDENTITY, brush, None, &path, PickId::Skip);
+fn stroke_line(
+    scene: &mut dyn SceneBuilder,
+    stroke: &Stroke,
+    style: crate::plot::theme::LineStyle,
+    brush: &Brush,
+    p0: Point,
+    p1: Point,
+) {
+    crate::plot::chrome::panel::stroke_segment_styled(scene, stroke, style, brush, p0, p1);
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

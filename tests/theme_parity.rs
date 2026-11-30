@@ -128,7 +128,7 @@ fn axis_text_theme(edit: impl FnOnce(&mut TextElement)) -> Theme {
     let mut theme = Theme::default();
     let mut el = TextElement::default();
     edit(&mut el);
-    theme.axis.all.text = hephaestus::plot::theme::Element::Set(el);
+    theme.plot.axis.all.text = hephaestus::plot::theme::Element::Set(el);
     theme
 }
 

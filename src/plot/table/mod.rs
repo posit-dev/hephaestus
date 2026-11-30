@@ -130,7 +130,6 @@ pub struct Table {
     /// Grid-row-indexed structural blessings, same padding rule.
     rows: Vec<TableRow>,
     theme_override: Option<ThemePart>,
-    theme_variant: Option<String>,
 }
 
 impl Table {
@@ -164,7 +163,6 @@ impl Table {
             columns: Vec::new(),
             rows: Vec::new(),
             theme_override: None,
-            theme_variant: None,
         })
     }
 
@@ -180,14 +178,12 @@ impl Table {
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
         theme_override: Option<ThemePart>,
-        theme_variant: Option<String>,
     ) -> Result<Self, PlotError> {
         let mut table = Self::try_new(composition, patch_id)?;
         table.cells = cells;
         table.columns = columns;
         table.rows = rows;
         table.theme_override = theme_override;
-        table.theme_variant = theme_variant;
         table.validate()?;
         Ok(table)
     }
@@ -266,8 +262,14 @@ impl Table {
     /// sharing a tag form one group; the `row_group` rule claims the
     /// boundaries where two different groups meet. A consumer tagging
     /// rows should also place the group's label — a full-width
-    /// [`TableCellKind::RowGroup`] cell or a stub-placed one —
-    /// itself; the tag only drives the rule.
+    /// [`TableCellKind::RowGroup`] cell or a stub-placed
+    /// [`TableCellKind::StubRowGroup`] one — itself; the tag only
+    /// drives the rule. Tag the label row as
+    /// well — an untagged label row splits the group in two, so no
+    /// boundary registers above it. Which tag the label row carries
+    /// chooses the band's framing: the group's own tag draws the
+    /// separator above the band only; a tag of its own draws one on
+    /// both edges, boxing the band.
     pub fn row_group(mut self, row: usize, group: u32) -> Self {
         self.rows
             .resize_with(self.rows.len().max(row + 1), TableRow::default);
@@ -279,13 +281,6 @@ impl Table {
     /// theme for this table only.
     pub fn theme_override(mut self, part: ThemePart) -> Self {
         self.theme_override = Some(part);
-        self
-    }
-
-    /// Opt into a named [`TableTheme`] variant registered on the theme
-    /// via [`Theme::with_table_variant`].
-    pub fn theme_variant(mut self, name: impl Into<String>) -> Self {
-        self.theme_variant = Some(name.into());
         self
     }
 
@@ -311,11 +306,6 @@ impl Table {
     /// The table's sparse theme override, if set.
     pub fn theme_override_ref(&self) -> Option<&ThemePart> {
         self.theme_override.as_ref()
-    }
-
-    /// The named theme variant the table opted into, if any.
-    pub fn theme_variant_ref(&self) -> Option<&str> {
-        self.theme_variant.as_deref()
     }
 
     /// The grid dimensions the cells imply: `(rows, columns)`.
@@ -416,9 +406,9 @@ impl Table {
 
     // ── Layout and drawing ───────────────────────────────────────────
 
-    /// Attach the table's measured panel cell to `patch`. The outer
-    /// margin band is the shared `theme.margin` plus the table
-    /// theme's own `margin`.
+    /// Attach the table's measured panel cell to `patch`. The shared
+    /// `theme.margin` band is already on the patch from
+    /// `apply_plot_chrome`, as it is for a plot.
     pub(crate) fn wire_panel(
         &self,
         patch: Patch,
@@ -427,21 +417,6 @@ impl Table {
         dpi: f64,
         images: &Arc<crate::image_registry::ImageRegistry>,
     ) -> Patch {
-        let table_theme = theme.table_for(self.theme_variant.as_deref());
-        let root_pt = root_text_pt(theme);
-        // `apply_plot_chrome` has already set the patch margin from
-        // `theme.margin`; `Patch::margin` replaces rather than
-        // accumulates, so the combined band is rebuilt here from both.
-        let (st, sr, sb, sl) = theme.margin.resolve(root_pt);
-        let (mt, mr, mb, ml) = table_theme.margin.resolve(root_pt);
-        let pt_to_px = dpi / 72.0;
-        let mut patch = patch;
-        let inset = crate::layout::Inset::default()
-            .top(Extent::px((st + mt) * pt_to_px))
-            .right(Extent::px((sr + mr) * pt_to_px))
-            .bottom(Extent::px((sb + mb) * pt_to_px))
-            .left(Extent::px((sl + ml) * pt_to_px));
-        patch = patch.margin(inset);
         if let Err(e) = self.validate() {
             panic!("{e}");
         }
@@ -489,7 +464,7 @@ impl Table {
             scene.pop_pick_scope();
             return;
         };
-        let table_theme = theme.table_for(self.theme_variant.as_deref());
+        let table_theme = &theme.table;
         let dx = match table_theme.halign {
             HAlign::Start | HAlign::Justify => 0.0,
             HAlign::Center => (panel.width() - bbox.width()) / 2.0,
@@ -502,13 +477,33 @@ impl Table {
         };
         let offset = crate::geometry::Vec2::new(panel.x0 - bbox.x0 + dx, panel.y0 - bbox.y0 + dy);
         let translate = |r: Rect| r + offset;
+        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * dpi / 144.0;
 
-        // Backgrounds first, under every rule and label.
+        // Backgrounds first, under every rule and label. Each fill
+        // overhangs its right and bottom edges by half a device pixel
+        // (clamped to the table's bounds): two abutting fills at a
+        // fractional edge would otherwise antialias into a faint
+        // seam of the color behind them.
+        let overhang = 0.5 * 96.0 / dpi;
+        let bounds = translate(bbox);
         for cell in &solved.cells {
             let Some(bg) = &cell.background else {
                 continue;
             };
-            let rect = translate(cell.rect);
+            let claim = translate(claim_rect(cell, half_gap));
+            // A spanner's geometry is deliberate spacing; the
+            // overhang is for fills that share their whole edge
+            // with a neighbor.
+            let rect = if matches!(cell.kind, TableCellKind::Spanner) {
+                claim
+            } else {
+                Rect::new(
+                    claim.x0,
+                    claim.y0,
+                    (claim.x1 + overhang).min(bounds.x1),
+                    (claim.y1 + overhang).min(bounds.y1),
+                )
+            };
             let defaults = rect_concrete_defaults();
             let bg = bg.cascade(&defaults);
             let Some(fill) = &bg.fill else {
@@ -616,6 +611,16 @@ impl Table {
             return;
         }
         let pt_to_px = dpi / 72.0;
+        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * pt_to_px / 2.0;
+        // The rect a cell's border claims sit on. Region boxes and
+        // bounding extents keep the full track rects: a spanner's gap
+        // trims its own claims, never the blocks' inference extents
+        // or the row-group separator's reach.
+        let claim_rects: Vec<Rect> = solved
+            .cells
+            .iter()
+            .map(|c| claim_rect(c, half_gap))
+            .collect();
 
         let draw_rule = |scene: &mut dyn SceneBuilder,
                          position: RulePosition,
@@ -633,31 +638,48 @@ impl Table {
             }
             // Butt caps and miter joins, matching cell borders: square
             // ends that don't poke past the edge.
-            let mut stroke = Stroke::new(width_px)
+            let stroke = Stroke::new(width_px)
                 .with_caps(crate::stroke::Cap::Butt)
                 .with_join(crate::stroke::Join::Miter);
-            if let Some(pattern) = rule
-                .linetype
-                .as_ref()
-                .filter(|p| crate::linetype::is_marker_free(p))
-            {
-                if let Some(dashes) = crate::linetype::to_kurbo_dashes(pattern, width_px) {
-                    stroke = stroke.with_dashes(0.0, dashes);
-                }
-            }
             let color = rule.color;
-            let mut path = crate::path::Path::new();
-            path.move_to(from);
-            path.line_to(to);
+            let brush = crate::brush::Brush::Solid(color.resolve(&theme.palette));
+            let line_style = rule.style;
+            // A double rule strokes twice at ±⅓ of its width along
+            // the edge's normal.
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            let len = dx.hypot(dy);
+            if len == 0.0 {
+                return;
+            }
+            let (nx, ny) = (-dy / len, dx / len);
             scene.push_pick_scope(&part_scope(PlotPart::TableRule));
-            scene.stroke(
-                &stroke,
-                Affine::IDENTITY,
-                &crate::brush::Brush::Solid(color.resolve(&theme.palette)),
-                None,
-                &path,
-                PickId::Skip,
-            );
+            for &(sub_w, off) in line_style
+                .substrokes(width_px)
+                .iter()
+                .take(line_style.count())
+            {
+                let mut stroke = stroke.clone();
+                stroke.width = sub_w;
+                if let Some(pattern) = rule
+                    .linetype
+                    .as_ref()
+                    .filter(|p| crate::linetype::is_marker_free(p))
+                {
+                    if let Some(dashes) = crate::linetype::to_kurbo_dashes(pattern, sub_w) {
+                        stroke = stroke.with_dashes(0.0, dashes);
+                    }
+                }
+                let mut path = crate::path::Path::new();
+                path.move_to(crate::geometry::Point::new(
+                    from.x + nx * off,
+                    from.y + ny * off,
+                ));
+                path.line_to(crate::geometry::Point::new(
+                    to.x + nx * off,
+                    to.y + ny * off,
+                ));
+                scene.stroke(&stroke, Affine::IDENTITY, &brush, None, &path, PickId::Skip);
+            }
             scene.pop_pick_scope();
         };
 
@@ -689,6 +711,7 @@ impl Table {
                 color: crate::color::Color,
                 width_px: f64,
                 linetype: Option<Arc<[crate::scales::value::LinetypeStep]>>,
+                style: crate::plot::theme::LineStyle,
                 kind: TableCellKind,
             },
         }
@@ -699,25 +722,34 @@ impl Table {
                 TableCellKind::Spanner | TableCellKind::ColumnLabel | TableCellKind::StubHead => {
                     RuleRegion::Labels
                 }
-                TableCellKind::Stub { .. } => RuleRegion::Stub,
-                TableCellKind::Body { .. }
-                | TableCellKind::RowGroup
-                | TableCellKind::Summary { .. }
-                | TableCellKind::Footnote => RuleRegion::Body,
-                TableCellKind::Caption => RuleRegion::Footer,
+                TableCellKind::Stub { .. } | TableCellKind::StubRowGroup => RuleRegion::Stub,
+                TableCellKind::Body { .. } | TableCellKind::RowGroup => RuleRegion::Body,
+                // Summaries are their own region so the summary frame
+                // boxes each run: a summary/summary edge is a
+                // same-region interior and claims nothing. Grand
+                // summaries nest one deeper.
+                TableCellKind::Summary { .. } => RuleRegion::Summary,
+                TableCellKind::GrandSummary { .. } => RuleRegion::GrandSummary,
+                // Footnotes join the caption outside the body box,
+                // matching gt's `<tfoot>`: the body's bottom rule
+                // closes above them.
+                TableCellKind::Footnote | TableCellKind::Caption => RuleRegion::Footer,
             }
         };
         // Tie ranks for the regions — the gt attribution: the
         // subtitle → labels edge belongs to the labels block, the
-        // stub | body edge to the stub.
+        // stub | body edge to the stub, and the summary | grand
+        // summary edge to the grand summary that marks it.
         let rank = |region: RuleRegion| -> u8 {
             match region {
                 RuleRegion::Labels => 3,
                 RuleRegion::Header => 4,
                 RuleRegion::Stub => 5,
                 RuleRegion::Body => 6,
-                RuleRegion::Footer => 7,
-                RuleRegion::All => 8,
+                RuleRegion::GrandSummary => 7,
+                RuleRegion::Summary => 8,
+                RuleRegion::Footer => 9,
+                RuleRegion::All => 10,
             }
         };
 
@@ -751,6 +783,8 @@ impl Table {
                         .unwrap_or(crate::color::Color::TRANSPARENT)
                 }),
                 bg.side_linetypes(),
+                bg.side_styles()
+                    .map(|s| s.unwrap_or(crate::plot::theme::LineStyle::Single)),
             ))
         };
         let borders: Vec<_> = solved.cells.iter().map(border_of).collect();
@@ -799,6 +833,24 @@ impl Table {
             .into_iter()
             .flatten()
             .reduce(|a, b| a.union(b));
+
+        // A row-group label's border claims run from its own left
+        // edge to the gridded right edge — the reach of the band it
+        // labels — so a stub-placed label styles the band's whole
+        // edge, not only its own column's stretch of it. The claim
+        // does not extend *left*: the columns there belong to outer
+        // group labels, which a nested label's borders must not cut.
+        let claim_x = |i: usize| {
+            let r = &claim_rects[i];
+            if matches!(
+                solved.cells[i].kind,
+                TableCellKind::RowGroup | TableCellKind::StubRowGroup
+            ) {
+                gridded_box.map_or((r.x0, r.x1), |g| (r.x0.max(g.x0), g.x1))
+            } else {
+                (r.x0, r.x1)
+            }
+        };
 
         // Row-group boundaries, from the rows' group tags: a y where
         // two *different* groups meet — a group against ungrouped
@@ -856,7 +908,10 @@ impl Table {
             let mut cuts: Vec<f64> = above
                 .iter()
                 .chain(&below)
-                .flat_map(|&i| [solved.cells[i].rect.x0, solved.cells[i].rect.x1])
+                .flat_map(|&i| {
+                    let (cx0, cx1) = claim_x(i);
+                    [cx0, cx1]
+                })
                 .collect();
             // The whole-table box runs the full table width, whatever
             // the cells abutting it; a row-group boundary likewise
@@ -877,8 +932,8 @@ impl Table {
             for w in cuts.windows(2) {
                 let (x0, x1) = (w[0], w[1]);
                 let cover = |i: usize| {
-                    let r = &solved.cells[i].rect;
-                    r.x0 <= x0 && r.x1 >= x1
+                    let (cx0, cx1) = claim_x(i);
+                    cx0 <= x0 && cx1 >= x1
                 };
                 // The region a segment side belongs to: the most
                 // specific region among the covering cells, or the
@@ -921,11 +976,21 @@ impl Table {
                 best = None;
                 // The row-group separator claims every segment of a
                 // tag boundary, across the gridded width — whatever
-                // labels the group, and wherever the label sits.
-                // Claimed first so it wins ties over the interior
-                // rule it pre-empts.
+                // labels the group, and wherever the label sits —
+                // except where a rowspanned cell crosses the boundary:
+                // no rule draws through a cell's interior, so an
+                // outer group label spanning several inner groups is
+                // cut only where it actually ends. Claimed first so
+                // it wins ties over the interior rule it pre-empts.
+                let in_cell_interior = solved
+                    .cells
+                    .iter()
+                    .any(|c| c.rect.x0 <= x0 && c.rect.x1 >= x1 && c.rect.y0 < y && y < c.rect.y1);
                 const ROW_GROUP_RULE: u8 = 3;
-                if row_group_boundary && gridded_box.is_some_and(|g| x0 >= g.x0 && x1 <= g.x1) {
+                if row_group_boundary
+                    && !in_cell_interior
+                    && gridded_box.is_some_and(|g| x0 >= g.x0 && x1 <= g.x1)
+                {
                     consider!(
                         rule_width(RulePosition::RowGroup),
                         ROW_GROUP_RULE,
@@ -978,7 +1043,7 @@ impl Table {
                 // The adjacent cells' border claims, bottom side of
                 // the cells above and top side of the cells below.
                 for &i in above.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, colors, linetypes)) = &borders[i] {
+                    if let Some((widths, colors, linetypes, styles)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -992,13 +1057,14 @@ impl Table {
                                 color: colors[2],
                                 width_px: widths[2],
                                 linetype: linetypes[2].clone(),
+                                style: styles[2],
                                 kind,
                             },
                         );
                     }
                 }
                 for &i in below.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, colors, linetypes)) = &borders[i] {
+                    if let Some((widths, colors, linetypes, styles)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -1012,6 +1078,7 @@ impl Table {
                                 color: colors[0],
                                 width_px: widths[0],
                                 linetype: linetypes[0].clone(),
+                                style: styles[0],
                                 kind,
                             },
                         );
@@ -1024,26 +1091,24 @@ impl Table {
         }
 
         // Vertical edges, symmetrically; every interior vertical edge
-        // between two gridded cells is a column separator.
-        let mut xs: Vec<f64> = solved
-            .cells
-            .iter()
-            .flat_map(|c| [c.rect.x0, c.rect.x1])
-            .collect();
+        // between two gridded cells is a column separator. The walk
+        // uses the track rects, not the claim rects: `spanner_gap`
+        // trims horizontal strokes only, and the inset spanner edges
+        // would otherwise spawn spurious interior column rules.
+        let track_rects: Vec<Rect> = solved.cells.iter().map(|c| c.rect).collect();
+        let mut xs: Vec<f64> = track_rects.iter().flat_map(|r| [r.x0, r.x1]).collect();
         xs.sort_by(f64::total_cmp);
         xs.dedup();
         for &x in &xs {
-            let left: Vec<usize> = solved
-                .cells
+            let left: Vec<usize> = track_rects
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| (c.rect.x1 == x).then_some(i))
+                .filter_map(|(i, r)| (r.x1 == x).then_some(i))
                 .collect();
-            let right: Vec<usize> = solved
-                .cells
+            let right: Vec<usize> = track_rects
                 .iter()
                 .enumerate()
-                .filter_map(|(i, c)| (c.rect.x0 == x).then_some(i))
+                .filter_map(|(i, r)| (r.x0 == x).then_some(i))
                 .collect();
             if left.is_empty() && right.is_empty() {
                 continue;
@@ -1051,7 +1116,7 @@ impl Table {
             let mut cuts: Vec<f64> = left
                 .iter()
                 .chain(&right)
-                .flat_map(|&i| [solved.cells[i].rect.y0, solved.cells[i].rect.y1])
+                .flat_map(|&i| [track_rects[i].y0, track_rects[i].y1])
                 .collect();
             // The whole-table box's left and right edges, full height.
             let on_box_left = bbox.is_some_and(|b| x == b.x0);
@@ -1064,7 +1129,7 @@ impl Table {
             for w in cuts.windows(2) {
                 let (y0, y1) = (w[0], w[1]);
                 let cover = |i: usize| {
-                    let r = &solved.cells[i].rect;
+                    let r = &track_rects[i];
                     r.y0 <= y0 && r.y1 >= y1
                 };
                 let band_of = |cells: &[usize], infer: Option<RuleRegion>| {
@@ -1144,7 +1209,7 @@ impl Table {
                 // Right side of the left cells, left side of the
                 // right cells.
                 for &i in left.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, colors, linetypes)) = &borders[i] {
+                    if let Some((widths, colors, linetypes, styles)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -1158,13 +1223,14 @@ impl Table {
                                 color: colors[1],
                                 width_px: widths[1],
                                 linetype: linetypes[1].clone(),
+                                style: styles[1],
                                 kind,
                             },
                         );
                     }
                 }
                 for &i in right.iter().filter(|&&i| cover(i)) {
-                    if let Some((widths, colors, linetypes)) = &borders[i] {
+                    if let Some((widths, colors, linetypes, styles)) = &borders[i] {
                         let kind = solved.cells[i].kind;
                         let rank = if region_of(kind) == RuleRegion::Labels {
                             LABELS_CELL
@@ -1178,6 +1244,7 @@ impl Table {
                                 color: colors[3],
                                 width_px: widths[3],
                                 linetype: linetypes[3].clone(),
+                                style: styles[3],
                                 kind,
                             },
                         );
@@ -1197,17 +1264,20 @@ impl Table {
                     color: c1,
                     width_px: w1,
                     linetype: l1,
+                    style: s1,
                     kind: k1,
                 },
                 EdgeStyle::Cell {
                     color: c2,
                     width_px: w2,
                     linetype: l2,
+                    style: s2,
                     kind: k2,
                 },
             ) => {
                 c1 == c2
                     && w1 == w2
+                    && s1 == s2
                     && k1 == k2
                     && match (l1, l2) {
                         (None, None) => true,
@@ -1240,38 +1310,60 @@ impl Table {
 
         // Rules first — body separators, then the fixed chrome — with
         // cell borders on top.
+        #[allow(clippy::too_many_arguments)]
         let draw_cell = |scene: &mut dyn SceneBuilder,
                          color: crate::color::Color,
                          width_px: f64,
                          linetype: &Option<Arc<[crate::scales::value::LinetypeStep]>>,
+                         line_style: crate::plot::theme::LineStyle,
                          kind: TableCellKind,
                          from: crate::geometry::Point,
                          to: crate::geometry::Point| {
             // Butt caps and miter joins, matching the markdown block
             // border: square ends that don't poke past the cell edge.
-            let mut stroke = Stroke::new(width_px)
+            let base = Stroke::new(width_px)
                 .with_caps(crate::stroke::Cap::Butt)
                 .with_join(crate::stroke::Join::Miter);
-            if let Some(pattern) = linetype
-                .as_ref()
-                .filter(|p| crate::linetype::is_marker_free(p))
-            {
-                if let Some(dashes) = crate::linetype::to_kurbo_dashes(pattern, width_px) {
-                    stroke = stroke.with_dashes(0.0, dashes);
-                }
+            let (dx, dy) = (to.x - from.x, to.y - from.y);
+            let len = dx.hypot(dy);
+            if len == 0.0 {
+                return;
             }
-            let mut path = crate::path::Path::new();
-            path.move_to(from);
-            path.line_to(to);
+            let (nx, ny) = (-dy / len, dx / len);
             scene.push_pick_scope(&part_scope(kind.part()));
-            scene.stroke(
-                &stroke,
-                Affine::IDENTITY,
-                &crate::brush::Brush::Solid(color),
-                None,
-                &path,
-                PickId::Skip,
-            );
+            for &(sub_w, off) in line_style
+                .substrokes(width_px)
+                .iter()
+                .take(line_style.count())
+            {
+                let mut stroke = base.clone();
+                stroke.width = sub_w;
+                if let Some(pattern) = linetype
+                    .as_ref()
+                    .filter(|p| crate::linetype::is_marker_free(p))
+                {
+                    if let Some(dashes) = crate::linetype::to_kurbo_dashes(pattern, sub_w) {
+                        stroke = stroke.with_dashes(0.0, dashes);
+                    }
+                }
+                let mut path = crate::path::Path::new();
+                path.move_to(crate::geometry::Point::new(
+                    from.x + nx * off,
+                    from.y + ny * off,
+                ));
+                path.line_to(crate::geometry::Point::new(
+                    to.x + nx * off,
+                    to.y + ny * off,
+                ));
+                scene.stroke(
+                    &stroke,
+                    Affine::IDENTITY,
+                    &crate::brush::Brush::Solid(color),
+                    None,
+                    &path,
+                    PickId::Skip,
+                );
+            }
             scene.pop_pick_scope();
         };
         let emit = |scene: &mut dyn SceneBuilder,
@@ -1283,8 +1375,9 @@ impl Table {
                 color,
                 width_px,
                 linetype,
+                style,
                 kind,
-            } => draw_cell(scene, *color, *width_px, linetype, *kind, from, to),
+            } => draw_cell(scene, *color, *width_px, linetype, *style, *kind, from, to),
         };
         let rule_order = |style: &EdgeStyle| -> u8 {
             match style {
@@ -1295,9 +1388,11 @@ impl Table {
                 EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Header, _)) => 3,
                 EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Stub, _)) => 4,
                 EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Body, _)) => 5,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Footer, _)) => 6,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::All, _)) => 7,
-                EdgeStyle::Cell { .. } => 8,
+                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Summary, _)) => 6,
+                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::GrandSummary, _)) => 7,
+                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Footer, _)) => 8,
+                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::All, _)) => 9,
+                EdgeStyle::Cell { .. } => 10,
             }
         };
         let mut ordered: Vec<(EdgeStyle, crate::geometry::Point, crate::geometry::Point)> =
@@ -1335,13 +1430,8 @@ impl Table {
         images: &Arc<crate::image_registry::ImageRegistry>,
     ) -> InnerGrid {
         let (n_rows, n_cols) = self.grid_shape();
-        let table_theme = theme.table_for(self.theme_variant.as_deref());
+        let table_theme = &theme.table;
         let root_pt = root_text_pt(theme);
-        let pt_to_px = dpi / 72.0;
-        let padding_px = {
-            let (t, r, b, l) = table_theme.cell_padding.resolve(root_pt);
-            (t * pt_to_px, r * pt_to_px, b * pt_to_px, l * pt_to_px)
-        };
 
         let col_tracks: Vec<Track> = (0..n_cols as usize)
             .map(
@@ -1358,15 +1448,7 @@ impl Table {
         let mut entries = Vec::with_capacity(cells.len());
         for (i, spec) in cells.iter().enumerate() {
             let id = CellId(i as u64 + 1);
-            let styled = spec.shape(
-                table_theme,
-                theme,
-                registry,
-                root_pt,
-                dpi,
-                padding_px,
-                images,
-            );
+            let styled = spec.shape(table_theme, theme, registry, root_pt, dpi, images);
             let (w, h) = styled.natural_size();
             grid.place_mut(
                 Placement::at(spec.row + 1, spec.col + 1).span(spec.row_span, spec.col_span),
@@ -1407,15 +1489,26 @@ pub enum TableCellKind {
         /// 0-based body row ordinal.
         row: usize,
     },
-    /// A group label, whether a full-width row above the group or a
-    /// stub-column cell rowspanned over the group's rows. The
-    /// row-group rule doesn't follow the label: it claims the
-    /// boundaries between rows tagged with different groups (see
-    /// [`Table::row_group`]).
+    /// A group label: a full-width row above the group. The row-group
+    /// rule doesn't follow the label: it claims the boundaries between
+    /// rows tagged with different groups (see [`Table::row_group`]).
     RowGroup,
+    /// A group label in a stub column, rowspanned over the group's
+    /// rows. Styled through the same `row_group` theme layer as a
+    /// full-width [`RowGroup`], but it belongs to the stub's rule
+    /// region, so the stub's verticals pass between it and the
+    /// neighbouring stub columns.
+    StubRowGroup,
     /// A summary value, drawn after the body.
     Summary {
         /// 0-based summary row ordinal.
+        row: usize,
+    },
+    /// A grand summary value, drawn after every summary. Its own
+    /// rules region boxes each run with the theme's grand-summary
+    /// frame — a double rule in the default gt look.
+    GrandSummary {
+        /// 0-based grand summary row ordinal.
         row: usize,
     },
     /// A footnote.
@@ -1434,8 +1527,9 @@ impl TableCellKind {
             TableCellKind::StubHead => PlotPart::TableStubHead,
             TableCellKind::Stub { .. } => PlotPart::TableStub,
             TableCellKind::Body { .. } => PlotPart::TableCell,
-            TableCellKind::RowGroup => PlotPart::TableRowGroup,
+            TableCellKind::RowGroup | TableCellKind::StubRowGroup => PlotPart::TableRowGroup,
             TableCellKind::Summary { .. } => PlotPart::TableSummary,
+            TableCellKind::GrandSummary { .. } => PlotPart::TableGrandSummary,
             TableCellKind::Footnote => PlotPart::TableFootnote,
         }
     }
@@ -1447,7 +1541,8 @@ impl TableCellKind {
         match self {
             TableCellKind::Stub { row }
             | TableCellKind::Body { row }
-            | TableCellKind::Summary { row } => Some(*row as u32),
+            | TableCellKind::Summary { row }
+            | TableCellKind::GrandSummary { row } => Some(*row as u32),
             _ => None,
         }
     }
@@ -1808,6 +1903,7 @@ impl TableCell {
         Some(TableCellTheme {
             text: Element::Set(text),
             background: Element::Set(background),
+            padding: None,
         })
     }
 }
@@ -1825,68 +1921,91 @@ impl TableCell {
         registry: &crate::plot::scale::ScaleRegistry,
         root_pt: f64,
         dpi: f64,
-        padding_px: (f64, f64, f64, f64),
         images: &Arc<crate::image_registry::ImageRegistry>,
     ) -> StyledCell {
-        let (text_el, background) = match self.kind {
+        let pt_to_px = dpi / 72.0;
+        // Padding resolves per kind: the role layers carry their own,
+        // the free-text slots take theirs from the theme.
+        let slot_padding = match self.kind {
+            TableCellKind::Title => Some(table_theme.title_padding),
+            TableCellKind::Subtitle => Some(table_theme.subtitle_padding),
+            TableCellKind::Caption => Some(table_theme.caption_padding),
+            TableCellKind::Footnote => Some(table_theme.footnote_padding),
+            _ => None,
+        };
+        let (text_el, background, role_padding) = match self.kind {
             TableCellKind::Title => (
                 TableTheme::resolved_text_slot(&table_theme.title, &theme.text),
+                None,
                 None,
             ),
             TableCellKind::Subtitle => (
                 TableTheme::resolved_text_slot(&table_theme.subtitle, &theme.text),
                 None,
+                None,
             ),
             TableCellKind::Caption => (
                 TableTheme::resolved_text_slot(&table_theme.caption, &theme.text),
+                None,
                 None,
             ),
             TableCellKind::Footnote => (
                 TableTheme::resolved_text_slot(&table_theme.footnote, &theme.text),
                 None,
+                None,
             ),
-            TableCellKind::RowGroup => {
+            TableCellKind::RowGroup | TableCellKind::StubRowGroup => {
                 let r = table_theme.resolved_row_group(&theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
             TableCellKind::Summary { .. } => {
                 let r = table_theme.resolved_summary(&theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
+            }
+            TableCellKind::GrandSummary { .. } => {
+                let r = table_theme.resolved_grand_summary(&theme.text);
+                (r.text, r.background, r.padding)
             }
             TableCellKind::Spanner => {
                 let r = table_theme.resolved_heading(HeadingRole::Spanner, &theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
             TableCellKind::ColumnLabel => {
                 let r = table_theme.resolved_heading(HeadingRole::ColumnLabel, &theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
             TableCellKind::StubHead => {
                 let r = table_theme.resolved_heading(HeadingRole::StubHead, &theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
             TableCellKind::Stub { row } => {
                 let r = table_theme.resolved_stub(row, &theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
             TableCellKind::Body { row } => {
                 let r = table_theme.resolved_body(row, self.col as usize, &theme.text);
-                (r.text, r.background)
+                (r.text, r.background, r.padding)
             }
         };
         // The cell's own aesthetics sit above the structural cascade,
         // raw and scaled bindings in one layer.
         let aesthetics = self.aesthetics_override(registry);
-        let (text_el, background) = if let Some(o) = &aesthetics {
+        let (text_el, background, role_padding) = if let Some(o) = &aesthetics {
             let resolved = ResolvedTableCells {
                 text: text_el,
                 background,
+                padding: role_padding,
             }
             .with_override(o);
-            (resolved.text, resolved.background)
+            (resolved.text, resolved.background, resolved.padding)
         } else {
-            (text_el, background)
+            (text_el, background, role_padding)
         };
+        let margin = slot_padding
+            .or(role_padding)
+            .unwrap_or(table_theme.cell_padding);
+        let (t, r, b, l) = margin.resolve(root_pt);
+        let padding_px = (t * pt_to_px, r * pt_to_px, b * pt_to_px, l * pt_to_px);
         let Some(el) = text_el else {
             return StyledCell {
                 kind: self.kind,
@@ -2061,6 +2180,26 @@ impl SolvedTable {
     /// The bounding box of every cell — the table's drawn extent.
     fn bounding_box(&self) -> Option<Rect> {
         self.cells.iter().map(|c| c.rect).reduce(|a, b| a.union(b))
+    }
+}
+
+/// The rect a cell's background fill and border claims sit on: the
+/// track rect for every kind but a spanner, which `half_gap` insets
+/// horizontally so two adjacent spanners' fills and rules never
+/// touch. Cell text keeps the full track rect. A gap wider than the
+/// span collapses the rect onto its center rather than inverting it.
+fn claim_rect(cell: &SolvedCell, half_gap: f64) -> Rect {
+    if half_gap > 0.0 && matches!(cell.kind, TableCellKind::Spanner) {
+        let r = cell.rect;
+        let cx = (r.x0 + r.x1) / 2.0;
+        Rect::new(
+            (r.x0 + half_gap).min(cx),
+            r.y0,
+            (r.x1 - half_gap).max(cx),
+            r.y1,
+        )
+    } else {
+        cell.rect
     }
 }
 

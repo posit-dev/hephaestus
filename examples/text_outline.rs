@@ -43,8 +43,8 @@ fn outlined_chrome_theme() -> Theme {
         Element::Set(el)
     }
     let mut theme = Theme::default();
-    theme.plot_title = haloed(&theme.plot_title, 3.5);
-    theme.axis.all.title = haloed(&theme.axis.all.title, 3.0);
+    theme.title = haloed(&theme.title, 3.5);
+    theme.plot.axis.all.title = haloed(&theme.plot.axis.all.title, 3.0);
     theme
 }
 

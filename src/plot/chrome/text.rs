@@ -1047,7 +1047,7 @@ mod tests {
             &crate::image_registry::no_images(),
         );
         let mut flush_theme = Theme::default();
-        flush_theme.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
+        flush_theme.plot.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
         let flush = axis_title_cell(
             "Title",
             AxisSide::Bottom,

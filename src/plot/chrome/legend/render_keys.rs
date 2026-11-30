@@ -844,7 +844,7 @@ mod tests {
             &shapes,
             &mut scene,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &theme.palette,
         );
         scene
@@ -853,7 +853,7 @@ mod tests {
     #[test]
     fn path_shape_stroke_lands_at_requested_pixel_width() {
         let mut theme = Theme::default();
-        theme.geom.point.stroke = Some(crate::plot::theme::ThemeColor::Ink);
+        theme.plot.geom.point.stroke = Some(crate::plot::theme::ThemeColor::Ink);
         let mut key = shape_only_key("square");
         key.size_pt = Some(6.0);
         key.linewidth_pt = Some(1.0);
@@ -909,7 +909,7 @@ mod tests {
             &ShapeRegistry::with_builtins(),
             &mut scene,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &theme.palette,
         );
         scene
@@ -947,9 +947,9 @@ mod tests {
     fn line_key_takes_its_cap_and_join_from_the_theme() {
         let theme = Theme::default();
         let (stroke, _) = sole_stroke(&render_line_key(&ResolvedKey::default(), &theme));
-        assert_eq!(stroke.start_cap, theme.geom.line.cap);
-        assert_eq!(stroke.end_cap, theme.geom.line.cap);
-        assert_eq!(stroke.join, theme.geom.line.join);
+        assert_eq!(stroke.start_cap, theme.plot.geom.line.cap);
+        assert_eq!(stroke.end_cap, theme.plot.geom.line.cap);
+        assert_eq!(stroke.join, theme.plot.geom.line.join);
     }
 
     #[test]
@@ -998,7 +998,14 @@ mod tests {
         };
         let mut scene = RecordingScene::default();
         let theme = Theme::default();
-        render_rect(&key, cell(), &mut scene, DPI, &theme.geom, &theme.palette);
+        render_rect(
+            &key,
+            cell(),
+            &mut scene,
+            DPI,
+            &theme.plot.geom,
+            &theme.palette,
+        );
         let (stroke, bbox) = sole_stroke(&scene);
         let painted = painted_bounds(&stroke, bbox);
         let c = cell();
@@ -1009,7 +1016,7 @@ mod tests {
                 && painted.y1 <= c.y1 + 1e-9,
             "rect key border painted {painted:?} outside its cell {c:?}"
         );
-        assert_eq!(stroke.join, theme.geom.rect.join);
+        assert_eq!(stroke.join, theme.plot.geom.rect.join);
     }
 
     #[test]
@@ -1026,7 +1033,7 @@ mod tests {
                 kind,
                 &key,
                 DPI,
-                &theme.geom,
+                &theme.plot.geom,
                 &shapes,
                 &theme,
                 &crate::image_registry::no_images(),
@@ -1052,7 +1059,7 @@ mod tests {
             LegendKey::Line,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1075,7 +1082,7 @@ mod tests {
             LegendKey::Point,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1088,7 +1095,7 @@ mod tests {
             LegendKey::Point,
             &circle,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1102,7 +1109,7 @@ mod tests {
     #[test]
     fn point_cell_reserves_the_marker_outline() {
         let mut theme = Theme::default();
-        theme.geom.point.stroke = Some(crate::plot::theme::ThemeColor::Ink);
+        theme.plot.geom.point.stroke = Some(crate::plot::theme::ThemeColor::Ink);
         let shapes = ShapeRegistry::with_builtins();
         let key = ResolvedKey {
             size_pt: Some(8.0),
@@ -1113,7 +1120,7 @@ mod tests {
             LegendKey::Point,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1129,7 +1136,7 @@ mod tests {
         // No stroke colour anywhere means no outline pass, so the
         // linewidth mustn't inflate the cell.
         let mut theme = Theme::default();
-        theme.geom.point.fill = Some(crate::plot::theme::ThemeColor::Ink);
+        theme.plot.geom.point.fill = Some(crate::plot::theme::ThemeColor::Ink);
         let shapes = ShapeRegistry::with_builtins();
         let key = ResolvedKey {
             size_pt: Some(8.0),
@@ -1140,7 +1147,7 @@ mod tests {
             LegendKey::Point,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1252,7 +1259,7 @@ mod tests {
             LegendKey::Point,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1262,7 +1269,7 @@ mod tests {
             LegendKey::Point,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1282,7 +1289,14 @@ mod tests {
         };
         let mut scene = RecordingScene::default();
         let theme = Theme::default();
-        render_rect(&key, cell(), &mut scene, DPI, &theme.geom, &theme.palette);
+        render_rect(
+            &key,
+            cell(),
+            &mut scene,
+            DPI,
+            &theme.plot.geom,
+            &theme.palette,
+        );
         let (stroke, _) = sole_stroke(&scene);
         assert!(
             !stroke.dash_pattern.is_empty(),
@@ -1340,7 +1354,7 @@ mod tests {
             cell(),
             &mut scene,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &theme.palette,
         );
         let (stroke, _) = sole_stroke(&scene);
@@ -1418,7 +1432,7 @@ mod tests {
             LegendKey::Line,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1449,7 +1463,7 @@ mod tests {
             LegendKey::Line,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1480,7 +1494,7 @@ mod tests {
             cell(),
             &mut scene,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &theme.palette,
             theme,
             &crate::image_registry::no_images(),
@@ -1533,7 +1547,7 @@ mod tests {
         let theme = Theme::default();
         let key = text_key(10.0);
         let scene = render_text_key(&key, &theme);
-        let run = text_key_run(&key, DPI, &theme.geom, None).expect("a shaped run");
+        let run = text_key_run(&key, DPI, &theme.plot.geom, None).expect("a shaped run");
         let c = cell();
         let expected_x = (c.x0 + c.x1) * 0.5 - run.width() * 0.5;
         let glyph = glyph_runs(&scene)[0].glyphs[0];
@@ -1588,7 +1602,7 @@ mod tests {
             LegendKey::Text,
             &text_key(8.0),
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1597,7 +1611,7 @@ mod tests {
             LegendKey::Text,
             &text_key(24.0),
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1616,7 +1630,7 @@ mod tests {
             LegendKey::Text,
             &text_key(12.0),
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1630,7 +1644,7 @@ mod tests {
             LegendKey::Text,
             &outlined,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1653,7 +1667,7 @@ mod tests {
             LegendKey::Text,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1663,7 +1677,7 @@ mod tests {
             LegendKey::Text,
             &key,
             DPI,
-            &theme.geom,
+            &theme.plot.geom,
             &shapes,
             &theme,
             &crate::image_registry::no_images(),
@@ -1690,7 +1704,7 @@ mod tests {
                     LegendKey::Text,
                     &key,
                     DPI,
-                    &theme.geom,
+                    &theme.plot.geom,
                     &shapes,
                     &theme,
                     &crate::image_registry::no_images()
@@ -1710,7 +1724,14 @@ mod tests {
         };
         let mut scene = RecordingScene::default();
         let theme = Theme::default();
-        render_rect(&key, cell(), &mut scene, DPI, &theme.geom, &theme.palette);
+        render_rect(
+            &key,
+            cell(),
+            &mut scene,
+            DPI,
+            &theme.plot.geom,
+            &theme.palette,
+        );
         let curved = scene.ops.iter().any(|op| match op {
             Op::Fill { path, .. } => path.elements().iter().any(|el| {
                 matches!(

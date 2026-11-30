@@ -118,16 +118,10 @@ pub(crate) fn referenced_families(comp: &PlotComposition) -> (Vec<String>, Vec<G
 
     collect_theme_families(&comp.theme, &mut named, &mut generic);
     collect_table_theme_families(&comp.theme.table, &mut named, &mut generic);
-    for variant in comp.theme.table_variants.values() {
-        collect_table_theme_families(variant, &mut named, &mut generic);
-    }
     for table in comp.tables.values() {
         if let Some(part) = table.theme_override_ref() {
             if let Some(table_theme) = &part.table {
                 collect_table_theme_families(table_theme, &mut named, &mut generic);
-            }
-            for variant in part.table_variants.values() {
-                collect_table_theme_families(variant, &mut named, &mut generic);
             }
         }
     }
@@ -209,6 +203,7 @@ fn collect_table_theme_families(
     // resolving over `body.all`. No destructuring — a field added to
     // `TableTheme` later must fail here loudly, not hide behind `..`.
     let TableTheme {
+        grand_summary,
         title,
         subtitle,
         caption,
@@ -221,9 +216,13 @@ fn collect_table_theme_families(
         summary,
         rules: _,
         cell_padding: _,
-        margin: _,
+        title_padding: _,
+        subtitle_padding: _,
+        caption_padding: _,
+        footnote_padding: _,
         halign: _,
         valign: _,
+        spanner_gap: _,
     } = theme;
     for el in [title, subtitle, caption, footnote] {
         text_element(el, named, generic);
@@ -242,6 +241,7 @@ fn collect_table_theme_families(
         stub,
         row_group,
         summary,
+        grand_summary,
     ] {
         row(r, named, generic);
     }

@@ -1,4 +1,4 @@
-//! Compares `theme.plot_text_align_to`. Renders two side-by-side
+//! Compares `theme.text_align_to`. Renders two side-by-side
 //! variants of the same plot — one with `AlignTo::Plot` (title spans
 //! the full plot interior, centered relative to legend + axes +
 //! panel), one with `AlignTo::Panel` (title spans only the panel
@@ -91,14 +91,14 @@ fn main() {
     // between the two `AlignTo` modes — under `Plot` it lands at
     // the left edge of the legend / plot interior; under `Panel`
     // it lands at the left edge of the panel itself. Mutating
-    // `plot_title` in place (rather than constructing a new
+    // `title` in place (rather than constructing a new
     // `Element::Set(...)`) preserves the existing 16pt-bold styling
     // from `Theme::default`.
     let mut theme = Theme {
-        plot_text_align_to: AlignTo::Plot,
+        text_align_to: AlignTo::Plot,
         ..Theme::default()
     };
-    if let Element::Set(t) = &mut theme.plot_title {
+    if let Element::Set(t) = &mut theme.title {
         t.align = Some(HAlign::Start);
     }
     let mut view = PlotComposition::new(&comp())
@@ -114,7 +114,7 @@ fn main() {
     view.attach_plot(
         make_plot("b", "AlignTo::Panel — title left-edge aligns to panel").theme_override(
             hephaestus::plot::theme::ThemePart {
-                plot_text_align_to: Some(AlignTo::Panel),
+                text_align_to: Some(AlignTo::Panel),
                 ..hephaestus::plot::theme::ThemePart::default()
             },
         ),

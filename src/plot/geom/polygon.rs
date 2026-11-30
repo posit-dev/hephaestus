@@ -102,7 +102,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.polygon`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.polygon`.
 /// Miter clamp ratio passed to Clipper2 for `"expand"` offsets. Matches
 /// SVG's default `stroke-miterlimit`. Not user-configurable; drop to
 /// `primitives::offset_polygon` directly if a different clamp is needed.
@@ -505,6 +505,7 @@ fn draw_one_polygon_mark(
             fill_scale,
             i0,
             ctx.theme
+                .plot
                 .geom
                 .polygon
                 .fill
@@ -519,6 +520,7 @@ fn draw_one_polygon_mark(
             stroke_scale,
             i0,
             ctx.theme
+                .plot
                 .geom
                 .polygon
                 .stroke
@@ -611,7 +613,7 @@ fn draw_one_polygon_mark(
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.geom.polygon.linewidth_pt,
+                    ctx.theme.plot.geom.polygon.linewidth_pt,
                 );
                 VertexAttrs {
                     // Clamp so a scale range reaching below zero pinches
@@ -685,11 +687,11 @@ fn draw_one_polygon_mark(
         linewidth_ch,
         linewidth_scale,
         i0,
-        ctx.theme.geom.polygon.linewidth_pt,
+        ctx.theme.plot.geom.polygon.linewidth_pt,
     );
     let dash_offset_pt = resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i0, 0.0);
-    let cap = resolve_cap_channel(cap_ch, cap_scale, i0, ctx.theme.geom.polygon.cap);
-    let join = resolve_join_channel(join_ch, join_scale, i0, ctx.theme.geom.polygon.join);
+    let cap = resolve_cap_channel(cap_ch, cap_scale, i0, ctx.theme.plot.geom.polygon.cap);
+    let join = resolve_join_channel(join_ch, join_scale, i0, ctx.theme.plot.geom.polygon.join);
     let corner_rounding = (corner_radius_px > 0.0).then_some(CornerRounding {
         max_cut: corner_radius_px,
         max_angle_deg: corner_max_angle_deg,
@@ -713,7 +715,7 @@ fn draw_one_polygon_mark(
                                     linewidth_ch,
                                     linewidth_scale,
                                     i,
-                                    ctx.theme.geom.polygon.linewidth_pt,
+                                    ctx.theme.plot.geom.polygon.linewidth_pt,
                                 ),
                                 override_alpha(
                                     resolve_color_channel(stroke_ch, stroke_scale, i),
@@ -820,7 +822,7 @@ fn draw_one_polygon_mark(
                         xform,
                         pick,
                         ctx.shapes,
-                        ctx.theme.geom.marker_outline_pt,
+                        ctx.theme.plot.geom.marker_outline_pt,
                         ctx.dpi,
                     );
                 }
@@ -912,7 +914,7 @@ fn draw_one_polygon_mark(
                         scene,
                         ctx.shapes,
                         ctx.dpi,
-                        ctx.theme.geom.marker_outline_pt,
+                        ctx.theme.plot.geom.marker_outline_pt,
                         &closed_pts,
                         &closed_widths,
                         &closed_colors,

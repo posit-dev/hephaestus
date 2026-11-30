@@ -76,7 +76,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.rect`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.rect`.
 
 /// Default band offset for `"x"`: `-0.5` so the left edge sits at the
 /// band's left side on discrete x scales. No effect on continuous scales.
@@ -249,6 +249,7 @@ impl Geom for RectGeom {
         // cap / join whenever their channels aren't data-driven.
         let fill_theme = ctx
             .theme
+            .plot
             .geom
             .rect
             .fill
@@ -256,6 +257,7 @@ impl Geom for RectGeom {
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let stroke_theme = ctx
             .theme
+            .plot
             .geom
             .rect
             .stroke
@@ -264,9 +266,9 @@ impl Geom for RectGeom {
         let fixed_linetype = (!channel_varies_per_row(linetype_ch))
             .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
         let fixed_cap = (!channel_varies_per_row(cap_ch))
-            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.geom.rect.cap));
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.rect.cap));
         let fixed_join = (!channel_varies_per_row(join_ch))
-            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.geom.rect.join));
+            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.rect.join));
 
         // Prepared position scales: transform constants resolved once per draw.
         let x_pos = PositionMap::new(x_scale);
@@ -365,7 +367,7 @@ impl Geom for RectGeom {
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.geom.rect.linewidth_pt,
+                ctx.theme.plot.geom.rect.linewidth_pt,
             );
             let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
             let corner_radius_pt =
@@ -377,10 +379,10 @@ impl Geom for RectGeom {
             let dash_offset_pt =
                 resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
             let cap = fixed_cap.unwrap_or_else(|| {
-                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.geom.rect.cap)
+                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.rect.cap)
             });
             let join = fixed_join.unwrap_or_else(|| {
-                resolve_join_channel(join_ch, join_scale, i, ctx.theme.geom.rect.join)
+                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.rect.join)
             });
 
             // ── Build the path. ──
@@ -466,7 +468,7 @@ impl Geom for RectGeom {
                     xform,
                     pick,
                     ctx.shapes,
-                    ctx.theme.geom.marker_outline_pt,
+                    ctx.theme.plot.geom.marker_outline_pt,
                     ctx.dpi,
                 );
             }

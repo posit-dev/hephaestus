@@ -1430,7 +1430,7 @@ impl Plot {
         }
 
         // Title row + variants — styles come from the theme.
-        // `theme.plot_text_align_to` picks the column span: `Plot`
+        // `theme.text_align_to` picks the column span: `Plot`
         // (default) uses the full `Slot::Title` anatomical span
         // (rows 3 / 4 / 14, cols PLOT_LEFT..=PLOT_RIGHT) so chrome
         // text spans the whole plot interior; `Panel` narrows the
@@ -1440,12 +1440,12 @@ impl Plot {
         // semantic as ggplot2's `plot.title.position`.
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ] {
             if let (Some(t), Some(el)) = (text_opt, effective_text(theme_slot, &theme.text)) {
-                let (r, c, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
+                let (r, c, rs, cs) = title_band_placement(slot, theme.text_align_to);
                 patch = patch.place_at(
                     slot.name(),
                     r,
@@ -1474,7 +1474,7 @@ impl Plot {
         // Strips — facet labels populated via `Plot::strip(side, _)`.
         // Each side that has a label reserves a `StripTop` / `StripRight`
         // / `StripBottom` / `StripLeft` slot sized to the rotated text
-        // dim plus `theme.strip_padding`.
+        // dim plus `theme.plot.strip_padding`.
         patch = self.wire_strips(patch, theme, dpi);
 
         // Panel is always present (the geom panel lives here).
@@ -2114,9 +2114,9 @@ impl Plot {
             Option<&String>,
             &crate::plot::theme::Element<crate::plot::theme::TextElement>,
         ); 3] = [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ];
         for (slot, text, theme_slot) in entries {
             let (Some(text), Some(rect), Some(el)) = (
@@ -3230,7 +3230,7 @@ mod tests {
         fn markdown_title_theme() -> crate::plot::theme::Theme {
             use crate::plot::theme::{Element, TextElement};
             let mut theme = default_theme();
-            theme.plot_title = Element::Set(TextElement {
+            theme.title = Element::Set(TextElement {
                 markdown: Some(true),
                 ..TextElement::default()
             });

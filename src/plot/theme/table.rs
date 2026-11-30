@@ -40,6 +40,8 @@ pub struct TableCellTheme {
     /// break toward the cell over the rule, the heading side over the
     /// body side, and the top/left cell over the bottom/right one.
     pub background: Element<RectElement>,
+    /// Cell padding. `None` resolves to [`TableTheme::cell_padding`].
+    pub padding: Option<Margin>,
 }
 
 /// The heading block cascade — `all` styles every heading row, the
@@ -109,9 +111,22 @@ pub struct TableRules {
     /// (e.g. the table's bottom rule) runs under the stub column too
     /// without being set twice.
     pub stub: RegionRules,
-    /// Body rows: data cells, row groups, summaries and footnotes.
+    /// Body rows: data cells and row groups.
     pub body: RegionRules,
-    /// The caption.
+    /// Summary rows. Cascades through `body` like the stub does, so a
+    /// body frame side runs beside the summary rows too. Only the
+    /// frame's top and bottom claim by default: a summary/summary
+    /// edge is a same-region interior (zeroed — gt draws no rule
+    /// between summary rows), so the rules box each contiguous run
+    /// of summary rows rather than every row.
+    pub summary: RegionRules,
+    /// Grand summary rows. Cascades through `summary` (itself through
+    /// `body`), so the summary frame carries over unless overridden;
+    /// the default replaces it with a double rule at each end of the
+    /// run, gt's grand-summary mark.
+    pub grand_summary: RegionRules,
+    /// Footnotes and the caption (gt's `<tfoot>`): outside the body
+    /// box, so the body's bottom rule closes above them.
     pub footer: RegionRules,
     /// The row-group separator. Not a region — row groups stay inside
     /// the body region so the body box encloses them. Group
@@ -122,8 +137,10 @@ pub struct TableRules {
     /// width, so it spills over the stub column with no
     /// separate stub setting, and fires identically whether the group
     /// is labelled by a full-width [`TableCellKind::RowGroup`] cell
-    /// or a stub-placed one. An interior rule like any other, it
-    /// cascades over `all.horizontal`.
+    /// or a stub-placed one. A `RowGroup` cell's own border claims
+    /// span the same gridded width, so a label sitting in the stub
+    /// column styles the band's whole edge. An interior rule like
+    /// any other, it cascades over `all.horizontal`.
     ///
     /// [`Table::row_group`]: crate::plot::Table::row_group
     /// [`TableCellKind::RowGroup`]: crate::plot::TableCellKind::RowGroup
@@ -139,9 +156,13 @@ pub enum RuleRegion {
     Labels,
     /// The stub column.
     Stub,
-    /// Body rows: data cells, row groups, summaries and footnotes.
+    /// Body rows: data cells and row groups.
     Body,
-    /// The caption.
+    /// Summary rows.
+    Summary,
+    /// Grand summary rows.
+    GrandSummary,
+    /// Footnotes and the caption.
     Footer,
     /// The whole table.
     All,
@@ -205,6 +226,8 @@ pub struct ResolvedRule {
     pub linewidth_pt: Length,
     /// Dash pattern; `None` or empty for a solid rule.
     pub linetype: Option<std::sync::Arc<[crate::scales::value::LinetypeStep]>>,
+    /// Single or double stroke.
+    pub style: super::element::LineStyle,
 }
 
 impl TableRules {
@@ -215,6 +238,8 @@ impl TableRules {
             RuleRegion::Labels => &self.labels,
             RuleRegion::Stub => &self.stub,
             RuleRegion::Body => &self.body,
+            RuleRegion::Summary => &self.summary,
+            RuleRegion::GrandSummary => &self.grand_summary,
             RuleRegion::Footer => &self.footer,
             RuleRegion::All => &self.all,
         }
@@ -233,6 +258,9 @@ pub struct ResolvedTableCells {
     /// Cascaded background. `None` when any layer said `Blank` or no
     /// layer set a fill — nothing is drawn.
     pub background: Option<RectElement>,
+    /// Cascaded padding. `None` resolves to
+    /// [`TableTheme::cell_padding`].
+    pub padding: Option<Margin>,
 }
 
 impl ResolvedTableCells {
@@ -264,7 +292,11 @@ impl ResolvedTableCells {
             }
             (Element::Inherit, base) => base.clone(),
         };
-        ResolvedTableCells { text, background }
+        ResolvedTableCells {
+            text,
+            background,
+            padding: o.padding.or(self.padding),
+        }
     }
 }
 
@@ -300,14 +332,27 @@ pub struct TableTheme {
     /// read as part of the body unless styled otherwise.
     pub row_group: TableCellTheme,
     /// Summary rows, resolved over `body.all` for the same reason.
+    /// The rules separating a summary run from the body live in
+    /// [`TableRules::summary`], not here — a cell border would draw
+    /// between consecutive summary rows too.
     pub summary: TableCellTheme,
+    /// Grand summary rows, resolved over `summary` — the summary look
+    /// unless styled otherwise.
+    pub grand_summary: TableCellTheme,
     /// The rules between regions.
     pub rules: TableRules,
-    /// Inner padding of every cell.
+    /// Inner padding of every cell. The role layers override it per
+    /// kind through [`TableCellTheme::padding`]; the four free-text
+    /// slots, which are not cell themes, take their own fields below.
     pub cell_padding: Margin,
-    /// Outer margin around the whole table, added on top of the shared
-    /// [`Theme::margin`](crate::plot::theme::Theme::margin).
-    pub margin: Margin,
+    /// Inner padding of the title cell.
+    pub title_padding: Margin,
+    /// Inner padding of the subtitle cell.
+    pub subtitle_padding: Margin,
+    /// Inner padding of the caption cell.
+    pub caption_padding: Margin,
+    /// Inner padding of a footnote cell.
+    pub footnote_padding: Margin,
     /// Horizontal anchoring of the whole table within its panel when
     /// the panel is wider than the table. With `Auto` composition
     /// tracks the panel is the table's size and this has no effect.
@@ -316,129 +361,658 @@ pub struct TableTheme {
     /// panel is taller than the table. With `Auto` composition tracks
     /// the panel is the table's size and this has no effect.
     pub valign: super::element::VAlign,
+    /// Horizontal gap between adjacent spanners, split evenly between
+    /// the two sides: a spanner's background fill and border claims
+    /// are inset from its track edges by half this amount, so the
+    /// fills and rules of two neighboring spanners never touch — the
+    /// trimmed look of a booktabs `\cmidrule`. Cell text stays
+    /// centered on the full tracks. Zero leaves a spanner flush with
+    /// its tracks; the default theme trims 6pt.
+    pub spanner_gap: Length,
 }
 
 impl Default for TableTheme {
-    /// Defaults follow the gt look: no fills anywhere, a bold column
-    /// label row at `rel(0.9)`, an ink rule under the heading block
-    /// and along the outer edges, and no interior rules. Title /
-    /// subtitle / caption mirror the plot chrome's sizing and
-    /// alignment; body cells are start-aligned, headings centered.
     fn default() -> Self {
+        Self::gt()
+    }
+}
+
+impl TableTheme {
+    /// The gt look, restated palette-relative so `invert()` carries
+    /// it: `#333` text, structural rules in a light grey and the
+    /// table's own top and bottom edges in a darker grey — a 2px
+    /// rule along both outer edges (the source note sits inside the
+    /// frame), under the heading block and the column labels, along
+    /// the body's bottom edge above the footnotes, at each row-group
+    /// boundary, boxing each summary run, a double rule boxing each
+    /// grand summary run, and a 2px vertical at the stub's right
+    /// edge; a 1px rule between body rows. Adjacent spanners' rules
+    /// are trimmed apart by a 6pt gap. Headings bottom-align onto
+    /// their separator rules and pad tighter than the body; title,
+    /// subtitle and caption are centered; no fills anywhere. The px
+    /// sizes read as pt at 96dpi (2px = 1.5pt).
+    pub fn gt() -> Self {
+        // gt's greys, as paper → ink mixes so a palette swap moves
+        // them: #333 text, #d3d3d3 internal rules and the darker
+        // #a8a8a8 table box against the default white paper / black
+        // ink.
+        let ink = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.8);
+        let light = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 44.0 / 255.0);
+        let dark = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 87.0 / 255.0);
+        let ink_text = |extra: TextElement| TextElement {
+            color: Some(ink()),
+            ..extra
+        };
+        // A region frame claiming only the `on` sides, `[top, right,
+        // bottom, left]`: both claims and suppressions are explicit,
+        // so an unset side can't inherit the `all` frame's width.
+        let frame = |color: ThemeColor, pt: f64, on: [bool; 4]| {
+            Element::Set(RectElement {
+                color: Some(color),
+                linewidth_pt: Some(Length::Abs(pt)),
+                border_widths_pt: Some(on.map(|on| Some(Length::Abs(if on { pt } else { 0.0 })))),
+                ..RectElement::default()
+            })
+        };
+        // One side of a cell's background border: a bottom rule under
+        // the cell, nothing else.
+        let bottom_border = |color: ThemeColor, pt: f64| {
+            Element::Set(RectElement {
+                color: Some(color),
+                linewidth_pt: Some(Length::Abs(0.0)),
+                border_widths_pt: Some([None, None, Some(Length::Abs(pt)), None]),
+                ..RectElement::default()
+            })
+        };
+        let bold = FontSpec {
+            weight: Some(FontWeight::BOLD),
+            ..FontSpec::default()
+        };
         Self {
-            title: Element::Set(TextElement {
-                size_pt: Some(Length::Rel(1.2)),
-                font: FontSpec {
-                    weight: Some(FontWeight::BOLD),
-                    ..FontSpec::default()
-                },
+            title: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(1.25)),
+                align: Some(super::element::HAlign::Center),
+                ..TextElement::default()
+            })),
+            subtitle: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(0.85)),
+                align: Some(super::element::HAlign::Center),
+                ..TextElement::default()
+            })),
+            caption: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(0.9)),
+                align: Some(super::element::HAlign::Center),
+                ..TextElement::default()
+            })),
+            footnote: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Start),
                 ..TextElement::default()
-            }),
-            subtitle: Element::Set(TextElement {
-                align: Some(super::element::HAlign::Start),
-                ..TextElement::default()
-            }),
-            caption: Element::Set(TextElement {
-                size_pt: Some(Length::Rel(0.8)),
-                align: Some(super::element::HAlign::End),
-                ..TextElement::default()
-            }),
-            footnote: Element::Set(TextElement {
-                size_pt: Some(Length::Rel(0.8)),
-                align: Some(super::element::HAlign::Start),
-                ..TextElement::default()
-            }),
+            })),
             heading: TableHeading {
-                all: TableCellTheme::default(),
-                spanner: TableCellTheme::default(),
-                column_label: TableCellTheme {
-                    text: Element::Set(TextElement {
-                        size_pt: Some(Length::Rel(0.9)),
-                        font: FontSpec {
-                            weight: Some(FontWeight::BOLD),
-                            ..FontSpec::default()
-                        },
-                        ..TextElement::default()
-                    }),
+                all: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement::default())),
                     background: Element::Inherit,
+                    // gt pads the heading block tighter than the
+                    // body: 4px vertical / 5px horizontal.
+                    padding: Some(Margin::new(
+                        Length::Abs(3.0),
+                        Length::Abs(3.75),
+                        Length::Abs(3.0),
+                        Length::Abs(3.75),
+                    )),
                 },
-                stub_head: TableCellTheme::default(),
+                // gt bottom-aligns the heading block: a spanner sits
+                // on its separator rule, a column label on the header
+                // rule.
+                spanner: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    background: bottom_border(light(), 1.5),
+                    padding: None,
+                },
+                // gt's column labels are neither bold nor shrunk,
+                // and pad 5px on every side.
+                column_label: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    background: Element::Inherit,
+                    padding: Some(Margin::new(
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                    )),
+                },
+                // gt's stub head is the stub's own column label —
+                // normal weight like every column label,
+                // bottom-aligned with its row.
+                stub_head: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    background: Element::Inherit,
+                    padding: None,
+                },
             },
             body: Alternating::new(TableCellTheme {
-                text: Element::Set(TextElement {
+                text: Element::Set(ink_text(TextElement {
                     align: Some(super::element::HAlign::Start),
                     ..TextElement::default()
-                }),
+                })),
                 background: Element::Inherit,
+                padding: None,
             }),
             columns: Alternating::default(),
             stub: TableCellTheme::default(),
             row_group: TableCellTheme {
-                text: Element::Set(TextElement {
-                    font: FontSpec {
-                        weight: Some(FontWeight::BOLD),
-                        ..FontSpec::default()
-                    },
+                text: Element::Set(ink_text(TextElement {
                     align: Some(super::element::HAlign::Start),
                     ..TextElement::default()
-                }),
-                background: Element::Inherit,
+                })),
+                // The rule below a group label matches the row-group
+                // separator above it: the next row sits in the same
+                // group, so without the cell border only the thin
+                // body interior would claim that edge.
+                background: bottom_border(light(), 1.5),
+                padding: None,
             },
             summary: TableCellTheme {
-                text: Element::Set(TextElement {
-                    font: FontSpec {
-                        weight: Some(FontWeight::BOLD),
-                        ..FontSpec::default()
-                    },
+                text: Element::Set(ink_text(TextElement {
+                    font: bold,
                     align: Some(super::element::HAlign::Start),
                     ..TextElement::default()
-                }),
+                })),
                 background: Element::Inherit,
+                padding: None,
             },
+            // The grand summary reads as a summary; the double rule
+            // that marks it lives in `rules.grand_summary.frame`.
+            grand_summary: TableCellTheme::default(),
             rules: TableRules {
+                all: RegionRules {
+                    // gt frames the table's top and bottom in the
+                    // darker grey; the sides are some region's own
+                    // frame.
+                    frame: frame(dark(), 1.5, [true, false, true, false]),
+                    ..RegionRules::default()
+                },
+                header: RegionRules {
+                    frame: frame(light(), 1.5, [false, false, true, false]),
+                    ..RegionRules::default()
+                },
                 labels: RegionRules {
+                    frame: frame(light(), 1.5, [false, false, true, false]),
+                    ..RegionRules::default()
+                },
+                stub: RegionRules {
+                    // gt's stub verticals are region rules: the
+                    // stub|body edge is the frame's right side, drawn
+                    // in light grey while the bottom falls through to
+                    // the body's bottom border — the stub cascades
+                    // through `body`. Only per-side fields are set: a
+                    // scalar width or color here would re-anchor the
+                    // unset sides to this layer instead of the body's.
+                    vertical: Element::Set(LineElement {
+                        color: Some(light()),
+                        linewidth_pt: Some(Length::Abs(1.5)),
+                        ..LineElement::default()
+                    }),
                     frame: Element::Set(RectElement {
-                        color: Some(ThemeColor::Ink),
-                        linewidth_pt: Some(Length::Abs(1.0)),
-                        // The subtitle → labels edge and the heading
-                        // separator; no side rules.
                         border_widths_pt: Some([
-                            None,
                             Some(Length::Abs(0.0)),
+                            Some(Length::Abs(1.5)),
                             None,
                             Some(Length::Abs(0.0)),
                         ]),
+                        border_colors: Some([None, Some(light()), None, None]),
                         ..RectElement::default()
                     }),
                     ..RegionRules::default()
                 },
                 body: RegionRules {
+                    // gt draws the body's bottom border above the
+                    // footnote block; the table's own bottom edge
+                    // closes below the source note.
+                    horizontal: Element::Set(LineElement {
+                        color: Some(light()),
+                        linewidth_pt: Some(Length::Abs(0.75)),
+                        ..LineElement::default()
+                    }),
+                    frame: frame(light(), 1.5, [false, false, true, false]),
+                    ..RegionRules::default()
+                },
+                summary: RegionRules {
+                    // gt draws nothing between summary rows: the
+                    // body's hairline would cascade through, so the
+                    // interior suppresses it with an explicit zero
+                    // width — a `Set` of the user's still overrides.
+                    horizontal: Element::Set(LineElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..LineElement::default()
+                    }),
+                    // gt separates a summary run from the body with a
+                    // 2px rule at each end. Only per-side fields are
+                    // set, for the same reason as the stub's frame:
+                    // the summary cascades through `body`, and a
+                    // scalar here would re-anchor the unset sides.
                     frame: Element::Set(RectElement {
-                        color: Some(ThemeColor::Ink),
-                        linewidth_pt: Some(Length::Abs(1.0)),
-                        // The table's bottom edge; nothing else.
                         border_widths_pt: Some([
-                            Some(Length::Abs(0.0)),
-                            Some(Length::Abs(0.0)),
+                            Some(Length::Abs(1.5)),
                             None,
-                            Some(Length::Abs(0.0)),
+                            Some(Length::Abs(1.5)),
+                            None,
+                        ]),
+                        border_colors: Some([Some(light()), None, Some(light()), None]),
+                        ..RectElement::default()
+                    }),
+                    ..RegionRules::default()
+                },
+                grand_summary: RegionRules {
+                    // Nothing between grand summary rows either — the
+                    // same explicit zero as the summary interior.
+                    horizontal: Element::Set(LineElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..LineElement::default()
+                    }),
+                    // gt marks a grand summary with a double 6px rule
+                    // (4.5pt) at each end of the run. Per-side fields
+                    // only — the cascade through `summary` re-anchors
+                    // on scalars.
+                    frame: Element::Set(RectElement {
+                        border_widths_pt: Some([
+                            Some(Length::Abs(4.5)),
+                            None,
+                            Some(Length::Abs(4.5)),
+                            None,
+                        ]),
+                        border_colors: Some([Some(light()), None, Some(light()), None]),
+                        border_styles: Some([
+                            Some(super::element::LineStyle::Double),
+                            None,
+                            Some(super::element::LineStyle::Double),
+                            None,
                         ]),
                         ..RectElement::default()
                     }),
                     ..RegionRules::default()
                 },
-                ..TableRules::default()
+                // gt has no rule around the caption; blank it so an
+                // inherited frame can't claim those edges.
+                footer: RegionRules {
+                    frame: Element::Blank,
+                    ..RegionRules::default()
+                },
+                // gt separates row groups with a 2px rule, heavier
+                // than the body interior it pre-empts.
+                row_group: Element::Set(LineElement {
+                    color: Some(light()),
+                    linewidth_pt: Some(Length::Abs(1.5)),
+                    ..LineElement::default()
+                }),
             },
             cell_padding: Margin::new(
-                Length::Abs(4.0),
-                Length::Abs(8.0),
-                Length::Abs(4.0),
-                Length::Abs(8.0),
+                Length::Abs(6.0),
+                Length::Abs(3.75),
+                Length::Abs(6.0),
+                Length::Abs(3.75),
             ),
-            margin: Margin::ZERO,
+            // gt pads the heading and note blocks tighter than the
+            // body: 4px vertical / 5px horizontal against the body's
+            // 8px / 5px.
+            title_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            subtitle_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            caption_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            footnote_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
             halign: super::element::HAlign::Start,
             valign: super::element::VAlign::Top,
+            // Adjacent spanner rules never touch, like a booktabs
+            // `\cmidrule` trim: 6pt between them, 3pt in from the
+            // table's outer edges.
+            spanner_gap: Length::Abs(6.0),
+        }
+    }
+
+    /// The ggplot2 `theme_gray()` look, matching the default plot
+    /// theme: title, subtitle and caption styled and aligned like
+    /// their plot counterparts; labels — stub cells, the stub head
+    /// and column labels — in plain ink like legend titles; body
+    /// cells filled grey92 like the panel with text at the tick
+    /// labels' rel(0.8); row groups dressed as facet strips (grey85
+    /// fill, grey10 text, white separators boxing the band); the body's
+    /// rules — its interior, frame, the stub separator and the summary
+    /// frames — white like the grid lines, with the body's verticals
+    /// pinned off; spanner underlines and the grand-summary box in the
+    /// strip's grey85; summary rows a lighter grey than the body; no
+    /// other rules around the heading block and no outer table box.
+    pub fn gray() -> Self {
+        // The grays as paper → ink mixes so a palette swap moves
+        // them: the panel's grey92, the strip's grey85 and its grey10
+        // text against the default white paper / black ink.
+        let white = || ThemeColor::Paper;
+        let grey92 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08);
+        let grey96 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.04);
+        let grey85 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.15);
+        let grey10 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.9);
+        let ink_text = |extra: TextElement| TextElement {
+            color: Some(ThemeColor::Ink),
+            ..extra
+        };
+        // A white rule of the given width: the grid's lines.
+        let grid_rule = |pt: f64| {
+            Element::Set(LineElement {
+                color: Some(white()),
+                linewidth_pt: Some(Length::Abs(pt)),
+                ..LineElement::default()
+            })
+        };
+        // A region frame claiming only the `on` sides, `[top, right,
+        // bottom, left]`: both claims and suppressions are explicit,
+        // so an unset side can't inherit the `all` frame's width.
+        let frame = |pt: f64, on: [bool; 4]| {
+            Element::Set(RectElement {
+                color: Some(white()),
+                linewidth_pt: Some(Length::Abs(pt)),
+                border_widths_pt: Some(on.map(|on| Some(Length::Abs(if on { pt } else { 0.0 })))),
+                ..RectElement::default()
+            })
+        };
+        Self {
+            // The heading text slots match the plot chrome: bold
+            // left-aligned title at 1.2×, plain left-aligned subtitle
+            // at the base size, right-aligned caption at 0.8×.
+            title: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(1.2)),
+                align: Some(super::element::HAlign::Start),
+                font: FontSpec {
+                    weight: Some(FontWeight::BOLD),
+                    ..FontSpec::default()
+                },
+                ..TextElement::default()
+            })),
+            subtitle: Element::Set(ink_text(TextElement {
+                align: Some(super::element::HAlign::Start),
+                ..TextElement::default()
+            })),
+            caption: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(0.8)),
+                align: Some(super::element::HAlign::End),
+                ..TextElement::default()
+            })),
+            footnote: Element::Set(ink_text(TextElement {
+                size_pt: Some(Length::Rel(0.9)),
+                align: Some(super::element::HAlign::Start),
+                ..TextElement::default()
+            })),
+            heading: TableHeading {
+                // Labels read like legend titles — plain ink, base
+                // size — bottom-aligned onto the body below them.
+                all: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement::default())),
+                    background: Element::Inherit,
+                    padding: Some(Margin::new(
+                        Length::Abs(3.0),
+                        Length::Abs(3.75),
+                        Length::Abs(3.0),
+                        Length::Abs(3.75),
+                    )),
+                },
+                spanner: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    // A spanner sits on a rule in the strip's grey.
+                    background: Element::Set(RectElement {
+                        color: Some(grey85()),
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        border_widths_pt: Some([None, None, Some(Length::Abs(1.5)), None]),
+                        ..RectElement::default()
+                    }),
+                    padding: None,
+                },
+                column_label: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    background: Element::Inherit,
+                    padding: Some(Margin::new(
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                        Length::Abs(3.75),
+                    )),
+                },
+                stub_head: TableCellTheme {
+                    text: Element::Set(ink_text(TextElement {
+                        valign: Some(super::element::VAlign::Bottom),
+                        ..TextElement::default()
+                    })),
+                    background: Element::Inherit,
+                    padding: None,
+                },
+            },
+            body: Alternating::new(TableCellTheme {
+                // Body cells sit on the panel's grey92, their text at
+                // the axis tick labels' rel(0.8).
+                text: Element::Set(ink_text(TextElement {
+                    size_pt: Some(Length::Rel(0.8)),
+                    align: Some(super::element::HAlign::Start),
+                    ..TextElement::default()
+                })),
+                background: Element::Set(RectElement {
+                    fill: Some(grey92()),
+                    ..RectElement::default()
+                }),
+                padding: None,
+            }),
+            columns: Alternating::default(),
+            stub: TableCellTheme::default(),
+            // Row groups are the table's facet strips: grey85 fill,
+            // grey10 text at the body's size.
+            row_group: TableCellTheme {
+                text: Element::Set(TextElement {
+                    size_pt: Some(Length::Rel(0.8)),
+                    color: Some(grey10()),
+                    align: Some(super::element::HAlign::Start),
+                    ..TextElement::default()
+                }),
+                background: Element::Set(RectElement {
+                    fill: Some(grey85()),
+                    ..RectElement::default()
+                }),
+                padding: None,
+            },
+            summary: TableCellTheme {
+                text: Element::Set(ink_text(TextElement {
+                    font: FontSpec {
+                        style: Some(super::font::FontStyle::Italic),
+                        ..FontSpec::default()
+                    },
+                    align: Some(super::element::HAlign::Start),
+                    ..TextElement::default()
+                })),
+                // Summary rows sit a shade lighter than the body's
+                // grey92.
+                background: Element::Set(RectElement {
+                    fill: Some(grey96()),
+                    ..RectElement::default()
+                }),
+                padding: None,
+            },
+            grand_summary: TableCellTheme::default(),
+            rules: TableRules {
+                all: RegionRules {
+                    // The outer box goes undrawn — theme_gray frames
+                    // nothing — as an explicit zero-width frame rather
+                    // than `Blank`, which would veto every region
+                    // frame cascading through it.
+                    frame: Element::Set(RectElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..RectElement::default()
+                    }),
+                    ..RegionRules::default()
+                },
+                // Nothing rules the heading block off from the body:
+                // both boxes are explicitly sideless.
+                header: RegionRules {
+                    frame: frame(0.0, [false; 4]),
+                    ..RegionRules::default()
+                },
+                labels: RegionRules {
+                    frame: frame(0.0, [false; 4]),
+                    ..RegionRules::default()
+                },
+                stub: RegionRules {
+                    // The stub's separator is a grid line: the
+                    // stub|body edge is the frame's right side in
+                    // white, while the bottom falls through to the
+                    // body's bottom edge — the stub cascades through
+                    // `body`. Only per-side fields are set: a scalar
+                    // width or color here would re-anchor the unset
+                    // sides to this layer instead of the body's.
+                    vertical: grid_rule(1.5),
+                    frame: Element::Set(RectElement {
+                        border_widths_pt: Some([
+                            Some(Length::Abs(0.0)),
+                            Some(Length::Abs(1.5)),
+                            None,
+                            Some(Length::Abs(0.0)),
+                        ]),
+                        border_colors: Some([None, Some(white()), None, None]),
+                        ..RectElement::default()
+                    }),
+                    ..RegionRules::default()
+                },
+                body: RegionRules {
+                    horizontal: grid_rule(0.75),
+                    // The body's verticals are pinned to zero for the
+                    // same reason the summary interiors are: an
+                    // explicit `Set`, so nothing can inherit a
+                    // vertical into the body later.
+                    vertical: Element::Set(LineElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..LineElement::default()
+                    }),
+                    frame: frame(1.5, [false, false, true, false]),
+                },
+                summary: RegionRules {
+                    // Nothing between summary rows: the body's
+                    // hairline would cascade through, so the interior
+                    // suppresses it with an explicit zero width — a
+                    // `Set` of the user's still overrides. A white
+                    // 2px rule at each end boxes the run. Per-side
+                    // fields only — the cascade through `body`
+                    // re-anchors on scalars.
+                    horizontal: Element::Set(LineElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..LineElement::default()
+                    }),
+                    frame: Element::Set(RectElement {
+                        border_widths_pt: Some([
+                            Some(Length::Abs(1.5)),
+                            None,
+                            Some(Length::Abs(1.5)),
+                            None,
+                        ]),
+                        border_colors: Some([Some(white()), None, Some(white()), None]),
+                        ..RectElement::default()
+                    }),
+                    ..RegionRules::default()
+                },
+                grand_summary: RegionRules {
+                    horizontal: Element::Set(LineElement {
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..LineElement::default()
+                    }),
+                    // A grand summary run is boxed by a rule in the
+                    // strip's grey at each end. Per-side fields only —
+                    // the cascade through `summary` re-anchors on
+                    // scalars.
+                    frame: Element::Set(RectElement {
+                        border_widths_pt: Some([
+                            Some(Length::Abs(1.5)),
+                            None,
+                            Some(Length::Abs(1.5)),
+                            None,
+                        ]),
+                        border_colors: Some([Some(grey85()), None, Some(grey85()), None]),
+                        ..RectElement::default()
+                    }),
+                    ..RegionRules::default()
+                },
+                // Nothing rules the caption off from the body; blank
+                // it so an inherited frame can't claim those edges.
+                footer: RegionRules {
+                    frame: Element::Blank,
+                    ..RegionRules::default()
+                },
+                // A 2px white separator at each row-group boundary,
+                // heavier than the body interior it pre-empts.
+                row_group: grid_rule(1.5),
+            },
+            cell_padding: Margin::new(
+                Length::Abs(6.0),
+                Length::Abs(3.75),
+                Length::Abs(6.0),
+                Length::Abs(3.75),
+            ),
+            title_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            subtitle_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            caption_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            footnote_padding: Margin::new(
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+                Length::Abs(3.0),
+                Length::Abs(3.75),
+            ),
+            halign: super::element::HAlign::Start,
+            valign: super::element::VAlign::Top,
+            // Adjacent spanner rules never touch, like a booktabs
+            // `\cmidrule` trim: 6pt between them, 3pt in from the
+            // table's outer edges.
+            spanner_gap: Length::Abs(6.0),
         }
     }
 }
@@ -514,6 +1088,7 @@ impl TableCellTheme {
         TableCellTheme {
             text: layer(&self.text, &parent.text),
             background: layer(&self.background, &parent.background),
+            padding: self.padding.or(parent.padding),
         }
     }
 }
@@ -561,6 +1136,16 @@ impl TableTheme {
         self.resolve_row(&self.summary.over(&self.body.all), root_text)
     }
 
+    /// Resolve a grand summary row's style, cascading
+    /// `grand_summary` → `summary` → `body.all` → root text →
+    /// concrete defaults.
+    pub fn resolved_grand_summary(&self, root_text: &TextElement) -> ResolvedTableCells {
+        self.resolve_row(
+            &self.grand_summary.over(&self.summary.over(&self.body.all)),
+            root_text,
+        )
+    }
+
     /// Resolve a stub cell's style by 0-based body row index. The
     /// `stub` layer sits above the row's parity layer, so striping
     /// shows through unless the stub sets a background.
@@ -577,22 +1162,24 @@ impl TableTheme {
         region: RuleRegion,
         orientation: InteriorOrientation,
     ) -> Option<LineElement> {
-        let (all, body, slot) = match orientation {
+        let (all, body, summary, slot) = match orientation {
             InteriorOrientation::Horizontal => (
                 &self.rules.all.horizontal,
                 &self.rules.body.horizontal,
+                &self.rules.summary.horizontal,
                 &self.rules.region(region).horizontal,
             ),
             InteriorOrientation::Vertical => (
                 &self.rules.all.vertical,
                 &self.rules.body.vertical,
+                &self.rules.summary.vertical,
                 &self.rules.region(region).vertical,
             ),
         };
-        let layers: &[&Element<LineElement>] = if region == RuleRegion::Stub {
-            &[all, body, slot]
-        } else {
-            &[all, slot]
+        let layers: &[&Element<LineElement>] = match region {
+            RuleRegion::Stub | RuleRegion::Summary => &[all, body, slot],
+            RuleRegion::GrandSummary => &[all, body, summary, slot],
+            _ => &[all, slot],
         };
         cascade_layers(layers.iter().copied()).map(|l| l.cascade(&line_concrete_defaults()))
     }
@@ -610,6 +1197,7 @@ impl TableTheme {
                         color: line.color.expect("line defaults set a color"),
                         linewidth_pt: line.linewidth_pt.expect("line defaults set a width"),
                         linetype: line.linetype,
+                        style: line.style.expect("line defaults set a style"),
                     }
                 })
             }
@@ -619,24 +1207,28 @@ impl TableTheme {
                     color: line.color.expect("line defaults set a color"),
                     linewidth_pt: line.linewidth_pt.expect("line defaults set a width"),
                     linetype: line.linetype,
+                    style: line.style.expect("line defaults set a style"),
                 }),
         }
     }
 
     /// Resolve one side of a region's frame, cascading the region
-    /// slot over `all`'s frame — through `body`'s for the stub, whose
-    /// rules are the body's child. `None` means no rule is drawn
-    /// there; a side whose width resolves to zero is not drawn either.
+    /// slot over `all`'s frame — through `body`'s for the stub and
+    /// the summary, whose rules are the body's children, and through
+    /// `summary`'s for the grand summary. `None` means no rule is
+    /// drawn there; a side whose width resolves to zero is not drawn
+    /// either.
     pub fn resolved_frame_side(&self, region: RuleRegion, side: FrameSide) -> Option<ResolvedRule> {
-        let (all, body, slot) = (
+        let (all, body, summary, slot) = (
             &self.rules.all.frame,
             &self.rules.body.frame,
+            &self.rules.summary.frame,
             &self.rules.region(region).frame,
         );
-        let layers: &[&Element<RectElement>] = if region == RuleRegion::Stub {
-            &[all, body, slot]
-        } else {
-            &[all, slot]
+        let layers: &[&Element<RectElement>] = match region {
+            RuleRegion::Stub | RuleRegion::Summary => &[all, body, slot],
+            RuleRegion::GrandSummary => &[all, body, summary, slot],
+            _ => &[all, slot],
         };
         Self::resolve_rect_side(layers.iter().copied(), side)
     }
@@ -661,6 +1253,9 @@ impl TableTheme {
                 .expect("defaults set a color"),
             linewidth_pt,
             linetype: rect.side_linetypes()[i].clone().or(defaults.linetype),
+            style: rect.side_styles()[i]
+                .or(defaults.style)
+                .expect("defaults set a style"),
         })
     }
 
@@ -691,6 +1286,10 @@ impl TableTheme {
             Element::Set(r) => Some(r.clone()),
             Element::Blank | Element::Inherit => None,
         };
-        ResolvedTableCells { text, background }
+        ResolvedTableCells {
+            text,
+            background,
+            padding: row.padding,
+        }
     }
 }

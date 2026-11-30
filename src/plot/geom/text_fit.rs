@@ -31,7 +31,7 @@
 //!   thickness in pt, drawn behind the fill. A relative linewidth
 //!   (`rel(f)`) multiplies the maximum font size (the fitted size is
 //!   unknown until after the fit).
-//! - `"markdown"` — boolean; defaults to `theme.geom.text_fit.markdown`.
+//! - `"markdown"` — boolean; defaults to `theme.plot.geom.text_fit.markdown`.
 //!   When true the label is read as marquee-flavoured markdown and
 //!   shaped through
 //!   [`crate::text::rich`], and the fit measures that layout — block
@@ -107,7 +107,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
 // Style defaults (min/max font, weight, bg linewidth) live on
-// `theme.geom.text_fit` and are read via `ctx.theme.geom.text_fit.*`.
+// `theme.plot.geom.text_fit` and are read via `ctx.theme.plot.geom.text_fit.*`.
 /// Binary-search iteration count. At `[6, 96]` bounds the final font
 /// size is within `(96 - 6) / 2^4 ≈ 5.6` pt of optimum — fine for
 /// fitting visible text. Tighter bounds via `min_font_size` /
@@ -463,6 +463,7 @@ impl Geom for TextFitGeom {
         // Loop-invariant theme colour fallbacks.
         let fill_theme = ctx
             .theme
+            .plot
             .geom
             .text_fit
             .fill
@@ -470,6 +471,7 @@ impl Geom for TextFitGeom {
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let text_stroke_theme = ctx
             .theme
+            .plot
             .geom
             .text_fit
             .text_stroke
@@ -539,40 +541,40 @@ impl Geom for TextFitGeom {
             // ── Font style (size will be computed by the fit). ──
             let weight = resolve_number_channel(weight_ch, weight_scale, i)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.geom.text_fit.weight);
+                .unwrap_or(ctx.theme.plot.geom.text_fit.weight);
             let italic = resolve_bool_or_italic_string(italic_ch, italic_scale, i);
             let family = resolve_str_channel(family_ch, family_scale, i);
             let tracking = resolve_number_channel_or(
                 tracking_ch,
                 tracking_scale,
                 i,
-                ctx.theme.geom.text_fit.tracking,
+                ctx.theme.plot.geom.text_fit.tracking,
             ) as f32;
             let underline = resolve_bool_channel_or(
                 underline_ch,
                 underline_scale,
                 i,
-                ctx.theme.geom.text_fit.underline,
+                ctx.theme.plot.geom.text_fit.underline,
             );
             let strikethrough = resolve_bool_channel_or(
                 strikethrough_ch,
                 strikethrough_scale,
                 i,
-                ctx.theme.geom.text_fit.strikethrough,
+                ctx.theme.plot.geom.text_fit.strikethrough,
             );
 
             let min_pt = resolve_number_channel_or(
                 min_font_ch,
                 min_font_scale,
                 i,
-                ctx.theme.geom.text_fit.min_font_pt,
+                ctx.theme.plot.geom.text_fit.min_font_pt,
             )
             .max(0.5);
             let max_pt = resolve_number_channel_or(
                 max_font_ch,
                 max_font_scale,
                 i,
-                ctx.theme.geom.text_fit.max_font_pt,
+                ctx.theme.plot.geom.text_fit.max_font_pt,
             )
             .max(min_pt);
             let min_pt_f32 = min_pt as f32;
@@ -591,7 +593,7 @@ impl Geom for TextFitGeom {
                 markdown_ch,
                 markdown_scale,
                 i,
-                ctx.theme.geom.text_fit.markdown,
+                ctx.theme.plot.geom.text_fit.markdown,
             );
             let fill_color = override_alpha(
                 resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
@@ -611,7 +613,7 @@ impl Geom for TextFitGeom {
                 text_linewidth_scale,
                 i,
                 max_pt,
-                ctx.theme.geom.text_fit.text_linewidth_pt,
+                ctx.theme.plot.geom.text_fit.text_linewidth_pt,
             );
             let row_sheet = if markdown {
                 self.rich_outline_sheets
@@ -800,7 +802,7 @@ impl Geom for TextFitGeom {
                             bg_linewidth_ch,
                             bg_linewidth_scale,
                             i,
-                            ctx.theme.geom.text_fit.bg_linewidth_pt,
+                            ctx.theme.plot.geom.text_fit.bg_linewidth_pt,
                         );
                         let lw_px = pt_to_px(lw_pt, ctx.dpi);
                         if lw_px.is_finite() && lw_px > 0.0 {
@@ -1293,7 +1295,7 @@ mod tests {
         assert_eq!(glyph_count(&plain), 6);
 
         let mut theme = crate::plot::theme::Theme::default();
-        theme.geom.text_fit.markdown = true;
+        theme.plot.geom.text_fit.markdown = true;
         let mut rich = RecordingScene::default();
         g.draw(
             &mut rich,

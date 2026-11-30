@@ -98,6 +98,7 @@ pub enum PlotPart {
     TableCell,
     TableRowGroup,
     TableSummary,
+    TableGrandSummary,
     TableFootnote,
     TableRule,
 }
@@ -139,6 +140,7 @@ impl PlotPart {
             PlotPart::TableCell => "table_cell",
             PlotPart::TableRowGroup => "table_row_group",
             PlotPart::TableSummary => "table_summary",
+            PlotPart::TableGrandSummary => "table_grand_summary",
             PlotPart::TableFootnote => "table_footnote",
             PlotPart::TableRule => "table_rule",
         }
@@ -179,6 +181,7 @@ impl PlotPart {
             "table_cell" => PlotPart::TableCell,
             "table_row_group" => PlotPart::TableRowGroup,
             "table_summary" => PlotPart::TableSummary,
+            "table_grand_summary" => PlotPart::TableGrandSummary,
             "table_footnote" => PlotPart::TableFootnote,
             "table_rule" => PlotPart::TableRule,
             _ => return None,
@@ -186,7 +189,7 @@ impl PlotPart {
     }
 
     /// Every part, in declaration order.
-    pub const ALL: [PlotPart; 34] = [
+    pub const ALL: [PlotPart; 35] = [
         PlotPart::Background,
         PlotPart::PanelBackground,
         PlotPart::GridMajor,
@@ -219,6 +222,7 @@ impl PlotPart {
         PlotPart::TableCell,
         PlotPart::TableRowGroup,
         PlotPart::TableSummary,
+        PlotPart::TableGrandSummary,
         PlotPart::TableFootnote,
         PlotPart::TableRule,
     ];

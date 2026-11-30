@@ -37,7 +37,7 @@
 //!   5pt `"size"` default is unchanged, so callers wanting pure band
 //!   sizing also pass `size = 0`.
 //! - `"linewidth"` — stroke width in **pt** (optional; defaults to
-//!   `theme.geom.point.stroke_width_pt`, conventionally 1pt). Sets the
+//!   `theme.plot.geom.point.stroke_width_pt`, conventionally 1pt). Sets the
 //!   width of the marker's outline stroke when `"stroke"` is bound;
 //!   the rendered stroke is constant in output pixels regardless of
 //!   the marker's `"size"`.
@@ -96,7 +96,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
 // Style defaults — size, shape, stroke width — come from
-// `theme.geom.point` at draw time: the draw loop calls the
+// `theme.plot.geom.point` at draw time: the draw loop calls the
 // `resolve_*_or` helpers with the theme value as the fallback.
 
 /// Reference local-bbox height for built-in vector shapes (circle:
@@ -248,6 +248,7 @@ impl Geom for PointGeom {
         // row, so the whole draw can bail up front.
         let fill_theme = ctx
             .theme
+            .plot
             .geom
             .point
             .fill
@@ -255,6 +256,7 @@ impl Geom for PointGeom {
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let stroke_theme = ctx
             .theme
+            .plot
             .geom
             .point
             .stroke
@@ -264,7 +266,7 @@ impl Geom for PointGeom {
             None
         } else {
             let name =
-                resolve_str_channel_or(shape_ch, shape_scale, 0, &ctx.theme.geom.point.shape);
+                resolve_str_channel_or(shape_ch, shape_scale, 0, &ctx.theme.plot.geom.point.shape);
             match ctx.shapes.get(name.as_ref()) {
                 Some(s) => Some(s),
                 None => return,
@@ -275,7 +277,7 @@ impl Geom for PointGeom {
                 linewidth_ch,
                 linewidth_scale,
                 0,
-                ctx.theme.geom.point.stroke_width_pt,
+                ctx.theme.plot.geom.point.stroke_width_pt,
             )
         });
 
@@ -315,8 +317,12 @@ impl Geom for PointGeom {
                 resolve_color_channel_or_theme(stroke_ch, stroke_scale, i, stroke_theme),
                 resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
             );
-            let size_pt =
-                resolve_number_channel_or(size_ch, size_scale, i, ctx.theme.geom.point.size_pt);
+            let size_pt = resolve_number_channel_or(
+                size_ch,
+                size_scale,
+                i,
+                ctx.theme.plot.geom.point.size_pt,
+            );
 
             // Glyph diameter: pt contribution + band contribution. band_px
             // is the smallest non-zero band width across x and y at the
@@ -344,7 +350,7 @@ impl Geom for PointGeom {
                         shape_ch,
                         shape_scale,
                         i,
-                        &ctx.theme.geom.point.shape,
+                        &ctx.theme.plot.geom.point.shape,
                     );
                     match ctx.shapes.get(shape_name.as_ref()) {
                         Some(s) => s,
@@ -377,7 +383,7 @@ impl Geom for PointGeom {
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.geom.point.stroke_width_pt,
+                    ctx.theme.plot.geom.point.stroke_width_pt,
                 )
             });
             let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;
@@ -583,7 +589,7 @@ mod tests {
 
     #[test]
     fn builder_leaves_size_and_shape_unset_for_theme_fallback() {
-        // Defaults for size + shape now come from `theme.geom.point`
+        // Defaults for size + shape now come from `theme.plot.geom.point`
         // at draw time. `build_from` no longer injects
         // `Channel::Constant(...)` for missing channels — they stay
         // absent, and the resolve helpers fall back to the theme.

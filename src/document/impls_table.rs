@@ -81,6 +81,8 @@ impl_codec! {
         8 => RowGroup,
         9 => Summary { row },
         10 => Footnote,
+        11 => GrandSummary { row },
+        12 => StubRowGroup,
     }
 }
 
@@ -92,7 +94,6 @@ impl Encode for crate::plot::Table {
             self.columns().encode(w);
             self.rows().encode(w);
             self.theme_override_ref().cloned().encode(w);
-            self.theme_variant_ref().map(str::to_string).encode(w);
         });
     }
 }
@@ -108,26 +109,18 @@ pub(crate) fn decode_table_for(
     bare: &crate::composition::Composition,
     patch: String,
 ) -> Result<Table, DocumentError> {
-    let (cells, columns, rows, theme_override, theme_variant) = read_record(r, "Table", |r| {
+    let (cells, columns, rows, theme_override) = read_record(r, "Table", |r| {
         Ok((
             Vec::<TableCell>::decode(r)?,
             Vec::<TableColumn>::decode(r)?,
             Vec::<TableRow>::decode(r)?,
             Option::<ThemePart>::decode(r)?,
-            Option::<String>::decode(r)?,
         ))
     })?;
-    Table::from_cells(
-        bare,
-        patch.clone(),
-        cells,
-        columns,
-        rows,
-        theme_override,
-        theme_variant,
-    )
-    .map_err(|e| DocumentError::Invalid {
-        what: "table",
-        why: e.to_string(),
+    Table::from_cells(bare, patch.clone(), cells, columns, rows, theme_override).map_err(|e| {
+        DocumentError::Invalid {
+            what: "table",
+            why: e.to_string(),
+        }
     })
 }

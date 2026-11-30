@@ -126,8 +126,8 @@ use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrate
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
-// Style defaults (linewidth, cap, join) live on `theme.geom.line` and
-// are read at draw time via `ctx.theme.geom.line.*`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.line` and
+// are read at draw time via `ctx.theme.plot.geom.line.*`.
 
 /// Catalog of channels this geom recognises, with their expected scale
 /// output type.
@@ -490,7 +490,7 @@ fn draw_one_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let Some(mut spec) = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.line).into(),
+        (&ctx.theme.plot.geom.line).into(),
         &outline_ch,
         &outline_sc,
         fill,
@@ -540,7 +540,7 @@ fn draw_one_mark(
                             linewidth_ch,
                             linewidth_scale,
                             i,
-                            ctx.theme.geom.line.linewidth_pt,
+                            ctx.theme.plot.geom.line.linewidth_pt,
                         ),
                         override_alpha(
                             resolve_color_channel(stroke_ch, stroke_scale, i),
@@ -587,7 +587,7 @@ fn draw_one_mark(
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.geom.line.linewidth_pt,
+                ctx.theme.plot.geom.line.linewidth_pt,
             );
             VertexAttrs {
                 // Clamp so a scale range reaching below zero pinches the
@@ -738,7 +738,7 @@ fn draw_one_mark(
                         stroke_space,
                         &run_spec,
                         run_spec.xform,
-                        ctx.theme.geom.marker_outline_pt,
+                        ctx.theme.plot.geom.marker_outline_pt,
                     );
                 }
             }
@@ -773,7 +773,7 @@ fn draw_one_mark(
                     scene,
                     ctx.shapes,
                     ctx.dpi,
-                    ctx.theme.geom.marker_outline_pt,
+                    ctx.theme.plot.geom.marker_outline_pt,
                     pts,
                     &run_spec,
                 );

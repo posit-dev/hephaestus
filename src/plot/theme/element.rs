@@ -316,10 +316,48 @@ pub struct LineElement {
     /// Dash pattern. Empty = solid stroke. Reuses the same
     /// `LinetypeStep` machinery the geom layer already ships.
     pub linetype: Option<Arc<[LinetypeStep]>>,
+    /// Single or double stroke. `None` resolves to
+    /// [`LineStyle::Single`].
+    pub style: Option<LineStyle>,
     /// Line end cap.
     pub cap: Option<Cap>,
     /// Line join.
     pub join: Option<Join>,
+}
+
+/// How a themed line is stroked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineStyle {
+    /// One stroke at the line's width.
+    #[default]
+    Single,
+    /// Two parallel strokes, each a third of the line's width set a
+    /// third apart — the CSS `border-style: double` decomposition.
+    /// Defined for straight segments and rect outlines (every place
+    /// a themed line is drawn); a double frame's corners miter
+    /// because each sub-stroke's own joins do.
+    Double,
+}
+
+impl LineStyle {
+    /// The sub-strokes a line of `width` decomposes into, as
+    /// `(sub_width, offset)` pairs: one entry for `Single` at offset
+    /// zero, two for `Double` at ±⅓ of the width.
+    pub fn substrokes(self, width: f64) -> [(f64, f64); 2] {
+        match self {
+            LineStyle::Single => [(width, 0.0), (0.0, 0.0)],
+            LineStyle::Double => [(width / 3.0, -width / 3.0), (width / 3.0, width / 3.0)],
+        }
+    }
+
+    /// The number of meaningful entries in [`Self::substrokes`]'s
+    /// return.
+    pub fn count(self) -> usize {
+        match self {
+            LineStyle::Single => 1,
+            LineStyle::Double => 2,
+        }
+    }
 }
 
 impl LineElement {
@@ -330,6 +368,7 @@ impl LineElement {
             color: self.color.clone().or_else(|| parent.color.clone()),
             linewidth_pt: self.linewidth_pt.or(parent.linewidth_pt),
             linetype: self.linetype.clone().or_else(|| parent.linetype.clone()),
+            style: self.style.or(parent.style),
             cap: self.cap.or(parent.cap),
             join: self.join.or(parent.join),
         }
@@ -349,6 +388,7 @@ fn build_line_concrete_defaults() -> LineElement {
         color: Some(ThemeColor::Ink),
         linewidth_pt: Some(Length::Abs(DEFAULT_LINEWIDTH_PT)),
         linetype: Some(Arc::from([])),
+        style: Some(LineStyle::Single),
         cap: Some(Cap::Butt),
         join: Some(Join::Miter),
     }
@@ -382,6 +422,10 @@ pub struct RectElement {
     /// Border dash pattern. Empty = solid border. A `Some` side in
     /// `border_linetypes` overrides it on that side.
     pub linetype: Option<Arc<[LinetypeStep]>>,
+    /// Single or double border. A `Some` side in `border_styles`
+    /// overrides it on that side; `None` everywhere resolves to
+    /// [`LineStyle::Single`].
+    pub style: Option<LineStyle>,
     /// Per-side border widths, `[top, right, bottom, left]`. A `Some`
     /// side overrides `linewidth_pt` on that side; a `None` side falls
     /// back to `linewidth_pt`.
@@ -394,6 +438,10 @@ pub struct RectElement {
     /// `Some` side overrides `linetype` on that side; a `None` side
     /// falls back to `linetype`.
     pub border_linetypes: Option<[Option<Arc<[LinetypeStep]>>; 4]>,
+    /// Per-side border styles, `[top, right, bottom, left]`. A `Some`
+    /// side overrides `style` on that side; a `None` side falls back
+    /// to `style`.
+    pub border_styles: Option<[Option<LineStyle>; 4]>,
     /// Corner radius. `Abs(0.0)` = sharp corners.
     pub corner_radius: Option<Length>,
 }
@@ -407,6 +455,7 @@ impl RectElement {
             color: self.color.clone().or_else(|| parent.color.clone()),
             linewidth_pt: self.linewidth_pt.or(parent.linewidth_pt),
             linetype: self.linetype.clone().or_else(|| parent.linetype.clone()),
+            style: self.style.or(parent.style),
             // A layer that sets its own `linewidth_pt` re-anchors the
             // per-side fallback: its `None` sides stay `None` rather
             // than inheriting the parent's per-side values, so a
@@ -449,6 +498,15 @@ impl RectElement {
                 (Some(s), None) => Some(s.clone()),
                 (None, p) => p.clone(),
             },
+            // Same re-anchor rule, with `style` as each side's scalar
+            // fallback.
+            border_styles: match (&self.border_styles, &parent.border_styles) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].or(if self.style.is_some() { None } else { p[i] })
+                })),
+                (Some(s), None) => Some(*s),
+                (None, p) => *p,
+            },
             corner_radius: self.corner_radius.or(parent.corner_radius),
         }
     }
@@ -485,6 +543,16 @@ impl RectElement {
             None => std::array::from_fn(|_| self.linetype.clone()),
         }
     }
+
+    /// The effective border style per side, `[top, right, bottom,
+    /// left]`: `border_styles` where a side is set, `style`
+    /// elsewhere. `None` resolves to [`LineStyle::Single`].
+    pub fn side_styles(&self) -> [Option<LineStyle>; 4] {
+        match &self.border_styles {
+            Some(per_side) => std::array::from_fn(|i| per_side[i].or(self.style)),
+            None => [self.style; 4],
+        }
+    }
 }
 
 /// Concrete fallback values for a `RectElement` — paper fill, ink
@@ -496,9 +564,11 @@ fn build_rect_concrete_defaults() -> RectElement {
         color: Some(ThemeColor::Ink),
         linewidth_pt: Some(Length::Abs(1.0)),
         linetype: Some(Arc::from([])),
+        style: Some(LineStyle::Single),
         border_widths_pt: None,
         border_colors: None,
         border_linetypes: None,
+        border_styles: None,
         corner_radius: Some(Length::Abs(0.0)),
     }
 }

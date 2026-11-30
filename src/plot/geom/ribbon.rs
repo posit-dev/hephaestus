@@ -481,6 +481,7 @@ fn draw_one_ribbon_mark(
             fill.scale,
             i0,
             ctx.theme
+                .plot
                 .geom
                 .ribbon
                 .fill
@@ -492,7 +493,7 @@ fn draw_one_ribbon_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let outline_a_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.ribbon).into(),
         &outline_a_ch,
         &outline_a_scales,
         ChannelBind::default(),
@@ -501,7 +502,7 @@ fn draw_one_ribbon_mark(
     );
     let outline_b_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.ribbon).into(),
         &outline_b_ch,
         &outline_b_scales,
         ChannelBind::default(),
@@ -805,7 +806,7 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme.plot.geom.marker_outline_pt,
             &curve_a_pts,
             spec,
         );
@@ -815,7 +816,7 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme.plot.geom.marker_outline_pt,
             &curve_b_pts,
             spec,
         );

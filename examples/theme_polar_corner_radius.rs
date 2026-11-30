@@ -1,4 +1,4 @@
-//! Verifies that `theme.panel_background.corner_radius` rounds the
+//! Verifies that `theme.plot.panel_background.corner_radius` rounds the
 //! corners of a polar panel's wedge (line-to-arc joins) and that the
 //! geom clip mask uses the same rounded boundary.
 
@@ -8,7 +8,7 @@ use hephaestus::composition::{Composition, Patch, Span};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::projection::{PolarProjection, Projection};
-use hephaestus::plot::theme::{Element, Length, RectElement, Theme, ThemeColor};
+use hephaestus::plot::theme::{Element, Length, PlotTheme, RectElement, Theme, ThemeColor};
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scene::SceneBuilder;
 use hephaestus::Renderer;
@@ -55,13 +55,16 @@ fn main() {
     // does too — points near the (rounded) corner are visibly
     // clipped to the smoothed boundary rather than the sharp wedge.
     let theme = Theme {
-        panel_background: Element::Set(RectElement {
-            fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Accent, 0.12)),
-            color: Some(ThemeColor::Ink),
-            linewidth_pt: Some(Length::Abs(1.0)),
-            corner_radius: Some(Length::Abs(16.0)),
-            ..RectElement::default()
-        }),
+        plot: PlotTheme {
+            panel_background: Element::Set(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Accent, 0.12)),
+                color: Some(ThemeColor::Ink),
+                linewidth_pt: Some(Length::Abs(1.0)),
+                corner_radius: Some(Length::Abs(16.0)),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     };
 

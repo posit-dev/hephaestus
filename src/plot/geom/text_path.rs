@@ -120,7 +120,7 @@ use crate::plot::diff::{diff_columns, diff_positional, KeyIndex};
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (size, weight) live on `theme.geom.text_path`.
+// Style defaults (size, weight) live on `theme.plot.geom.text_path`.
 fn default_fill() -> Color {
     Color::new([0.0, 0.0, 0.0, 1.0])
 }
@@ -423,6 +423,7 @@ impl Geom for TextPathGeom {
         // Loop-invariant theme colour fallbacks.
         let fill_theme = ctx
             .theme
+            .plot
             .geom
             .text_path
             .fill
@@ -430,6 +431,7 @@ impl Geom for TextPathGeom {
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let text_stroke_theme = ctx
             .theme
+            .plot
             .geom
             .text_path
             .text_stroke
@@ -451,39 +453,39 @@ impl Geom for TextPathGeom {
                 size_ch,
                 size_scale,
                 i0,
-                ctx.theme.geom.text_path.size_pt,
+                ctx.theme.plot.geom.text_path.size_pt,
             );
             if !size_pt.is_finite() || size_pt <= 0.0 {
                 continue;
             }
             let weight = resolve_number_channel(weight_ch, weight_scale, i0)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.geom.text_path.weight);
+                .unwrap_or(ctx.theme.plot.geom.text_path.weight);
             let italic = resolve_italic(italic_ch, italic_scale, i0);
             let family = resolve_str_opt(family_ch, family_scale, i0);
             let tracking = resolve_number_channel_or(
                 tracking_ch,
                 tracking_scale,
                 i0,
-                ctx.theme.geom.text_path.tracking,
+                ctx.theme.plot.geom.text_path.tracking,
             ) as f32;
             let underline = resolve_bool_channel_or(
                 underline_ch,
                 underline_scale,
                 i0,
-                ctx.theme.geom.text_path.underline,
+                ctx.theme.plot.geom.text_path.underline,
             );
             let strikethrough = resolve_bool_channel_or(
                 strikethrough_ch,
                 strikethrough_scale,
                 i0,
-                ctx.theme.geom.text_path.strikethrough,
+                ctx.theme.plot.geom.text_path.strikethrough,
             );
             let markdown = resolve_bool_channel_or(
                 markdown_ch,
                 markdown_scale,
                 i0,
-                ctx.theme.geom.text_path.markdown,
+                ctx.theme.plot.geom.text_path.markdown,
             );
             let text_stroke_color = resolve_color_channel_or_theme(
                 text_stroke_ch,
@@ -497,7 +499,7 @@ impl Geom for TextPathGeom {
                 text_linewidth_scale,
                 i0,
                 size_pt,
-                ctx.theme.geom.text_path.text_linewidth_pt,
+                ctx.theme.plot.geom.text_path.text_linewidth_pt,
             );
             let outline_stroke = match (text_stroke_color, text_linewidth_pt) {
                 (Some(col), pt) if pt > 0.0 => {

@@ -615,9 +615,9 @@ mod tests {
     /// A theme whose x-axis labels draw inside the panel.
     fn inside_label_theme(tick_length_pt: f64) -> Theme {
         let mut t = Theme::default();
-        t.axis.by_channel_side[0][0].label_location =
+        t.plot.axis.by_channel_side[0][0].label_location =
             Some(crate::plot::theme::TitleLocation::Inside);
-        t.axis.by_channel_side[0][0].tick_length =
+        t.plot.axis.by_channel_side[0][0].tick_length =
             Some(crate::plot::theme::Length::Abs(tick_length_pt));
         t
     }
@@ -700,7 +700,7 @@ mod tests {
         );
 
         let mut blank_text = inside_label_theme(-2.75);
-        blank_text.axis.by_channel_side[0][0].text = crate::plot::theme::Element::Blank;
+        blank_text.plot.axis.by_channel_side[0][0].text = crate::plot::theme::Element::Blank;
         let blanked = inside_title_inset(
             &s,
             AxisSide::Bottom,

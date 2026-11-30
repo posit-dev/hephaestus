@@ -355,7 +355,7 @@ pub struct ResolvedAxis {
 /// circuits to `None`. `Set` accumulates into the running merged
 /// element; `Inherit` skips. After the chain, the default-axis
 /// element is the next fallback, then any cross-element root (e.g.
-/// `theme.axis.all.text` as the root for `theme.axis.all.title`).
+/// `theme.plot.axis.all.text` as the root for `theme.plot.axis.all.title`).
 fn cascade_element_chain<const N: usize>(
     chain: [&Element<TextElement>; N],
     axis_default: Option<&TextElement>,

@@ -58,19 +58,19 @@ fn main() {
 
     let mut theme = Theme::default();
     // y title: horizontal, top of the left edge.
-    theme.axis.by_channel_side[1][0].title = Element::Set(TextElement {
+    theme.plot.axis.by_channel_side[1][0].title = Element::Set(TextElement {
         angle: Some(Rotation::Degrees(0.0)),
         valign: Some(VAlign::Top),
         ..TextElement::default()
     });
-    theme.axis.by_channel_side[1][0].title_location = Some(TitleLocation::Inside);
+    theme.plot.axis.by_channel_side[1][0].title_location = Some(TitleLocation::Inside);
     // x title: horizontal, end of the bottom edge.
-    theme.axis.by_channel_side[0][0].title = Element::Set(TextElement {
+    theme.plot.axis.by_channel_side[0][0].title = Element::Set(TextElement {
         angle: Some(Rotation::Degrees(0.0)),
         align: Some(HAlign::End),
         ..TextElement::default()
     });
-    theme.axis.by_channel_side[0][0].title_location = Some(TitleLocation::Inside);
+    theme.plot.axis.by_channel_side[0][0].title_location = Some(TitleLocation::Inside);
 
     let mut view = PlotComposition::new(&comp).with_plot(plot);
     view.insert_scale("x", scale::continuous(0.0..=6.0));

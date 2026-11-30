@@ -164,12 +164,15 @@ fn per_axis_cascades_label_location_per_field() {
 fn theme_part_merge_replaces_set_fields() {
     let base = Theme::default();
     let part = ThemePart {
-        legend_spacing: Some(Length::Abs(20.0)),
+        plot: Some(crate::plot::theme::PlotThemePart {
+            legend_spacing: Some(Length::Abs(20.0)),
+            ..crate::plot::theme::PlotThemePart::default()
+        }),
         ..ThemePart::default()
     };
 
     let merged = base.merge(&part);
-    assert_eq!(merged.legend_spacing, Length::Abs(20.0));
+    assert_eq!(merged.plot.legend_spacing, Length::Abs(20.0));
     // Other fields untouched.
     assert_eq!(merged.palette, base.palette);
 }
@@ -180,13 +183,16 @@ fn theme_part_merges_legend_variants_additively() {
     let mut variants = std::collections::HashMap::new();
     variants.insert("b".to_string(), LegendTheme::default());
     let part = ThemePart {
-        legend_variants: variants,
+        plot: Some(crate::plot::theme::PlotThemePart {
+            legend_variants: variants,
+            ..crate::plot::theme::PlotThemePart::default()
+        }),
         ..ThemePart::default()
     };
 
     let merged = base.merge(&part);
-    assert!(merged.legend_variants.contains_key("a"));
-    assert!(merged.legend_variants.contains_key("b"));
+    assert!(merged.plot.legend_variants.contains_key("a"));
+    assert!(merged.plot.legend_variants.contains_key("b"));
 }
 
 #[test]
@@ -267,7 +273,7 @@ fn direction_auto_resolves_from_side() {
 
 #[test]
 fn themed_grid_dash_pattern_reaches_stroke() {
-    // theme.panel_grid_major with a dashed linetype produces a
+    // theme.plot.panel_grid_major with a dashed linetype produces a
     // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
     // proving linetype actually wires through to the renderer.
     use crate::plot::chrome::linear_axis::stroke_from_line_element;

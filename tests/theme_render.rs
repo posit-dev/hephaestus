@@ -14,7 +14,7 @@ use hephaestus::composition::{beside, Composition, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::theme::{
-    Element, Length, Palette, RectElement, Theme, ThemeColor, ThemePart,
+    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, Theme, ThemeColor, ThemePart,
 };
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -96,12 +96,15 @@ fn render_view(view: &mut PlotComposition, scene: &mut RecordingScene) {
 
 fn solid_red_panel_theme() -> Theme {
     Theme {
-        panel_background: Element::Set(RectElement {
-            fill: Some(ThemeColor::Fixed(rgb(1.0, 0.0, 0.0))),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        }),
+        plot: PlotTheme {
+            panel_background: Element::Set(RectElement {
+                fill: Some(ThemeColor::Fixed(rgb(1.0, 0.0, 0.0))),
+                color: None,
+                linewidth_pt: Some(Length::Abs(0.0)),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     }
 }
@@ -236,12 +239,15 @@ fn theme_override_replaces_panel_background_fill() {
         .bind("x", "x")
         .bind("y", "y")
         .theme_override(ThemePart {
-            panel_background: Some(Element::Set(RectElement {
-                fill: Some(ThemeColor::Fixed(red)),
-                color: None,
-                linewidth_pt: Some(Length::Abs(0.0)),
-                ..RectElement::default()
-            })),
+            plot: Some(PlotThemePart {
+                panel_background: Some(Element::Set(RectElement {
+                    fill: Some(ThemeColor::Fixed(red)),
+                    color: None,
+                    linewidth_pt: Some(Length::Abs(0.0)),
+                    ..RectElement::default()
+                })),
+                ..PlotThemePart::default()
+            }),
             ..ThemePart::default()
         });
     p.add_geom(
@@ -330,7 +336,7 @@ fn solid_panel_override_renders_as_one_fill() {
 
 #[test]
 fn strip_text_blank_suppresses_whole_strip() {
-    // `theme.strip_text = Sided::all_blank` → no strip emission
+    // `theme.plot.strip_text = Sided::all_blank` → no strip emission
     // even when `Plot::strip` installs a label. The theme is the
     // gate; an installed label without resolved text element is a
     // no-op.
@@ -338,20 +344,23 @@ fn strip_text_blank_suppresses_whole_strip() {
     // we can spot it cleanly if it leaks through.
     let strip_bg_color = rgb(0.9, 0.2, 0.2);
     let theme = Theme {
-        strip_text: hephaestus::plot::theme::Sided {
-            all: Element::Blank,
-            by_channel: [Element::Inherit, Element::Inherit],
-            by_channel_side: [
-                [Element::Inherit, Element::Inherit],
-                [Element::Inherit, Element::Inherit],
-            ],
+        plot: PlotTheme {
+            strip_text: hephaestus::plot::theme::Sided {
+                all: Element::Blank,
+                by_channel: [Element::Inherit, Element::Inherit],
+                by_channel_side: [
+                    [Element::Inherit, Element::Inherit],
+                    [Element::Inherit, Element::Inherit],
+                ],
+            },
+            strip_background: hephaestus::plot::theme::Sided::new(RectElement {
+                fill: Some(ThemeColor::Fixed(strip_bg_color)),
+                color: None,
+                linewidth_pt: Some(Length::Abs(0.0)),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
         },
-        strip_background: hephaestus::plot::theme::Sided::new(RectElement {
-            fill: Some(ThemeColor::Fixed(strip_bg_color)),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        }),
         ..Theme::default()
     };
 
@@ -385,7 +394,7 @@ fn strip_text_blank_suppresses_whole_strip() {
 
 #[test]
 fn legend_key_frame_uses_theme_swatch_color() {
-    // theme.legend.key.frame defaults to a grey92 swatch — a
+    // theme.plot.legend.key.frame defaults to a grey92 swatch — a
     // legend with a discrete key body must emit one fill per row
     // in that colour. Use `Theme::default()` and inspect.
     use hephaestus::plot::chrome::legend::{Legend, LegendKeySpec};
@@ -508,7 +517,7 @@ fn default_theme_emits_no_stroked_glyph_runs() {
 fn axis_text_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.text = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.text = Element::Set(outlined_text(blue));
     let (mut view, mut scene) = single_plot_view(theme);
     render_view(&mut view, &mut scene);
     assert!(
@@ -521,7 +530,7 @@ fn axis_text_outline_reaches_the_scene() {
 fn axis_title_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.title = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.title = Element::Set(outlined_text(blue));
     // Titles only draw when set; the left title also exercises the
     // rotated branch of `draw_axis_title`.
     let template = beside(Patch::new("p"), Patch::new("__pad"));
@@ -552,7 +561,7 @@ fn axis_title_outline_reaches_the_scene() {
 fn plot_title_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let theme = Theme {
-        plot_title: Element::Set(outlined_text(blue)),
+        title: Element::Set(outlined_text(blue)),
         ..Theme::default()
     };
     let (mut view, mut scene) = single_plot_view(theme);
@@ -572,7 +581,7 @@ fn legend_title_outline_reaches_the_scene() {
 
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.legend.title = Element::Set(outlined_text(blue));
+    theme.plot.legend.title = Element::Set(outlined_text(blue));
 
     let template = beside(Patch::new("p"), Patch::new("__pad"));
     let mut view = PlotComposition::new(&template)
@@ -616,7 +625,7 @@ fn polar_axis_title_outline_reaches_the_scene() {
 
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.title = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.title = Element::Set(outlined_text(blue));
 
     let template = beside(Patch::new("p"), Patch::new("__pad"));
     let mut view = PlotComposition::new(&template)
@@ -650,11 +659,19 @@ fn per_side_panel_border_draws_only_the_set_sides() {
     // A panel border with only top (2pt) and bottom (4pt) set draws
     // exactly two horizontal chains at those widths.
     let theme = Theme {
-        panel_border: Element::Set(RectElement {
-            color: Some(ThemeColor::Ink),
-            border_widths_pt: Some([Some(Length::Abs(2.0)), None, Some(Length::Abs(4.0)), None]),
-            ..RectElement::default()
-        }),
+        plot: PlotTheme {
+            panel_border: Element::Set(RectElement {
+                color: Some(ThemeColor::Ink),
+                border_widths_pt: Some([
+                    Some(Length::Abs(2.0)),
+                    None,
+                    Some(Length::Abs(4.0)),
+                    None,
+                ]),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     };
     let (mut view, mut scene) = single_plot_view(theme);
@@ -693,17 +710,20 @@ fn per_side_panel_border_colors_group_into_same_style_chains() {
     let red = rgb(1.0, 0.0, 0.0);
     let blue = rgb(0.0, 0.0, 1.0);
     let theme = Theme {
-        panel_border: Element::Set(RectElement {
-            linewidth_pt: Some(Length::Abs(1.5)),
-            border_widths_pt: Some([None, None, None, Some(Length::Abs(0.0))]),
-            border_colors: Some([
-                Some(ThemeColor::Fixed(red)),
-                Some(ThemeColor::Fixed(blue)),
-                Some(ThemeColor::Fixed(blue)),
-                None,
-            ]),
-            ..RectElement::default()
-        }),
+        plot: PlotTheme {
+            panel_border: Element::Set(RectElement {
+                linewidth_pt: Some(Length::Abs(1.5)),
+                border_widths_pt: Some([None, None, None, Some(Length::Abs(0.0))]),
+                border_colors: Some([
+                    Some(ThemeColor::Fixed(red)),
+                    Some(ThemeColor::Fixed(blue)),
+                    Some(ThemeColor::Fixed(blue)),
+                    None,
+                ]),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     };
     let (mut view, mut scene) = single_plot_view(theme);

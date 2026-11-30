@@ -53,7 +53,7 @@ pub(crate) const VERSION_MAJOR: u16 = 3;
 /// the usual ways.
 ///
 /// Major 3 adds the critical `TABL` chunk (tables in a composition)
-/// and the trailing `table` / `table_variants` fields on the `Theme`
+/// and the trailing `plot` / `table` sub-theme fields on the `Theme`
 /// and `ThemePart` records.
 #[cfg(feature = "document-write")]
 pub(crate) const VERSION_MINOR: u16 = 0;

@@ -31,9 +31,10 @@ use crate::plot::theme::legend::Direction as LegendDirection;
 use crate::plot::theme::{
     AlignTo, Alternating, AxisTheme, BarTheme, Element, FontFamily, FontFeature, FontSpec,
     FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
-    LegendTheme, LineDefaults, LineElement, PerAxis, PerChannel, PointDefaults, RectElement,
-    RegionRules, Rotation, ShapeDefaults, Sided, TableCellTheme, TableHeading, TableRules,
-    TableTheme, TextDefaults, TextElement, TextFitDefaults, Theme, ThemePart, TitleLocation,
+    LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
+    PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
+    TableCellTheme, TableHeading, TableRules, TableTheme, TextDefaults, TextElement,
+    TextFitDefaults, Theme, ThemePart, TitleLocation,
 };
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
@@ -127,11 +128,16 @@ impl_codec! {
         markdown,
     }
 
-    record LineElement { color, linewidth_pt, linetype, cap, join }
+    enum LineStyle {
+        0 => Single,
+        1 => Double,
+    }
+
+    record LineElement { color, linewidth_pt, linetype, cap, join, style }
     // The per-side border fields arrived with the major-3 bump, so no
     // same-major document can be short here and no short-record
     // tolerance is needed — unlike `AxisTheme`, which grew mid-major.
-    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes }
+    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes, style, border_styles }
 }
 
 // ─── Axis ────────────────────────────────────────────────────────────────────
@@ -236,10 +242,10 @@ impl_codec! {
 // ─── Table ─────────────────────────────────────────────────────────
 
 impl_codec! {
-    record TableCellTheme { text, background }
+    record TableCellTheme { text, background, padding }
     record TableHeading { all, spanner, column_label, stub_head }
     record RegionRules { horizontal, vertical, frame }
-    record TableRules { all, header, labels, stub, body, footer, row_group }
+    record TableRules { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
     record TableTheme {
         title,
         subtitle,
@@ -249,13 +255,18 @@ impl_codec! {
         stub,
         rules,
         cell_padding,
-        margin,
         footnote,
         columns,
         row_group,
         summary,
+        grand_summary,
+        title_padding,
+        subtitle_padding,
+        caption_padding,
+        footnote_padding,
         halign,
         valign,
+        spanner_gap,
     }
 }
 
@@ -535,18 +546,7 @@ impl Decode for std::sync::Arc<RichTextStyleSheet> {
 // ─── Theme ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    record Theme {
-        palette,
-        text,
-        line,
-        rect,
-        plot_title,
-        plot_subtitle,
-        plot_caption,
-        plot_text_align_to,
-        background,
-        margin,
-        padding,
+    record PlotTheme {
         panel_background,
         panel_border,
         panel_grid_major,
@@ -559,9 +559,39 @@ impl_codec! {
         strip_background,
         strip_text,
         strip_padding,
-        table,
-        table_variants,
         geom,
+    }
+
+    record PlotThemePart {
+        panel_background,
+        panel_border,
+        panel_grid_major,
+        panel_grid_minor,
+        axis,
+        legend,
+        legend_variants,
+        legend_spacing,
+        legend_gap,
+        strip_background,
+        strip_text,
+        strip_padding,
+        geom,
+    }
+
+    record Theme {
+        palette,
+        text,
+        line,
+        rect,
+        title,
+        subtitle,
+        caption,
+        text_align_to,
+        background,
+        margin,
+        padding,
+        plot,
+        table,
         locale,
         rich_text,
     }
@@ -571,28 +601,15 @@ impl_codec! {
         text,
         line,
         rect,
-        plot_title,
-        plot_subtitle,
-        plot_caption,
-        plot_text_align_to,
+        title,
+        subtitle,
+        caption,
+        text_align_to,
         background,
         margin,
         padding,
-        panel_background,
-        panel_border,
-        panel_grid_major,
-        panel_grid_minor,
-        axis,
-        legend,
-        legend_variants,
-        legend_spacing,
-        legend_gap,
-        strip_background,
-        strip_text,
-        strip_padding,
+        plot,
         table,
-        table_variants,
-        geom,
         locale,
         rich_text,
     }
@@ -641,7 +658,7 @@ mod tests {
     fn a_theme_with_overrides_round_trips() {
         let mut theme = Theme::default();
         theme.palette.accent = rgba(0.9, 0.1, 0.2, 1.0);
-        theme.plot_title = Element::Set(TextElement {
+        theme.title = Element::Set(TextElement {
             size_pt: Some(Length::Abs(18.0)),
             align: Some(HAlign::Center),
             valign: Some(VAlign::Top),
@@ -651,17 +668,17 @@ mod tests {
             margin: Some(Margin::all(Length::Abs(4.0))),
             ..TextElement::default()
         });
-        theme.panel_border = Element::Blank;
-        theme.legend_variants.insert(
+        theme.plot.panel_border = Element::Blank;
+        theme.plot.legend_variants.insert(
             "compact".to_string(),
             LegendTheme {
                 direction: LegendDirection::Horizontal,
                 ..LegendTheme::default()
             },
         );
-        theme.geom.point.shape = std::sync::Arc::from("diamond");
+        theme.plot.geom.point.shape = std::sync::Arc::from("diamond");
         theme.locale = crate::scales::locale::Locale::DE_DE;
-        theme.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
+        theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
 
         assert_eq!(roundtrip(&theme), theme);
     }
@@ -669,8 +686,11 @@ mod tests {
     #[test]
     fn a_sparse_theme_part_round_trips() {
         let part = ThemePart {
-            plot_title: Some(Element::Blank),
-            legend_gap: Some(Length::Rel(2.0)),
+            title: Some(Element::Blank),
+            plot: Some(PlotThemePart {
+                legend_gap: Some(Length::Rel(2.0)),
+                ..PlotThemePart::default()
+            }),
             ..ThemePart::default()
         };
         assert_eq!(roundtrip(&part), part);

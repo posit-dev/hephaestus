@@ -532,16 +532,16 @@ impl CompositionChrome {
             c = c.slot(Slot::Background, Cell::empty());
         }
 
-        // Title / subtitle / caption — `theme.plot_text_align_to`
+        // Title / subtitle / caption — `theme.text_align_to`
         // chooses between spanning the whole composition interior and
         // spanning just the facet band, exactly as it does per plot.
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ] {
             if let (Some(t), Some(el)) = (text_opt, effective_text(theme_slot, &theme.text)) {
-                let (r, col, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
+                let (r, col, rs, cs) = title_band_placement(slot, theme.text_align_to);
                 c = c.place_at(
                     slot.name(),
                     r,
@@ -696,9 +696,9 @@ impl CompositionChrome {
         let root_pt = crate::plot::chrome::root_text_pt(theme);
 
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ] {
             let (Some(text), Some(rect), Some(el)) = (
                 text_opt,
@@ -2322,18 +2322,21 @@ mod tests {
     /// them when they don't.
     #[test]
     fn the_panel_frame_follows_the_clip_flag() {
-        use crate::plot::theme::{Element, Length, RectElement, Theme, ThemeColor};
+        use crate::plot::theme::{Element, Length, PlotTheme, RectElement, Theme, ThemeColor};
         use crate::scene::recording::Op;
 
         // A panel border at a width nothing else in the plot uses, so
         // the outline stroke is identifiable among the ops.
         const BORDER_PT: f64 = 3.5;
         let bordered = || Theme {
-            panel_border: Element::Set(RectElement {
-                color: Some(ThemeColor::Ink),
-                linewidth_pt: Some(Length::Abs(BORDER_PT)),
-                ..Default::default()
-            }),
+            plot: PlotTheme {
+                panel_border: Element::Set(RectElement {
+                    color: Some(ThemeColor::Ink),
+                    linewidth_pt: Some(Length::Abs(BORDER_PT)),
+                    ..Default::default()
+                }),
+                ..PlotTheme::default()
+            },
             ..Theme::default()
         };
         // (outlines before the geom, outlines after it)
@@ -2483,7 +2486,7 @@ mod tests {
             });
             if inside {
                 let mut theme = Theme::default();
-                let ax = &mut theme.axis.by_channel_side[0][0];
+                let ax = &mut theme.plot.axis.by_channel_side[0][0];
                 ax.label_location = Some(TitleLocation::Inside);
                 ax.title_location = Some(TitleLocation::Inside);
                 ax.tick_length = Some(Length::Abs(-2.75));
@@ -3188,7 +3191,7 @@ mod tests {
         let mut styled = view_nested().title_at("inner", "Facets").theme_override_at(
             "inner",
             ThemePart {
-                plot_title: Some(Element::Set(TextElement {
+                title: Some(Element::Set(TextElement {
                     size_pt: Some(Length::Abs(48.0)),
                     ..TextElement::default()
                 })),

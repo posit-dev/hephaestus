@@ -99,8 +99,8 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 // ─── Defaults ────────────────────────────────────────────────────────────────
 //
 // The band offsets are geometric rather than stylistic, so they live here
-// rather than on `theme.geom.*` — exactly as `RectGeom`'s do. Anchor, fit,
-// sampling and opacity are appearance, and live on `theme.geom.image`.
+// rather than on `theme.plot.geom.*` — exactly as `RectGeom`'s do. Anchor, fit,
+// sampling and opacity are appearance, and live on `theme.plot.geom.image`.
 
 /// Default band offset on every edge. Zero, so an image sits on the band's
 /// centre until told otherwise.
@@ -307,13 +307,13 @@ impl Geom for ImageGeom {
             }
         };
         let fixed_fit = (!channel_varies_per_row(fit_ch))
-            .then(|| resolve_fit_channel(fit_ch, fit_scale, 0, ctx.theme.geom.image.fit));
+            .then(|| resolve_fit_channel(fit_ch, fit_scale, 0, ctx.theme.plot.geom.image.fit));
         let fixed_sampling = (!channel_varies_per_row(sampling_ch)).then(|| {
             resolve_sampling_channel(
                 sampling_ch,
                 sampling_scale,
                 0,
-                ctx.theme.geom.image.sampling,
+                ctx.theme.plot.geom.image.sampling,
             )
         });
 
@@ -457,13 +457,13 @@ impl Geom for ImageGeom {
                 anchor_x_ch,
                 anchor_x_scale,
                 i,
-                ctx.theme.geom.image.anchor_x,
+                ctx.theme.plot.geom.image.anchor_x,
             );
             let anchor_y = resolve_number_channel_or(
                 anchor_y_ch,
                 anchor_y_scale,
                 i,
-                ctx.theme.geom.image.anchor_y,
+                ctx.theme.plot.geom.image.anchor_y,
             );
 
             // A data-space extent spans anchor→far edge; an absolute one is
@@ -489,7 +489,7 @@ impl Geom for ImageGeom {
 
             // ── Fit the image's pixel space into the target box. ──
             let fit = fixed_fit.unwrap_or_else(|| {
-                resolve_fit_channel(fit_ch, fit_scale, i, ctx.theme.geom.image.fit)
+                resolve_fit_channel(fit_ch, fit_scale, i, ctx.theme.plot.geom.image.fit)
             });
             let fill_x = target.width() / img_w;
             let fill_y = target.height() / img_h;
@@ -529,14 +529,14 @@ impl Geom for ImageGeom {
                     sampling_ch,
                     sampling_scale,
                     i,
-                    ctx.theme.geom.image.sampling,
+                    ctx.theme.plot.geom.image.sampling,
                 )
             });
             let opacity = resolve_number_channel_or(
                 opacity_ch,
                 opacity_scale,
                 i,
-                ctx.theme.geom.image.opacity,
+                ctx.theme.plot.geom.image.opacity,
             )
             .clamp(0.0, 1.0) as f32;
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
@@ -1458,7 +1458,7 @@ mod tests {
         assert_eq!(only_image(&scene).1, Sampling::Bilinear);
     }
 
-    /// With no channel bound, `theme.geom.image` decides. An image is a
+    /// With no channel bound, `theme.plot.geom.image` decides. An image is a
     /// mark like any other, so sampling, opacity, fit and anchor are
     /// themeable rather than constants buried in this file.
     #[test]
@@ -1477,10 +1477,10 @@ mod tests {
         let resolver = DirectScaleResolver::new();
 
         let mut theme = crate::plot::theme::Theme::default();
-        theme.geom.image.sampling = Sampling::Nearest;
-        theme.geom.image.opacity = 0.25;
-        theme.geom.image.fit = ImageFit::Contain;
-        theme.geom.image.anchor_y = 0.0;
+        theme.plot.geom.image.sampling = Sampling::Nearest;
+        theme.plot.geom.image.opacity = 0.25;
+        theme.plot.geom.image.fit = ImageFit::Contain;
+        theme.plot.geom.image.anchor_y = 0.0;
 
         let mut scene = RecordingScene::new();
         g.draw(
