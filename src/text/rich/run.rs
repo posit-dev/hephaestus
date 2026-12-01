@@ -446,6 +446,12 @@ impl RichTextRun {
         self.natural_width_px as f64
     }
 
+    /// Min-content width in pixels — the longest unbreakable cluster.
+    /// The lower bound any wrap width is floored at.
+    pub fn min_width(&self) -> f64 {
+        self.min_width_px as f64
+    }
+
     /// Natural (unwrapped) total stacked height in pixels. Unchanged
     /// by [`Self::set_max_width`].
     pub fn natural_height(&self) -> f64 {

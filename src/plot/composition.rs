@@ -1658,7 +1658,11 @@ impl PlotComposition {
     /// - Plot panels → 0. A plot panel expands from nothing, so for
     ///   plot-containing compositions the answer is a floor (chrome,
     ///   axes, titles), not a useful render size. For table
-    ///   compositions the minimum is exact.
+    ///   compositions the minimum is exact — and for a table with
+    ///   [`Table::anatomy_chrome`](crate::plot::Table::anatomy_chrome)
+    ///   it is exact even beside a plot: the table's body spans the
+    ///   rows the plot's chrome occupies, so the row's floor is the
+    ///   table's stack height rather than the stack plus the chrome.
     ///
     /// The writer recipe: `view.natural_size(dpi)` → render at the
     /// returned size and the same dpi → no slack, no clipping.

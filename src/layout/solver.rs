@@ -1558,9 +1558,11 @@ fn length_to_px_abs(l: &Extent, dpi: f64, resolved: &Resolved) -> f64 {
 /// being measured, which is what the caller is asking for), `Auto` and
 /// `Fr` at their content minimum, plus gaps. An `Fr` track therefore
 /// reports the floor it expands from: intrinsically-sized content gets
-/// its exact natural size, flexible content a truthful minimum. The two
-/// passes mirror the solver's — widths bottom-up, then heights at the
-/// natural widths.
+/// its exact natural size, flexible content a truthful minimum. A child
+/// spanning into an `Fr` track contributes here what it cannot at render
+/// time (where the `Fr` simply absorbs slack): the per-fr share rises
+/// until the spanned tracks fit it. The two passes mirror the solver's —
+/// widths bottom-up, then heights at the natural widths.
 pub(super) fn natural_size(root: &GridNode, dpi: f64) -> Size {
     let prepared = prepare(root, dpi);
     let resolved = Resolved {
@@ -1616,12 +1618,15 @@ impl NaturalWalk<'_> {
     /// One axis of [`Self::width`] / [`Self::height`]: track sizes plus
     /// gaps. Single-track children size the track they occupy; spanning
     /// children distribute their deficit across the Auto tracks they span —
-    /// the same rule the solver's Auto walk applies, so a grid renders at
-    /// its natural size without squeezing anything.
+    /// the same rule the solver's Auto walk applies. A span crossing an
+    /// `Fr` track is exempt from that distribution (the render solve lets
+    /// the `Fr` absorb it), but the intrinsic floor must still fit the
+    /// child: the per-fr share rises until the spanned tracks do.
     fn axis_min<A: AxisView>(&mut self, node: &GridNode, idx: NodeIdx) -> f64 {
         let tracks = A::tracks(node);
         let mut per_track = vec![0.0; tracks.len()];
         let mut spanning = Vec::new();
+        let mut fr_spanning = Vec::new();
         for (slot, (placement, child)) in node.children.iter().enumerate() {
             let span = A::placement_span(placement).max(1) as usize;
             let track = A::placement_start(placement).saturating_sub(1) as usize;
@@ -1637,12 +1642,13 @@ impl NaturalWalk<'_> {
                 if contrib > per_track[track] {
                     per_track[track] = contrib;
                 }
-            } else if span_contributes(tracks, track, span) {
-                spanning.push((
-                    track,
-                    span,
-                    self.child_min::<A>(child, child_idx, &placement.inset),
-                ));
+            } else {
+                let contrib = self.child_min::<A>(child, child_idx, &placement.inset);
+                if span_contributes(tracks, track, span) {
+                    spanning.push((track, span, contrib));
+                } else {
+                    fr_spanning.push((track, span, contrib));
+                }
             }
         }
         let gap = length_to_px_abs(A::gap(node), self.dpi, self.resolved);
@@ -1671,6 +1677,34 @@ impl NaturalWalk<'_> {
                     fr_max = fr_max.max(per_track[i] / *f);
                 }
                 Track::Fr(_) => {}
+            }
+        }
+        // A span containing an `Fr` track contributes nothing at render
+        // time — the `Fr` takes the leftover, so the child fits whatever
+        // the intrinsic tracks do. The natural size is that leftover's
+        // floor, so here the child must fit: raise the per-fr share
+        // until the spanned tracks (autos at content, frs at the share)
+        // cover it. Ascending span order, each seeing earlier raises —
+        // the same grouping `distribute_span_deficits` applies.
+        fr_spanning.sort_by_key(|&(start, span, _)| (span, start));
+        for (start, span, contrib) in fr_spanning {
+            let end = (start + span).min(tracks.len());
+            let mut current = gap * (end - start - 1) as f64;
+            let mut fr_in_span = 0.0;
+            for (o, t) in tracks[start..end].iter().enumerate() {
+                match t {
+                    Track::Fixed(l) => current += length_to_px_abs(l, self.dpi, self.resolved),
+                    Track::Auto => current += per_track[start + o],
+                    Track::Fr(f) if *f > 0.0 => {
+                        current += f * fr_max;
+                        fr_in_span += f;
+                    }
+                    Track::Fr(_) => {}
+                }
+            }
+            let deficit = contrib - current;
+            if deficit > 0.0 && fr_in_span > 0.0 {
+                fr_max += deficit / fr_in_span;
             }
         }
         non_fr + fr_weight * fr_max + saturating_gap_total(tracks.len(), gap)

@@ -2894,3 +2894,944 @@ fn a_nested_group_labels_border_reaches_right_only() {
         outer.x0
     );
 }
+
+// ─── Anatomy chrome ──────────────────────────────────────────────
+
+/// Glyph ys of every run drawn under a pick scope whose part name
+/// starts with `prefix`, sorted ascending.
+fn glyph_ys_prefixed(ops: &[Op], prefix: &str) -> Vec<f64> {
+    let mut parts: Vec<Option<String>> = Vec::new();
+    let mut ys = Vec::new();
+    for op in ops {
+        match op {
+            Op::PushPickScope { scope } => parts.push(scope.name().map(str::to_owned)),
+            Op::PopPickScope => {
+                parts.pop();
+            }
+            Op::DrawGlyphs(run)
+                if parts
+                    .iter()
+                    .any(|n| n.as_deref().is_some_and(|n| n.starts_with(prefix))) =>
+            {
+                ys.extend(run.glyphs.iter().map(|g| f64::from(g.y)));
+            }
+            _ => {}
+        }
+    }
+    ys.sort_by(f64::total_cmp);
+    ys
+}
+
+/// A scatter plot bound to `x`/`y` scales with a couple of points.
+fn scatter(comp: &hephaestus::composition::Composition, id: &str) -> hephaestus::plot::Plot {
+    use hephaestus::plot::{Plot, PointGeom};
+    let mut plot = Plot::new(comp, id).bind("x", "t").bind("y", "v");
+    plot.add_geom(
+        PointGeom::builder()
+            .set("x", vec![0.0, 1.0, 2.0])
+            .set("y", vec![1.0, 0.5, 2.0])
+            .set("size", 4.0_f64)
+            .build(),
+    );
+    plot
+}
+
+/// The scales the scatter plot binds.
+macro_rules! scatter_scales {
+    ($view:expr) => {
+        $view
+            .add_scale("t", hephaestus::plot::scale::continuous(0.0..=2.0))
+            .add_scale("v", hephaestus::plot::scale::continuous(0.0..=2.0))
+    };
+}
+
+#[test]
+fn anatomy_chrome_bands_reserve_room_in_both_directions() {
+    use TableCellKind::*;
+    // The table carries a title only; the plot carries title,
+    // subtitle and caption. The bands are shared anatomical tracks:
+    // the plot's subtitle reserves room the table doesn't use, so the
+    // table's body starts below the subtitle band, and the plot's
+    // caption reserves room below the table's body.
+    let comp = || beside(Patch::new("t"), Patch::new("p"));
+    let table = Table::new(&comp(), "t")
+        .cells([
+            cell(Title, 0, 0, "Summary").span(1, 2),
+            cell(ColumnLabel, 1, 0, "Id"),
+            cell(ColumnLabel, 1, 1, "Value"),
+            cell(Body { row: 0 }, 2, 0, "a"),
+            cell(Body { row: 0 }, 2, 1, "1"),
+        ])
+        .anatomy_chrome(true);
+    let plot = scatter(&comp(), "p")
+        .title("Plot title")
+        .subtitle("plot subtitle")
+        .caption("plot caption");
+    let mut view = scatter_scales!(PlotComposition::new(&comp()))
+        .with_table(table)
+        .with_plot(plot);
+    let ops = draw_calls(&mut view, 800, 500);
+
+    let table_title = glyph_ys(&ops, "table_title");
+    let plot_subtitle = glyph_ys(&ops, "subtitle");
+    let plot_caption = glyph_ys(&ops, "caption");
+    let table_body = glyph_ys_prefixed(&ops, "table_c"); // labels + cells + caption
+    assert!(!table_title.is_empty(), "the table title drew");
+    assert!(
+        !plot_subtitle.is_empty() && !plot_caption.is_empty(),
+        "the plot chrome drew"
+    );
+    assert!(
+        table_title[0] < plot_subtitle[0],
+        "title band above subtitle band: {} vs {}",
+        table_title[0],
+        plot_subtitle[0]
+    );
+    let body_top = table_body[0];
+    let subtitle_bottom = plot_subtitle[plot_subtitle.len() - 1];
+    assert!(
+        body_top > subtitle_bottom,
+        "the neighbor's subtitle reserves room in the table: body top {body_top} below subtitle {subtitle_bottom}"
+    );
+    let body_bottom = table_body[table_body.len() - 1];
+    assert!(
+        body_bottom < plot_caption[0],
+        "the neighbor's caption reserves room below the table body: {body_bottom} vs {}",
+        plot_caption[0]
+    );
+}
+
+#[test]
+fn a_neighbors_top_strip_cannot_wedge_the_table_apart() {
+    use hephaestus::plot::scale::AxisSide;
+    use TableCellKind::*;
+    // With a strip on the plot's top edge, rows between the Subtitle
+    // band and the panel gain height. The table top-packs off the
+    // Subtitle band, so its stack is byte-identical either way.
+    let build_with = |strip: bool| {
+        let comp = || beside(Patch::new("t"), Patch::new("p"));
+        let table = Table::new(&comp(), "t")
+            .cells([
+                cell(Title, 0, 0, "Summary").span(1, 2),
+                cell(ColumnLabel, 1, 0, "Id"),
+                cell(ColumnLabel, 1, 1, "Value"),
+                cell(Body { row: 0 }, 2, 0, "a"),
+                cell(Body { row: 0 }, 2, 1, "1"),
+                cell(Body { row: 1 }, 3, 0, "b"),
+                cell(Body { row: 1 }, 3, 1, "2"),
+            ])
+            .anatomy_chrome(true);
+        let plot = if strip {
+            scatter(&comp(), "p").strip(AxisSide::Top, "top strip")
+        } else {
+            scatter(&comp(), "p")
+        };
+        scatter_scales!(PlotComposition::new(&comp()))
+            .with_table(table)
+            .with_plot(plot)
+    };
+    let bare = glyph_ys_prefixed(&draw_calls(&mut build_with(false), 800, 500), "table_");
+    let stripped = glyph_ys_prefixed(&draw_calls(&mut build_with(true), 800, 500), "table_");
+    assert_eq!(
+        bare.len(),
+        stripped.len(),
+        "the same table cells drew either way"
+    );
+    for (a, b) in bare.iter().zip(&stripped) {
+        assert!(
+            (a - b).abs() < 1e-6,
+            "a top strip moved table text: {a} vs {b}"
+        );
+    }
+}
+
+#[test]
+fn natural_size_of_a_mixed_row_is_the_tables_stack_height() {
+    use hephaestus::plot::scale::AxisSide;
+    use TableCellKind::*;
+    // The headline case: a table beside a plot with top and bottom
+    // chrome (strip, bottom axis) sizes the composition row to the
+    // table's own stack height — the plot's chrome rows are the
+    // subtracted part, not an addition.
+    let table_cells = || {
+        vec![
+            cell(Title, 0, 0, "Summary").span(1, 2),
+            cell(Subtitle, 1, 0, "sub").span(1, 2),
+            cell(ColumnLabel, 2, 0, "Id"),
+            cell(ColumnLabel, 2, 1, "Value"),
+            cell(Body { row: 0 }, 3, 0, "a"),
+            cell(Body { row: 0 }, 3, 1, "1"),
+            cell(Caption, 4, 0, "Source").span(1, 2),
+        ]
+    };
+    let alone_comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let alone = PlotComposition::new(&alone_comp()).with_table(
+        Table::new(&alone_comp(), "t")
+            .cells(table_cells())
+            .anatomy_chrome(true),
+    );
+    let alone_h = alone.natural_size(96.0).height;
+
+    let comp = || beside(Patch::new("t"), Patch::new("p"));
+    let table = Table::new(&comp(), "t")
+        .cells(table_cells())
+        .anatomy_chrome(true);
+    let plot = scatter(&comp(), "p").strip(AxisSide::Top, "top strip");
+    let mut mixed = scatter_scales!(PlotComposition::new(&comp()))
+        .with_table(table)
+        .with_plot(plot);
+    let size = mixed.natural_size(96.0);
+    assert!(
+        (size.height - alone_h).abs() < 1.0,
+        "the plot's chrome is subtracted, not added: row {} vs table stack {alone_h}",
+        size.height
+    );
+
+    // Rendering at that size clips nothing.
+    let mut scene = RecordingScene::new();
+    mixed.render(&mut scene, size, 96.0);
+    let drawn = scene
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Stroke { path, .. } | Op::Fill { path, .. } => {
+                Some(hephaestus::path::bounding_box(path))
+            }
+            _ => None,
+        })
+        .reduce(|a, b| a.union(b))
+        .expect("the composition drew");
+    assert!(
+        drawn.y1 <= size.height + 0.5,
+        "no vertical clipping at the natural size: {} vs {}",
+        drawn.y1,
+        size.height
+    );
+}
+
+#[test]
+fn natural_size_gives_a_2x2_top_row_exactly_the_table_height() {
+    use TableCellKind::*;
+    // A 2×2 grid with the table top-left renders its top row at the
+    // table's stack height at natural size: the table's glyphs sit at
+    // the same ys as in the table-only composition.
+    let table_cells = || {
+        vec![
+            cell(Title, 0, 0, "Summary").span(1, 2),
+            cell(ColumnLabel, 1, 0, "Id"),
+            cell(ColumnLabel, 1, 1, "Value"),
+            cell(Body { row: 0 }, 2, 0, "a"),
+            cell(Body { row: 0 }, 2, 1, "1"),
+            cell(Caption, 3, 0, "Source").span(1, 2),
+        ]
+    };
+    let alone_comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let mut alone = PlotComposition::new(&alone_comp()).with_table(
+        Table::new(&alone_comp(), "t")
+            .cells(table_cells())
+            .anatomy_chrome(true),
+    );
+    let alone_size = alone.natural_size(96.0);
+    let alone_ys = glyph_ys_prefixed(&draw_calls_at(&mut alone, alone_size), "table_");
+
+    let comp = || {
+        hephaestus::composition::grid(
+            2,
+            2,
+            vec![
+                Patch::new("t").into(),
+                Patch::new("p1").into(),
+                Patch::new("p2").into(),
+                Patch::new("p3").into(),
+            ],
+        )
+    };
+    let quad = scatter_scales!(PlotComposition::new(&comp()))
+        .with_table(
+            Table::new(&comp(), "t")
+                .cells(table_cells())
+                .anatomy_chrome(true),
+        )
+        .with_plot(scatter(&comp(), "p1"))
+        .with_plot(scatter(&comp(), "p2"))
+        .with_plot(scatter(&comp(), "p3"));
+    let mut quad = quad;
+    let quad_size = quad.natural_size(96.0);
+    let quad_ys = glyph_ys_prefixed(&draw_calls_at(&mut quad, quad_size), "table_");
+    assert_eq!(alone_ys.len(), quad_ys.len());
+    for (a, b) in alone_ys.iter().zip(&quad_ys) {
+        assert!(
+            (a - b).abs() < 0.5,
+            "the top row is exactly the table's height: {a} vs {b}"
+        );
+    }
+}
+
+/// Render at an explicit size and keep the recorded ops.
+fn draw_calls_at(comp: &mut PlotComposition, size: Size) -> Vec<Op> {
+    let mut scene = RecordingScene::new();
+    comp.render(&mut scene, size, 96.0);
+    scene.ops
+}
+
+#[test]
+#[should_panic(expected = "must lead and caption cells trail")]
+fn anatomy_chrome_refuses_a_title_below_the_body() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("t"), Patch::new("p"));
+    let mut view = PlotComposition::new(&comp()).with_table(
+        Table::new(&comp(), "t")
+            .cells([cell(Body { row: 0 }, 0, 0, "a"), cell(Title, 1, 0, "late")])
+            .anatomy_chrome(true),
+    );
+    draw_calls(&mut view, 800, 500);
+}
+
+#[test]
+#[should_panic(expected = "must lead and caption cells trail")]
+fn anatomy_chrome_refuses_a_span_crossing_the_heading_boundary() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("t"), Patch::new("p"));
+    let mut view = PlotComposition::new(&comp()).with_table(
+        Table::new(&comp(), "t")
+            .cells([
+                cell(Title, 0, 0, "wide"),
+                cell(Stub { row: 0 }, 0, 1, "ticker").span(2, 1),
+                cell(Body { row: 0 }, 2, 0, "a"),
+            ])
+            .anatomy_chrome(true),
+    );
+    draw_calls(&mut view, 800, 500);
+}
+
+#[cfg(feature = "document")]
+#[test]
+fn anatomy_chrome_round_trips_through_a_document() {
+    use hephaestus::document::{read_composition, write_composition, ReadContext, WriteOptions};
+    use TableCellKind::*;
+    let build_mixed = || {
+        let comp = || beside(Patch::new("t"), Patch::new("p"));
+        let table = Table::new(&comp(), "t")
+            .cells([
+                cell(Title, 0, 0, "Summary").span(1, 2),
+                cell(ColumnLabel, 1, 0, "Id"),
+                cell(ColumnLabel, 1, 1, "Value"),
+                cell(Body { row: 0 }, 2, 0, "a"),
+                cell(Body { row: 0 }, 2, 1, "1"),
+                cell(Caption, 3, 0, "Source").span(1, 2),
+            ])
+            .anatomy_chrome(true)
+            .align_to(hephaestus::plot::theme::AlignTo::Plot);
+        let plot = scatter(&comp(), "p")
+            .title("Plot title")
+            .caption("plot caption");
+        scatter_scales!(PlotComposition::new(&comp()))
+            .with_table(table)
+            .with_plot(plot)
+    };
+    let source = build_mixed();
+    assert!(source.table("t").expect("attached").has_anatomy_chrome());
+    let bytes = write_composition(&source, &WriteOptions::new()).expect("a writable composition");
+    let mut original = build_mixed();
+    let mut reloaded = read_composition(&bytes, &ReadContext::new()).expect("a readable document");
+    let table = reloaded.table("t").expect("table survived");
+    assert!(table.has_anatomy_chrome(), "the flag travels");
+    assert_eq!(
+        table.align_to_of(),
+        Some(hephaestus::plot::theme::AlignTo::Plot),
+        "the alignment travels"
+    );
+    let want = draw_calls(&mut original, 800, 500);
+    let got = draw_calls(&mut reloaded, 800, 500);
+    assert_eq!(want.len(), got.len(), "same draw calls after a round trip");
+}
+
+/// Glyph xs of every run drawn under a pick scope whose part name
+/// starts with `prefix`.
+fn glyph_xs_prefixed(ops: &[Op], prefix: &str) -> Vec<f64> {
+    let mut parts: Vec<Option<String>> = Vec::new();
+    let mut xs = Vec::new();
+    for op in ops {
+        match op {
+            Op::PushPickScope { scope } => parts.push(scope.name().map(str::to_owned)),
+            Op::PopPickScope => {
+                parts.pop();
+            }
+            Op::DrawGlyphs(run)
+                if parts
+                    .iter()
+                    .any(|n| n.as_deref().is_some_and(|n| n.starts_with(prefix))) =>
+            {
+                xs.extend(run.glyphs.iter().map(|g| f64::from(g.x)));
+            }
+            _ => {}
+        }
+    }
+    xs
+}
+
+#[test]
+fn a_table_aligns_to_the_panel_column_or_the_plot_interior() {
+    use hephaestus::plot::theme::{AlignTo, HAlign};
+    use TableCellKind::*;
+    // A table stacked over a plot with a wide left axis: the plot's
+    // gutter sizes the block column's chrome tracks, so aligning the
+    // (centered) table to the plot interior centers it over panel +
+    // gutter — left of the panel-column center.
+    let table_cells = || {
+        vec![
+            cell(Title, 0, 0, "Summary").span(1, 2),
+            cell(ColumnLabel, 1, 0, "Id"),
+            cell(ColumnLabel, 1, 1, "Value"),
+            cell(Body { row: 0 }, 2, 0, "a"),
+            cell(Body { row: 0 }, 2, 1, "1"),
+        ]
+    };
+    let build_with = |align: Option<AlignTo>, theme_align: AlignTo| {
+        let comp = || hephaestus::composition::stack(Patch::new("t"), Patch::new("p"));
+        let mut table = Table::new(&comp(), "t")
+            .cells(table_cells())
+            .anatomy_chrome(true);
+        if let Some(a) = align {
+            table = table.align_to(a);
+        }
+        let mut plot = scatter(&comp(), "p").bind("y", "fat");
+        plot.add_axis(hephaestus::plot::chrome::axis::Axis::rail(
+            "fat",
+            hephaestus::plot::chrome::axis::AxisPlacement::Cartesian(
+                hephaestus::scales::chrome::AxisSide::Left,
+            ),
+        ));
+        let mut view = scatter_scales!(PlotComposition::new(&comp()))
+            .add_scale(
+                "fat",
+                hephaestus::plot::scale::continuous(0.0..=1_000_000_000.0),
+            )
+            .with_table(table)
+            .with_plot(plot);
+        view.update_theme(|theme| {
+            theme.table.halign = HAlign::Center;
+            theme.text_align_to = theme_align;
+        });
+        view
+    };
+    let center = |ops: &[Op]| {
+        let xs = glyph_xs_prefixed(ops, "table_");
+        (xs.iter().copied().reduce(f64::min).unwrap()
+            + xs.iter().copied().reduce(f64::max).unwrap())
+            / 2.0
+    };
+    let panel_center = center(&draw_calls(&mut build_with(None, AlignTo::Panel), 600, 700));
+    let plot_center = center(&draw_calls(
+        &mut build_with(Some(AlignTo::Plot), AlignTo::Panel),
+        600,
+        700,
+    ));
+    assert!(
+        plot_center < panel_center - 2.0,
+        "aligning to the plot interior shifts the centered table left over the gutter: {panel_center} vs {plot_center}"
+    );
+    // Unset, the table follows the theme's `text_align_to`.
+    let theme_plot_center = center(&draw_calls(&mut build_with(None, AlignTo::Plot), 600, 700));
+    assert!(
+        (theme_plot_center - plot_center).abs() < 1e-6,
+        "the theme carries the table: {theme_plot_center} vs {plot_center}"
+    );
+}
+
+// ─── Softwrap and fr columns ─────────────────────────────
+
+/// Glyph positions (transform applied) of every run drawing (a piece
+/// of) `text`. A wrapped cell draws one run per line, each carrying
+/// its line's substring as the source, so a run belongs to `text`
+/// when its source is a non-trivial substring of it.
+fn glyph_xy_for(ops: &[Op], text: &str) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    for op in ops {
+        let Op::DrawGlyphs(run) = op else {
+            continue;
+        };
+        if run
+            .source
+            .as_ref()
+            .is_none_or(|s| s.text != text && (s.text.len() < 2 || !text.contains(s.text.as_str())))
+        {
+            continue;
+        }
+        let c = run.transform.as_coeffs();
+        out.extend(
+            run.glyphs
+                .iter()
+                .map(|g| (c[4] + f64::from(g.x), c[5] + f64::from(g.y))),
+        );
+    }
+    out
+}
+
+/// Distinct baseline ys in a glyph set, clustered to 2px.
+fn line_ys(glyphs: &[(f64, f64)]) -> Vec<f64> {
+    let mut ys: Vec<f64> = glyphs.iter().map(|g| g.1).collect();
+    ys.sort_by(f64::total_cmp);
+    ys.dedup_by(|a, b| (*a - *b).abs() < 2.0);
+    ys
+}
+
+const LONG: &str = "a value long enough to need several lines at this width";
+
+/// A two-column body table with `text` in the second column.
+fn two_col_table(
+    comp: &hephaestus::composition::Composition,
+    text: &str,
+) -> hephaestus::plot::Table {
+    use TableCellKind::*;
+    Table::new(comp, "t").cells([
+        cell(Body { row: 0 }, 0, 0, "a"),
+        cell(Body { row: 0 }, 0, 1, text),
+        cell(Body { row: 1 }, 1, 0, "b"),
+        cell(Body { row: 1 }, 1, 1, "short"),
+    ])
+}
+
+#[test]
+fn body_cells_wrap_at_a_pinned_column_width() {
+    // A fixed 80px second column wraps the long value onto several
+    // lines, the row grows, and the wrapped text stays inside the
+    // track; the same table unpinned draws one long line.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let pinned = two_col_table(&comp(), LONG).column_width(1, hephaestus::layout::Extent::px(80.0));
+    let mut wrapped = PlotComposition::new(&comp()).with_table(pinned);
+    let mut plain = PlotComposition::new(&comp()).with_table(two_col_table(&comp(), LONG));
+    let wops = draw_calls(&mut wrapped, 400, 300);
+    let pops = draw_calls(&mut plain, 400, 300);
+
+    let wglyphs = glyph_xy_for(&wops, LONG);
+    let pglyphs = glyph_xy_for(&pops, LONG);
+    let wlines = line_ys(&wglyphs).len();
+    assert!(
+        wlines >= 2 && line_ys(&pglyphs).len() == 1,
+        "the pinned cell wraps, the unpinned one doesn't: {wlines} lines"
+    );
+    let spread = |glyphs: &[(f64, f64)]| {
+        glyphs.iter().map(|g| g.0).fold(f64::NAN, f64::max)
+            - glyphs.iter().map(|g| g.0).fold(f64::NAN, f64::min)
+    };
+    assert!(
+        spread(&wglyphs) <= 80.0,
+        "the wrapped text stays inside its 80px track: {}",
+        spread(&wglyphs)
+    );
+    // The row below follows the grown row: the second body row's
+    // glyphs draw lower than in the unwrapped table.
+    let low_y = |ops: &[Op], text: &str| {
+        glyph_xy_for(ops, text)
+            .iter()
+            .map(|g| g.1)
+            .fold(f64::NAN, f64::min)
+    };
+    assert!(
+        low_y(&wops, "b") > low_y(&pops, "b") + 5.0,
+        "the next row moved down: {} vs {}",
+        low_y(&wops, "b"),
+        low_y(&pops, "b")
+    );
+}
+
+#[test]
+fn a_percent_column_wraps_at_the_solved_panel_width() {
+    // 25% of a 400px panel pins the second column to 100px.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let table =
+        two_col_table(&comp(), LONG).column_width(1, hephaestus::layout::Extent::percent(0.25));
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 400, 300);
+    assert!(
+        line_ys(&glyph_xy_for(&ops, LONG)).len() >= 2,
+        "the percent column wraps its content"
+    );
+}
+
+#[test]
+fn a_grown_row_carries_its_stripe_and_the_rules_move_with_it() {
+    use TableCellKind::*;
+    // The long value sits in row ordinal 1 — even parity, so the
+    // themed stripe paints it — and its wrap grows the row: the
+    // stripe fill grows with it, and the rules below move down.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let build = |text: &str| {
+        let mut theme = hephaestus::plot::theme::Theme::default();
+        theme.table.body.even = TableCellTheme {
+            background: Element::Set(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.05)),
+                ..RectElement::default()
+            }),
+            ..TableCellTheme::default()
+        };
+        PlotComposition::new(&comp()).theme(theme).with_table(
+            Table::new(&comp(), "t")
+                .cells([
+                    cell(ColumnLabel, 0, 0, "k"),
+                    cell(ColumnLabel, 0, 1, "v"),
+                    cell(Body { row: 0 }, 1, 0, "a"),
+                    cell(Body { row: 0 }, 1, 1, "1"),
+                    cell(Body { row: 1 }, 2, 0, "b"),
+                    cell(Body { row: 1 }, 2, 1, text),
+                ])
+                .column_width(1, hephaestus::layout::Extent::px(80.0)),
+        )
+    };
+    let stripe_h = |view: &mut PlotComposition| {
+        let mut scene = RecordingScene::new();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        let rule_bottom = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Stroke { path, .. } => Some(hephaestus::path::bounding_box(path).y1),
+                _ => None,
+            })
+            .fold(f64::NAN, f64::max);
+        let stripe = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill {
+                    brush: hephaestus::brush::Brush::Solid(c),
+                    path,
+                    ..
+                } if *c != hephaestus::color::Color::WHITE => {
+                    Some(hephaestus::path::bounding_box(path))
+                }
+                _ => None,
+            })
+            .map(|r| r.y1 - r.y0)
+            .fold(f64::NAN, f64::max);
+        (stripe, rule_bottom)
+    };
+    let (wrapped_stripe, wrapped_rules) = stripe_h(&mut build(LONG));
+    let (plain_stripe, plain_rules) = stripe_h(&mut build("2"));
+    assert!(
+        wrapped_stripe > plain_stripe + 5.0,
+        "the stripe covers the grown row: {wrapped_stripe} vs {plain_stripe}"
+    );
+    assert!(
+        wrapped_rules > plain_rules + 5.0,
+        "the rules below moved with it: {wrapped_rules} vs {plain_rules}"
+    );
+}
+
+#[test]
+fn an_auto_composition_row_sizes_to_the_wrapped_table_height() {
+    // The composition row is Auto: it takes the table's height at the
+    // solved width — wrapped — not the canvas height and not the
+    // natural single-line height.
+    let comp = || {
+        hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()])
+            .heights(vec![hephaestus::layout::Track::Auto])
+    };
+    let mut wrapped = PlotComposition::new(&comp()).with_table(
+        two_col_table(&comp(), LONG).column_width(1, hephaestus::layout::Extent::px(80.0)),
+    );
+    let mut plain = PlotComposition::new(&comp()).with_table(two_col_table(&comp(), "short"));
+    let mut wscene = RecordingScene::new();
+    wrapped.render(&mut wscene, Size::new(400.0, 600.0), 96.0);
+    let mut pscene = RecordingScene::new();
+    plain.render(&mut pscene, Size::new(400.0, 600.0), 96.0);
+    let w_h = patch_background_bounds(&wscene.ops).height();
+    let p_h = patch_background_bounds(&pscene.ops).height();
+    assert!(w_h < 600.0, "the Auto row shrank to the table: {w_h}");
+    assert!(
+        w_h > p_h + 5.0,
+        "the wrapped table claims the taller row: {w_h} vs {p_h}"
+    );
+}
+
+#[test]
+fn a_wrapped_cell_aligns_its_lines_within_the_column() {
+    use TableCellKind::*;
+    // Centered wrapped lines center within the wrap box (their centers
+    // agree); an end-aligned cell's lines share a right edge.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let build = |align: hephaestus::plot::theme::HAlign| {
+        PlotComposition::new(&comp()).with_table(
+            Table::new(&comp(), "t")
+                .cells([cell(Body { row: 0 }, 0, 0, LONG).align(align)])
+                .column_width(0, hephaestus::layout::Extent::px(120.0)),
+        )
+    };
+    // Per line: (min x, max x).
+    let lines = |view: &mut PlotComposition| {
+        let mut scene = RecordingScene::new();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        let glyphs = glyph_xy_for(&scene.ops, LONG);
+        let mut lines: Vec<Vec<(f64, f64)>> = Vec::new();
+        for g in glyphs {
+            match lines.iter_mut().find(|l| (l[0].1 - g.1).abs() < 2.0) {
+                Some(l) => l.push(g),
+                None => lines.push(vec![g]),
+            }
+        }
+        lines
+            .iter()
+            .map(|l| {
+                (
+                    l.iter().map(|g| g.0).fold(f64::NAN, f64::min),
+                    l.iter().map(|g| g.0).fold(f64::NAN, f64::max),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    let centered = lines(&mut build(hephaestus::plot::theme::HAlign::Center));
+    assert!(centered.len() >= 2, "the centered cell wrapped");
+    let centers: Vec<f64> = centered.iter().map(|(lo, hi)| (lo + hi) / 2.0).collect();
+    // The last glyph's advance isn't in the glyph positions, so a
+    // line's measured right edge undershoots by up to a glyph width.
+    assert!(
+        centers.windows(2).all(|w| (w[0] - w[1]).abs() < 6.0),
+        "every line centers on the same point: {centers:?}"
+    );
+    let ended = lines(&mut build(hephaestus::plot::theme::HAlign::End));
+    let rights: Vec<f64> = ended.iter().map(|(_, hi)| *hi).collect();
+    let (last, full) = rights.split_last().expect("the cell drew");
+    assert!(
+        full.windows(2).all(|w| (w[0] - w[1]).abs() < 2.0),
+        "full lines share the right edge: {rights:?}"
+    );
+    // The ragged last line can only be shorter, by up to its final
+    // glyph's advance (not in the glyph positions).
+    assert!(
+        *last <= full[0] + 1.0 && *last > full[0] - 12.0,
+        "the last line reaches the right edge too: {rights:?}"
+    );
+}
+
+#[test]
+fn markdown_cells_wrap_through_width_keyed_cache_entries() {
+    // The same markdown string in a pinned column (wraps) and an
+    // unpinned one (doesn't): both draw correctly through the shared
+    // cache — the natural entry is never re-broken.
+    use TableCellKind::*;
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let mut theme = hephaestus::plot::theme::Theme::default();
+    theme.text.markdown = Some(true);
+    let mut view = PlotComposition::new(&comp()).theme(theme).with_table(
+        Table::new(&comp(), "t")
+            .cells([
+                cell(Body { row: 0 }, 0, 0, LONG),
+                cell(Body { row: 0 }, 0, 1, LONG),
+            ])
+            .column_width(1, hephaestus::layout::Extent::px(90.0)),
+    );
+    let ops = draw_calls(&mut view, 500, 300);
+    let glyphs = glyph_xy_for(&ops, LONG);
+    let mid = {
+        let xs: Vec<f64> = glyphs.iter().map(|g| g.0).collect();
+        // The unpinned cell is the wider one; split at the midpoint of
+        // the whole set's extent.
+        let (lo, hi) = (
+            xs.iter().copied().fold(f64::NAN, f64::min),
+            xs.iter().copied().fold(f64::NAN, f64::max),
+        );
+        (lo + hi) / 2.0
+    };
+    let left: Vec<(f64, f64)> = glyphs.iter().copied().filter(|g| g.0 < mid).collect();
+    let right: Vec<(f64, f64)> = glyphs.iter().copied().filter(|g| g.0 >= mid).collect();
+    assert!(
+        line_ys(&left).len() == 1 && line_ys(&right).len() >= 2,
+        "the unpinned cell draws one line, the pinned one wraps: {} vs {}",
+        line_ys(&left).len(),
+        line_ys(&right).len()
+    );
+}
+
+#[test]
+fn an_anatomy_chrome_title_wraps_and_grows_the_shared_band() {
+    use hephaestus::plot::scale::AxisSide;
+    use TableCellKind::*;
+    // The title spans both columns; a pinned-narrow second column
+    // wraps it, and the shared Title band grows in both directions —
+    // the neighboring plot's top strip moves down with it.
+    let comp = || beside(Patch::new("t"), Patch::new("p"));
+    let table = |text: &str| {
+        Table::new(&comp(), "t")
+            .cells([
+                cell(Title, 0, 0, text).span(1, 2),
+                cell(ColumnLabel, 1, 0, "Id"),
+                cell(ColumnLabel, 1, 1, "Value"),
+                cell(Body { row: 0 }, 2, 0, "a"),
+                cell(Body { row: 0 }, 2, 1, "1"),
+            ])
+            .column_width(0, hephaestus::layout::Extent::px(40.0))
+            .column_width(1, hephaestus::layout::Extent::px(60.0))
+            .anatomy_chrome(true)
+    };
+    let build = |text: &str| {
+        let plot = scatter(&comp(), "p").strip(AxisSide::Top, "top strip");
+        scatter_scales!(PlotComposition::new(&comp()))
+            .with_table(table(text))
+            .with_plot(plot)
+    };
+    let mut wrapped = build("A title long enough to wrap inside a narrow table");
+    let mut plain = build("A title");
+    let wops = draw_calls(&mut wrapped, 800, 500);
+    let pops = draw_calls(&mut plain, 800, 500);
+    let strip_y = |ops: &[Op]| {
+        glyph_ys_prefixed(ops, "strip")
+            .into_iter()
+            .fold(f64::NAN, f64::min)
+    };
+    assert!(
+        strip_y(&wops) > strip_y(&pops) + 5.0,
+        "the wrapped table title pushed the plot's strip down: {} vs {}",
+        strip_y(&wops),
+        strip_y(&pops)
+    );
+}
+
+#[test]
+fn an_fr_column_takes_the_leftover_and_wraps_into_it() {
+    use TableCellKind::*;
+    // Two content-sized value columns and an fr text column: the fr
+    // column solves to whatever the panel leaves, wrapping when the
+    // leftover is narrow, and the table claims the panel's full width.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let table = || {
+        Table::new(&comp(), "t")
+            .cells([
+                cell(Body { row: 0 }, 0, 0, "x"),
+                cell(Body { row: 0 }, 0, 1, "1"),
+                cell(Body { row: 0 }, 0, 2, LONG),
+            ])
+            .column_fr(2, 1.0)
+    };
+    let mut narrow = PlotComposition::new(&comp()).with_table(table());
+    let mut wide = PlotComposition::new(&comp()).with_table(table());
+    let nops = draw_calls(&mut narrow, 300, 200);
+    let wops = draw_calls(&mut wide, 1200, 200);
+    assert!(
+        line_ys(&glyph_xy_for(&nops, LONG)).len() >= 2,
+        "a narrow leftover wraps the fr column"
+    );
+    assert_eq!(
+        line_ys(&glyph_xy_for(&wops, LONG)).len(),
+        1,
+        "a wide leftover doesn't"
+    );
+    // The table fills the panel: with short content everywhere, the fr
+    // table's right edge reaches well past the unpinned table's.
+    let short = |fr: bool| {
+        let t = Table::new(&comp(), "t").cells([
+            cell(Body { row: 0 }, 0, 0, "x"),
+            cell(Body { row: 0 }, 0, 1, "1"),
+            cell(Body { row: 0 }, 0, 2, "end"),
+        ]);
+        if fr {
+            t.column_fr(2, 1.0)
+        } else {
+            t
+        }
+    };
+    let right = |ops: &[Op]| {
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Fill {
+                    brush: hephaestus::brush::Brush::Solid(c),
+                    path,
+                    ..
+                } if *c != hephaestus::color::Color::WHITE => {
+                    Some(hephaestus::path::bounding_box(path).x1)
+                }
+                _ => None,
+            })
+            .fold(f64::NAN, f64::max)
+    };
+    let mut fr_view = PlotComposition::new(&comp()).with_table(short(true));
+    let mut auto_view = PlotComposition::new(&comp()).with_table(short(false));
+    let fr_right = right(&draw_calls(&mut fr_view, 300, 200));
+    let auto_right = right(&draw_calls(&mut auto_view, 300, 200));
+    assert!(
+        fr_right > auto_right + 100.0,
+        "the fr column claims the leftover: {fr_right} vs {auto_right}"
+    );
+}
+
+#[test]
+fn fr_weights_split_the_leftover_proportionally() {
+    use TableCellKind::*;
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let table = Table::new(&comp(), "t")
+        .cells([
+            cell(Body { row: 0 }, 0, 0, "x"),
+            cell(Body { row: 0 }, 0, 1, "a"),
+            cell(Body { row: 0 }, 0, 2, "b"),
+        ])
+        .column_fr(1, 2.0)
+        .column_fr(2, 1.0);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 620, 200);
+    // The body cells paint grey92 fills, one per cell, in column
+    // order: measure the fr tracks by their fill widths.
+    let mut fills: Vec<f64> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Fill {
+                brush: hephaestus::brush::Brush::Solid(c),
+                path,
+                ..
+            } if *c != hephaestus::color::Color::WHITE => {
+                let r = hephaestus::path::bounding_box(path);
+                Some(r.x1 - r.x0)
+            }
+            _ => None,
+        })
+        .collect();
+    fills.sort_by(f64::total_cmp);
+    // Narrowest is the content-sized "x" column; then fr(1), fr(2).
+    let (one, two) = (fills[1], fills[2]);
+    assert!(
+        (two / one - 2.0).abs() < 0.1,
+        "fr(2) takes twice fr(1): {two} vs {one}"
+    );
+}
+
+#[test]
+fn natural_size_floors_an_fr_column_at_its_unwrapped_width() {
+    // natural_size reports the width at which nothing wraps: the fr
+    // column floors at its content's natural width, so the natural
+    // size matches the same table left unpinned.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let pinned =
+        PlotComposition::new(&comp()).with_table(two_col_table(&comp(), LONG).column_fr(1, 1.0));
+    let plain = PlotComposition::new(&comp()).with_table(two_col_table(&comp(), LONG));
+    let (p, u) = (pinned.natural_size(96.0), plain.natural_size(96.0));
+    assert!(
+        (p.width - u.width).abs() < 1.0 && (p.height - u.height).abs() < 1.0,
+        "the fr floor is the no-wrap size: {p:?} vs {u:?}"
+    );
+}
+
+#[test]
+#[should_panic(expected = "fr weight")]
+fn a_non_positive_fr_weight_is_refused() {
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let mut view =
+        PlotComposition::new(&comp()).with_table(two_col_table(&comp(), "x").column_fr(1, 0.0));
+    draw_calls(&mut view, 400, 300);
+}
+
+#[cfg(feature = "document")]
+#[test]
+fn an_fr_column_width_round_trips_through_a_document() {
+    use hephaestus::document::{read_composition, write_composition, ReadContext, WriteOptions};
+    use hephaestus::plot::table::ColumnWidth;
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let source =
+        PlotComposition::new(&comp()).with_table(two_col_table(&comp(), LONG).column_fr(1, 2.0));
+    let bytes = write_composition(&source, &WriteOptions::new()).expect("a writable composition");
+    let reloaded = read_composition(&bytes, &ReadContext::new()).expect("a readable document");
+    let table = reloaded.table("t").expect("table survived");
+    assert_eq!(
+        table.columns()[1].width,
+        Some(ColumnWidth::Fr(2.0)),
+        "the fr weight travels"
+    );
+}

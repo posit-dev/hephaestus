@@ -465,10 +465,11 @@ pub struct TextRun {
     /// Natural unwrapped content height — single-line height for a
     /// single-line text.
     natural_height: f32,
-    /// Width passed to the last `break_all_lines` call — `None` means
-    /// "haven't broken yet". `height_at` mutates this; `draw_text` reads it
-    /// to know whether the layout is ready to render.
-    last_break_width: RefCell<Option<f32>>,
+    /// The `(width, alignment)` of the last `break_all_lines` call —
+    /// `None` means "haven't broken yet". `set_max_width` short-circuits
+    /// on a repeat request, which is what makes the layout solver's
+    /// repeated probes cheap.
+    last_break: RefCell<Option<(f32, HAlign)>>,
     /// The string this run was shaped from. Parley's layout stores byte
     /// ranges into a text it does not own, so a backend that emits text
     /// as text has nothing to index without this.
@@ -527,7 +528,7 @@ impl TextRun {
             min_width: widths.min,
             natural_width: widths.max,
             natural_height,
-            last_break_width: RefCell::new(None),
+            last_break: RefCell::new(None),
             source: text.to_string(),
             font_spec: font_spec_of(style),
             group: TextGroup::next(),
@@ -555,10 +556,13 @@ impl TextRun {
     /// edge; `Center` / `End` / `Justify` apply the matching
     /// direction-aware alignment.
     pub fn set_max_width(&self, max_width: f32, alignment: HAlign) -> f32 {
+        if *self.last_break.borrow() == Some((max_width, alignment)) {
+            return self.layout.borrow().height();
+        }
         let mut layout = self.layout.borrow_mut();
         layout.break_all_lines(Some(max_width));
         layout.align(halign_to_parley(alignment), AlignmentOptions::default());
-        *self.last_break_width.borrow_mut() = Some(max_width);
+        *self.last_break.borrow_mut() = Some((max_width, alignment));
         layout.height()
     }
 
@@ -569,6 +573,12 @@ impl TextRun {
     /// geoms to anchor the text against its intrinsic dimensions.
     pub fn natural_width(&self) -> f64 {
         self.natural_width as f64
+    }
+
+    /// Min-content width in pixels — the longest unbreakable cluster.
+    /// The lower bound any wrap width is floored at.
+    pub fn min_width(&self) -> f64 {
+        self.min_width as f64
     }
 
     /// Natural unwrapped content height in pixels. Stable across

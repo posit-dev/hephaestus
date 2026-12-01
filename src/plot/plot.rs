@@ -82,11 +82,29 @@ pub enum PlotError {
         /// The patch the table is bound to.
         patch: String,
     },
+    /// A table column's `fr` weight is zero, negative, or non-finite.
+    TableColumnWeight {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The offending grid column.
+        col: usize,
+    },
     /// Two cells in one grid row name different body-row ordinals.
     TableRowOrdinal {
         /// The patch the table is bound to.
         patch: String,
         /// The grid row in disagreement.
+        row: u16,
+    },
+    /// With [`Table::anatomy_chrome`] on, a title/subtitle cell sits
+    /// below a body row, a caption cell above one, or a row span
+    /// crosses one of those boundaries.
+    ///
+    /// [`Table::anatomy_chrome`]: crate::plot::table::Table::anatomy_chrome
+    TableChromePlacement {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The offending cell's grid row.
         row: u16,
     },
 }
@@ -120,9 +138,17 @@ impl std::fmt::Display for PlotError {
                 f,
                 "the table at {patch:?} blesses more columns or rows than its cells occupy"
             ),
+            PlotError::TableColumnWeight { patch, col } => write!(
+                f,
+                "the table at {patch:?} gives grid column {col} a non-positive or non-finite fr weight"
+            ),
             PlotError::TableRowOrdinal { patch, row } => write!(
                 f,
                 "two cells in the table at {patch:?} share grid row {row} but name different row ordinals"
+            ),
+            PlotError::TableChromePlacement { patch, row } => write!(
+                f,
+                "the table at {patch:?} reserves anatomy chrome, so title/subtitle cells must lead and caption cells trail its rows (cell at row {row} breaks that)"
             ),
         }
     }

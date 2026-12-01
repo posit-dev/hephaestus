@@ -369,6 +369,50 @@ pub(crate) enum ChromeRun {
     Rich(std::rc::Rc<crate::text::rich::RichTextRun>),
 }
 
+/// The shaped rich run for `text` at `width`, memoized through the
+/// chrome cache. Width is part of the cache key, and a `Fixed(w)`
+/// entry is broken at `w` with `align` in the build closure, so a
+/// cached run is only ever broken at its keyed width — callers must
+/// not `set_max_width` the returned run to any other width.
+pub(crate) fn chrome_rich_run(
+    text: &str,
+    style: &crate::text::TextStyle,
+    rc: &RichChrome,
+    dpi: f64,
+    width: crate::text::rich::RichTextWidth,
+    align: crate::style_vocab::HAlign,
+) -> std::rc::Rc<crate::text::rich::RichTextRun> {
+    use crate::text::rich::{RichKey, RichTextRun, RichTextWidth};
+    let key = RichKey::new(
+        text,
+        style,
+        rc.fill,
+        &rc.sheet,
+        &rc.palette,
+        dpi,
+        width,
+        align,
+        &rc.images,
+    );
+    CHROME_RICH_CACHE.with(|cache| {
+        cache.get_or_shape(key, || {
+            let run = RichTextRun::new_with_images(
+                text,
+                style,
+                rc.fill,
+                &rc.sheet,
+                &rc.palette,
+                dpi,
+                &rc.images,
+            );
+            if let RichTextWidth::Fixed(w) = width {
+                run.set_max_width(w, align);
+            }
+            run
+        })
+    })
+}
+
 impl ChromeRun {
     /// Shape `text` unwrapped. `rich` opts the label into markdown;
     /// `None` shapes plain text.
@@ -425,16 +469,6 @@ impl ChromeRun {
         match self {
             ChromeRun::Plain(r) => r.natural_height(),
             ChromeRun::Rich(r) => r.natural_height(),
-        }
-    }
-
-    /// Font descender of the last line, in pixels — the allocation the
-    /// `geom_label`-style padding rebalance moves from below the
-    /// baseline to above the ascender.
-    pub(crate) fn last_line_descender(&self) -> f64 {
-        match self {
-            ChromeRun::Plain(r) => r.last_line_descender(),
-            ChromeRun::Rich(r) => r.last_line_descender(),
         }
     }
 

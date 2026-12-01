@@ -7,16 +7,50 @@
 //! refused by the same grid validation a render would apply.
 
 use super::codec::impl_codec;
-#[cfg(feature = "document-read")]
-use super::codec::{read_record, Decode, Reader};
 #[cfg(feature = "document-write")]
 use super::codec::{write_record, Encode, Writer};
 #[cfg(feature = "document-read")]
+use super::codec::{Decode, Reader};
+#[cfg(feature = "document-read")]
 use super::DocumentError;
 use crate::plot::table::{
-    CellAesthetic, TableCell, TableCellKind, TableColumn, TableColumnRole, TableRow, TableRowRole,
-    TableScaledAesthetic,
+    CellAesthetic, ColumnWidth, TableCell, TableCellKind, TableColumn, TableColumnRole, TableRow,
+    TableRowRole, TableScaledAesthetic,
 };
+
+#[cfg(feature = "document-write")]
+impl Encode for ColumnWidth {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            ColumnWidth::Extent(e) => {
+                w.varint(0);
+                e.encode(w);
+            }
+            ColumnWidth::Fr(f) => {
+                w.varint(1);
+                f.encode(w);
+            }
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for ColumnWidth {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let offset = r.pos();
+        Ok(match r.varint()? {
+            0 => ColumnWidth::Extent(crate::layout::Extent::decode(r)?),
+            1 => ColumnWidth::Fr(f64::decode(r)?),
+            other => {
+                return Err(DocumentError::BadDiscriminant {
+                    type_name: "ColumnWidth",
+                    tag: other,
+                    offset,
+                })
+            }
+        })
+    }
+}
 #[cfg(feature = "document-read")]
 use crate::plot::theme::ThemePart;
 #[cfg(feature = "document-read")]
@@ -94,6 +128,8 @@ impl Encode for crate::plot::Table {
             self.columns().encode(w);
             self.rows().encode(w);
             self.theme_override_ref().cloned().encode(w);
+            self.has_anatomy_chrome().encode(w);
+            self.align_to_of().encode(w);
         });
     }
 }
@@ -109,18 +145,39 @@ pub(crate) fn decode_table_for(
     bare: &crate::composition::Composition,
     patch: String,
 ) -> Result<Table, DocumentError> {
-    let (cells, columns, rows, theme_override) = read_record(r, "Table", |r| {
-        Ok((
-            Vec::<TableCell>::decode(r)?,
-            Vec::<TableColumn>::decode(r)?,
-            Vec::<TableRow>::decode(r)?,
-            Option::<ThemePart>::decode(r)?,
-        ))
-    })?;
-    Table::from_cells(bare, patch.clone(), cells, columns, rows, theme_override).map_err(|e| {
-        DocumentError::Invalid {
-            what: "table",
-            why: e.to_string(),
-        }
+    // Hand-rolled record framing rather than `read_record`: the
+    // trailing `anatomy_chrome` predates nobody, so the reader needs
+    // the record's end to tell "absent from an older document" apart
+    // from "present".
+    let len = r.count()?;
+    let end = r.pos() + len;
+    let cells = Vec::<TableCell>::decode(r)?;
+    let columns = Vec::<TableColumn>::decode(r)?;
+    let rows = Vec::<TableRow>::decode(r)?;
+    let theme_override = Option::<ThemePart>::decode(r)?;
+    let anatomy_chrome = if r.pos() < end {
+        bool::decode(r)?
+    } else {
+        false
+    };
+    let align_to = if r.pos() < end {
+        Option::<crate::plot::theme::AlignTo>::decode(r)?
+    } else {
+        None
+    };
+    r.skip_to(end, "Table")?;
+    Table::from_cells(
+        bare,
+        patch.clone(),
+        cells,
+        columns,
+        rows,
+        theme_override,
+        anatomy_chrome,
+        align_to,
+    )
+    .map_err(|e| DocumentError::Invalid {
+        what: "table",
+        why: e.to_string(),
     })
 }

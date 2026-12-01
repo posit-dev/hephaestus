@@ -1184,6 +1184,85 @@ fn natural_size_fr_reports_the_largest_minimum_share() {
 }
 
 #[test]
+fn natural_size_span_crossing_fr_raises_the_share() {
+    // A child spanning Auto–Fr–Auto is skipped by the render solve's
+    // deficit rule (the Fr absorbs slack there), but the intrinsic
+    // floor must fit it: the per-fr share rises by the deficit.
+    let mut root = Grid::new([Track::Fr(1.0)], [Track::Auto, Track::Fr(1.0), Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 50.0, h: 100.0 }).id(CellId(3)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 50.0, 1e-9, "widest child");
+    approx_eq(size.height, 100.0, 1e-9, "10 + (100 − 10 − 20) + 20");
+
+    // Rendering at the natural size fits the spanning child exactly.
+    let layout = root.solve(Size::new(size.width, size.height), 96.0);
+    let r = layout.rect(CellId(3)).expect("spanning cell rect");
+    approx_eq(r.height(), 100.0, 0.5, "no squeeze at natural size");
+}
+
+#[test]
+fn natural_size_fr_spans_combine_in_ascending_order() {
+    // Two children spanning the same Auto–Fr–Auto run: the larger
+    // binds, the smaller fits inside what it already raised.
+    let mut root = Grid::new([Track::Fr(1.0)], [Track::Auto, Track::Fr(1.0), Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 120.0 }).id(CellId(3)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 100.0 }).id(CellId(4)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.height, 120.0, 1e-9, "the larger span binds");
+
+    // Two fr tracks: the raised share is per-fr, so both panel tracks
+    // receive it — Σf × max(min/f) accounting stays exact.
+    let mut root = Grid::new(
+        [Track::Fr(1.0)],
+        [Track::Auto, Track::Fr(1.0), Track::Auto, Track::Fr(1.0)],
+    );
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 100.0 }).id(CellId(3)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(
+        size.height,
+        100.0 + 70.0,
+        1e-9,
+        "second fr track claims the same share",
+    );
+}
+
+#[test]
 fn natural_size_recurses_into_nested_grids() {
     let inner = || {
         let mut g = Grid::new([Track::Auto], [Track::Auto]);

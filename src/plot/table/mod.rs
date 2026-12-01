@@ -33,20 +33,32 @@
 //!
 //! Internally a table is one measured cell in the patch's
 //! [`Slot::Panel`]. Its own geometry is solved by a private inner
-//! [`crate::layout::Grid`] with `Auto` / `Fixed` tracks, the same
+//! [`crate::layout::Grid`] with `Auto` / `Fixed` / `Fr` tracks, the same
 //! technique the legend's discrete stack uses. With `Auto` composition
 //! tracks the table sizes itself to its content; with `Fr` tracks it
 //! keeps its natural size and stays anchored to the panel's top-left.
+//!
+//! Cell text **softwraps at its solved width**: a cell whose track
+//! comes out narrower than its text — a pinned [`ColumnWidth`], the
+//! common case being an `Fr` column taking whatever the content-sized
+//! columns leave — re-breaks onto multiple lines and its `Auto` row
+//! grows to fit. Unpinned columns size to content and never wrap, and
+//! [`PlotComposition::natural_size`](crate::plot::PlotComposition::natural_size)
+//! reports the width at which nothing needs to.
 
 use std::sync::Arc;
 
-use crate::composition::{Composition, Patch, Slot};
+use crate::composition::{
+    Composition, Patch, Slot, Span, PANEL_COL, PLOT_BOTTOM, PLOT_LEFT, PLOT_RIGHT, PLOT_TOP,
+};
 use crate::geometry::{Affine, Rect, Shape as _, Size};
 use crate::layout::{Cell, CellId, Extent, Grid, Measure, Placement, Track, WidthHint};
 use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::plot::chrome::root_text_pt;
-use crate::plot::chrome::text::{rich_chrome_for, text_outline_from, text_style_from, ChromeRun};
+use crate::plot::chrome::text::{
+    chrome_rich_run, rich_chrome_for, text_outline_from, text_style_from, RichChrome,
+};
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
 use crate::plot::theme::{
@@ -68,12 +80,40 @@ use crate::stroke::Stroke;
 /// layout, not styling.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableColumn {
-    /// Column width. `None` sizes to content; `Some` pins the track —
-    /// an [`Extent`] with a `percent` component resolves against the
-    /// panel's width.
-    pub width: Option<Extent>,
+    /// Column width. `None` sizes to content; `Some` pins the track.
+    pub width: Option<ColumnWidth>,
     /// The column's structural role. Inert at render time.
     pub role: TableColumnRole,
+}
+
+/// A pinned column width: a definite extent, or a share of what the
+/// other columns leave behind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ColumnWidth {
+    /// A definite extent. A `percent` component resolves against the
+    /// panel's width.
+    Extent(Extent),
+    /// A fractional share of the panel width left over after the
+    /// content-sized and extent columns take theirs — CSS `fr`. The
+    /// one width that fills the table to its panel: with an `Fr`
+    /// column present the inner grid claims the panel's whole width.
+    /// Cells whose text is wider than the solved share wrap onto
+    /// multiple lines, so the weight must be positive and finite.
+    ///
+    /// At [`PlotComposition::natural_size`] the column floors at its
+    /// content's natural width — the size at which nothing wraps.
+    /// Wrapping triggers only under a definite panel width: an `Auto`
+    /// composition track containing the table sizes to the table, so
+    /// an `Fr` column inside one renders at that floor.
+    ///
+    /// [`PlotComposition::natural_size`]: crate::plot::PlotComposition::natural_size
+    Fr(f64),
+}
+
+impl From<Extent> for ColumnWidth {
+    fn from(width: Extent) -> Self {
+        ColumnWidth::Extent(width)
+    }
 }
 
 /// The structural role of a grid column — the column-level parallel
@@ -130,6 +170,8 @@ pub struct Table {
     /// Grid-row-indexed structural blessings, same padding rule.
     rows: Vec<TableRow>,
     theme_override: Option<ThemePart>,
+    anatomy_chrome: bool,
+    align_to: Option<crate::plot::theme::AlignTo>,
 }
 
 impl Table {
@@ -163,6 +205,8 @@ impl Table {
             columns: Vec::new(),
             rows: Vec::new(),
             theme_override: None,
+            anatomy_chrome: false,
+            align_to: None,
         })
     }
 
@@ -171,6 +215,7 @@ impl Table {
     /// reader's reconstruction path; callers assembling a table by
     /// hand want the builder methods.
     #[cfg(feature = "document-read")]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_cells(
         composition: &Composition,
         patch_id: String,
@@ -178,12 +223,16 @@ impl Table {
         columns: Vec<TableColumn>,
         rows: Vec<TableRow>,
         theme_override: Option<ThemePart>,
+        anatomy_chrome: bool,
+        align_to: Option<crate::plot::theme::AlignTo>,
     ) -> Result<Self, PlotError> {
         let mut table = Self::try_new(composition, patch_id)?;
         table.cells = cells;
         table.columns = columns;
         table.rows = rows;
         table.theme_override = theme_override;
+        table.anatomy_chrome = anatomy_chrome;
+        table.align_to = align_to;
         table.validate()?;
         Ok(table)
     }
@@ -214,12 +263,20 @@ impl Table {
     }
 
     /// Pin grid column `col`'s width, growing the blessing vec with
-    /// defaults as needed. `None` sizes to content.
-    pub fn column_width(mut self, col: usize, width: Extent) -> Self {
+    /// defaults as needed. `None` sizes to content. Accepts an
+    /// [`Extent`] directly, or a [`ColumnWidth`] for an `fr` share.
+    pub fn column_width(mut self, col: usize, width: impl Into<ColumnWidth>) -> Self {
         self.columns
             .resize_with(self.columns.len().max(col + 1), TableColumn::default);
-        self.columns[col].width = Some(width);
+        self.columns[col].width = Some(width.into());
         self
+    }
+
+    /// Give grid column `col` an `fr` share of the width the other
+    /// columns leave behind. Builder form of [`Table::column_width`]
+    /// with [`ColumnWidth::Fr`].
+    pub fn column_fr(self, col: usize, fr: f64) -> Self {
+        self.column_width(col, ColumnWidth::Fr(fr))
     }
 
     /// Bless grid column `col` with a structural role — inert metadata
@@ -284,6 +341,35 @@ impl Table {
         self
     }
 
+    /// Reserve the patch's Title / Subtitle / Caption anatomy tracks
+    /// for the table's own chrome. The table still draws its title,
+    /// subtitle and caption itself — styled by the table theme, boxed
+    /// by the table's rule regions — but the bands they occupy are the
+    /// shared anatomical ones, so they align with (and reserve room
+    /// for, in both directions) the titles, subtitles and captions of
+    /// neighboring plots and tables.
+    ///
+    /// In this mode the table top-packs: heading in the Title and
+    /// Subtitle bands, body rows immediately below the Subtitle band,
+    /// caption in the Caption band, and any leftover height pools
+    /// between the body and the caption. [`TableTheme::valign`] is
+    /// ignored; `halign` still anchors horizontally against the panel
+    /// width. `Footnote` cells stay with the body — they have no plot
+    /// counterpart to align with.
+    ///
+    /// The arrangement constraint: title and subtitle cells must
+    /// occupy the leading rows and caption cells the trailing rows,
+    /// with no row span crossing either boundary (a [`PlotError`]
+    /// otherwise). Tables without some or all of those cell kinds are
+    /// fine — they reserve empty bands that still pick up a neighbor's
+    /// size.
+    ///
+    /// [`TableTheme::valign`]: crate::plot::theme::TableTheme::valign
+    pub fn anatomy_chrome(mut self, anatomy_chrome: bool) -> Self {
+        self.anatomy_chrome = anatomy_chrome;
+        self
+    }
+
     // ── Accessors (the document codec reads through these) ───────────
 
     /// The positioned cells, in insertion order.
@@ -306,6 +392,36 @@ impl Table {
     /// The table's sparse theme override, if set.
     pub fn theme_override_ref(&self) -> Option<&ThemePart> {
         self.theme_override.as_ref()
+    }
+
+    /// Whether the table reserves anatomy tracks for its chrome — see
+    /// [`Table::anatomy_chrome`].
+    pub fn has_anatomy_chrome(&self) -> bool {
+        self.anatomy_chrome
+    }
+
+    /// Which region the table aligns to horizontally — the panel
+    /// column only, or the full plot interior (everything inside
+    /// margin and padding, chrome columns included). This is the
+    /// whole-table counterpart of a plot's `text_align_to`: it sets
+    /// the column span of the body region and, with
+    /// [`Table::anatomy_chrome`], of the band reservations, so it is
+    /// what [`TableTheme::halign`] anchors against. `None` follows
+    /// the theme's `text_align_to`, so a figure-wide setting carries
+    /// the table along. Only observable where the table's block
+    /// column has chrome outside the panel column — a patch stacked
+    /// over a plot with a wide axis, say.
+    ///
+    /// [`TableTheme::halign`]: crate::plot::theme::TableTheme::halign
+    pub fn align_to(mut self, align_to: crate::plot::theme::AlignTo) -> Self {
+        self.align_to = Some(align_to);
+        self
+    }
+
+    /// The per-table alignment override, if set — see
+    /// [`Table::align_to`].
+    pub fn align_to_of(&self) -> Option<crate::plot::theme::AlignTo> {
+        self.align_to
     }
 
     /// The grid dimensions the cells imply: `(rows, columns)`.
@@ -350,6 +466,20 @@ impl Table {
         let (nrow, ncol) = self.grid_shape();
         if self.columns.len() > ncol as usize || self.rows.len() > nrow as usize {
             return Err(PlotError::TableSpecOutOfRange { patch });
+        }
+        if let Some((col, _)) = self
+            .columns
+            .iter()
+            .enumerate()
+            .find(|(_, c)| match c.width {
+                // Rejects NaN along with zero and negatives.
+                Some(ColumnWidth::Fr(f)) => {
+                    f.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater)
+                }
+                _ => false,
+            })
+        {
+            return Err(PlotError::TableColumnWeight { patch, col });
         }
         // A span running past u16::MAX is refused rather than
         // saturated: `grid_shape` clamps only because the inner grid's
@@ -401,6 +531,39 @@ impl Table {
                 }
             }
         }
+        if self.anatomy_chrome {
+            // Heading cells lead, caption cells trail, and nothing
+            // spans across either boundary — the draw anchors each
+            // block to its own band, so a cell straddling a boundary
+            // would have no well-defined anchor.
+            let is_heading =
+                |c: &TableCell| matches!(c.kind, TableCellKind::Title | TableCellKind::Subtitle);
+            let is_caption = |c: &TableCell| matches!(c.kind, TableCellKind::Caption);
+            let heading_end = self
+                .cells
+                .iter()
+                .filter(|c| is_heading(c))
+                .map(|c| c.row as u32 + c.row_span as u32)
+                .max()
+                .unwrap_or(0);
+            let caption_start = self
+                .cells
+                .iter()
+                .filter(|c| is_caption(c))
+                .map(|c| c.row as u32)
+                .min()
+                .unwrap_or(u32::MAX);
+            for c in &self.cells {
+                let (r0, _, r1, _) = extent(c);
+                let misplaced_heading = is_heading(c) && r1 > heading_end.min(caption_start);
+                let misplaced_caption = is_caption(c) && r0 < caption_start.max(heading_end);
+                let straddling_body =
+                    !is_heading(c) && !is_caption(c) && (r0 < heading_end || r1 > caption_start);
+                if misplaced_heading || misplaced_caption || straddling_body {
+                    return Err(PlotError::TableChromePlacement { patch, row: c.row });
+                }
+            }
+        }
         Ok(())
     }
 
@@ -420,10 +583,64 @@ impl Table {
         if let Err(e) = self.validate() {
             panic!("{e}");
         }
-        let measure = TableMeasure {
-            inner: self.build_grid(theme, registry, dpi, images),
+        // The horizontal region the table claims: the panel column,
+        // or the full plot interior when the table (or the theme)
+        // aligns to plot.
+        let align_to = self.align_to.unwrap_or(theme.text_align_to);
+        let (body_col, body_col_span) = match align_to {
+            crate::plot::theme::AlignTo::Panel => (PANEL_COL, 1),
+            crate::plot::theme::AlignTo::Plot => (PLOT_LEFT, PLOT_RIGHT - PLOT_LEFT + 1),
         };
-        patch.slot(Slot::Panel, Cell::measured(measure))
+        if !self.anatomy_chrome {
+            let measure = TableMeasure {
+                inner: self.build_grid(theme, registry, dpi, images),
+                anatomy: false,
+            };
+            let (row, _, _, _) = Slot::Panel.placement();
+            return patch.place_at(
+                Slot::Panel.name(),
+                row,
+                body_col,
+                Span::rc(1, body_col_span),
+                Cell::measured(measure),
+            );
+        }
+        // Anatomy-chrome mode: the heading and caption reserve the
+        // patch's Title / Subtitle / Caption tracks (zero-width
+        // measures, so the bands align with neighbors but nothing
+        // stretches), and the body spans the rows between them. The
+        // span crosses the panel's `Fr` track, so the body's measure
+        // feeds nothing at render time — the panel takes the
+        // leftover — while `natural_size` counts the span's deficit
+        // toward the `Fr` floor.
+        let mut patch = patch;
+        for (slot, band) in [
+            (Slot::Title, ChromeBand::Title),
+            (Slot::Subtitle, ChromeBand::Subtitle),
+            (Slot::Caption, ChromeBand::Caption),
+        ] {
+            let (row, col, _, col_span) = crate::plot::plot::title_band_placement(slot, align_to);
+            patch = patch.place_at(
+                slot.name(),
+                row,
+                col,
+                Span::rc(1, col_span),
+                Cell::measured(ChromeMeasure {
+                    inner: self.build_grid(theme, registry, dpi, images),
+                    band,
+                }),
+            );
+        }
+        patch.place_at(
+            Slot::Panel.name(),
+            PLOT_TOP,
+            body_col,
+            Span::rc(PLOT_BOTTOM - PLOT_TOP + 1, body_col_span),
+            Cell::measured(TableMeasure {
+                inner: self.build_grid(theme, registry, dpi, images),
+                anatomy: true,
+            }),
+        )
     }
 
     /// Draw the table into its patch's panel rect. Reads only resolved
@@ -470,13 +687,67 @@ impl Table {
             HAlign::Center => (panel.width() - bbox.width()) / 2.0,
             HAlign::End => panel.width() - bbox.width(),
         };
-        let dy = match table_theme.valign {
-            VAlign::Top | VAlign::Baseline => 0.0,
-            VAlign::Middle => (panel.height() - bbox.height()) / 2.0,
-            VAlign::Bottom => panel.height() - bbox.height(),
+        let anchors = if self.anatomy_chrome {
+            let body_top =
+                Self::block_top(&solved, |k| !is_anatomy_chrome_kind(k)).unwrap_or(bbox.y0);
+            let title_top = Self::block_top(&solved, |k| matches!(k, TableCellKind::Title));
+            let subtitle_top = Self::block_top(&solved, |k| matches!(k, TableCellKind::Subtitle));
+            let caption_top = Self::block_top(&solved, |k| matches!(k, TableCellKind::Caption));
+            let band = |slot: Slot| layout.get(&self.patch_id, slot);
+            let title_band = band(Slot::Title);
+            let subtitle_band = band(Slot::Subtitle);
+            let caption_band = band(Slot::Caption);
+            // The body hangs off the Subtitle band's bottom edge:
+            // whatever height neighbors put into the rows between the
+            // band and the panel reappears as slack below the body.
+            // A missing band rect falls back to the panel top so the
+            // stack still draws contiguously.
+            let body_y = subtitle_band.map_or(panel.y0, |r| r.y1);
+            let band_top = |band: Option<Rect>, cell_top: Option<f64>| {
+                band.map_or(body_y, |r| r.y0) - cell_top.unwrap_or(body_top)
+            };
+            BlockAnchors {
+                offsets: [
+                    crate::geometry::Vec2::new(
+                        panel.x0 - bbox.x0 + dx,
+                        band_top(title_band, title_top),
+                    ),
+                    crate::geometry::Vec2::new(
+                        panel.x0 - bbox.x0 + dx,
+                        band_top(subtitle_band, subtitle_top),
+                    ),
+                    crate::geometry::Vec2::new(panel.x0 - bbox.x0 + dx, body_y - body_top),
+                    crate::geometry::Vec2::new(
+                        panel.x0 - bbox.x0 + dx,
+                        band_top(caption_band, caption_top),
+                    ),
+                ],
+                title_bottom: Self::block_bottom(&solved, |k| matches!(k, TableCellKind::Title))
+                    .unwrap_or(f64::NEG_INFINITY),
+                subtitle_bottom: Self::block_bottom(&solved, |k| {
+                    matches!(k, TableCellKind::Subtitle)
+                })
+                .unwrap_or(f64::NEG_INFINITY),
+                caption_top: caption_top.unwrap_or(f64::INFINITY),
+            }
+        } else {
+            let dy = match table_theme.valign {
+                VAlign::Top | VAlign::Baseline => 0.0,
+                VAlign::Middle => (panel.height() - bbox.height()) / 2.0,
+                VAlign::Bottom => panel.height() - bbox.height(),
+            };
+            let offset =
+                crate::geometry::Vec2::new(panel.x0 - bbox.x0 + dx, panel.y0 - bbox.y0 + dy);
+            BlockAnchors::uniform(offset)
         };
-        let offset = crate::geometry::Vec2::new(panel.x0 - bbox.x0 + dx, panel.y0 - bbox.y0 + dy);
-        let translate = |r: Rect| r + offset;
+        let offset_of = |kind: TableCellKind| anchors.offsets[block_index(kind)];
+        let translate = |r: Rect, kind: TableCellKind| r + offset_of(kind);
+        let region_slot = |kind: TableCellKind| match kind {
+            TableCellKind::Title => Slot::Title,
+            TableCellKind::Subtitle => Slot::Subtitle,
+            TableCellKind::Caption => Slot::Caption,
+            _ => Slot::Panel,
+        };
         let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * dpi / 144.0;
 
         // Backgrounds first, under every rule and label. Each fill
@@ -485,12 +756,23 @@ impl Table {
         // fractional edge would otherwise antialias into a faint
         // seam of the color behind them.
         let overhang = 0.5 * 96.0 / dpi;
-        let bounds = translate(bbox);
+        let mut block_bounds: [Option<Rect>; 4] = [None, None, None, None];
+        for cell in &solved.cells {
+            let i = block_index(cell.kind);
+            block_bounds[i] = Some(match block_bounds[i] {
+                Some(b) => b.union(cell.rect),
+                None => cell.rect,
+            });
+        }
         for cell in &solved.cells {
             let Some(bg) = &cell.background else {
                 continue;
             };
-            let claim = translate(claim_rect(cell, half_gap));
+            let claim = translate(claim_rect(cell, half_gap), cell.kind);
+            let bounds = translate(
+                block_bounds[block_index(cell.kind)].unwrap_or(bbox),
+                cell.kind,
+            );
             // A spanner's geometry is deliberate spacing; the
             // overhang is for fills that share their whole edge
             // with a neighbor.
@@ -520,6 +802,9 @@ impl Table {
             } else {
                 rect.to_path(0.0)
             };
+            if self.anatomy_chrome {
+                scene.push_pick_scope(&crate::plot::pick::region_scope(region_slot(cell.kind)));
+            }
             scene.push_pick_scope(&part_scope(cell.kind.part()));
             scene.fill(
                 FillRule::NonZero,
@@ -530,32 +815,51 @@ impl Table {
                 PickId::Skip,
             );
             scene.pop_pick_scope();
+            if self.anatomy_chrome {
+                scene.pop_pick_scope();
+            }
         }
 
         // Rules between regions.
-        self.draw_rules(scene, &solved, offset, table_theme, theme, dpi);
+        self.draw_rules(scene, &solved, &anchors, table_theme, theme, dpi);
 
         // Cell text on top.
         for cell in &solved.cells {
-            let Some(run) = &cell.run else {
+            let Some(text) = &cell.text else {
                 continue;
             };
-            let rect = translate(cell.rect);
-            let (pt, pr, pb, pl) = cell.padding_px;
+            let rect = translate(cell.rect, cell.kind);
+            let (_, pr, _, pl) = cell.padding_px;
+            let content_w = (rect.width() - pl - pr).max(text.min_width());
+            // A cell whose solved width is narrower than its text
+            // wraps onto multiple lines: the run re-breaks at the
+            // content width and per-line alignment comes from the wrap
+            // box, so `Justify` justifies. A wider cell anchors its
+            // natural single line by `align`, as it always has.
+            let wrapped = (content_w < text.natural_width() - 1e-6)
+                .then(|| text.wrapped_run(content_w, cell.align));
+            let descender = match &wrapped {
+                Some(run) => run.last_line_descender(),
+                None => text.natural_last_line_descender(),
+            };
+            let (pt, pb) = adjusted_v_padding(cell.padding_px, descender);
             let content = Rect::new(
                 rect.x0 + pl,
                 rect.y0 + pt,
                 (rect.x1 - pr).max(rect.x0 + pl),
                 (rect.y1 - pb).max(rect.y0 + pt),
             );
-            let line_h = run.line_box_height();
-            let run_w = run.width();
-            let x = match cell.align {
-                // Justified text is a multi-line concept; table cells
-                // draw one line, so it reads as start-aligned.
-                HAlign::Start | HAlign::Justify => content.x0,
-                HAlign::Center => content.x0 + (content.width() - run_w) / 2.0,
-                HAlign::End => (content.x1 - run_w).max(content.x0),
+            let line_h = match &wrapped {
+                Some(run) => run.line_box_height(),
+                None => text.natural_height(),
+            };
+            let x = match (&wrapped, cell.align) {
+                (Some(_), _) => content.x0,
+                (None, HAlign::Start | HAlign::Justify) => content.x0,
+                (None, HAlign::Center) => {
+                    content.x0 + (content.width() - text.natural_width()) / 2.0
+                }
+                (None, HAlign::End) => (content.x1 - text.natural_width()).max(content.x0),
             };
             // Baseline reads as top here, the same fallback the
             // rect-anchored chrome text path uses.
@@ -564,11 +868,18 @@ impl Table {
                 VAlign::Middle => content.y0 + (content.height() - line_h).max(0.0) / 2.0,
                 VAlign::Bottom => (content.y1 - line_h).max(content.y0),
             };
+            if self.anatomy_chrome {
+                scene.push_pick_scope(&crate::plot::pick::region_scope(region_slot(cell.kind)));
+            }
             scene.push_pick_scope(&part_scope(cell.kind.part()));
             if let Some(item) = cell.kind.item() {
                 scene.push_pick_scope(&item_scope(item));
             }
-            run.draw(
+            let draw_run = match wrapped {
+                Some(run) => run,
+                None => text.natural_ref(),
+            };
+            draw_run.draw(
                 scene,
                 x,
                 y,
@@ -581,6 +892,9 @@ impl Table {
                 scene.pop_pick_scope();
             }
             scene.pop_pick_scope();
+            if self.anatomy_chrome {
+                scene.pop_pick_scope();
+            }
         }
 
         scene.pop_pick_scope();
@@ -597,12 +911,15 @@ impl Table {
     /// separators draw before the region frames and cell borders:
     /// where two claims coincide, the more specific one wins — the
     /// same stacking a scrolling body behind a fixed header
-    /// requires.
+    /// requires. Horizontal segments translate by the block their
+    /// solved `y` falls in; vertical ones split at the block
+    /// boundaries, so an all-table frame boxes each block separately
+    /// when the blocks draw apart.
     fn draw_rules(
         &self,
         scene: &mut dyn SceneBuilder,
         solved: &SolvedTable,
-        offset: crate::geometry::Vec2,
+        anchors: &BlockAnchors,
         table_theme: &TableTheme,
         theme: &Theme,
         dpi: f64,
@@ -1395,28 +1712,49 @@ impl Table {
                 EdgeStyle::Cell { .. } => 10,
             }
         };
-        let mut ordered: Vec<(EdgeStyle, crate::geometry::Point, crate::geometry::Point)> =
+        let mut ordered: Vec<(&EdgeStyle, crate::geometry::Point, crate::geometry::Point)> =
             Vec::new();
-        for (style, y, x0, x1) in h_merged {
-            let y = y + offset.y;
+        for (style, y, x0, x1) in &h_merged {
+            let off = anchors.h_offset(*y);
             ordered.push((
                 style,
-                crate::geometry::Point::new(x0 + offset.x, y),
-                crate::geometry::Point::new(x1 + offset.x, y),
+                crate::geometry::Point::new(x0 + off.x, y + off.y),
+                crate::geometry::Point::new(x1 + off.x, y + off.y),
             ));
         }
-        for (style, x, y0, y1) in v_merged {
-            let x = x + offset.x;
-            ordered.push((
-                style,
-                crate::geometry::Point::new(x, y0 + offset.y),
-                crate::geometry::Point::new(x, y1 + offset.y),
-            ));
+        for (style, x, y0, y1) in &v_merged {
+            for (py0, py1, off) in anchors.v_pieces(*y0, *y1) {
+                ordered.push((
+                    style,
+                    crate::geometry::Point::new(x + off.x, py0 + off.y),
+                    crate::geometry::Point::new(x + off.x, py1 + off.y),
+                ));
+            }
         }
         ordered.sort_by_key(|(style, _, _)| rule_order(style));
         for (style, from, to) in &ordered {
             emit(scene, style, *from, *to);
         }
+    }
+
+    /// The top edge of the solved cells matching `keep`.
+    fn block_top(solved: &SolvedTable, keep: impl Fn(TableCellKind) -> bool) -> Option<f64> {
+        solved
+            .cells
+            .iter()
+            .filter(|c| keep(c.kind))
+            .map(|c| c.rect.y0)
+            .reduce(f64::min)
+    }
+
+    /// The bottom edge of the solved cells matching `keep`.
+    fn block_bottom(solved: &SolvedTable, keep: impl Fn(TableCellKind) -> bool) -> Option<f64> {
+        solved
+            .cells
+            .iter()
+            .filter(|c| keep(c.kind))
+            .map(|c| c.rect.y1)
+            .reduce(f64::max)
     }
 
     /// Build the inner grid from the positioned cells: column tracks
@@ -1436,7 +1774,8 @@ impl Table {
         let col_tracks: Vec<Track> = (0..n_cols as usize)
             .map(
                 |c| match self.columns.get(c).and_then(|col| col.width.clone()) {
-                    Some(w) => Track::Fixed(w),
+                    Some(ColumnWidth::Extent(w)) => Track::Fixed(w),
+                    Some(ColumnWidth::Fr(f)) => Track::Fr(f),
                     None => Track::Auto,
                 },
             )
@@ -1449,10 +1788,14 @@ impl Table {
         for (i, spec) in cells.iter().enumerate() {
             let id = CellId(i as u64 + 1);
             let styled = spec.shape(table_theme, theme, registry, root_pt, dpi, images);
-            let (w, h) = styled.natural_size();
+            let measure = CellMeasure {
+                text: styled.text.clone(),
+                padding_px: styled.padding_px,
+                align: styled.align,
+            };
             grid.place_mut(
                 Placement::at(spec.row + 1, spec.col + 1).span(spec.row_span, spec.col_span),
-                Cell::measured(LeafMeasure { w, h }).id(id),
+                Cell::measured(measure).id(id),
             );
             entries.push((id, styled));
         }
@@ -2010,7 +2353,7 @@ impl TableCell {
             return StyledCell {
                 kind: self.kind,
                 row: self.row,
-                run: None,
+                text: None,
                 background,
                 align: HAlign::Start,
                 valign: VAlign::Middle,
@@ -2033,21 +2376,15 @@ impl TableCell {
             .resolve(&theme.palette);
         let outline = text_outline_from(&el, &theme.palette, dpi);
         let rich = rich_chrome_for(&el, theme, dpi, images);
-        let run = ChromeRun::shape(&self.text, &style, dpi, rich.as_ref());
-        // The `geom_label` padding rebalance: the top padding bumps up
-        // to at least the last line's descender and the bottom shrinks
-        // by the same amount, so the descender allocation below the
-        // baseline moves above the ascender. The visible glyphs sit
-        // centred in the cell whether or not the text descends ("men"
-        // balances like "jay"), at the cost of a shallower true
-        // descender's clearance to the cell edge.
-        let descender = run.last_line_descender();
-        let (pt, pr, pb, pl) = padding_px;
-        let padding_px = (pt.max(descender), pr, (pb - descender).max(0.0), pl);
         StyledCell {
             kind: self.kind,
             row: self.row,
-            run: Some(run),
+            text: Some(std::rc::Rc::new(CellText::shape(
+                &self.text,
+                &style,
+                dpi,
+                rich.as_ref(),
+            ))),
             background,
             align,
             valign,
@@ -2066,42 +2403,328 @@ struct StyledCell {
     row: u16,
     /// `None` when the cascade hid the cell's text — the background
     /// and padding still occupy their space.
-    run: Option<ChromeRun>,
+    text: Option<std::rc::Rc<CellText>>,
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,
     valign: VAlign,
     color: crate::color::Color,
     outline: Option<crate::plot::chrome::text::TextOutline>,
-    /// Cell padding in pixels, `(top, right, bottom, left)`.
+    /// Cell padding in pixels, `(top, right, bottom, left)` — raw,
+    /// before the descender rebalance [`adjusted_v_padding`] applies
+    /// at measure and draw time.
     padding_px: (f64, f64, f64, f64),
 }
 
-impl StyledCell {
-    /// The cell's content size plus padding — the leaf measure the
-    /// inner grid solves against.
-    fn natural_size(&self) -> (f64, f64) {
-        let (t, r, b, l) = self.padding_px;
-        match &self.run {
-            Some(run) => (run.width() + l + r, run.line_box_height() + t + b),
-            None => (l + r, t + b),
+/// A cell's shaped text. The plain variant owns its run and re-breaks
+/// it in place; the rich variant holds the natural-width cache entry —
+/// never mutated, so other holders of the same key are unaffected —
+/// plus the inputs that re-key the cache at a wrap width.
+enum CellText {
+    /// Plain shaping, owned and uncached.
+    Plain(crate::text::TextRun),
+    /// Marquee-flavoured markdown, memoized through the chrome cache.
+    Rich {
+        /// The `Natural`-keyed cache entry: natural metrics and the
+        /// unwrapped draw.
+        natural: std::rc::Rc<crate::text::rich::RichTextRun>,
+        /// The markdown source, re-keyed with the wrap width.
+        source: String,
+        /// The base style, part of the cache key.
+        style: crate::text::TextStyle,
+        /// The slot's markdown context, part of the cache key.
+        chrome: RichChrome,
+        /// Shaping dpi, part of the cache key.
+        dpi: f64,
+    },
+}
+
+impl CellText {
+    /// Shape `text` at its natural width, through whichever pipeline
+    /// `rich` selects.
+    fn shape(
+        text: &str,
+        style: &crate::text::TextStyle,
+        dpi: f64,
+        rich: Option<&RichChrome>,
+    ) -> Self {
+        let Some(rc) = rich else {
+            let run = crate::text::TextRun::new(text, style, dpi);
+            let _ = run.set_max_width(f32::INFINITY, HAlign::Start);
+            return CellText::Plain(run);
+        };
+        let natural = chrome_rich_run(
+            text,
+            style,
+            rc,
+            dpi,
+            crate::text::rich::RichTextWidth::Natural,
+            HAlign::Start,
+        );
+        CellText::Rich {
+            natural,
+            source: text.to_string(),
+            style: style.clone(),
+            chrome: rc.clone(),
+            dpi,
         }
+    }
+
+    /// Natural unwrapped width in pixels.
+    fn natural_width(&self) -> f64 {
+        match self {
+            CellText::Plain(run) => run.natural_width(),
+            CellText::Rich { natural, .. } => natural.natural_width(),
+        }
+    }
+
+    /// Full line-box height at the natural width, half-leading
+    /// included.
+    fn natural_height(&self) -> f64 {
+        match self {
+            CellText::Plain(run) => run.natural_height(),
+            CellText::Rich { natural, .. } => natural.natural_height(),
+        }
+    }
+
+    /// Min-content width — the longest unbreakable cluster, the lower
+    /// bound any wrap width is floored at.
+    fn min_width(&self) -> f64 {
+        match self {
+            CellText::Plain(run) => run.min_width(),
+            CellText::Rich { natural, .. } => natural.min_width(),
+        }
+    }
+
+    /// Font descender of the natural layout's last line, in pixels.
+    fn natural_last_line_descender(&self) -> f64 {
+        match self {
+            CellText::Plain(run) => run.last_line_descender(),
+            CellText::Rich { natural, .. } => natural.last_line_descender(),
+        }
+    }
+
+    /// The natural-width run, for the unwrapped draw.
+    fn natural_ref(&self) -> CellTextRef<'_> {
+        match self {
+            CellText::Plain(run) => CellTextRef::Plain(run),
+            CellText::Rich { natural, .. } => CellTextRef::Rich(natural.clone()),
+        }
+    }
+
+    /// The run broken at `tw` pixels with `align`: the plain run
+    /// re-broken in place, or the rich cache entry keyed at that
+    /// width. `tw` floors at the min-content width.
+    fn wrapped_run(&self, tw: f64, align: HAlign) -> CellTextRef<'_> {
+        let tw = tw.max(self.min_width());
+        match self {
+            CellText::Plain(run) => {
+                run.set_max_width(tw as f32, align);
+                CellTextRef::Plain(run)
+            }
+            CellText::Rich {
+                source,
+                style,
+                chrome,
+                dpi,
+                ..
+            } => CellTextRef::Rich(chrome_rich_run(
+                source,
+                style,
+                chrome,
+                *dpi,
+                crate::text::rich::RichTextWidth::Fixed(tw as f32),
+                align,
+            )),
+        }
+    }
+}
+
+/// A run broken at a wrap width: borrowed for a plain cell (the run
+/// re-broke in place), an owned cache handle for a rich one.
+enum CellTextRef<'a> {
+    /// A plain run, broken at the wrap width.
+    Plain(&'a crate::text::TextRun),
+    /// A rich cache entry keyed at the wrap width.
+    Rich(std::rc::Rc<crate::text::rich::RichTextRun>),
+}
+
+impl CellTextRef<'_> {
+    /// Line-box height at the current break, half-leading included.
+    fn line_box_height(&self) -> f64 {
+        match self {
+            CellTextRef::Plain(run) => run.current_height(),
+            CellTextRef::Rich(run) => run.current_height(),
+        }
+    }
+
+    /// Font descender of the current layout's last line, in pixels.
+    fn last_line_descender(&self) -> f64 {
+        match self {
+            CellTextRef::Plain(run) => run.last_line_descender(),
+            CellTextRef::Rich(run) => run.last_line_descender(),
+        }
+    }
+
+    /// Draw the run with its top-left at `(x, y)`. `outline` applies
+    /// to the plain path only — a markdown cell carries its outline
+    /// on the sheet's `base` selector.
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &self,
+        scene: &mut dyn SceneBuilder,
+        x: f64,
+        y: f64,
+        brush: &crate::brush::Brush,
+        outline: Option<&crate::plot::chrome::text::TextOutline>,
+        transform: Affine,
+        pick_id: PickId,
+    ) {
+        match self {
+            CellTextRef::Plain(run) => {
+                crate::plot::chrome::text::draw_text_outline_pass(
+                    scene, outline, run, x, y, transform,
+                );
+                crate::text::draw_text(scene, run, x, y, brush, transform, pick_id);
+            }
+            CellTextRef::Rich(run) => {
+                crate::text::rich::draw_rich_text(
+                    scene,
+                    run,
+                    x,
+                    y,
+                    crate::text::rich::RichAnchor {
+                        h: crate::text::rich::HAnchor::Left,
+                        v: crate::text::rich::VAnchor::Top,
+                    },
+                    transform,
+                    pick_id,
+                );
+            }
+        }
+    }
+}
+
+/// The `geom_label` padding rebalance, computed against the last
+/// line's descender of whatever layout the cell is about to report or
+/// draw — natural or wrapped. The top padding bumps up to at least
+/// the descender and the bottom shrinks by the same amount, so the
+/// descender allocation below the baseline moves above the ascender
+/// and the visible glyphs sit centred in the cell whether or not the
+/// text descends ("men" balances like "jay"), at the cost of a
+/// shallower true descender's clearance to the cell edge. Returns
+/// `(top, bottom)`.
+fn adjusted_v_padding(padding_px: (f64, f64, f64, f64), descender: f64) -> (f64, f64) {
+    let (t, _, b, _) = padding_px;
+    (t.max(descender), (b - descender).max(0.0))
+}
+
+/// The anchor block a cell kind draws with: title, subtitle, body,
+/// caption — indexes into [`BlockAnchors::offsets`].
+fn block_index(kind: TableCellKind) -> usize {
+    match kind {
+        TableCellKind::Title => 0,
+        TableCellKind::Subtitle => 1,
+        TableCellKind::Caption => 3,
+        _ => 2,
+    }
+}
+
+/// The translation each block of the solved table draws with, plus
+/// the solved-space block boundaries the rule pass maps segments
+/// against. Without [`Table::anatomy_chrome`] every block shares one
+/// offset and the boundaries never bind — the single-anchor case.
+struct BlockAnchors {
+    /// Per-block translation: title, subtitle, body, caption.
+    offsets: [crate::geometry::Vec2; 4],
+    /// Solved y at or below which a segment anchors to the title block.
+    title_bottom: f64,
+    /// Solved y at or below which a segment anchors to the subtitle block.
+    subtitle_bottom: f64,
+    /// Solved y at or above which a segment anchors to the caption block.
+    caption_top: f64,
+}
+
+impl BlockAnchors {
+    /// One offset for every block; the boundaries send every segment
+    /// to the body block, which carries the same offset anyway.
+    fn uniform(offset: crate::geometry::Vec2) -> Self {
+        Self {
+            offsets: [offset; 4],
+            title_bottom: f64::NEG_INFINITY,
+            subtitle_bottom: f64::NEG_INFINITY,
+            caption_top: f64::INFINITY,
+        }
+    }
+
+    /// The offset for a horizontal segment at solved `y`. A segment
+    /// on a block boundary anchors to the block above it, closing
+    /// that block's box.
+    fn h_offset(&self, y: f64) -> crate::geometry::Vec2 {
+        let i = if y <= self.title_bottom {
+            0
+        } else if y <= self.subtitle_bottom {
+            1
+        } else if y >= self.caption_top {
+            3
+        } else {
+            2
+        };
+        self.offsets[i]
+    }
+
+    /// A vertical segment split at the block boundaries: each piece
+    /// `(y0, y1)` with the offset of the block it falls in.
+    fn v_pieces(&self, y0: f64, y1: f64) -> Vec<(f64, f64, crate::geometry::Vec2)> {
+        [
+            (f64::NEG_INFINITY, self.title_bottom, 0usize),
+            (self.title_bottom, self.subtitle_bottom, 1),
+            (self.subtitle_bottom, self.caption_top, 2),
+            (self.caption_top, f64::INFINITY, 3),
+        ]
+        .into_iter()
+        .filter_map(|(lo, hi, i)| {
+            let (py0, py1) = (y0.max(lo), y1.min(hi));
+            (py1 > py0).then_some((py0, py1, self.offsets[i]))
+        })
+        .collect()
     }
 }
 
 /// A fixed-size leaf — the table's inner grid only ever solves
 /// content-sized tracks, so the measure is a constant.
-struct LeafMeasure {
-    w: f64,
-    h: f64,
+struct CellMeasure {
+    text: Option<std::rc::Rc<CellText>>,
+    /// Raw cell padding in pixels, `(top, right, bottom, left)`.
+    padding_px: (f64, f64, f64, f64),
+    align: HAlign,
 }
 
-impl Measure for LeafMeasure {
+/// A cell's leaf measure: content-sized on both axes, with the height
+/// re-breaking the text when the solved width comes out narrower than
+/// the natural width. The width hint stays the natural width, so
+/// `Auto` columns size to content and never wrap; wrapping is what a
+/// pinned column (extent, percent, or `fr`) narrower than the content
+/// gets.
+impl Measure for CellMeasure {
     fn width_hint(&self, _dpi: f64) -> WidthHint {
-        WidthHint::Min(self.w)
+        let (_, r, _, l) = self.padding_px;
+        WidthHint::Min(self.text.as_ref().map_or(0.0, |t| t.natural_width()) + l + r)
     }
 
-    fn height_at(&self, _width: f64, _dpi: f64) -> f64 {
-        self.h
+    fn height_at(&self, width: f64, _dpi: f64) -> f64 {
+        let (pt, pr, pb, pl) = self.padding_px;
+        let Some(text) = &self.text else {
+            return pt + pb;
+        };
+        let content_w = width - pl - pr;
+        if content_w >= text.natural_width() {
+            let (t, b) = adjusted_v_padding(self.padding_px, text.natural_last_line_descender());
+            text.natural_height() + t + b
+        } else {
+            let wrapped = text.wrapped_run(content_w, self.align);
+            let (t, b) = adjusted_v_padding(self.padding_px, wrapped.last_line_descender());
+            wrapped.line_box_height() + t + b
+        }
     }
 }
 
@@ -2127,7 +2750,7 @@ impl InnerGrid {
                 kind: styled.kind,
                 row: styled.row,
                 rect,
-                run: styled.run,
+                text: styled.text,
                 background: styled.background,
                 align: styled.align,
                 valign: styled.valign,
@@ -2155,7 +2778,7 @@ struct SolvedCell {
     rect: Rect,
     /// The grid row the cell's top edge sits in.
     row: u16,
-    run: Option<ChromeRun>,
+    text: Option<std::rc::Rc<CellText>>,
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,
     valign: VAlign,
@@ -2203,10 +2826,39 @@ fn claim_rect(cell: &SolvedCell, half_gap: f64) -> Rect {
     }
 }
 
+/// The solved height of the cells matching `keep` at `width` — the
+/// union of their rects. Zero when no cell matches.
+fn block_height_at(
+    grid: &Grid,
+    entries: &[(CellId, StyledCell)],
+    width: f64,
+    dpi: f64,
+    keep: impl Fn(TableCellKind) -> bool,
+) -> f64 {
+    let layout = grid.solve(Size::new(width.max(1.0), 1.0e7), dpi);
+    let mut bbox: Option<Rect> = None;
+    for (id, styled) in entries {
+        if !keep(styled.kind) {
+            continue;
+        }
+        if let Some(r) = layout.rect(*id) {
+            bbox = Some(match bbox {
+                Some(b) => b.union(r),
+                None => r,
+            });
+        }
+    }
+    bbox.map(|b| b.height()).unwrap_or(0.0)
+}
+
 /// The panel-slot measure: reports the table's natural size so `Auto`
-/// composition tracks size to it.
+/// composition tracks size to it. With [`Table::anatomy_chrome`] on it
+/// reports the body block only — the heading and caption are measured
+/// by their own band reservations — and the cell spans the rows
+/// between the Subtitle and Caption bands.
 struct TableMeasure {
     inner: InnerGrid,
+    anatomy: bool,
 }
 
 impl Measure for TableMeasure {
@@ -2215,16 +2867,57 @@ impl Measure for TableMeasure {
     }
 
     fn height_at(&self, width: f64, dpi: f64) -> f64 {
-        let layout = self.inner.grid.solve(Size::new(width.max(1.0), 1.0e7), dpi);
-        let mut bbox: Option<Rect> = None;
-        for (id, _) in &self.inner.entries {
-            if let Some(r) = layout.rect(*id) {
-                bbox = Some(match bbox {
-                    Some(b) => b.union(r),
-                    None => r,
-                });
-            }
+        block_height_at(&self.inner.grid, &self.inner.entries, width, dpi, |kind| {
+            !self.anatomy || !is_anatomy_chrome_kind(kind)
+        })
+    }
+}
+
+/// Whether the kind lives in an anatomy band rather than the body when
+/// [`Table::anatomy_chrome`] is on.
+fn is_anatomy_chrome_kind(kind: TableCellKind) -> bool {
+    matches!(
+        kind,
+        TableCellKind::Title | TableCellKind::Subtitle | TableCellKind::Caption
+    )
+}
+
+/// Which anatomy band a [`ChromeMeasure`] reports.
+enum ChromeBand {
+    Title,
+    Subtitle,
+    Caption,
+}
+
+impl ChromeBand {
+    /// Whether a cell kind belongs to this band.
+    fn matches(&self, kind: TableCellKind) -> bool {
+        match self {
+            ChromeBand::Title => matches!(kind, TableCellKind::Title),
+            ChromeBand::Subtitle => matches!(kind, TableCellKind::Subtitle),
+            ChromeBand::Caption => matches!(kind, TableCellKind::Caption),
         }
-        bbox.map(|b| b.height()).unwrap_or(0.0)
+    }
+}
+
+/// A band reservation for [`Table::anatomy_chrome`]: no width of its
+/// own (the band belongs to the anatomy, not the table), and the
+/// height of the table's chrome block for that band at the queried
+/// width — zero when the table has no such cells, which still
+/// registers the band rect and picks up a neighbor's size.
+struct ChromeMeasure {
+    inner: InnerGrid,
+    band: ChromeBand,
+}
+
+impl Measure for ChromeMeasure {
+    fn width_hint(&self, _dpi: f64) -> WidthHint {
+        WidthHint::Min(0.0)
+    }
+
+    fn height_at(&self, width: f64, dpi: f64) -> f64 {
+        block_height_at(&self.inner.grid, &self.inner.entries, width, dpi, |kind| {
+            self.band.matches(kind)
+        })
     }
 }
