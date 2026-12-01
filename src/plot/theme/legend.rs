@@ -93,7 +93,7 @@ impl Default for KeyTheme {
     fn default() -> Self {
         Self {
             frame: Element::Set(RectElement {
-                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
+                fill: Some(ThemeColor::named("panel")),
                 color: None,
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()

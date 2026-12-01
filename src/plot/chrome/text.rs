@@ -347,7 +347,7 @@ pub(crate) fn rich_chrome_for(
     };
     Some(RichChrome {
         sheet,
-        palette: theme.palette,
+        palette: theme.palette.clone(),
         fill,
         images: std::sync::Arc::clone(images),
     })

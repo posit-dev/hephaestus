@@ -60,7 +60,7 @@ impl_codec! {
         1 => Srgb,
     }
 
-    record Palette { paper, ink, accent }
+    record Palette { paper, ink, accent, named }
 
     enum ThemeColor {
         0 => Fixed(color),
@@ -69,6 +69,7 @@ impl_codec! {
         3 => Accent,
         4 => Mix(a, b, t, space),
         5 => Alpha(inner, alpha),
+        6 => Named(name),
     }
 }
 
@@ -744,11 +745,11 @@ mod tests {
 
     #[test]
     fn palettes_round_trip() {
-        assert_roundtrip(Palette {
-            paper: rgba(1.0, 1.0, 1.0, 1.0),
-            ink: rgba(0.0, 0.0, 0.0, 1.0),
-            accent: rgba(0.2, 0.4, 0.8, 1.0),
-        });
+        assert_roundtrip(Palette::new(
+            rgba(1.0, 1.0, 1.0, 1.0),
+            rgba(0.0, 0.0, 0.0, 1.0),
+            rgba(0.2, 0.4, 0.8, 1.0),
+        ));
     }
 
     /// `ThemeColor` nests through `Box`, so a deep tree is the case that
@@ -767,6 +768,7 @@ mod tests {
         for c in [ThemeColor::Paper, ThemeColor::Ink, ThemeColor::Accent] {
             assert_roundtrip(c);
         }
+        assert_roundtrip(ThemeColor::named("panel"));
     }
 
     #[test]

@@ -434,7 +434,7 @@ pub(crate) fn shape_run(
         blocks: RefCell::new(layouts),
         containers,
         base_style: base_style.clone(),
-        palette: *palette,
+        palette: palette.clone(),
         base_brush,
         dpi,
         last_break: RefCell::new(None),

@@ -5,13 +5,14 @@
 //! `theme_grey`) and restates the matching ggplot2 theme's element
 //! overrides: ggplot2's `col_mix(ink, paper, x)` becomes
 //! `mix(Paper, Ink, 1 - x)` and its `base_line_size` is 11/22 =
-//! 0.5pt. The default theme's table matches its panel look
-//! (`TableTheme::gray()`); the other variants keep the gt table
-//! (`TableTheme::gt()`), whose text and rules are palette-relative
-//! mixes against the same black-ink / white-paper palette every
-//! ggplot2 theme shares.
+//! 0.5pt. The table follows suit: every variant's table derives from
+//! `TableTheme::default()`, which reads the palette's named grey
+//! ramp, and is adjusted exactly the way the variant adjusts its
+//! plot — `dark()` needs no table edits at all, since its restated
+//! ramp levels carry the table's panel, strip and grid references
+//! with the plot's.
 
-use super::cascade::{PerChannel, Sided};
+use super::cascade::PerChannel;
 use super::element::{Element, LineElement, RectElement};
 use super::length::{Length, Margin};
 use super::palette::{Palette, ThemeColor};
@@ -28,42 +29,33 @@ impl Theme {
     #[allow(clippy::field_reassign_with_default)]
     pub fn dark() -> Self {
         let mut t = Theme::default();
-        t.plot.panel_background = Element::Set(RectElement {
-            fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.501)),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        });
-        let grid = |pt: f64| LineElement {
-            color: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.58)),
-            linewidth_pt: Some(Length::Abs(pt)),
-            ..LineElement::default()
-        };
-        t.plot.panel_grid_major = PerChannel::new(grid(0.25));
-        t.plot.panel_grid_minor = PerChannel::new(grid(0.125));
-        // Ticks match the grid's half width; the grey20 color is the
-        // one the default already uses.
+        // theme_dark is theme_grey with different grey levels: restate
+        // the named ramp and every element referencing it follows.
+        let grey = |t_| ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, t_);
+        t.palette.set_named("panel", grey(0.501));
+        t.palette.set_named("grid", grey(0.58));
+        t.palette.set_named("strip", grey(0.85));
+        t.palette.set_named("strip_text", grey(0.101));
+        // The grid and ticks are drawn at half the default width.
+        if let Element::Set(line) = &mut t.plot.panel_grid_major.all {
+            line.linewidth_pt = Some(Length::Abs(0.25));
+        }
+        if let Element::Set(line) = &mut t.plot.panel_grid_minor.all {
+            line.linewidth_pt = Some(Length::Abs(0.125));
+        }
         for ticks in [&mut t.plot.axis.all.ticks, &mut t.plot.axis.all.ticks_minor] {
             if let Element::Set(line) = ticks {
                 line.linewidth_pt = Some(Length::Abs(0.25));
             }
-        }
-        t.plot.strip_background = Sided::new(RectElement {
-            fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.85)),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        });
-        if let Element::Set(text) = &mut t.plot.strip_text.all {
-            text.color = Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.101));
         }
         // Keys lose the grey92 swatch: outside theme_grey ggplot2's
         // legend key is paper-filled.
         if let Element::Set(frame) = &mut t.plot.legend.key.frame {
             frame.fill = Some(ThemeColor::Paper);
         }
-        // The grey table belongs to the default theme alone.
-        t.table = super::table::TableTheme::gt();
+        // No table edits: the default table reads the same named
+        // levels, so its body, rules, row groups and summaries follow
+        // the restated ramp on their own.
         t
     }
 
@@ -72,8 +64,10 @@ impl Theme {
     #[allow(clippy::field_reassign_with_default)]
     pub fn bw() -> Self {
         let mut t = Theme::default();
-        let grey20 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.8);
-        let grey92 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08);
+        // The border is the tick marks' grey, the grid the panel's:
+        // reference the named levels rather than restating them.
+        let grey20 = || ThemeColor::named("tick");
+        let grey92 = || ThemeColor::named("panel");
         t.plot.panel_background = Element::Set(RectElement {
             fill: Some(ThemeColor::Paper),
             color: None,
@@ -104,8 +98,40 @@ impl Theme {
         if let Element::Set(frame) = &mut t.plot.legend.key.frame {
             frame.fill = Some(ThemeColor::Paper);
         }
-        // The grey table belongs to the default theme alone.
-        t.table = super::table::TableTheme::gt();
+        // The table follows the panel: body cells drop the grey92
+        // fill to paper, and every rule — the grid-referencing ones
+        // and the spanner underline alike — repoints at `tick`, the
+        // panel border's grey20, at the border's width: the rules
+        // frame the table the way the border frames the panel. The
+        // strip-colored fills — the row-group bands — stay, since bw
+        // keeps the grey85 strip. The summary fill goes with the
+        // body's: blanked rather than re-papered, which also vetoes
+        // the grand summary's (it inherits through `summary`).
+        if let Element::Set(rect) = &mut t.table.body.all.background {
+            rect.fill = Some(ThemeColor::Paper);
+        }
+        t.table.summary.background = Element::Blank;
+        recolor_grid_rules(&mut t.table, grey20());
+        if let Element::Set(rect) = &mut t.table.heading.spanner.background {
+            rect.color = Some(grey20());
+        }
+        scale_rule_widths(&mut t.table, 0.5);
+        // The body interior is the table's minor grid, so it takes
+        // ggplot2's minor width (half of major) rather than the
+        // across-the-board halving: at 96dpi the difference between
+        // 0.375pt and 0.75pt hairlines is sub-pixel and doesn't
+        // read.
+        if let Element::Set(line) = &mut t.table.rules.body.horizontal {
+            line.linewidth_pt = Some(Length::Abs(0.25));
+        }
+        // The grand summary's box keeps its marking weight against
+        // the halving: the panel border's grey20 at twice the halved
+        // width.
+        if let Element::Set(rect) = &mut t.table.rules.grand_summary.frame {
+            rect.border_widths_pt =
+                Some([Some(Length::Abs(1.5)), None, Some(Length::Abs(1.5)), None]);
+            rect.border_colors = Some([Some(grey20()), None, Some(grey20()), None]);
+        }
         t
     }
 
@@ -121,6 +147,17 @@ impl Theme {
         t.plot.axis.all.ticks = Element::Blank;
         t.plot.axis.all.ticks_minor = Element::Blank;
         t.plot.legend.key.frame = Element::Blank;
+        // The table loses its fills with the panel's: body and
+        // row-group cells go transparent (bw already blanks the
+        // summary's), and the spanner underline joins the blanked
+        // strip background. The rules
+        // stay but drop bw's border grey for the grid's grey92 — the
+        // grid is the one chrome minimal keeps, and there is no
+        // border to echo.
+        recolor_grid_rules(&mut t.table, ThemeColor::named("panel"));
+        t.table.body.all.background = Element::Blank;
+        t.table.row_group.background = Element::Blank;
+        t.table.heading.spanner.background = Element::Blank;
         t
     }
 
@@ -153,6 +190,12 @@ impl Theme {
         if let Element::Set(rect) = &mut t.plot.strip_background.all {
             rect.linewidth_pt = Some(Length::Abs(1.0));
         }
+        // Classic's table is the gt look — ruled, unfilled — with
+        // the typography unpinned: every text slot and cell inherits
+        // the theme's shared elements rather than gt's own sizes,
+        // #333 and centered alignment, so the table's text reads
+        // exactly like the plot's.
+        t.table = gt_inheriting_text();
         t
     }
 
@@ -205,17 +248,15 @@ impl Theme {
         });
         // Keys keep their glyphs but lose the grey92 swatch frame.
         t.plot.legend.key.frame = Element::Blank;
-        // A table's rules are chrome like the grid and axis lines;
-        // the cell text is the data. Start from the gt table — the
-        // grey table belongs to the default theme alone — and reset
-        // its rules to a default `TableRules`, which is all `Inherit`
-        // and resolves to no rule drawn. The spanner and row-group
-        // underlines are cell borders rather than region rules, so
-        // they are blanked separately.
-        t.table = super::table::TableTheme::gt();
+        // A table's rules and fills are chrome like the grid and
+        // axis lines; the cell text is the data. Reset the rules to
+        // a default `TableRules` — all `Inherit`, which resolves to
+        // no rule drawn — and blank every cell fill and underline.
         t.table.rules = super::table::TableRules::default();
-        t.table.heading.spanner.background = Element::Blank;
+        t.table.body.all.background = Element::Blank;
+        t.table.summary.background = Element::Blank;
         t.table.row_group.background = Element::Blank;
+        t.table.heading.spanner.background = Element::Blank;
         t
     }
 
@@ -224,5 +265,107 @@ impl Theme {
     /// ink, accent))`.
     pub fn with_palette_anchors(self, paper: Color, ink: Color, accent: Color) -> Self {
         self.with_palette(Palette::new(paper, ink, accent))
+    }
+}
+
+/// The gt table with its typography unpinned: the four free-text
+/// slots fall back to the theme's shared title / subtitle / caption
+/// and root text, and every cell-text color pin (gt's #333) is
+/// dropped so the root text's color flows through. Structural
+/// styling — gt's rules, paddings and alignment — is untouched.
+fn gt_inheriting_text() -> super::table::TableTheme {
+    let mut table = super::table::TableTheme::gt();
+    table.title = Element::Inherit;
+    table.subtitle = Element::Inherit;
+    table.caption = Element::Inherit;
+    table.footnote = Element::Inherit;
+    for cell in [
+        &mut table.heading.all,
+        &mut table.heading.spanner,
+        &mut table.heading.column_label,
+        &mut table.heading.stub_head,
+        &mut table.body.all,
+        &mut table.row_group,
+        &mut table.summary,
+    ] {
+        if let Element::Set(text) = &mut cell.text {
+            text.color = None;
+        }
+    }
+    table
+}
+
+/// Repoint every table rule that follows the palette's `grid` level
+/// at a different color. Variants whose grid lines are not the
+/// default level call this so the table's rules keep matching the
+/// plot's grid; strip-colored elements (the spanner underline, the
+/// row-group fill, the grand-summary box) are untouched.
+fn recolor_grid_rules(table: &mut super::table::TableTheme, color: ThemeColor) {
+    let line = |l: &mut Element<LineElement>| {
+        if let Element::Set(l) = l {
+            l.color = Some(color.clone());
+        }
+    };
+    line(&mut table.rules.body.horizontal);
+    line(&mut table.rules.stub.vertical);
+    line(&mut table.rules.row_group);
+    for frame in [
+        &mut table.rules.body.frame,
+        &mut table.rules.stub.frame,
+        &mut table.rules.summary.frame,
+    ] {
+        if let Element::Set(rect) = frame {
+            rect.color = Some(color.clone());
+            if let Some(colors) = &mut rect.border_colors {
+                for c in colors.iter_mut() {
+                    if c.is_some() {
+                        *c = Some(color.clone());
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Scale every rule width a table draws — interior lines, region
+/// frames, the spanner underline — by `factor`. `Length::Rel` widths
+/// are left alone.
+fn scale_rule_widths(table: &mut super::table::TableTheme, factor: f64) {
+    fn scale(w: &mut Length, factor: f64) {
+        if let Length::Abs(pt) = w {
+            *pt *= factor;
+        }
+    }
+    fn scale_rect(r: &mut RectElement, factor: f64) {
+        if let Some(w) = &mut r.linewidth_pt {
+            scale(w, factor);
+        }
+        if let Some(widths) = &mut r.border_widths_pt {
+            for w in widths.iter_mut().flatten() {
+                scale(w, factor);
+            }
+        }
+    }
+    for line in [
+        &mut table.rules.body.horizontal,
+        &mut table.rules.stub.vertical,
+        &mut table.rules.row_group,
+    ] {
+        if let Element::Set(line) = line {
+            if let Some(w) = &mut line.linewidth_pt {
+                scale(w, factor);
+            }
+        }
+    }
+    for frame in [
+        &mut table.rules.body.frame,
+        &mut table.rules.stub.frame,
+        &mut table.rules.summary.frame,
+        &mut table.rules.grand_summary.frame,
+        &mut table.heading.spanner.background,
+    ] {
+        if let Element::Set(rect) = frame {
+            scale_rect(rect, factor);
+        }
     }
 }

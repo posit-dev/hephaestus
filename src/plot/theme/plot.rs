@@ -93,17 +93,14 @@ impl Default for PlotTheme {
 
         const HALF_LINE_PT: f64 = super::element::DEFAULT_TEXT_SIZE_PT / 2.0;
 
-        // Grey anchors expressed as palette mixes so `invert()`
-        // produces a sensible dark counterpart automatically.
-        let grey92 = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08);
-        let grey85 = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.15);
-        let grey10 = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.9);
-
+        // The grey anchors are named palette colors, so one
+        // `Palette::set_named` re-levels the panel, grid, strip and
+        // table at once — see the `Palette` docs for the ramp.
         PlotTheme {
             // Grey92 panel fill, no border — the panel reads as a
             // tinted region within the white canvas.
             panel_background: Element::Set(RectElement {
-                fill: Some(grey92.clone()),
+                fill: Some(ThemeColor::named("panel")),
                 color: None,
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()
@@ -113,12 +110,12 @@ impl Default for PlotTheme {
             // theme_gray look. Major at the base linewidth, minor
             // at half.
             panel_grid_major: PerChannel::new(LineElement {
-                color: Some(ThemeColor::Paper),
+                color: Some(ThemeColor::named("grid")),
                 linewidth_pt: Some(Length::Abs(0.5)),
                 ..LineElement::default()
             }),
             panel_grid_minor: PerChannel::new(LineElement {
-                color: Some(ThemeColor::Paper),
+                color: Some(ThemeColor::named("grid")),
                 linewidth_pt: Some(Length::Abs(0.25)),
                 ..LineElement::default()
             }),
@@ -134,7 +131,7 @@ impl Default for PlotTheme {
             // panel grey92 so the strip reads as a separate
             // labelling band.
             strip_background: Sided::new(RectElement {
-                fill: Some(grey85),
+                fill: Some(ThemeColor::named("strip")),
                 color: None,
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()
@@ -145,7 +142,7 @@ impl Default for PlotTheme {
             // Grey10 + `rel(0.8)` matches ggplot2's strip text.
             strip_text: Sided::new(TextElement {
                 size_pt: Some(Length::Rel(0.8)),
-                color: Some(grey10),
+                color: Some(ThemeColor::named("strip_text")),
                 angle: Some(Rotation::Along),
                 ..TextElement::default()
             }),

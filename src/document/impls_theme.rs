@@ -33,8 +33,8 @@ use crate::plot::theme::{
     FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
     LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
     PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
-    TableCellTheme, TableHeading, TableRules, TableTheme, TextDefaults, TextElement,
-    TextFitDefaults, Theme, ThemePart, TitleLocation,
+    TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
+    TextElement, TextFitDefaults, Theme, ThemePart, TitleLocation,
 };
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
@@ -247,6 +247,29 @@ impl_codec! {
     record RegionRules { horizontal, vertical, frame }
     record TableRules { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
     record TableTheme {
+        title,
+        subtitle,
+        caption,
+        heading,
+        body,
+        stub,
+        rules,
+        cell_padding,
+        footnote,
+        columns,
+        row_group,
+        summary,
+        grand_summary,
+        title_padding,
+        subtitle_padding,
+        caption_padding,
+        footnote_padding,
+        halign,
+        valign,
+        spanner_gap,
+    }
+
+    record TableThemePart {
         title,
         subtitle,
         caption,
@@ -690,6 +713,11 @@ mod tests {
             plot: Some(PlotThemePart {
                 legend_gap: Some(Length::Rel(2.0)),
                 ..PlotThemePart::default()
+            }),
+            table: Some(TableThemePart {
+                cell_padding: Some(Margin::all(Length::Abs(6.0))),
+                valign: Some(VAlign::Middle),
+                ..TableThemePart::default()
             }),
             ..ThemePart::default()
         };

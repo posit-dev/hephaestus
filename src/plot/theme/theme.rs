@@ -108,20 +108,38 @@ impl Default for Theme {
     ///   the rest of the `theme_gray` chrome; the table matches the
     ///   panel look.
     fn default() -> Self {
-        use super::element::{rect_concrete_defaults, text_concrete_defaults, HAlign, VAlign};
+        use super::element::{text_concrete_defaults, HAlign, VAlign};
         use super::font::{FontSpec, FontWeight};
         use super::length::Length;
 
         let palette = Palette::default();
 
-        // Root text / line / rect — fully populated so every
-        // downstream override has a concrete parent to fall through
-        // to. Sparse overrides (theme.title, axis.text, etc.)
-        // cascade through these roots, then ultimately through the
-        // per-type concrete-default constants.
+        // Root text / line / rect — the parent every typed
+        // sub-element cascades through before the per-type
+        // concrete-default constants. Text and line are fully
+        // populated; the root rect is deliberately border- and
+        // fill-inert (ggplot2's root rect is `fill = white, colour =
+        // NA` — ours leaves border color and width unset), so
+        // cascading it can fill in dash / style / corner radius but
+        // never conjures a fill or a border on an element that set
+        // neither — a table cell's transparent background stays
+        // transparent.
         let text = text_concrete_defaults();
         let line = super::element::line_concrete_defaults();
-        let rect = rect_concrete_defaults();
+        let rect = RectElement {
+            // Fully inert: fill, border color and border width all
+            // unset. A border exists only where some element sets
+            // both its color and its width, so the root rect carries
+            // neither — cascading it supplies dash / style / corner
+            // radius and can never conjure a border (widths and
+            // colors terminate at the root line instead).
+            fill: None,
+            color: None,
+            linetype: Some(std::sync::Arc::from([])),
+            style: Some(super::element::LineStyle::Single),
+            corner_radius: Some(Length::Abs(0.0)),
+            ..RectElement::default()
+        };
 
         // `half_line = base_size / 2` is ggplot2's primary spacing
         // unit. Used for plot padding, title margins, etc.
@@ -190,7 +208,7 @@ impl Default for Theme {
             plot: PlotTheme::default(),
             // The table matches the panel: grey body with white
             // rules, outer rules in the ticks' grey.
-            table: TableTheme::gray(),
+            table: TableTheme::default(),
 
             locale: Locale::default(),
             rich_text: std::sync::Arc::new(crate::text::rich::RichTextStyleSheet::new()),
@@ -290,9 +308,9 @@ pub struct ThemePart {
     /// Optional plot-chrome override — applied field-by-field, so
     /// only the slots set on the part change.
     pub plot: Option<super::plot::PlotThemePart>,
-    /// Optional table override (replaces the whole `TableTheme`
-    /// wholesale).
-    pub table: Option<TableTheme>,
+    /// Optional table override — applied field-by-field, so only the
+    /// slots set on the part change.
+    pub table: Option<super::table::TableThemePart>,
 
     /// Optional locale override.
     pub locale: Option<Locale>,
@@ -325,11 +343,13 @@ impl ThemePart {
         set_field!(background);
         set_field!(margin);
         set_field!(padding);
-        set_field!(table);
         set_field!(locale);
         set_field!(rich_text);
         if let Some(ref plot_part) = self.plot {
             plot_part.apply(&mut theme.plot);
+        }
+        if let Some(ref table_part) = self.table {
+            table_part.apply(&mut theme.table);
         }
     }
 }

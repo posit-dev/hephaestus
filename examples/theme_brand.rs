@@ -8,7 +8,7 @@ use hephaestus::composition::{Composition, Patch, Span};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::theme::{Palette, Theme};
+use hephaestus::plot::theme::{Palette, Theme, ThemeColor};
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scene::SceneBuilder;
@@ -49,12 +49,19 @@ fn main() {
 
     // Warm cream paper, deep navy ink — every grid line, axis
     // baseline, tick mark, label, and panel border re-derives from
-    // these anchors.
-    let brand = Palette {
-        paper: rgb(0.98, 0.95, 0.88),
-        ink: rgb(0.10, 0.18, 0.35),
-        accent: rgb(0.86, 0.40, 0.31),
-    };
+    // these anchors, and the named grey ramp with them.
+    let mut brand = Palette::new(
+        rgb(0.98, 0.95, 0.88),
+        rgb(0.10, 0.18, 0.35),
+        rgb(0.86, 0.40, 0.31),
+    );
+    // One knob for every panel-toned element at once: the panel fill,
+    // the legend key swatch and the table body fill all reference the
+    // "panel" level.
+    brand.set_named(
+        "panel",
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.12),
+    );
     let mut view = PlotComposition::new(&comp())
         .add_scale("x_scale", scale::continuous(0.0..=6.0))
         .add_scale("y_scale", scale::continuous(0.0..=1.0))

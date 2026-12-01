@@ -81,7 +81,7 @@ impl RichKey {
             style: style.clone(),
             brush,
             sheet: Arc::as_ptr(sheet) as usize,
-            palette: *palette,
+            palette: palette.clone(),
             dpi: dpi.to_bits(),
             // Quantized to whole pixels: a solver that converges on
             // 180.0001 and one that converges on 180.0 want the same

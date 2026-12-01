@@ -7,23 +7,47 @@ use crate::color::rgb;
 
 #[test]
 fn theme_color_resolves_palette_anchors() {
-    let p = Palette {
-        paper: rgb(1.0, 0.0, 0.0),
-        ink: rgb(0.0, 1.0, 0.0),
-        accent: rgb(0.0, 0.0, 1.0),
-    };
+    let p = Palette::new(rgb(1.0, 0.0, 0.0), rgb(0.0, 1.0, 0.0), rgb(0.0, 0.0, 1.0));
     assert_eq!(ThemeColor::Paper.resolve(&p), p.paper);
     assert_eq!(ThemeColor::Ink.resolve(&p), p.ink);
     assert_eq!(ThemeColor::Accent.resolve(&p), p.accent);
 }
 
 #[test]
+fn named_colors_resolve_through_the_palette_map() {
+    let mut p = Palette::default();
+    // The default ramp: "panel" is the grey92 mix.
+    let panel = ThemeColor::named("panel").resolve(&p);
+    let grey92 = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08).resolve(&p);
+    assert_eq!(panel, grey92);
+
+    // Redefining the level moves every reference.
+    p.set_named(
+        "panel",
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.2),
+    );
+    let moved = ThemeColor::named("panel").resolve(&p);
+    assert_eq!(
+        moved,
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.2).resolve(&p)
+    );
+
+    // A named color may reference another named color.
+    p.set_named("panel_border", ThemeColor::named("panel"));
+    assert_eq!(ThemeColor::named("panel_border").resolve(&p), moved);
+
+    // An unknown name resolves to ink.
+    assert_eq!(ThemeColor::named("no_such_color").resolve(&p), p.ink);
+
+    // A reference cycle terminates and resolves to ink.
+    p.set_named("loop_a", ThemeColor::named("loop_b"));
+    p.set_named("loop_b", ThemeColor::named("loop_a"));
+    assert_eq!(ThemeColor::named("loop_a").resolve(&p), p.ink);
+}
+
+#[test]
 fn theme_color_mix_is_linear_in_t() {
-    let p = Palette {
-        paper: rgb(0.0, 0.0, 0.0),
-        ink: rgb(1.0, 1.0, 1.0),
-        accent: rgb(0.0, 0.0, 0.0),
-    };
+    let p = Palette::new(rgb(0.0, 0.0, 0.0), rgb(1.0, 1.0, 1.0), rgb(0.0, 0.0, 0.0));
     let mid = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.5).resolve(&p);
     let [r, g, b, _] = mid.components;
     assert!((r - 0.5).abs() < 1e-6);
@@ -175,6 +199,24 @@ fn theme_part_merge_replaces_set_fields() {
     assert_eq!(merged.plot.legend_spacing, Length::Abs(20.0));
     // Other fields untouched.
     assert_eq!(merged.palette, base.palette);
+}
+
+#[test]
+fn theme_part_merge_replaces_table_fields() {
+    let base = Theme::default();
+    let part = ThemePart {
+        table: Some(crate::plot::theme::TableThemePart {
+            spanner_gap: Some(Length::Abs(12.0)),
+            ..crate::plot::theme::TableThemePart::default()
+        }),
+        ..ThemePart::default()
+    };
+
+    let merged = base.merge(&part);
+    assert_eq!(merged.table.spanner_gap, Length::Abs(12.0));
+    // Other table fields untouched.
+    assert_eq!(merged.table.rules, base.table.rules);
+    assert_eq!(merged.table.cell_padding, base.table.cell_padding);
 }
 
 #[test]
@@ -416,4 +458,42 @@ fn text_concrete_defaults_leaves_text_stroke_unset() {
     // The width, by contrast, has a concrete fallback so a resolved
     // outline color always has a pen to draw with.
     assert_eq!(d.text_linewidth_pt, Some(Length::Abs(DEFAULT_LINEWIDTH_PT)));
+}
+
+#[test]
+fn bw_table_rules_halve_and_recolor() {
+    use crate::plot::theme::{FrameSide, InteriorOrientation, RulePosition, RuleRegion};
+
+    let theme = Theme::bw();
+    let interior = theme
+        .table
+        .resolved_rule(
+            RulePosition::Interior(RuleRegion::Body, InteriorOrientation::Horizontal),
+            &theme,
+        )
+        .expect("bw draws a body interior rule");
+    assert_eq!(interior.linewidth_pt, Length::Abs(0.25));
+    assert_eq!(interior.color, ThemeColor::named("tick"));
+
+    let frame = theme
+        .table
+        .resolved_rule(
+            RulePosition::Frame(RuleRegion::Body, FrameSide::Bottom),
+            &theme,
+        )
+        .expect("bw draws a body bottom rule");
+    assert_eq!(frame.linewidth_pt, Length::Abs(0.75));
+    assert_eq!(frame.color, ThemeColor::named("tick"));
+
+    // The spanner underline joins the other rules' color and width.
+    let spanner = theme
+        .table
+        .resolved_heading(HeadingRole::Spanner, &theme)
+        .background
+        .expect("bw draws a spanner underline");
+    assert_eq!(
+        spanner.border_widths_pt.as_ref().map(|w| w[2]),
+        Some(Some(Length::Abs(0.75)))
+    );
+    assert_eq!(spanner.color, Some(ThemeColor::named("tick")));
 }

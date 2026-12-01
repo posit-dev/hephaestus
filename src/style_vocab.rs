@@ -174,7 +174,13 @@ impl Default for Margin {
 
 // ─── Palette ────────────────────────────────────────────────────────────────
 
-/// Three semantic color anchors that every theme element references.
+/// Three semantic color anchors that every theme element references,
+/// plus a free-form map of **named colors** — each defined in palette
+/// terms (anchors and mixes of them included) and addressed by theme
+/// elements as [`ThemeColor::Named`]. The named map is where a theme's
+/// grey levels live: the default palette registers the `theme_gray`
+/// ramp so every consumer references one name, and changing a level
+/// is one edit rather than a sweep of literals.
 ///
 /// - `paper` — background anchor (panel + plot backgrounds, light grids
 ///   in light themes / dark grids in dark themes).
@@ -182,7 +188,18 @@ impl Default for Margin {
 ///   default stroke color for geoms).
 /// - `accent` — highlight anchor (default fill color for geoms when
 ///   no fill channel is bound; legend / strip accents).
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// The default ramp, all paper → ink mixes:
+///
+/// | name | level | use in the default theme |
+/// |---|---|---|
+/// | `"panel"` | 0.08 (grey92) | panel fill, legend key swatch, table body fill |
+/// | `"strip"` | 0.15 (grey85) | facet strip, table row groups / spanner / grand summary |
+/// | `"strip_text"` | 0.9 (grey10) | strip and table row-group text |
+/// | `"tick"` | 0.8 (grey20) | tick marks, `bw()`'s borders |
+/// | `"tick_text"` | 0.7 (grey30) | tick labels |
+/// | `"grid"` | 0.0 (paper) | panel grid lines, the gray table's rules |
+#[derive(Debug, Clone, PartialEq)]
 pub struct Palette {
     /// Background anchor.
     pub paper: Color,
@@ -190,27 +207,63 @@ pub struct Palette {
     pub ink: Color,
     /// Highlight anchor.
     pub accent: Color,
+    /// Named colors addressable as [`ThemeColor::Named`]. Definitions
+    /// may reference the anchors, mixes and other named colors; an
+    /// unknown name or a reference cycle resolves to `ink`.
+    pub named: std::collections::BTreeMap<String, ThemeColor>,
 }
 
 impl Palette {
-    /// Construct a palette from explicit anchors.
+    /// Construct a palette from explicit anchors, registering the
+    /// default named ramp (see the type docs). Redefine a level with
+    /// [`Self::set_named`]; start from an empty map by clearing
+    /// `named` directly.
     #[inline]
-    pub const fn new(paper: Color, ink: Color, accent: Color) -> Self {
-        Self { paper, ink, accent }
+    pub fn new(paper: Color, ink: Color, accent: Color) -> Self {
+        Self {
+            paper,
+            ink,
+            accent,
+            named: Self::default_named(),
+        }
+    }
+
+    /// Register or replace a named color. Existing elements referencing
+    /// the name resolve against the new definition at next render.
+    pub fn set_named(&mut self, name: impl Into<String>, color: ThemeColor) {
+        self.named.insert(name.into(), color);
+    }
+
+    /// The default theme's named ramp — ggplot2's `theme_gray` grey
+    /// levels as paper → ink mixes (see the type docs for the table).
+    fn default_named() -> std::collections::BTreeMap<String, ThemeColor> {
+        let grey = |t: f64| ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, t);
+        [
+            ("panel", grey(0.08)),
+            ("strip", grey(0.15)),
+            ("strip_text", grey(0.9)),
+            ("tick", grey(0.8)),
+            ("tick_text", grey(0.7)),
+            ("grid", grey(0.0)),
+        ]
+        .into_iter()
+        .map(|(name, color)| (name.to_string(), color))
+        .collect()
     }
 }
 
 impl Default for Palette {
-    /// Light palette: pure-white paper, black ink, muted-blue accent.
-    /// Paper at 1.0 lets `ThemeColor::mix(Paper, Ink, t)` produce
-    /// exact grey-`100*(1-t)` levels — so theme defaults can address
-    /// ggplot2 anchor greys (grey92, grey85, grey30, …) directly.
+    /// Light palette: pure-white paper, black ink, muted-blue accent,
+    /// and the default named ramp. Paper at 1.0 lets
+    /// `ThemeColor::mix(Paper, Ink, t)` produce exact grey-`100*(1-t)`
+    /// levels — so theme defaults can address ggplot2 anchor greys
+    /// (grey92, grey85, grey30, …) directly.
     fn default() -> Self {
-        Self {
-            paper: rgb(1.0, 1.0, 1.0),
-            ink: rgb(0.0, 0.0, 0.0),
-            accent: rgb(0.20, 0.45, 0.85),
-        }
+        Self::new(
+            rgb(1.0, 1.0, 1.0),
+            rgb(0.0, 0.0, 0.0),
+            rgb(0.20, 0.45, 0.85),
+        )
     }
 }
 
@@ -236,24 +289,54 @@ pub enum ThemeColor {
     /// Same colour, modulated alpha. `Alpha(inner, a)` multiplies the
     /// resolved colour's alpha channel by `a`.
     Alpha(Box<ThemeColor>, f32),
+    /// A color looked up by name in the palette's [`Palette::named`]
+    /// map at resolve time. Themes register their grey levels under
+    /// names so every consumer shares one definition; users may add
+    /// their own. An unknown name — or a reference cycle through other
+    /// named colors — resolves to the palette's `ink`.
+    Named(String),
 }
+
+/// Depth cap on [`ThemeColor::Named`] resolution — a named color may
+/// reference another named color, so a cycle would otherwise recurse
+/// forever. Past the cap the reference resolves to `ink`, the same
+/// fallback as an unknown name.
+const MAX_NAMED_DEPTH: u8 = 8;
 
 impl ThemeColor {
     /// Materialize a concrete `Color` against `palette`. Cheap — a
     /// few floating-point ops at worst.
     pub fn resolve(&self, palette: &Palette) -> Color {
+        self.resolve_at(palette, 0)
+    }
+
+    /// [`Self::resolve`] with a named-reference depth budget; see
+    /// [`MAX_NAMED_DEPTH`].
+    fn resolve_at(&self, palette: &Palette, depth: u8) -> Color {
         match self {
             ThemeColor::Fixed(c) => *c,
             ThemeColor::Paper => palette.paper,
             ThemeColor::Ink => palette.ink,
             ThemeColor::Accent => palette.accent,
-            ThemeColor::Mix(a, b, t, space) => {
-                lerp_color(a.resolve(palette), b.resolve(palette), *t, *space)
-            }
+            ThemeColor::Mix(a, b, t, space) => lerp_color(
+                a.resolve_at(palette, depth),
+                b.resolve_at(palette, depth),
+                *t,
+                *space,
+            ),
             ThemeColor::Alpha(inner, a) => {
-                let c = inner.resolve(palette);
+                let c = inner.resolve_at(palette, depth);
                 let [r, g, b, alpha] = c.components;
                 Color::new([r, g, b, alpha * a])
+            }
+            ThemeColor::Named(name) => {
+                if depth >= MAX_NAMED_DEPTH {
+                    return palette.ink;
+                }
+                match palette.named.get(name) {
+                    Some(c) => c.resolve_at(palette, depth + 1),
+                    None => palette.ink,
+                }
             }
         }
     }
@@ -279,6 +362,12 @@ impl ThemeColor {
     #[inline]
     pub fn alpha(inner: ThemeColor, a: f32) -> Self {
         ThemeColor::Alpha(Box::new(inner), a)
+    }
+
+    /// Reference a named color in the palette's [`Palette::named`] map.
+    #[inline]
+    pub fn named(name: impl Into<String>) -> Self {
+        ThemeColor::Named(name.into())
     }
 }
 

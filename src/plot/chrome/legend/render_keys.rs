@@ -696,7 +696,7 @@ fn text_key_rich(
     };
     Some(RichChrome {
         sheet,
-        palette: *palette,
+        palette: palette.clone(),
         fill,
         images: Arc::clone(images),
     })

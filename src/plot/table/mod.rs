@@ -626,7 +626,7 @@ impl Table {
                          position: RulePosition,
                          from: crate::geometry::Point,
                          to: crate::geometry::Point| {
-            let Some(rule) = table_theme.resolved_rule(position) else {
+            let Some(rule) = table_theme.resolved_rule(position, theme) else {
                 return;
             };
             let width_px = rule
@@ -790,7 +790,7 @@ impl Table {
         let borders: Vec<_> = solved.cells.iter().map(border_of).collect();
 
         let rule_width = |pos: RulePosition| -> f64 {
-            table_theme.resolved_rule(pos).map_or(0.0, |rule| {
+            table_theme.resolved_rule(pos, theme).map_or(0.0, |rule| {
                 rule.linewidth_pt
                     .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT)
                     * pt_to_px
@@ -1935,55 +1935,55 @@ impl TableCell {
         };
         let (text_el, background, role_padding) = match self.kind {
             TableCellKind::Title => (
-                TableTheme::resolved_text_slot(&table_theme.title, &theme.text),
+                TableTheme::resolved_text_slot(&table_theme.title, &theme.title, theme),
                 None,
                 None,
             ),
             TableCellKind::Subtitle => (
-                TableTheme::resolved_text_slot(&table_theme.subtitle, &theme.text),
+                TableTheme::resolved_text_slot(&table_theme.subtitle, &theme.subtitle, theme),
                 None,
                 None,
             ),
             TableCellKind::Caption => (
-                TableTheme::resolved_text_slot(&table_theme.caption, &theme.text),
+                TableTheme::resolved_text_slot(&table_theme.caption, &theme.caption, theme),
                 None,
                 None,
             ),
             TableCellKind::Footnote => (
-                TableTheme::resolved_text_slot(&table_theme.footnote, &theme.text),
+                TableTheme::resolved_text_slot(&table_theme.footnote, &Element::Inherit, theme),
                 None,
                 None,
             ),
             TableCellKind::RowGroup | TableCellKind::StubRowGroup => {
-                let r = table_theme.resolved_row_group(&theme.text);
+                let r = table_theme.resolved_row_group(theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::Summary { .. } => {
-                let r = table_theme.resolved_summary(&theme.text);
+                let r = table_theme.resolved_summary(theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::GrandSummary { .. } => {
-                let r = table_theme.resolved_grand_summary(&theme.text);
+                let r = table_theme.resolved_grand_summary(theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::Spanner => {
-                let r = table_theme.resolved_heading(HeadingRole::Spanner, &theme.text);
+                let r = table_theme.resolved_heading(HeadingRole::Spanner, theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::ColumnLabel => {
-                let r = table_theme.resolved_heading(HeadingRole::ColumnLabel, &theme.text);
+                let r = table_theme.resolved_heading(HeadingRole::ColumnLabel, theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::StubHead => {
-                let r = table_theme.resolved_heading(HeadingRole::StubHead, &theme.text);
+                let r = table_theme.resolved_heading(HeadingRole::StubHead, theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::Stub { row } => {
-                let r = table_theme.resolved_stub(row, &theme.text);
+                let r = table_theme.resolved_stub(row, theme);
                 (r.text, r.background, r.padding)
             }
             TableCellKind::Body { row } => {
-                let r = table_theme.resolved_body(row, self.col as usize, &theme.text);
+                let r = table_theme.resolved_body(row, self.col as usize, theme);
                 (r.text, r.background, r.padding)
             }
         };

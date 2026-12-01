@@ -64,6 +64,6 @@ pub use palette::{Palette, ThemeColor};
 pub use plot::{PlotTheme, PlotThemePart, DEFAULT_LEGEND_GAP_PT, DEFAULT_LEGEND_SPACING_PT};
 pub use table::{
     FrameSide, HeadingRole, InteriorOrientation, RegionRules, ResolvedRule, ResolvedTableCells,
-    RulePosition, RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme,
+    RulePosition, RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart,
 };
 pub use theme::{SharedTheme, Theme, ThemePart};

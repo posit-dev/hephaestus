@@ -371,10 +371,114 @@ pub struct TableTheme {
     pub spanner_gap: Length,
 }
 
-impl Default for TableTheme {
-    fn default() -> Self {
-        Self::gt()
+/// Sparse mirror of [`TableTheme`] — every field is optional. Applied
+/// through [`ThemePart`](super::theme::ThemePart) for per-`Table`
+/// overrides merged on top of the composition's theme at render time,
+/// field-by-field exactly as [`PlotThemePart`](super::plot::PlotThemePart)
+/// does for the plot half.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableThemePart {
+    /// Optional table-title override.
+    pub title: Option<Element<TextElement>>,
+    /// Optional table-subtitle override.
+    pub subtitle: Option<Element<TextElement>>,
+    /// Optional table-caption override.
+    pub caption: Option<Element<TextElement>>,
+    /// Optional footnote override.
+    pub footnote: Option<Element<TextElement>>,
+    /// Optional heading-cascade override (replaces the whole
+    /// `TableHeading`).
+    pub heading: Option<TableHeading>,
+    /// Optional body-row cascade override.
+    pub body: Option<Alternating<TableCellTheme>>,
+    /// Optional body-column cascade override.
+    pub columns: Option<Alternating<TableCellTheme>>,
+    /// Optional stub-cell override.
+    pub stub: Option<TableCellTheme>,
+    /// Optional row-group override.
+    pub row_group: Option<TableCellTheme>,
+    /// Optional summary-row override.
+    pub summary: Option<TableCellTheme>,
+    /// Optional grand-summary-row override.
+    pub grand_summary: Option<TableCellTheme>,
+    /// Optional rules override (replaces the whole `TableRules`).
+    pub rules: Option<TableRules>,
+    /// Optional default cell-padding override.
+    pub cell_padding: Option<Margin>,
+    /// Optional title-cell padding override.
+    pub title_padding: Option<Margin>,
+    /// Optional subtitle-cell padding override.
+    pub subtitle_padding: Option<Margin>,
+    /// Optional caption-cell padding override.
+    pub caption_padding: Option<Margin>,
+    /// Optional footnote-cell padding override.
+    pub footnote_padding: Option<Margin>,
+    /// Optional whole-table horizontal anchoring override.
+    pub halign: Option<super::element::HAlign>,
+    /// Optional whole-table vertical anchoring override.
+    pub valign: Option<super::element::VAlign>,
+    /// Optional spanner-gap override.
+    pub spanner_gap: Option<Length>,
+}
+
+impl TableThemePart {
+    /// Apply this override in place onto `table`. Set fields on
+    /// `self` win; unset fields leave `table` untouched.
+    pub fn apply(&self, table: &mut TableTheme) {
+        macro_rules! set_field {
+            ($name:ident) => {
+                if let Some(ref v) = self.$name {
+                    table.$name = v.clone();
+                }
+            };
+        }
+        set_field!(title);
+        set_field!(subtitle);
+        set_field!(caption);
+        set_field!(footnote);
+        set_field!(heading);
+        set_field!(body);
+        set_field!(columns);
+        set_field!(stub);
+        set_field!(row_group);
+        set_field!(summary);
+        set_field!(grand_summary);
+        set_field!(rules);
+        set_field!(cell_padding);
+        set_field!(title_padding);
+        set_field!(subtitle_padding);
+        set_field!(caption_padding);
+        set_field!(footnote_padding);
+        set_field!(halign);
+        set_field!(valign);
+        set_field!(spanner_gap);
     }
+}
+
+/// gt's heading-block and note-slot padding: 4px vertical / 5px
+/// horizontal (px read as pt at 96dpi), tighter than the body's.
+fn block_padding() -> Margin {
+    Margin::new(
+        Length::Abs(3.0),
+        Length::Abs(3.75),
+        Length::Abs(3.0),
+        Length::Abs(3.75),
+    )
+}
+
+/// gt's body-cell padding: 8px vertical / 5px horizontal.
+fn body_padding() -> Margin {
+    Margin::new(
+        Length::Abs(6.0),
+        Length::Abs(3.75),
+        Length::Abs(6.0),
+        Length::Abs(3.75),
+    )
+}
+
+/// gt's column-label padding: 5px on every side.
+fn label_padding() -> Margin {
+    Margin::all(Length::Abs(3.75))
 }
 
 impl TableTheme {
@@ -428,39 +532,44 @@ impl TableTheme {
             weight: Some(FontWeight::BOLD),
             ..FontSpec::default()
         };
+        // The text slots cascade through the theme's shared title /
+        // subtitle / caption elements: gt pins its own size, color
+        // and alignment, regular weight on the title (the shared slot
+        // is bold), and zero margins — the table pads its own cells.
         Self {
             title: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(1.25)),
                 align: Some(super::element::HAlign::Center),
+                font: FontSpec {
+                    weight: Some(FontWeight::REGULAR),
+                    ..FontSpec::default()
+                },
+                margin: Some(Margin::ZERO),
                 ..TextElement::default()
             })),
             subtitle: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.85)),
                 align: Some(super::element::HAlign::Center),
+                margin: Some(Margin::ZERO),
                 ..TextElement::default()
             })),
             caption: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Center),
+                margin: Some(Margin::ZERO),
                 ..TextElement::default()
             })),
             footnote: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Start),
+                margin: Some(Margin::ZERO),
                 ..TextElement::default()
             })),
             heading: TableHeading {
                 all: TableCellTheme {
                     text: Element::Set(ink_text(TextElement::default())),
                     background: Element::Inherit,
-                    // gt pads the heading block tighter than the
-                    // body: 4px vertical / 5px horizontal.
-                    padding: Some(Margin::new(
-                        Length::Abs(3.0),
-                        Length::Abs(3.75),
-                        Length::Abs(3.0),
-                        Length::Abs(3.75),
-                    )),
+                    padding: Some(block_padding()),
                 },
                 // gt bottom-aligns the heading block: a spanner sits
                 // on its separator rule, a column label on the header
@@ -481,12 +590,7 @@ impl TableTheme {
                         ..TextElement::default()
                     })),
                     background: Element::Inherit,
-                    padding: Some(Margin::new(
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                    )),
+                    padding: Some(label_padding()),
                 },
                 // gt's stub head is the stub's own column label —
                 // normal weight like every column label,
@@ -656,39 +760,11 @@ impl TableTheme {
                     ..LineElement::default()
                 }),
             },
-            cell_padding: Margin::new(
-                Length::Abs(6.0),
-                Length::Abs(3.75),
-                Length::Abs(6.0),
-                Length::Abs(3.75),
-            ),
-            // gt pads the heading and note blocks tighter than the
-            // body: 4px vertical / 5px horizontal against the body's
-            // 8px / 5px.
-            title_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            subtitle_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            caption_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            footnote_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
+            cell_padding: body_padding(),
+            title_padding: block_padding(),
+            subtitle_padding: block_padding(),
+            caption_padding: block_padding(),
+            footnote_padding: block_padding(),
             halign: super::element::HAlign::Start,
             valign: super::element::VAlign::Top,
             // Adjacent spanner rules never touch, like a booktabs
@@ -697,10 +773,13 @@ impl TableTheme {
             spanner_gap: Length::Abs(6.0),
         }
     }
+}
 
-    /// The ggplot2 `theme_gray()` look, matching the default plot
-    /// theme: title, subtitle and caption styled and aligned like
-    /// their plot counterparts; labels — stub cells, the stub head
+impl Default for TableTheme {
+    /// The ggplot2 `theme_gray()` look, matching [`PlotTheme`]'s
+    /// default — title, subtitle and caption inherited from the
+    /// theme's shared slots, so they read exactly like their plot
+    /// counterparts; labels — stub cells, the stub head
     /// and column labels — in plain ink like legend titles; body
     /// cells filled grey92 like the panel with text at the tick
     /// labels' rel(0.8); row groups dressed as facet strips (grey85
@@ -710,23 +789,34 @@ impl TableTheme {
     /// pinned off; spanner underlines and the grand-summary box in the
     /// strip's grey85; summary rows a lighter grey than the body; no
     /// other rules around the heading block and no outer table box.
-    pub fn gray() -> Self {
-        // The grays as paper → ink mixes so a palette swap moves
-        // them: the panel's grey92, the strip's grey85 and its grey10
-        // text against the default white paper / black ink.
-        let white = || ThemeColor::Paper;
-        let grey92 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08);
-        let grey96 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.04);
-        let grey85 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.15);
-        let grey10 = || ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.9);
+    /// Every built-in theme variant derives its table from this and
+    /// adjusts it the way it adjusts its plot; for gt's flat look —
+    /// no fills, light-grey structural rules — use
+    /// [`TableTheme::gt()`].
+    ///
+    /// [`PlotTheme`]: super::plot::PlotTheme
+    fn default() -> Self {
+        // Every grey references the palette's named ramp — the panel,
+        // the strip and its text — so one `Palette::set_named`
+        // re-levels the plot and this table together; the rules
+        // reference the grid lines' color for the same reason.
+        let panel = || ThemeColor::named("panel");
+        // A shade lighter than the body: halfway from the panel level
+        // to paper (grey96 against the default ramp), derived rather
+        // than named so re-leveling `panel` moves the summary fill
+        // with the body.
+        let panel_light = || ThemeColor::mix(panel(), ThemeColor::Paper, 0.5);
+        let strip = || ThemeColor::named("strip");
+        let strip_text = || ThemeColor::named("strip_text");
+        let grid = || ThemeColor::named("grid");
         let ink_text = |extra: TextElement| TextElement {
             color: Some(ThemeColor::Ink),
             ..extra
         };
-        // A white rule of the given width: the grid's lines.
+        // A rule in the grid lines' color, of the given width.
         let grid_rule = |pt: f64| {
             Element::Set(LineElement {
-                color: Some(white()),
+                color: Some(grid()),
                 linewidth_pt: Some(Length::Abs(pt)),
                 ..LineElement::default()
             })
@@ -736,37 +826,24 @@ impl TableTheme {
         // so an unset side can't inherit the `all` frame's width.
         let frame = |pt: f64, on: [bool; 4]| {
             Element::Set(RectElement {
-                color: Some(white()),
+                color: Some(grid()),
                 linewidth_pt: Some(Length::Abs(pt)),
                 border_widths_pt: Some(on.map(|on| Some(Length::Abs(if on { pt } else { 0.0 })))),
                 ..RectElement::default()
             })
         };
         Self {
-            // The heading text slots match the plot chrome: bold
-            // left-aligned title at 1.2×, plain left-aligned subtitle
-            // at the base size, right-aligned caption at 0.8×.
-            title: Element::Set(ink_text(TextElement {
-                size_pt: Some(Length::Rel(1.2)),
-                align: Some(super::element::HAlign::Start),
-                font: FontSpec {
-                    weight: Some(FontWeight::BOLD),
-                    ..FontSpec::default()
-                },
-                ..TextElement::default()
-            })),
-            subtitle: Element::Set(ink_text(TextElement {
-                align: Some(super::element::HAlign::Start),
-                ..TextElement::default()
-            })),
-            caption: Element::Set(ink_text(TextElement {
-                size_pt: Some(Length::Rel(0.8)),
-                align: Some(super::element::HAlign::End),
-                ..TextElement::default()
-            })),
+            // The heading text slots inherit the theme's shared
+            // title / subtitle / caption elements outright: same
+            // size, weight, alignment and margins as their plot
+            // counterparts.
+            title: Element::Inherit,
+            subtitle: Element::Inherit,
+            caption: Element::Inherit,
             footnote: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Start),
+                margin: Some(Margin::ZERO),
                 ..TextElement::default()
             })),
             heading: TableHeading {
@@ -775,12 +852,7 @@ impl TableTheme {
                 all: TableCellTheme {
                     text: Element::Set(ink_text(TextElement::default())),
                     background: Element::Inherit,
-                    padding: Some(Margin::new(
-                        Length::Abs(3.0),
-                        Length::Abs(3.75),
-                        Length::Abs(3.0),
-                        Length::Abs(3.75),
-                    )),
+                    padding: Some(block_padding()),
                 },
                 spanner: TableCellTheme {
                     text: Element::Set(ink_text(TextElement {
@@ -789,7 +861,7 @@ impl TableTheme {
                     })),
                     // A spanner sits on a rule in the strip's grey.
                     background: Element::Set(RectElement {
-                        color: Some(grey85()),
+                        color: Some(strip()),
                         linewidth_pt: Some(Length::Abs(0.0)),
                         border_widths_pt: Some([None, None, Some(Length::Abs(1.5)), None]),
                         ..RectElement::default()
@@ -802,12 +874,7 @@ impl TableTheme {
                         ..TextElement::default()
                     })),
                     background: Element::Inherit,
-                    padding: Some(Margin::new(
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                        Length::Abs(3.75),
-                    )),
+                    padding: Some(label_padding()),
                 },
                 stub_head: TableCellTheme {
                     text: Element::Set(ink_text(TextElement {
@@ -827,7 +894,7 @@ impl TableTheme {
                     ..TextElement::default()
                 })),
                 background: Element::Set(RectElement {
-                    fill: Some(grey92()),
+                    fill: Some(panel()),
                     ..RectElement::default()
                 }),
                 padding: None,
@@ -839,12 +906,12 @@ impl TableTheme {
             row_group: TableCellTheme {
                 text: Element::Set(TextElement {
                     size_pt: Some(Length::Rel(0.8)),
-                    color: Some(grey10()),
+                    color: Some(strip_text()),
                     align: Some(super::element::HAlign::Start),
                     ..TextElement::default()
                 }),
                 background: Element::Set(RectElement {
-                    fill: Some(grey85()),
+                    fill: Some(strip()),
                     ..RectElement::default()
                 }),
                 padding: None,
@@ -858,10 +925,10 @@ impl TableTheme {
                     align: Some(super::element::HAlign::Start),
                     ..TextElement::default()
                 })),
-                // Summary rows sit a shade lighter than the body's
-                // grey92.
+                // Summary rows sit a shade lighter than the body —
+                // halfway from the panel's grey to paper.
                 background: Element::Set(RectElement {
-                    fill: Some(grey96()),
+                    fill: Some(panel_light()),
                     ..RectElement::default()
                 }),
                 padding: None,
@@ -905,7 +972,7 @@ impl TableTheme {
                             None,
                             Some(Length::Abs(0.0)),
                         ]),
-                        border_colors: Some([None, Some(white()), None, None]),
+                        border_colors: Some([None, Some(grid()), None, None]),
                         ..RectElement::default()
                     }),
                     ..RegionRules::default()
@@ -941,7 +1008,7 @@ impl TableTheme {
                             Some(Length::Abs(1.5)),
                             None,
                         ]),
-                        border_colors: Some([Some(white()), None, Some(white()), None]),
+                        border_colors: Some([Some(grid()), None, Some(grid()), None]),
                         ..RectElement::default()
                     }),
                     ..RegionRules::default()
@@ -962,7 +1029,7 @@ impl TableTheme {
                             Some(Length::Abs(1.5)),
                             None,
                         ]),
-                        border_colors: Some([Some(grey85()), None, Some(grey85()), None]),
+                        border_colors: Some([Some(strip()), None, Some(strip()), None]),
                         ..RectElement::default()
                     }),
                     ..RegionRules::default()
@@ -977,36 +1044,11 @@ impl TableTheme {
                 // heavier than the body interior it pre-empts.
                 row_group: grid_rule(1.5),
             },
-            cell_padding: Margin::new(
-                Length::Abs(6.0),
-                Length::Abs(3.75),
-                Length::Abs(6.0),
-                Length::Abs(3.75),
-            ),
-            title_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            subtitle_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            caption_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
-            footnote_padding: Margin::new(
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-                Length::Abs(3.0),
-                Length::Abs(3.75),
-            ),
+            cell_padding: body_padding(),
+            title_padding: block_padding(),
+            subtitle_padding: block_padding(),
+            caption_padding: block_padding(),
+            footnote_padding: block_padding(),
             halign: super::element::HAlign::Start,
             valign: super::element::VAlign::Top,
             // Adjacent spanner rules never touch, like a booktabs
@@ -1095,72 +1137,74 @@ impl TableCellTheme {
 
 impl TableTheme {
     /// Resolve a heading row's style for the given role, cascading
-    /// role → `heading.all` → the theme's root text → concrete
+    /// role → `heading.all` → the theme's root elements → concrete
     /// defaults.
     pub fn resolved_heading(
         &self,
         role: HeadingRole,
-        root_text: &TextElement,
+        theme: &super::theme::Theme,
     ) -> ResolvedTableCells {
         let role_layer = match role {
             HeadingRole::Spanner => &self.heading.spanner,
             HeadingRole::ColumnLabel => &self.heading.column_label,
             HeadingRole::StubHead => &self.heading.stub_head,
         };
-        self.resolve_row(&role_layer.over(&self.heading.all), root_text)
+        self.resolve_row(&role_layer.over(&self.heading.all), theme)
     }
 
     /// Resolve a body cell's style by 0-based row and column index,
     /// cascading row parity → column parity → `body.all` → the
-    /// theme's root text → concrete defaults.
+    /// theme's root elements → concrete defaults.
     pub fn resolved_body(
         &self,
         row: usize,
         col: usize,
-        root_text: &TextElement,
+        theme: &super::theme::Theme,
     ) -> ResolvedTableCells {
         let [all, row_parity] = self.body.layers(row);
         let [_, col_parity] = self.columns.layers(col);
-        self.resolve_row(&row_parity.over(&col_parity.over(all)), root_text)
+        self.resolve_row(&row_parity.over(&col_parity.over(all)), theme)
     }
 
     /// Resolve a row-group header row's style, cascading
-    /// `row_group` → `body.all` → root text → concrete defaults.
-    pub fn resolved_row_group(&self, root_text: &TextElement) -> ResolvedTableCells {
-        self.resolve_row(&self.row_group.over(&self.body.all), root_text)
+    /// `row_group` → `body.all` → the root elements → concrete defaults.
+    pub fn resolved_row_group(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
+        self.resolve_row(&self.row_group.over(&self.body.all), theme)
     }
 
     /// Resolve a summary row's style, cascading `summary` →
-    /// `body.all` → root text → concrete defaults.
-    pub fn resolved_summary(&self, root_text: &TextElement) -> ResolvedTableCells {
-        self.resolve_row(&self.summary.over(&self.body.all), root_text)
+    /// `body.all` → the root elements → concrete defaults.
+    pub fn resolved_summary(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
+        self.resolve_row(&self.summary.over(&self.body.all), theme)
     }
 
     /// Resolve a grand summary row's style, cascading
-    /// `grand_summary` → `summary` → `body.all` → root text →
+    /// `grand_summary` → `summary` → `body.all` → the root elements →
     /// concrete defaults.
-    pub fn resolved_grand_summary(&self, root_text: &TextElement) -> ResolvedTableCells {
+    pub fn resolved_grand_summary(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
         self.resolve_row(
             &self.grand_summary.over(&self.summary.over(&self.body.all)),
-            root_text,
+            theme,
         )
     }
 
     /// Resolve a stub cell's style by 0-based body row index. The
     /// `stub` layer sits above the row's parity layer, so striping
     /// shows through unless the stub sets a background.
-    pub fn resolved_stub(&self, row: usize, root_text: &TextElement) -> ResolvedTableCells {
+    pub fn resolved_stub(&self, row: usize, theme: &super::theme::Theme) -> ResolvedTableCells {
         let [all, parity] = self.body.layers(row);
-        self.resolve_row(&self.stub.over(&parity.over(all)), root_text)
+        self.resolve_row(&self.stub.over(&parity.over(all)), theme)
     }
 
     /// Resolve a region's interior separators, cascading the region
     /// slot over `all`'s — through `body`'s for the stub, whose rules
-    /// are the body's child. `None` means no rule is drawn there.
+    /// are the body's child — and the result through the theme's root
+    /// line. `None` means no rule is drawn there.
     pub fn resolved_interior(
         &self,
         region: RuleRegion,
         orientation: InteriorOrientation,
+        theme: &super::theme::Theme,
     ) -> Option<LineElement> {
         let (all, body, summary, slot) = match orientation {
             InteriorOrientation::Horizontal => (
@@ -1181,18 +1225,23 @@ impl TableTheme {
             RuleRegion::GrandSummary => &[all, body, summary, slot],
             _ => &[all, slot],
         };
-        cascade_layers(layers.iter().copied()).map(|l| l.cascade(&line_concrete_defaults()))
+        cascade_layers(layers.iter().copied())
+            .map(|l| l.cascade(&theme.line).cascade(&line_concrete_defaults()))
     }
 
     /// Resolve any rule position to a concrete stroke. `None` means no
     /// rule is drawn there; a rule whose width resolves to zero is not
     /// drawn either.
-    pub fn resolved_rule(&self, position: RulePosition) -> Option<ResolvedRule> {
+    pub fn resolved_rule(
+        &self,
+        position: RulePosition,
+        theme: &super::theme::Theme,
+    ) -> Option<ResolvedRule> {
         match position {
-            RulePosition::Frame(region, side) => self.resolved_frame_side(region, side),
+            RulePosition::Frame(region, side) => self.resolved_frame_side(region, side, theme),
             RulePosition::RowGroup => {
                 cascade_layers([&self.rules.all.horizontal, &self.rules.row_group]).map(|line| {
-                    let line = line.cascade(&line_concrete_defaults());
+                    let line = line.cascade(&theme.line).cascade(&line_concrete_defaults());
                     ResolvedRule {
                         color: line.color.expect("line defaults set a color"),
                         linewidth_pt: line.linewidth_pt.expect("line defaults set a width"),
@@ -1202,7 +1251,7 @@ impl TableTheme {
                 })
             }
             RulePosition::Interior(region, orientation) => self
-                .resolved_interior(region, orientation)
+                .resolved_interior(region, orientation, theme)
                 .map(|line| ResolvedRule {
                     color: line.color.expect("line defaults set a color"),
                     linewidth_pt: line.linewidth_pt.expect("line defaults set a width"),
@@ -1215,10 +1264,15 @@ impl TableTheme {
     /// Resolve one side of a region's frame, cascading the region
     /// slot over `all`'s frame — through `body`'s for the stub and
     /// the summary, whose rules are the body's children, and through
-    /// `summary`'s for the grand summary. `None` means no rule is
-    /// drawn there; a side whose width resolves to zero is not drawn
-    /// either.
-    pub fn resolved_frame_side(&self, region: RuleRegion, side: FrameSide) -> Option<ResolvedRule> {
+    /// `summary`'s for the grand summary — and the result through the
+    /// theme's root rect. `None` means no rule is drawn there; a side
+    /// whose width resolves to zero is not drawn either.
+    pub fn resolved_frame_side(
+        &self,
+        region: RuleRegion,
+        side: FrameSide,
+        theme: &super::theme::Theme,
+    ) -> Option<ResolvedRule> {
         let (all, body, summary, slot) = (
             &self.rules.all.frame,
             &self.rules.body.frame,
@@ -1230,18 +1284,21 @@ impl TableTheme {
             RuleRegion::GrandSummary => &[all, body, summary, slot],
             _ => &[all, slot],
         };
-        Self::resolve_rect_side(layers.iter().copied(), side)
+        Self::resolve_rect_side(layers.iter().copied(), side, theme)
     }
 
-    /// Per-side resolution for a rect-backed rule slot, least
-    /// specific layer first: the side's `border_widths_pt` entry over
-    /// the rect's `linewidth_pt` over the concrete defaults.
+    /// Per-side resolution for a rect-backed rule slot: the slot chain
+    /// over the root rect, then the side's `border_widths_pt` entry
+    /// over the rect's `linewidth_pt` over the root line and the
+    /// concrete defaults — a frame is a rect stroked like a line, so
+    /// its stroke fields terminate at the root line.
     fn resolve_rect_side<'a>(
         layers: impl IntoIterator<Item = &'a Element<RectElement>>,
         side: FrameSide,
+        theme: &super::theme::Theme,
     ) -> Option<ResolvedRule> {
-        let rect = cascade_layers(layers)?;
-        let defaults = line_concrete_defaults();
+        let rect = cascade_layers(layers)?.cascade(&theme.rect);
+        let defaults = theme.line.cascade(&line_concrete_defaults());
         let i = side.index();
         let linewidth_pt = rect.side_widths_pt()[i]
             .or(defaults.linewidth_pt)
@@ -1260,30 +1317,47 @@ impl TableTheme {
     }
 
     /// Resolve one of the table's own text slots (title / subtitle /
-    /// caption) against the theme's root text and the concrete text
-    /// defaults. `None` when the slot is `Blank`.
+    /// caption / footnote), cascading the slot over its shared
+    /// counterpart on the theme — a table's title inherits the
+    /// theme's title look unless the slot says otherwise — then the
+    /// root text and the concrete text defaults. `None` when either
+    /// layer is `Blank`. The footnote has no shared counterpart;
+    /// pass `Element::Inherit` to cascade it from the root text
+    /// alone.
     pub fn resolved_text_slot(
         slot: &Element<TextElement>,
-        root_text: &TextElement,
+        shared: &Element<TextElement>,
+        theme: &super::theme::Theme,
     ) -> Option<TextElement> {
+        if matches!(slot, Element::Blank) || matches!(shared, Element::Blank) {
+            return None;
+        }
+        let parent = match shared {
+            Element::Set(v) => v.cascade(&theme.text),
+            Element::Inherit => theme.text.clone(),
+            Element::Blank => unreachable!("Blank handled above"),
+        };
         let merged = match slot {
-            Element::Set(v) => v.cascade(root_text),
-            Element::Blank => return None,
-            Element::Inherit => root_text.clone(),
+            Element::Set(v) => v.cascade(&parent),
+            Element::Inherit => parent,
+            Element::Blank => unreachable!("Blank handled above"),
         };
         Some(merged.cascade(&text_concrete_defaults()))
     }
 
     /// Shared tail of the resolvers: cascade the region's elements
-    /// through the root text and the concrete defaults.
-    fn resolve_row(&self, row: &TableCellTheme, root_text: &TextElement) -> ResolvedTableCells {
+    /// through the theme's root elements and the concrete defaults.
+    /// The root rect is border- and fill-inert, so cascading a cell
+    /// background through it only fills fields the layer left unset —
+    /// never a fill or border the layer didn't ask for.
+    fn resolve_row(&self, row: &TableCellTheme, theme: &super::theme::Theme) -> ResolvedTableCells {
         let text = match &row.text {
             Element::Blank => None,
-            Element::Set(v) => Some(v.cascade(root_text).cascade(&text_concrete_defaults())),
-            Element::Inherit => Some(root_text.clone().cascade(&text_concrete_defaults())),
+            Element::Set(v) => Some(v.cascade(&theme.text).cascade(&text_concrete_defaults())),
+            Element::Inherit => Some(theme.text.clone().cascade(&text_concrete_defaults())),
         };
         let background = match &row.background {
-            Element::Set(r) => Some(r.clone()),
+            Element::Set(r) => Some(r.cascade(&theme.rect)),
             Element::Blank | Element::Inherit => None,
         };
         ResolvedTableCells {

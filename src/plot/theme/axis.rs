@@ -122,7 +122,7 @@ fn build_axis_concrete_defaults() -> AxisTheme {
         }),
         text: Element::Set(TextElement {
             size_pt: Some(Length::Rel(0.8)),
-            color: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.7)),
+            color: Some(ThemeColor::named("tick_text")),
             font: FontSpec::default(),
             ..TextElement::default()
         }),
@@ -131,11 +131,11 @@ fn build_axis_concrete_defaults() -> AxisTheme {
         // would.
         line: Element::Blank,
         ticks: Element::Set(LineElement {
-            color: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.8)),
+            color: Some(ThemeColor::named("tick")),
             ..line.clone()
         }),
         ticks_minor: Element::Set(LineElement {
-            color: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.8)),
+            color: Some(ThemeColor::named("tick")),
             ..line
         }),
         tick_length: Some(Length::Abs(DEFAULT_TICK_LENGTH_PT)),

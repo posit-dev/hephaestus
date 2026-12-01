@@ -701,6 +701,32 @@ impl<V: Decode> Decode for std::collections::HashMap<String, V> {
     }
 }
 
+/// `BTreeMap` iterates in key order already, so the deterministic-bytes
+/// rule needs no sort of its own.
+#[cfg(feature = "document-write")]
+impl<V: Encode> Encode for std::collections::BTreeMap<String, V> {
+    fn encode(&self, w: &mut Writer) {
+        w.varint(self.len() as u64);
+        for (k, v) in self {
+            k.encode(w);
+            v.encode(w);
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl<V: Decode> Decode for std::collections::BTreeMap<String, V> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let n = r.count()?;
+        let mut out = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let k = String::decode(r)?;
+            out.insert(k, V::decode(r)?);
+        }
+        Ok(out)
+    }
+}
+
 // ─── The generating macro ────────────────────────────────────────────────────
 
 /// Generate [`Encode`] / [`Decode`] for plain-data types.

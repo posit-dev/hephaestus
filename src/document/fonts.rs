@@ -120,8 +120,8 @@ pub(crate) fn referenced_families(comp: &PlotComposition) -> (Vec<String>, Vec<G
     collect_table_theme_families(&comp.theme.table, &mut named, &mut generic);
     for table in comp.tables.values() {
         if let Some(part) = table.theme_override_ref() {
-            if let Some(table_theme) = &part.table {
-                collect_table_theme_families(table_theme, &mut named, &mut generic);
+            if let Some(table_part) = &part.table {
+                collect_table_theme_part_families(table_part, &mut named, &mut generic);
             }
         }
     }
@@ -172,6 +172,99 @@ fn collect_theme_families(
     }
 }
 
+/// Collect the families named by one text element, when it is `Set`.
+#[cfg(feature = "document-write")]
+fn collect_text_element_families(
+    el: &crate::plot::theme::Element<crate::plot::theme::TextElement>,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    if let crate::plot::theme::Element::Set(t) = el {
+        collect_font_spec(&t.font.family, named, generic);
+    }
+}
+
+/// Collect the families a cell theme's text can draw with.
+#[cfg(feature = "document-write")]
+fn collect_cell_theme_families(
+    row: &crate::plot::theme::TableCellTheme,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    collect_text_element_families(&row.text, named, generic);
+}
+
+/// Collect the families a [`TableThemePart`] can draw with — the text
+/// elements of every set field. Over-collecting is the safe direction:
+/// a field the part leaves unset keeps the base theme's families,
+/// already collected from the composition theme.
+#[cfg(feature = "document-write")]
+fn collect_table_theme_part_families(
+    part: &crate::plot::theme::TableThemePart,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    use crate::plot::theme::TableThemePart;
+    // Every text-bearing field. No `..` — a field added to
+    // `TableThemePart` later must fail here loudly.
+    let TableThemePart {
+        title,
+        subtitle,
+        caption,
+        footnote,
+        heading,
+        body,
+        columns,
+        stub,
+        row_group,
+        summary,
+        grand_summary,
+        rules: _,
+        cell_padding: _,
+        title_padding: _,
+        subtitle_padding: _,
+        caption_padding: _,
+        footnote_padding: _,
+        halign: _,
+        valign: _,
+        spanner_gap: _,
+    } = part;
+    for el in [title, subtitle, caption, footnote].into_iter().flatten() {
+        collect_text_element_families(el, named, generic);
+    }
+    if let Some(heading) = heading {
+        collect_heading_families(heading, named, generic);
+    }
+    for rows in [body, columns].into_iter().flatten() {
+        for r in [&rows.all, &rows.odd, &rows.even] {
+            collect_cell_theme_families(r, named, generic);
+        }
+    }
+    for r in [stub, row_group, summary, grand_summary]
+        .into_iter()
+        .flatten()
+    {
+        collect_cell_theme_families(r, named, generic);
+    }
+}
+
+/// Collect the families a heading cascade's four roles can draw with.
+#[cfg(feature = "document-write")]
+fn collect_heading_families(
+    heading: &crate::plot::theme::TableHeading,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    for r in [
+        &heading.all,
+        &heading.spanner,
+        &heading.column_label,
+        &heading.stub_head,
+    ] {
+        collect_cell_theme_families(r, named, generic);
+    }
+}
+
 /// Collect the families a [`TableTheme`] can draw with — every text
 /// element in its cascades. Tables draw no other text, so missing one
 /// here changes the output on a consumer with no system fonts.
@@ -181,27 +274,11 @@ fn collect_table_theme_families(
     named: &mut BTreeSet<String>,
     generic: &mut Vec<GenericFamilyKind>,
 ) {
-    use crate::plot::theme::{Element, TableCellTheme, TableTheme, TextElement};
-    fn text_element(
-        el: &Element<TextElement>,
-        named: &mut BTreeSet<String>,
-        generic: &mut Vec<GenericFamilyKind>,
-    ) {
-        if let Element::Set(t) = el {
-            collect_font_spec(&t.font.family, named, generic);
-        }
-    }
-    fn row(
-        row: &TableCellTheme,
-        named: &mut BTreeSet<String>,
-        generic: &mut Vec<GenericFamilyKind>,
-    ) {
-        text_element(&row.text, named, generic);
-    }
+    use crate::plot::theme::TableTheme;
     // Every text-bearing layer of the cascade: the four free-text
     // slots, the heading roles, both parity axes, and the layers
-    // resolving over `body.all`. No destructuring — a field added to
-    // `TableTheme` later must fail here loudly, not hide behind `..`.
+    // resolving over `body.all`. No `..` — a field added to
+    // `TableTheme` later must fail here loudly, not hide behind it.
     let TableTheme {
         grand_summary,
         title,
@@ -225,13 +302,10 @@ fn collect_table_theme_families(
         spanner_gap: _,
     } = theme;
     for el in [title, subtitle, caption, footnote] {
-        text_element(el, named, generic);
+        collect_text_element_families(el, named, generic);
     }
+    collect_heading_families(heading, named, generic);
     for r in [
-        &heading.all,
-        &heading.spanner,
-        &heading.column_label,
-        &heading.stub_head,
         &body.all,
         &body.odd,
         &body.even,
@@ -243,7 +317,7 @@ fn collect_table_theme_families(
         summary,
         grand_summary,
     ] {
-        row(r, named, generic);
+        collect_cell_theme_families(r, named, generic);
     }
 }
 
