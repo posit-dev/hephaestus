@@ -335,6 +335,11 @@ required-features = ["svg", "vello", "png"]
 name = "theme_gallery"
 required-features = ["vello", "png"]
 
+# A fully-chromed table beside a fully-chromed plot, as one PNG.
+[[example]]
+name = "table_anatomy"
+required-features = ["vello", "png"]
+
 [[example]]
 name = "axis_title_inside"
 required-features = ["vello", "png"]
