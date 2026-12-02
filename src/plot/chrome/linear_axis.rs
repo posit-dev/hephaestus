@@ -19,6 +19,7 @@ use crate::brush::Brush;
 use crate::color::{rgb, Color};
 use crate::geometry::{Affine, Point};
 use crate::pick::PickId;
+use crate::plot::chrome::panel::stroke_segment_styled;
 use crate::plot::chrome::text::{ChromeRun, RichChrome};
 use crate::plot::geom::resolve::build_stroke_for_pattern;
 use crate::plot::pick::{item_scope, part_scope, PlotPart};
@@ -537,7 +538,7 @@ pub(crate) fn draw_linear_axis_at(
     // Baseline.
     if let Some(brush) = &style.line_brush {
         scene.push_pick_scope(&part_scope(PlotPart::AxisLine));
-        stroke_line(
+        stroke_segment_styled(
             scene,
             &style.line_stroke,
             style.line_style,
@@ -564,7 +565,7 @@ pub(crate) fn draw_linear_axis_at(
                 pos.y + style.minor_tick_length_px * ty,
             );
             scene.push_pick_scope(&item_scope(break_index as u32));
-            stroke_line(
+            stroke_segment_styled(
                 scene,
                 &style.minor_stroke,
                 style.minor_style,
@@ -600,7 +601,7 @@ pub(crate) fn draw_linear_axis_at(
         if let Some(tick_brush) = &style.tick_brush {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            stroke_line(
+            stroke_segment_styled(
                 scene,
                 &style.tick_stroke,
                 style.tick_style,
@@ -704,17 +705,6 @@ pub(crate) fn draw_axis_label(
 
 fn lerp(a: Point, b: Point, t: f64) -> Point {
     Point::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
-}
-
-fn stroke_line(
-    scene: &mut dyn SceneBuilder,
-    stroke: &Stroke,
-    style: crate::plot::theme::LineStyle,
-    brush: &Brush,
-    p0: Point,
-    p1: Point,
-) {
-    crate::plot::chrome::panel::stroke_segment_styled(scene, stroke, style, brush, p0, p1);
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────

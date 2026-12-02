@@ -163,7 +163,12 @@ pub(crate) fn draw_panel_chrome(
 
 /// Stroke the panel outline — the boundary of the plotting area, and
 /// the same path the geoms are clipped against when they are clipped.
-/// `theme.plot.panel_border` set to `Element::Blank` skips it.
+/// `theme.plot.panel_border` set to `Element::Blank` skips it. The
+/// border takes its styling from `panel_border` but its corner radius
+/// from `panel_background` (see [`panel_corner_radius_px`]), so the
+/// stroke always traces the fill and the clip; `panel_border`'s own
+/// `corner_radius` is ignored. A side draws only where the border
+/// sets both a width and a color.
 pub(crate) fn draw_panel_outline(
     scene: &mut dyn SceneBuilder,
     projection: &Projection,
@@ -178,10 +183,18 @@ pub(crate) fn draw_panel_outline(
     let Some(border) = theme.plot.panel_border.as_set() else {
         return;
     };
+    let radius_px = panel_corner_radius_px(theme, dpi);
     scene.push_pick_scope(&part_scope(PlotPart::PanelOutline));
     match projection {
         Projection::Cartesian => {
-            stroke_rect_element_sides(scene, border, &theme.palette, panel, dpi);
+            stroke_rect_sides_with_radius(
+                scene,
+                &specified_border(border),
+                &theme.palette,
+                panel,
+                radius_px,
+                dpi,
+            );
         }
         // A non-rectangular outline has no axis-aligned sides;
         // per-side widths have no meaning on it, so it strokes
@@ -190,7 +203,7 @@ pub(crate) fn draw_panel_outline(
             let outline_path = panel_outline_path(
                 projection,
                 panel,
-                panel_corner_radius_px(theme, dpi),
+                radius_px,
                 scales.channel_0,
                 scales.channel_1,
             );
@@ -223,6 +236,10 @@ fn fill_rect_element(
     );
 }
 
+/// Stroke a [`RectElement`]'s scalar border uniformly along `path`.
+/// Draws nothing unless the element sets both `color` and
+/// `linewidth_pt` — the theme's rule that a border exists only where
+/// both are specified.
 fn stroke_rect_element_border(
     scene: &mut dyn SceneBuilder,
     rect: &RectElement,
@@ -230,35 +247,49 @@ fn stroke_rect_element_border(
     path: &Path,
     dpi: f64,
 ) {
-    use crate::plot::theme::rect_concrete_defaults;
-    let defaults = rect_concrete_defaults();
-    let lw = rect
-        .linewidth_pt
-        .or(defaults.linewidth_pt)
-        .expect("rect linewidth default");
+    let (Some(lw), Some(color)) = (rect.linewidth_pt, rect.color.as_ref()) else {
+        return;
+    };
     if lw.resolve(1.0) <= 0.0 {
         return;
     }
     let stroke = stroke_from_rect_border(rect, dpi);
-    let color = rect
-        .color
-        .clone()
-        .or(defaults.color)
-        .expect("rect color default");
     let brush = Brush::Solid(color.resolve(palette));
-    let style = rect.style.or(defaults.style).expect("rect style default");
+    let style = rect.style.unwrap_or(LineStyle::Single);
     stroke_path_styled(scene, &stroke, style, &brush, path);
+}
+
+/// Restrict a [`RectElement`]'s border to the sides that resolve both
+/// a width and a color, zeroing every other side. The theme documents
+/// that a border exists only where both are set; the per-side stroker
+/// fills any gap from the concrete defaults (1pt ink), so a painter
+/// honoring the rule passes its element through here first.
+pub(crate) fn specified_border(rect: &RectElement) -> RectElement {
+    let widths = rect.side_widths_pt();
+    let colors = rect.side_colors();
+    let zero = Some(crate::plot::theme::Length::Abs(0.0));
+    RectElement {
+        border_widths_pt: Some(std::array::from_fn(|i| match (widths[i], &colors[i]) {
+            (Some(w), Some(_)) => Some(w),
+            _ => zero,
+        })),
+        ..rect.clone()
+    }
 }
 
 /// Scale a stroke's absolute dash pattern to a new width — kurbo
 /// dashes are absolute units, and patterns built for the full width
-/// shrink with a [`LineStyle::Double`] sub-stroke.
+/// shrink with a [`LineStyle::Double`] sub-stroke. A zero-width
+/// source keeps its pattern unscaled, since there is no ratio to
+/// apply.
 fn stroke_at_width(stroke: &Stroke, width: f64) -> Stroke {
     let mut sub = stroke.clone();
-    let ratio = width / stroke.width;
     sub.width = width;
-    sub.dash_pattern.iter_mut().for_each(|d| *d *= ratio);
-    sub.dash_offset *= ratio;
+    if stroke.width > 0.0 && stroke.width.is_finite() {
+        let ratio = width / stroke.width;
+        sub.dash_pattern.iter_mut().for_each(|d| *d *= ratio);
+        sub.dash_offset *= ratio;
+    }
     sub
 }
 
@@ -273,6 +304,13 @@ pub(crate) fn stroke_segment_styled(
     p0: Point,
     p1: Point,
 ) {
+    if style == LineStyle::Single {
+        let mut path = Path::new();
+        path.move_to(p0);
+        path.line_to(p1);
+        scene.stroke(stroke, Affine::IDENTITY, brush, None, &path, PickId::Skip);
+        return;
+    }
     let (dx, dy) = (p1.x - p0.x, p1.y - p0.y);
     let len = dx.hypot(dy);
     for &(sub_w, off) in style.substrokes(stroke.width).iter().take(style.count()) {
@@ -295,11 +333,14 @@ pub(crate) fn stroke_segment_styled(
     }
 }
 
-/// Stroke a path from a themed line under its [`LineStyle`]. A
-/// straight segment offsets per [`stroke_segment_styled`]; anything
-/// else — a polar grid circle, the circular panel outline — strokes
-/// twice scaled about its bounding-box center, which is exact for
-/// circles and the only reading a `Double` has on a curved path.
+/// Stroke a path from a themed line under its [`LineStyle`]. A path
+/// lying on one straight line — a segment, a collinear polyline —
+/// strokes twice translated along its normal, exactly as
+/// [`stroke_segment_styled`] offsets a segment. Anything else — a
+/// polar grid circle, the circular panel outline — strokes twice
+/// scaled about its bounding-box center, which is exact for circles
+/// and the only reading a `Double` has on a curved path. A path with
+/// no extent to offset or scale against strokes once at full width.
 pub(crate) fn stroke_path_styled(
     scene: &mut dyn SceneBuilder,
     stroke: &Stroke,
@@ -307,19 +348,47 @@ pub(crate) fn stroke_path_styled(
     brush: &Brush,
     path: &Path,
 ) {
-    if style == LineStyle::Double {
-        if let [crate::path::PathEl::MoveTo(a), crate::path::PathEl::LineTo(b)] = *path.elements() {
-            stroke_segment_styled(scene, stroke, style, brush, a, b);
-            return;
+    if style == LineStyle::Single {
+        scene.stroke(stroke, Affine::IDENTITY, brush, None, path, PickId::Skip);
+        return;
+    }
+    let subs = style.substrokes(stroke.width);
+    let subs = &subs[..style.count()];
+    if let Some(normal) = collinear_normal(path) {
+        for &(sub_w, off) in subs {
+            scene.stroke(
+                &stroke_at_width(stroke, sub_w),
+                Affine::translate(normal * off),
+                brush,
+                None,
+                path,
+                PickId::Skip,
+            );
         }
+        return;
     }
     let bbox = crate::path::bounding_box(path);
     let center = bbox.center();
-    let half = (bbox.width() / 2.0).max(1e-6);
-    for &(sub_w, off) in style.substrokes(stroke.width).iter().take(style.count()) {
+    // Scale about whichever axis has extent; a path with none has
+    // nothing a scaled copy could separate from.
+    let half = if bbox.width() > DEGENERATE_EXTENT_PX {
+        bbox.width() / 2.0
+    } else {
+        bbox.height() / 2.0
+    };
+    if half.is_nan() || half <= DEGENERATE_EXTENT_PX {
+        scene.stroke(stroke, Affine::IDENTITY, brush, None, path, PickId::Skip);
+        return;
+    }
+    for &(sub_w, off) in subs {
         // Scale the geometry about its center so a circle's
-        // sub-strokes land at radius ± off.
-        let k = ((half + off) / half).max(1e-6);
+        // sub-strokes land at radius ± off. An inner sub-stroke that
+        // would collapse through the center is skipped rather than
+        // drawn as a point.
+        let k = (half + off) / half;
+        if k <= 0.0 {
+            continue;
+        }
         let transform = Affine::translate(center.to_vec2())
             * Affine::scale(k)
             * Affine::translate(-center.to_vec2());
@@ -332,6 +401,43 @@ pub(crate) fn stroke_path_styled(
             PickId::Skip,
         );
     }
+}
+
+/// Below this extent (px) a path has no usable span along an axis.
+const DEGENERATE_EXTENT_PX: f64 = 1e-6;
+
+/// The unit normal of the straight line every point of `path` lies
+/// on, oriented as [`stroke_segment_styled`] orients a segment's, or
+/// `None` when the points are not collinear or all coincide.
+fn collinear_normal(path: &Path) -> Option<crate::geometry::Vec2> {
+    use crate::path::PathEl;
+    let points = || {
+        path.elements().iter().flat_map(|el| {
+            let (pts, n) = match *el {
+                PathEl::MoveTo(p) | PathEl::LineTo(p) => ([p, p, p], 1),
+                PathEl::QuadTo(a, b) => ([a, b, b], 2),
+                PathEl::CurveTo(a, b, c) => ([a, b, c], 3),
+                PathEl::ClosePath => ([Point::ZERO; 3], 0),
+            };
+            pts.into_iter().take(n)
+        })
+    };
+    let p0 = points().next()?;
+    let far = points().max_by(|a, b| {
+        (*a - p0)
+            .hypot2()
+            .partial_cmp(&(*b - p0).hypot2())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })?;
+    let len = (far - p0).hypot();
+    if len.is_nan() || len <= DEGENERATE_EXTENT_PX {
+        return None;
+    }
+    let dir = (far - p0) / len;
+    let tolerance = len * 1e-9 + DEGENERATE_EXTENT_PX;
+    points()
+        .all(|p| dir.cross(p - p0).abs() <= tolerance)
+        .then(|| crate::geometry::Vec2::new(-dir.y, dir.x))
 }
 
 /// Resolve a [`RectElement`]'s corner radius to px, with the concrete
@@ -359,6 +465,22 @@ pub(crate) fn stroke_rect_element_sides(
     rect: &RectElement,
     palette: &crate::plot::theme::Palette,
     area: Rect,
+    dpi: f64,
+) {
+    let radius_px = rect_element_corner_radius_px(rect, dpi);
+    stroke_rect_sides_with_radius(scene, rect, palette, area, radius_px, dpi);
+}
+
+/// [`stroke_rect_element_sides`] with the corner radius supplied by
+/// the caller rather than read from `rect` — for a border whose shape
+/// another element owns, as the panel border's is owned by the panel
+/// background.
+pub(crate) fn stroke_rect_sides_with_radius(
+    scene: &mut dyn SceneBuilder,
+    rect: &RectElement,
+    palette: &crate::plot::theme::Palette,
+    area: Rect,
+    radius_px: f64,
     dpi: f64,
 ) {
     use crate::plot::theme::rect_concrete_defaults;
@@ -391,7 +513,6 @@ pub(crate) fn stroke_rect_element_sides(
     let side_style = |i: usize| (widths_px[i], colors[i], linetypes[i].clone(), styles[i]);
 
     if (1..4).all(|i| side_style(i) == side_style(0)) {
-        let radius_px = rect_element_corner_radius_px(rect, dpi);
         let stroke = crate::plot::geom::resolve::build_stroke_for_pattern(
             widths_px[0],
             crate::stroke::Cap::Butt,
@@ -772,21 +893,17 @@ fn custom_panel_outline(
     path
 }
 
-/// Resolve the panel's corner radius from `theme.plot.panel_background`'s
-/// `corner_radius` (falling through to the rect concrete defaults
-/// when None). Returns 0 for `Element::Blank` or sharp corners.
+/// Resolve the panel's corner radius in px. `theme.plot.panel_background`
+/// is the one source of it: the background fill, the panel border and
+/// the geom clip all round their corners by this value, so the three
+/// always trace the same outline. Returns 0 when the background is
+/// `Element::Blank` or has sharp corners.
 pub(crate) fn panel_corner_radius_px(theme: &Theme, dpi: f64) -> f64 {
-    use crate::plot::theme::rect_concrete_defaults;
-    let Some(bg) = theme.plot.panel_background.as_set() else {
-        return 0.0;
-    };
-    let defaults = rect_concrete_defaults();
-    let pt = bg
-        .corner_radius
-        .or(defaults.corner_radius)
-        .map(|l| l.resolve(0.0))
-        .unwrap_or(0.0);
-    (pt * dpi / 72.0).max(0.0)
+    theme
+        .plot
+        .panel_background
+        .as_set()
+        .map_or(0.0, |bg| rect_element_corner_radius_px(bg, dpi))
 }
 
 /// Grid line for `channel` (0 or 1) at fraction `frac` ∈ [0, 1].

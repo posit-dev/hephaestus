@@ -993,11 +993,16 @@ fn span_contributes(tracks: &[Track], start: usize, span: usize) -> bool {
 ///
 /// Both intrinsic-size walks (`MinWalk::auto_tracks` and
 /// `NaturalWalk::axis_min`) route through here so a grid's rendered size
-/// and its `natural_size` agree.
+/// and its `natural_size` agree. `axis` is the size the grid's tracks
+/// resolve against, when known: a spanned `Fixed` track counts at the
+/// size the solve will give it, percent terms included. Without it — an
+/// intrinsic query, where the axis is what is being measured — percent
+/// terms floor at zero.
 fn distribute_span_deficits(
     tracks: &[Track],
     per_track: &mut [f64],
     gap: f64,
+    axis: Option<f64>,
     resolved: &Resolved,
     dpi: f64,
     mut spanning: Vec<(usize, usize, f64)>,
@@ -1012,7 +1017,7 @@ fn distribute_span_deficits(
             .iter()
             .enumerate()
             .map(|(o, t)| match t {
-                Track::Fixed(l) => length_to_px_abs(l, dpi, resolved),
+                Track::Fixed(l) => length_to_px_opt(l, dpi, axis, resolved),
                 _ => per_track[start + o],
             })
             .sum::<f64>()
@@ -1066,8 +1071,10 @@ impl<'a, S: MinSizer> MinWalk<'a, S> {
     ///
     /// Single-track children size the Auto track they occupy; spanning
     /// children distribute their deficit across the Auto tracks they span
-    /// (see [`distribute_span_deficits`]).
-    fn auto_tracks(&mut self, node: &GridNode, idx: NodeIdx) -> Vec<f64> {
+    /// (see [`distribute_span_deficits`]). `avail` is the size the grid is
+    /// being solved at, so percent gaps and `Fixed` tracks count as the
+    /// solve resolves them; `None` for an intrinsic query.
+    fn auto_tracks(&mut self, node: &GridNode, idx: NodeIdx, avail: Option<f64>) -> Vec<f64> {
         let tracks = S::Axis::tracks(node);
         let mut out = vec![0.0; tracks.len()];
         let mut spanning = Vec::new();
@@ -1095,8 +1102,16 @@ impl<'a, S: MinSizer> MinWalk<'a, S> {
                 ));
             }
         }
-        let gap = length_to_px_abs(S::Axis::gap(node), self.dpi, self.resolved);
-        distribute_span_deficits(tracks, &mut out, gap, self.resolved, self.dpi, spanning);
+        let gap = length_to_px_opt(S::Axis::gap(node), self.dpi, avail, self.resolved);
+        distribute_span_deficits(
+            tracks,
+            &mut out,
+            gap,
+            avail,
+            self.resolved,
+            self.dpi,
+            spanning,
+        );
         out
     }
 
@@ -1124,7 +1139,7 @@ impl<'a, S: MinSizer> MinWalk<'a, S> {
         }
         let gap = length_to_px_abs(S::Axis::gap(g), self.dpi, self.resolved);
         let gap_total = saturating_gap_total(S::Axis::tracks(g).len(), gap);
-        let auto = self.auto_tracks(g, idx);
+        let auto = self.auto_tracks(g, idx, None);
         let total = S::Axis::tracks(g)
             .iter()
             .enumerate()
@@ -1200,7 +1215,7 @@ fn width_pass_grid(
         },
     };
 
-    let auto = walk.auto_tracks(node, idx);
+    let auto = walk.auto_tracks(node, idx, Some(avail_w));
     let caps = fr_caps_from_children::<Horizontal>(node, idx, nodes, &auto, avail_w, dpi, resolved);
     let solution = resolve_tracks::<Horizontal>(node, avail_w, &auto, &caps, cross, dpi, resolved);
     let span = solution.span(x.start, avail_w);
@@ -1267,7 +1282,7 @@ fn height_pass_grid(
         scale: gw.per_fr,
     };
 
-    let auto = walk.auto_tracks(node, idx);
+    let auto = walk.auto_tracks(node, idx, Some(avail));
     let caps = fr_caps_from_children::<Vertical>(node, idx, nodes, &auto, avail, dpi, resolved);
     let solution = resolve_tracks::<Vertical>(node, avail, &auto, &caps, cross, dpi, resolved);
     let span = solution.span(y.start, avail);
@@ -1531,6 +1546,15 @@ fn length_to_px(l: &Extent, dpi: f64, axis_size: f64, resolved: &Resolved) -> f6
     }
 }
 
+/// Resolve `l` against `axis` when it is known, otherwise with its
+/// percent terms floored at zero.
+fn length_to_px_opt(l: &Extent, dpi: f64, axis: Option<f64>, resolved: &Resolved) -> f64 {
+    match axis {
+        Some(axis) => length_to_px(l, dpi, axis, resolved),
+        None => length_to_px_abs(l, dpi, resolved),
+    }
+}
+
 fn length_to_px_abs(l: &Extent, dpi: f64, resolved: &Resolved) -> f64 {
     match l {
         Extent::Sum { px, inches, .. } => px + inches * dpi,
@@ -1553,35 +1577,70 @@ fn length_to_px_abs(l: &Extent, dpi: f64, resolved: &Resolved) -> f64 {
 
 // ─── Natural size ────────────────────────────────────────────────────────────
 
-/// The grid's intrinsic minimum size: per track, `Fixed` at its absolute
+/// The grid's intrinsic minimum size: `Fixed` tracks at their absolute
 /// size (a percent term floors at zero — it resolves against the axis
-/// being measured, which is what the caller is asking for), `Auto` and
-/// `Fr` at their content minimum, plus gaps. An `Fr` track therefore
-/// reports the floor it expands from: intrinsically-sized content gets
-/// its exact natural size, flexible content a truthful minimum. A child
-/// spanning into an `Fr` track contributes here what it cannot at render
-/// time (where the `Fr` simply absorbs slack): the per-fr share rises
-/// until the spanned tracks fit it. The two passes mirror the solver's —
-/// widths bottom-up, then heights at the natural widths.
+/// being measured, which is what the caller is asking for), `Auto`
+/// tracks at their content minimum, and the `Fr` part at
+/// `Σf × max(minᵢ/fᵢ)` — the smallest allotment in which no `Fr` track
+/// falls below its content minimum — plus gaps. Intrinsically-sized
+/// content therefore gets its exact natural size, flexible content a
+/// truthful minimum. A child spanning into an `Fr` track contributes
+/// here what it cannot at render time (where the `Fr` simply absorbs
+/// slack): the per-fr share rises until the spanned tracks fit it. The
+/// two passes mirror the solver's — widths bottom-up, then heights at
+/// the natural widths.
+///
+/// [`Extent::TrackOf`] references resolve against the natural track
+/// sizes of the grid they name, so chrome mirrored across nested grids
+/// counts at its real size. Like the solver, that takes a fixed-point
+/// loop: each round resolves references against the previous round's
+/// tracks, starting from zero. Every quantity only grows as references
+/// do, so the loop climbs monotonically to the fixed point and stops
+/// once the tracks settle, with [`NATURAL_MAX_ITER`] guarding against
+/// reference cycles that grow without bound.
 pub(super) fn natural_size(root: &GridNode, dpi: f64) -> Size {
     let prepared = prepare(root, dpi);
-    let resolved = Resolved {
-        grid_index: &prepared.grid_index,
-        widths: None,
-        heights: None,
+    let rounds = if tree_has_track_refs(root) {
+        NATURAL_MAX_ITER
+    } else {
+        1
     };
-    let mut walk = NaturalWalk {
-        nodes: &prepared.nodes,
-        seeds: &prepared.seeds,
-        resolved: &resolved,
-        dpi,
-        widths: vec![None; prepared.nodes.len()],
-        heights: vec![None; prepared.nodes.len()],
-    };
-    let w = walk.width(root, 0);
-    let h = walk.height(root, 0);
-    Size::new(w, h)
+    let mut prev: Option<(PassResults, PassResults)> = None;
+    let mut size = Size::ZERO;
+    for _ in 0..rounds {
+        let resolved = Resolved {
+            grid_index: &prepared.grid_index,
+            widths: prev.as_ref().map(|(w, _)| w),
+            heights: prev.as_ref().map(|(_, h)| h),
+        };
+        let node_count = prepared.nodes.len();
+        let mut walk = NaturalWalk {
+            nodes: &prepared.nodes,
+            seeds: &prepared.seeds,
+            resolved: &resolved,
+            dpi,
+            widths: vec![None; node_count],
+            heights: vec![None; node_count],
+            width_tracks: PassResults::new(node_count),
+            height_tracks: PassResults::new(node_count),
+        };
+        size = Size::new(walk.width(root, 0), walk.height(root, 0));
+        let (widths, heights) = (walk.width_tracks, walk.height_tracks);
+        let settled = prev
+            .as_ref()
+            .is_some_and(|(w, h)| results_match(w, &widths) && results_match(h, &heights));
+        prev = Some((widths, heights));
+        if settled {
+            break;
+        }
+    }
+    size
 }
+
+/// Round cap for [`natural_size`]'s reference loop. Generous next to the
+/// solver's [`MAX_ITER`]: a round is one memoized walk, and each level of
+/// nesting a mirrored track crosses costs a round to propagate.
+const NATURAL_MAX_ITER: usize = 16;
 
 /// Recursive intrinsic-minimum walk for [`natural_size`], memoized per
 /// node and axis like [`MinWalk`].
@@ -1592,6 +1651,11 @@ struct NaturalWalk<'a> {
     dpi: f64,
     widths: Vec<Option<f64>>,
     heights: Vec<Option<f64>>,
+    /// Natural column sizes of every grid walked, for the next round's
+    /// `TrackOf` resolution.
+    width_tracks: PassResults,
+    /// Natural row sizes of every grid walked, likewise.
+    height_tracks: PassResults,
 }
 
 impl NaturalWalk<'_> {
@@ -1656,6 +1720,7 @@ impl NaturalWalk<'_> {
             tracks,
             &mut per_track,
             gap,
+            None,
             self.resolved,
             self.dpi,
             spanning,
@@ -1707,6 +1772,27 @@ impl NaturalWalk<'_> {
                 fr_max += deficit / fr_in_span;
             }
         }
+        let sizes: Vec<f64> = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t {
+                Track::Fixed(l) => length_to_px_abs(l, self.dpi, self.resolved),
+                Track::Auto => per_track[i],
+                Track::Fr(f) if *f > 0.0 => f * fr_max,
+                Track::Fr(_) => 0.0,
+            })
+            .collect();
+        let out = match A::AXIS {
+            Axis::Width => &mut self.width_tracks,
+            Axis::Height => &mut self.height_tracks,
+        };
+        out.grids[idx] = Some(TrackBand {
+            sizes,
+            gap,
+            span: Band::default(),
+            band: Band::default(),
+            per_fr: fr_max,
+        });
         non_fr + fr_weight * fr_max + saturating_gap_total(tracks.len(), gap)
     }
 

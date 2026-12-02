@@ -1,6 +1,7 @@
-//! Reproducer: with `theme.text.markdown = true`, a table with a rowspanned
-//! cell loses its natural size — the rowspanned cell's column stretches to
-//! fill the patch instead of sizing to content.
+//! A markdown-shaped table with a rowspanned cell, sized to its content:
+//! with `theme.text.markdown = true`, the composition's natural size
+//! fits every column — the rowspanned cell's included — to the text it
+//! holds rather than stretching any of them to fill the patch.
 use hephaestus::backend::svg::{encode_svg, write_svg, SvgConfig, SvgScene};
 use hephaestus::composition::{beside, Patch};
 use hephaestus::geometry::Size;

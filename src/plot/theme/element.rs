@@ -341,22 +341,54 @@ pub enum LineStyle {
 
 impl LineStyle {
     /// The sub-strokes a line of `width` decomposes into, as
-    /// `(sub_width, offset)` pairs: one entry for `Single` at offset
-    /// zero, two for `Double` at ±⅓ of the width.
-    pub fn substrokes(self, width: f64) -> [(f64, f64); 2] {
+    /// `(sub_width, offset)` pairs: one for `Single` at offset zero,
+    /// two for `Double` at ±⅓ of the width. Iterate it directly, or
+    /// read it as a slice.
+    pub fn substrokes(self, width: f64) -> Substrokes {
         match self {
-            LineStyle::Single => [(width, 0.0), (0.0, 0.0)],
-            LineStyle::Double => [(width / 3.0, -width / 3.0), (width / 3.0, width / 3.0)],
+            LineStyle::Single => Substrokes {
+                strokes: [(width, 0.0), (0.0, 0.0)],
+                len: 1,
+            },
+            LineStyle::Double => Substrokes {
+                strokes: [(width / 3.0, -width / 3.0), (width / 3.0, width / 3.0)],
+                len: 2,
+            },
         }
     }
 
-    /// The number of meaningful entries in [`Self::substrokes`]'s
-    /// return.
+    /// The number of sub-strokes the style decomposes into.
     pub fn count(self) -> usize {
         match self {
             LineStyle::Single => 1,
             LineStyle::Double => 2,
         }
+    }
+}
+
+/// The `(sub_width, offset)` pairs a [`LineStyle`] strokes as — see
+/// [`LineStyle::substrokes`]. Dereferences to a slice holding exactly
+/// the style's sub-strokes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Substrokes {
+    strokes: [(f64, f64); 2],
+    len: usize,
+}
+
+impl std::ops::Deref for Substrokes {
+    type Target = [(f64, f64)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.strokes[..self.len]
+    }
+}
+
+impl IntoIterator for Substrokes {
+    type Item = (f64, f64);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(f64, f64), 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.strokes.into_iter().take(self.len)
     }
 }
 
@@ -458,9 +490,10 @@ impl RectElement {
             style: self.style.or(parent.style),
             // A layer that sets its own `linewidth_pt` re-anchors the
             // per-side fallback: its `None` sides stay `None` rather
-            // than inheriting the parent's per-side values, so a
-            // parent zeroing a side can't silence a child that set a
-            // width and left the side unset. `side_widths_pt` then
+            // than inheriting the parent's per-side values — whether
+            // it sets a per-side array of its own or none at all — so
+            // a parent zeroing a side can't silence a child that set
+            // a width and left the side unset. `side_widths_pt` then
             // resolves the `None` against the merged `linewidth_pt`,
             // which is this layer's.
             border_widths_pt: match (&self.border_widths_pt, &parent.border_widths_pt) {
@@ -472,6 +505,7 @@ impl RectElement {
                     })
                 })),
                 (Some(s), None) => Some(*s),
+                (None, _) if self.linewidth_pt.is_some() => None,
                 (None, p) => *p,
             },
             // Same re-anchor rule as the widths, with `color` /
@@ -485,6 +519,7 @@ impl RectElement {
                     })
                 })),
                 (Some(s), None) => Some(s.clone()),
+                (None, _) if self.color.is_some() => None,
                 (None, p) => p.clone(),
             },
             border_linetypes: match (&self.border_linetypes, &parent.border_linetypes) {
@@ -496,6 +531,7 @@ impl RectElement {
                     })
                 })),
                 (Some(s), None) => Some(s.clone()),
+                (None, _) if self.linetype.is_some() => None,
                 (None, p) => p.clone(),
             },
             // Same re-anchor rule, with `style` as each side's scalar
@@ -505,6 +541,7 @@ impl RectElement {
                     s[i].or(if self.style.is_some() { None } else { p[i] })
                 })),
                 (Some(s), None) => Some(*s),
+                (None, _) if self.style.is_some() => None,
                 (None, p) => *p,
             },
             corner_radius: self.corner_radius.or(parent.corner_radius),

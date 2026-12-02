@@ -1,62 +1,34 @@
 //! Codec for tables and their parts.
 //!
-//! `TableColumn`, `TableRow`, `TableCell` and the two enums are plain
-//! data with public fields, so they go through [`impl_codec`]. `Table`
-//! itself is read through its accessors and rebuilt through
-//! [`Table::from_cells`], so a document with overlapping cells is
-//! refused by the same grid validation a render would apply.
+//! `TableColumn`, `TableRow`, `TableCell`, `ColumnWidth` and the
+//! role, kind and aesthetic enums are plain data with public fields, so
+//! they go through [`impl_codec`]. `Table` itself is read through its
+//! accessors and rebuilt through [`Table::from_cells`], so a document
+//! with overlapping cells is refused by the same grid validation a
+//! render would apply.
 
 use super::codec::impl_codec;
+#[cfg(feature = "document-read")]
+use super::codec::{read_record, Decode, Reader};
 #[cfg(feature = "document-write")]
 use super::codec::{write_record, Encode, Writer};
 #[cfg(feature = "document-read")]
-use super::codec::{Decode, Reader};
-#[cfg(feature = "document-read")]
 use super::DocumentError;
 use crate::plot::table::{
-    CellAesthetic, ColumnWidth, TableCell, TableCellKind, TableColumn, TableColumnRole, TableRow,
-    TableRowRole, TableScaledAesthetic,
+    CellAesthetic, ColumnWidth, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
+    TableColumnRole, TableRow, TableRowRole,
 };
-
-#[cfg(feature = "document-write")]
-impl Encode for ColumnWidth {
-    fn encode(&self, w: &mut Writer) {
-        match self {
-            ColumnWidth::Extent(e) => {
-                w.varint(0);
-                e.encode(w);
-            }
-            ColumnWidth::Fr(f) => {
-                w.varint(1);
-                f.encode(w);
-            }
-        }
-    }
-}
-
 #[cfg(feature = "document-read")]
-impl Decode for ColumnWidth {
-    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        let offset = r.pos();
-        Ok(match r.varint()? {
-            0 => ColumnWidth::Extent(crate::layout::Extent::decode(r)?),
-            1 => ColumnWidth::Fr(f64::decode(r)?),
-            other => {
-                return Err(DocumentError::BadDiscriminant {
-                    type_name: "ColumnWidth",
-                    tag: other,
-                    offset,
-                })
-            }
-        })
-    }
-}
-#[cfg(feature = "document-read")]
-use crate::plot::theme::ThemePart;
+use crate::plot::theme::{AlignTo, ThemePart};
 #[cfg(feature = "document-read")]
 use crate::plot::Table;
 
 impl_codec! {
+    enum ColumnWidth {
+        0 => Extent(extent),
+        1 => Fr(weight),
+    }
+
     record TableColumn { width, role }
     record TableRow { role, group }
 
@@ -66,7 +38,7 @@ impl_codec! {
     }
     record TableCell { text, row, col, row_span, col_span, kind, align, aesthetics }
 
-    enum TableScaledAesthetic {
+    enum TableCellAesthetic {
         0 => Fill,
         1 => BorderColor,
         2 => BorderWidth,
@@ -93,7 +65,7 @@ impl_codec! {
     }
 
     enum CellAesthetic {
-        0 => Raw(value),
+        0 => Fixed(value),
         1 => Scaled(value, name),
     }
 
@@ -127,9 +99,9 @@ impl Encode for crate::plot::Table {
             self.cells_ref().encode(w);
             self.columns().encode(w);
             self.rows().encode(w);
-            self.theme_override_ref().cloned().encode(w);
+            self.theme_override_ref().encode(w);
             self.has_anatomy_chrome().encode(w);
-            self.align_to_of().encode(w);
+            self.aligned_to().encode(w);
         });
     }
 }
@@ -145,30 +117,20 @@ pub(crate) fn decode_table_for(
     bare: &crate::composition::Composition,
     patch: String,
 ) -> Result<Table, DocumentError> {
-    // Hand-rolled record framing rather than `read_record`: the
-    // trailing `anatomy_chrome` predates nobody, so the reader needs
-    // the record's end to tell "absent from an older document" apart
-    // from "present".
-    let len = r.count()?;
-    let end = r.pos() + len;
-    let cells = Vec::<TableCell>::decode(r)?;
-    let columns = Vec::<TableColumn>::decode(r)?;
-    let rows = Vec::<TableRow>::decode(r)?;
-    let theme_override = Option::<ThemePart>::decode(r)?;
-    let anatomy_chrome = if r.pos() < end {
-        bool::decode(r)?
-    } else {
-        false
-    };
-    let align_to = if r.pos() < end {
-        Option::<crate::plot::theme::AlignTo>::decode(r)?
-    } else {
-        None
-    };
-    r.skip_to(end, "Table")?;
+    let (cells, columns, rows, theme_override, anatomy_chrome, align_to) =
+        read_record(r, "Table", |r| {
+            Ok((
+                Vec::<TableCell>::decode(r)?,
+                Vec::<TableColumn>::decode(r)?,
+                Vec::<TableRow>::decode(r)?,
+                Option::<ThemePart>::decode(r)?,
+                bool::decode(r)?,
+                Option::<AlignTo>::decode(r)?,
+            ))
+        })?;
     Table::from_cells(
         bare,
-        patch.clone(),
+        patch,
         cells,
         columns,
         rows,

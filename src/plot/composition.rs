@@ -259,17 +259,9 @@ impl ElementTemplate {
 /// region's track sizes to fit *every* contributing plot's
 /// requirement, not just the last one.
 fn wire_into_patch(id: &str, ctx: &RebuildCtx<'_>) -> Patch {
-    let plots = ctx.plots;
-    let registry = ctx.registry;
-    let dpi = ctx.dpi;
     let comp_theme = ctx.theme;
-    let plot_list = plots.get(id);
-    {
-        if let Some(list) = plot_list {
-            if !list.is_empty() {
-                return wire_merged_patch(id, list, registry, dpi, comp_theme);
-            }
-        }
+    if let Some(list) = ctx.plots.get(id).filter(|list| !list.is_empty()) {
+        return wire_merged_patch(id, list, ctx.registry, ctx.dpi, comp_theme);
     }
     if let Some(table) = ctx.tables.get(id) {
         // A table's theme override merges over the composition theme
@@ -279,24 +271,20 @@ fn wire_into_patch(id: &str, ctx: &RebuildCtx<'_>) -> Patch {
             Some(part) => comp_theme.merge(part),
             None => comp_theme.clone(),
         };
-        let patch = apply_plot_chrome(Patch::new(id), comp_theme);
-        return table.wire_panel(patch, &effective, registry, dpi, ctx.images);
+        let patch = apply_plot_chrome(Patch::new(id), &effective);
+        return table.wire_panel(patch, &effective, ctx.registry, ctx.dpi, ctx.images);
     }
-    let _ = registry;
-    let _ = dpi;
-    // Unattached patches, or non-text builds: just attach a Panel
-    // slot so the layout still places a rect for that patch. The
-    // outer margin band is still sized from `theme.margin` so
-    // an empty patch sits within the same chrome rhythm as a
-    // populated one.
-    let p = apply_plot_chrome(Patch::new(id), comp_theme);
-    match plot_list.and_then(|list| list.first()) {
-        Some(pl) => pl.wire_panel(p),
-        None => pl_wire_panel_fallback(p),
-    }
+    // A patch with nothing attached still gets a Panel slot, so the
+    // layout places a rect for it, and an outer margin band sized
+    // from `theme.margin`, so it sits within the same chrome rhythm
+    // as a populated one.
+    pl_wire_panel_fallback(apply_plot_chrome(Patch::new(id), comp_theme))
 }
 
-/// Stitch the theme's outer-chrome fields onto the patch:
+/// Stitch the outer-chrome fields onto the patch, read from the
+/// patch's merged theme (the composition theme plus any per-plot or
+/// per-table override, so an override of one of these fields resizes
+/// its patch's bands):
 ///
 /// - `theme.margin` → `Patch::margin` (outermost ring tracks).
 /// - `theme.padding` → `Patch::padding` (second-ring tracks).
@@ -383,8 +371,15 @@ fn wire_merged_patch(
         }
     }
 
-    // Emit one cell per region with a max-merged measure.
-    let mut patch = apply_plot_chrome(Patch::new(id), comp_theme);
+    // Emit one cell per region with a max-merged measure. One patch
+    // has one margin / padding / background band, taken from the
+    // first plot's merged theme — the same plot whose geometry sets
+    // each shared region's placement.
+    let patch_theme = match plots[0].theme_override_ref() {
+        Some(part) => comp_theme.merge(part),
+        None => comp_theme.clone(),
+    };
+    let mut patch = apply_plot_chrome(Patch::new(id), &patch_theme);
     // Cross-plot aspect agreement: every plot that has an opinion
     // on the panel aspect (polar projections, today) contributes
     // its `desired_panel_aspect`. If all opinions agree on the
@@ -593,9 +588,9 @@ impl CompositionChrome {
     }
 
     /// Paint the composition's own background band from the theme's
-    /// `background`, behind the facets. Mirrors the per-patch
-    /// painter in [`Plot::draw_patch_background_into`]; the caller has
-    /// already pushed the composition's pick scope.
+    /// `background`, behind the facets — the same painter a patch
+    /// background uses. The caller has already pushed the
+    /// composition's pick scope.
     fn draw_background_into(
         &self,
         comp_id: &str,
@@ -604,71 +599,7 @@ impl CompositionChrome {
         theme: &Theme,
         dpi: f64,
     ) {
-        use crate::composition::Slot;
-
-        let Some(bg_slot) = theme.background.as_set() else {
-            return;
-        };
-        // Cascade through the rect root so partial overrides pick up
-        // theme.rect's border / linewidth fields, as per patch.
-        let bg = bg_slot.cascade(&theme.rect);
-        let defaults = crate::plot::theme::rect_concrete_defaults();
-        let Some(rect) = layout.get(comp_id, Slot::Background) else {
-            return;
-        };
-        if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
-            return;
-        }
-        use crate::geometry::Shape as _;
-        let radius_pt = bg
-            .corner_radius
-            .or(defaults.corner_radius)
-            .map(|l| l.resolve(0.0))
-            .unwrap_or(0.0);
-        let radius_px = (radius_pt * dpi / 72.0).max(0.0);
-        let path: crate::path::Path = if radius_px > 0.0 {
-            crate::primitives::rounded_rect(rect, radius_px)
-        } else {
-            rect.to_path(0.0)
-        };
-        scene.push_pick_scope(&crate::plot::pick::region_scope(Slot::Background));
-        scene.push_pick_scope(&crate::plot::pick::part_scope(
-            crate::plot::pick::PlotPart::Background,
-        ));
-        if let Some(fill) = bg.fill {
-            let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
-            scene.fill(
-                crate::path::FillRule::NonZero,
-                crate::geometry::Affine::IDENTITY,
-                &brush,
-                None,
-                &path,
-                crate::pick::PickId::Skip,
-            );
-        }
-        let lw = bg
-            .linewidth_pt
-            .or(defaults.linewidth_pt)
-            .expect("rect linewidth default");
-        let width_pt = lw.resolve(1.0);
-        if width_pt > 0.0 {
-            use crate::stroke::{Cap, Join, Stroke};
-            let stroke = Stroke::new(width_pt * dpi / 72.0)
-                .with_caps(Cap::Butt)
-                .with_join(Join::Miter);
-            let color = bg.color.or(defaults.color).expect("rect color default");
-            let brush = crate::brush::Brush::Solid(color.resolve(&theme.palette));
-            scene.stroke(
-                &stroke,
-                crate::geometry::Affine::IDENTITY,
-                &brush,
-                None,
-                &path,
-                crate::pick::PickId::Skip,
-            );
-        }
-        scene.pop_pick_scope();
-        scene.pop_pick_scope();
+        super::plot::paint_background_slot(comp_id, scene, layout, theme, dpi);
     }
 
     /// Render this chrome into the rects solved for `comp_id`.
@@ -817,8 +748,10 @@ impl CompositionChrome {
 
 // ─── ValidationIssue ─────────────────────────────────────────────────────────
 
-/// Per-plot diagnostic surfaced by [`PlotComposition::validate`].
+/// A configuration problem in one plot, table, patch or composition,
+/// surfaced by [`PlotComposition::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationIssue {
     /// A plot binds a channel to a scale name that isn't in the registry.
     MissingScale {
@@ -1761,8 +1694,9 @@ impl PlotComposition {
             scene.pop_pick_scope();
         }
 
-        // Phase 1: patch backgrounds. Every plot lays down its
-        // `Slot::Background` fill from `theme.background`.
+        // Phase 1: plot patch backgrounds. Every plot lays down its
+        // `Slot::Background` fill from `theme.background`; a table
+        // paints its own, with the same painter, in phase 5b.
         // Slot::Background's rect already excludes the margin band
         // sized via `theme.margin` — the patch anatomy
         // automatically gives the margin space without any manual
@@ -2440,6 +2374,42 @@ mod tests {
         assert_eq!(view.template.aspect, Some((1.0, 1.0)));
         assert!(view.template.margin.left.is_some());
         assert_eq!(view.root_id, "outer");
+    }
+
+    /// A patch's margin / padding bands read from the patch's merged
+    /// theme, so a per-plot `ThemePart` override resizes them: a 30pt
+    /// left margin moves the panel 40px right at 96 dpi.
+    #[test]
+    fn a_plots_margin_override_sizes_its_patch_band() {
+        use crate::plot::theme::{Length, Margin, ThemePart};
+
+        let panel_x0 = |margin: Option<f64>| -> f64 {
+            let plot = crate::plot::Plot::new(&comp_two(), "a");
+            let plot = match margin {
+                Some(m) => plot.theme_override(ThemePart {
+                    margin: Some(Margin::all(Length::Abs(m))),
+                    ..Default::default()
+                }),
+                None => plot,
+            };
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(plot)
+                .with_plot(crate::plot::Plot::new(&comp_two(), "b"));
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            view.last_layout
+                .as_ref()
+                .unwrap()
+                .get("a", crate::composition::Slot::Panel)
+                .unwrap()
+                .x0
+        };
+
+        let shift = panel_x0(Some(30.0)) - panel_x0(None);
+        assert!(
+            (shift - 40.0).abs() < 0.5,
+            "a 30pt margin override moves the panel 40px, got {shift}"
+        );
     }
 
     #[test]

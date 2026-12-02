@@ -508,7 +508,7 @@ impl Encode for Plot {
             self.tracks_identity().encode(w);
             self.aspect_ratio_ref().encode(w);
             self.aspect_mode_ref().encode(w);
-            self.theme_override_ref().cloned().encode(w);
+            self.theme_override_ref().encode(w);
 
             // Only the geoms that can name themselves. A geom returning
             // `None` from `kind` has already been reported by the write-side
@@ -525,18 +525,19 @@ impl Encode for Plot {
 /// Not a [`Decode`] impl: a `Plot` can only be constructed against a
 /// `Composition` that contains its patch, so the composition has to be
 /// built first and passed in.
+///
+/// The plot stays boxed while it is assembled, and every by-value
+/// builder call goes through [`step`]. A `Plot` is tens of kB inline,
+/// and a debug build gives each by-value call site in a function slots
+/// of its own, so building one in place takes a frame of most of a MiB.
 #[cfg(feature = "document-read")]
 pub(crate) fn decode_plot(
     r: &mut Reader<'_>,
     composition: &crate::composition::Composition,
-) -> Result<Plot, DocumentError> {
+) -> Result<Box<Plot>, DocumentError> {
     super::codec::read_record(r, "Plot", |r| {
         let patch_id = String::decode(r)?;
-        let mut plot =
-            Plot::try_new(composition, &patch_id).map_err(|e| DocumentError::Invalid {
-                what: "plot patch binding",
-                why: e.to_string(),
-            })?;
+        let mut plot = new_plot(composition, &patch_id)?;
 
         let bindings = r.count()?;
         for _ in 0..bindings {
@@ -549,10 +550,10 @@ pub(crate) fn decode_plot(
             plot.set_title(t);
         }
         if let Some(t) = Option::<String>::decode(r)? {
-            plot = plot.subtitle(t);
+            plot = step(plot, |p| p.subtitle(t));
         }
         if let Some(t) = Option::<String>::decode(r)? {
-            plot = plot.caption(t);
+            plot = step(plot, |p| p.caption(t));
         }
 
         let strips = <[Option<String>; 4]>::decode(r)?;
@@ -572,7 +573,8 @@ pub(crate) fn decode_plot(
         // it on the wire, so all three are read before any is applied.
         let axes = Vec::<Axis>::decode(r)?;
         let legends = Vec::<Legend>::decode(r)?;
-        plot = plot.projection(Projection::decode(r)?);
+        let projection = Projection::decode(r)?;
+        plot = step(plot, |p| p.projection(projection));
 
         for axis in axes {
             plot.try_add_axis(axis)
@@ -585,13 +587,16 @@ pub(crate) fn decode_plot(
             plot.add_legend(legend);
         }
 
-        plot = plot.clip(bool::decode(r)?);
-        plot = plot.track_identity(bool::decode(r)?);
+        let clip = bool::decode(r)?;
+        plot = step(plot, |p| p.clip(clip));
+        let track = bool::decode(r)?;
+        plot = step(plot, |p| p.track_identity(track));
         if let Some(ratio) = Option::<f64>::decode(r)? {
-            plot = plot.aspect_ratio(ratio);
+            plot = step(plot, |p| p.aspect_ratio(ratio));
         }
-        plot = plot.aspect_mode(crate::plot::AspectMode::decode(r)?);
-        plot.set_theme_override(Option::decode(r)?);
+        let mode = crate::plot::AspectMode::decode(r)?;
+        plot = step(plot, |p| p.aspect_mode(mode));
+        decode_theme_override(r, &mut plot)?;
 
         let parts = Vec::<GeomParts>::decode(r)?;
         let geoms: Vec<Box<dyn crate::plot::Geom>> = parts
@@ -604,6 +609,35 @@ pub(crate) fn decode_plot(
 
         Ok(plot)
     })
+}
+
+/// Construct the plot [`decode_plot`] assembles, already on the heap.
+#[cfg(feature = "document-read")]
+fn new_plot(
+    composition: &crate::composition::Composition,
+    patch_id: &String,
+) -> Result<Box<Plot>, DocumentError> {
+    Plot::try_new(composition, patch_id)
+        .map(Box::new)
+        .map_err(|e| DocumentError::Invalid {
+            what: "plot patch binding",
+            why: e.to_string(),
+        })
+}
+
+/// Apply one by-value builder call to a boxed plot, keeping the moves
+/// it makes in this frame rather than the caller's.
+#[cfg(feature = "document-read")]
+fn step(plot: Box<Plot>, f: impl FnOnce(Plot) -> Plot) -> Box<Plot> {
+    Box::new(f(*plot))
+}
+
+/// Read a plot's theme override into it. Its own frame for the same
+/// reason as [`step`]: a `ThemePart` is as large as the plot holding it.
+#[cfg(feature = "document-read")]
+fn decode_theme_override(r: &mut Reader<'_>, plot: &mut Plot) -> Result<(), DocumentError> {
+    plot.set_theme_override(Option::decode(r)?);
+    Ok(())
 }
 
 impl_codec! {

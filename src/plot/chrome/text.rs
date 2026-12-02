@@ -295,8 +295,10 @@ pub(crate) struct RichChrome {
     /// Sheet the slot's spans resolve through — the theme's, or a
     /// derivative carrying the element's outline on its `base`.
     pub(crate) sheet: std::sync::Arc<crate::text::rich::RichTextStyleSheet>,
-    /// Palette the sheet's `ThemeColor` references resolve against.
-    pub(crate) palette: crate::plot::theme::Palette,
+    /// Palette the sheet's `ThemeColor` references resolve against —
+    /// the interned handle, so cloning the context and keying a run
+    /// against it never copies the palette's named colors.
+    pub(crate) palette: std::sync::Arc<crate::plot::theme::Palette>,
     /// Fill the base style paints with.
     pub(crate) fill: crate::color::Color,
     /// Register the slot's image tags resolve against. Shared rather
@@ -347,7 +349,7 @@ pub(crate) fn rich_chrome_for(
     };
     Some(RichChrome {
         sheet,
-        palette: theme.palette.clone(),
+        palette: crate::text::rich::RichKey::shared_palette(&theme.palette),
         fill,
         images: std::sync::Arc::clone(images),
     })

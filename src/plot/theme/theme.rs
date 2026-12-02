@@ -5,8 +5,8 @@
 //! two sub-themes: [`PlotTheme`] for plot-specific chrome (panel,
 //! axes, legends, strips, geom defaults) and [`TableTheme`] for
 //! tables. `ThemePart` is its sparse counterpart — every field is
-//! `Option<>` — used to express partial overrides on a per-plot
-//! basis.
+//! `Option<>` — used to express partial overrides for one plot, table
+//! or composition.
 
 use std::sync::Arc;
 
@@ -16,6 +16,10 @@ use super::palette::Palette;
 use super::plot::PlotTheme;
 use super::table::TableTheme;
 use crate::scales::Locale;
+
+/// ggplot2's `half_line = base_size / 2` — the primary spacing unit of
+/// the built-in themes (patch padding, title margins, strip padding).
+pub(crate) const HALF_LINE_PT: f64 = super::element::DEFAULT_TEXT_SIZE_PT / 2.0;
 
 /// The full theme.
 #[derive(Debug, Clone, PartialEq)]
@@ -33,11 +37,12 @@ pub struct Theme {
     pub rect: RectElement,
 
     // ── Titles — shared by plots and tables ────────────────────────
-    /// Title text (above the panel).
+    /// Title text, above the patch's content — a plot's panel, a
+    /// table's grid, a composition's children.
     pub title: Element<TextElement>,
     /// Subtitle text (below the title).
     pub subtitle: Element<TextElement>,
-    /// Caption text (below the panel).
+    /// Caption text, below the patch's content.
     pub caption: Element<TextElement>,
     /// Which region the text slots (title, subtitle,
     /// caption) align to:
@@ -117,22 +122,18 @@ impl Default for Theme {
         // Root text / line / rect — the parent every typed
         // sub-element cascades through before the per-type
         // concrete-default constants. Text and line are fully
-        // populated; the root rect is deliberately border- and
-        // fill-inert (ggplot2's root rect is `fill = white, colour =
-        // NA` — ours leaves border color and width unset), so
-        // cascading it can fill in dash / style / corner radius but
-        // never conjures a fill or a border on an element that set
-        // neither — a table cell's transparent background stays
-        // transparent.
+        // populated; the root rect is deliberately inert — fill,
+        // border color and border width all unset (ggplot2's root
+        // rect is `fill = white, colour = NA`). A border exists only
+        // where some element sets both its color and its width, so
+        // cascading the root supplies dash / style / corner radius
+        // but never conjures a fill or a border on an element that
+        // set neither: a table cell's transparent background stays
+        // transparent, and table widths and colors terminate at the
+        // root line instead.
         let text = text_concrete_defaults();
         let line = super::element::line_concrete_defaults();
         let rect = RectElement {
-            // Fully inert: fill, border color and border width all
-            // unset. A border exists only where some element sets
-            // both its color and its width, so the root rect carries
-            // neither — cascading it supplies dash / style / corner
-            // radius and can never conjure a border (widths and
-            // colors terminate at the root line instead).
             fill: None,
             color: None,
             linetype: Some(std::sync::Arc::from([])),
@@ -140,10 +141,6 @@ impl Default for Theme {
             corner_radius: Some(Length::Abs(0.0)),
             ..RectElement::default()
         };
-
-        // `half_line = base_size / 2` is ggplot2's primary spacing
-        // unit. Used for plot padding, title margins, etc.
-        const HALF_LINE_PT: f64 = super::element::DEFAULT_TEXT_SIZE_PT / 2.0;
 
         Theme {
             palette,
@@ -207,7 +204,7 @@ impl Default for Theme {
 
             plot: PlotTheme::default(),
             // The table matches the panel: grey body with white
-            // rules, outer rules in the ticks' grey.
+            // rules, row groups in the strip's grey, no outer box.
             table: TableTheme::default(),
 
             locale: Locale::default(),
@@ -276,8 +273,8 @@ impl Theme {
 }
 
 /// Sparse mirror of [`Theme`] — every field is optional. Used for
-/// per-`Plot` overrides applied on top of the composition's theme at
-/// render time.
+/// the overrides a plot, a table or a composition's chrome applies on
+/// top of the composition's theme at render time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThemePart {
     /// Optional palette override (replaces wholesale).
@@ -302,7 +299,7 @@ pub struct ThemePart {
     pub background: Option<Element<RectElement>>,
     /// Optional patch-margin override.
     pub margin: Option<Margin>,
-    /// Optional plot-padding override.
+    /// Optional patch-padding override.
     pub padding: Option<Margin>,
 
     /// Optional plot-chrome override — applied field-by-field, so

@@ -704,7 +704,7 @@ fn per_side_panel_border_draws_only_the_set_sides() {
 
 #[test]
 fn per_side_panel_border_colors_group_into_same_style_chains() {
-    // Top red, right and bottom blue, left unset: three strokes — one
+    // Top red, right and bottom blue, left unset: two strokes — one
     // red top chain and one blue chain running right → bottom, with
     // the styles differing only in color.
     let red = rgb(1.0, 0.0, 0.0);

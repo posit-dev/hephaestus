@@ -1310,3 +1310,95 @@ fn natural_size_counts_placement_insets() {
     let pt = 96.0 / 72.0;
     approx_eq(size.width, 11.0 * pt + 20.0, 1e-6, "inset band + content");
 }
+
+#[test]
+fn natural_size_resolves_track_of_sizers() {
+    // A root whose second column mirrors a tagged inner grid's 50 px
+    // column through a `TrackOf` sizer: the natural width counts the
+    // mirrored track rather than treating the reference as zero.
+    let inner_id = CellId(101);
+    let mut inner = Grid::new([Track::Auto], [Track::Auto]).id(inner_id);
+    inner.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 50.0, h: 10.0 }).id(CellId(1)),
+    );
+    let mut root = Grid::new([Track::Auto, Track::Auto], [Track::Auto]);
+    root.place_mut(Placement::at(1, 1), inner);
+    root.place_mut(
+        Placement::at(1, 2).inset(Inset::default().width(Extent::track_of(
+            inner_id,
+            Axis::Width,
+            1,
+        ))),
+        Grid::cell().id(CellId(2)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 100.0, 1e-6, "content 50 + mirrored 50");
+    approx_eq(size.height, 10.0, 1e-6, "content height");
+}
+
+#[test]
+fn natural_size_of_nested_composition_counts_mirrored_chrome() {
+    // `p` carries a 20 px title, `q` a 30 px bottom axis, and `q` sits
+    // one composition deeper than `p`. The shared title and axis rows
+    // reach across the nesting through `TrackOf` sizers, so the natural
+    // height is the full chrome sum, and solving there keeps every
+    // piece of chrome on the canvas.
+    use crate::composition::{beside, wrap, Patch, Slot};
+    let sized = |w: f64, h: f64| Cell::measured(FixedSize { w, h });
+    let build = || {
+        let p = Patch::new("p")
+            .slot(Slot::Title, sized(0.0, 20.0))
+            .slot(Slot::Panel, Cell::empty());
+        let q = Patch::new("q")
+            .slot(Slot::AxisBottom, sized(0.0, 30.0))
+            .slot(Slot::Panel, Cell::empty());
+        beside(p, beside(q, wrap("r", Cell::empty())))
+    };
+    let size = build().natural_size(96.0);
+    approx_eq(size.height, 50.0, 0.5, "title 20 + bottom axis 30");
+
+    let layout = build().solve(size, 96.0);
+    for (id, slot) in [("p", Slot::Title), ("q", Slot::AxisBottom)] {
+        let r = layout.get(id, slot).expect("chrome rect");
+        assert!(
+            r.y0 >= -0.5 && r.y1 <= size.height + 0.5,
+            "{id} {slot:?} {r:?} leaves the {}-high canvas",
+            size.height
+        );
+    }
+    let title = layout.get("p", Slot::Title).unwrap();
+    approx_eq(title.height(), 20.0, 0.5, "title keeps its height");
+    let axis = layout.get("q", Slot::AxisBottom).unwrap();
+    approx_eq(axis.height(), 30.0, 0.5, "axis keeps its height");
+}
+
+#[test]
+fn auto_multi_span_counts_percent_fixed_tracks_at_solve_size() {
+    // A 120-wide child spans a 50% Fixed column and an Auto one. At a
+    // 200 px viewport the Fixed column is 100 px, so the Auto column
+    // only has to make up the remaining 20 — not the full 120.
+    let mut root = Grid::new(
+        [
+            Track::Fixed(Extent::percent(0.5)),
+            Track::Auto,
+            Track::Fr(1.0),
+        ],
+        [Track::Fr(1.0)],
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(1, 2),
+        Cell::measured(FixedSize { w: 120.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(Placement::at(1, 2), Grid::cell().id(CellId(2)));
+    let layout = root.solve(Size::new(200.0, 100.0), 96.0);
+    let auto = layout.rect(CellId(2)).unwrap();
+    approx_eq(
+        auto.width(),
+        20.0,
+        0.5,
+        "auto column covers only the deficit",
+    );
+    let spanning = layout.rect(CellId(1)).unwrap();
+    approx_eq(spanning.width(), 120.0, 0.5, "spanning child fits exactly");
+}

@@ -45,6 +45,7 @@ use crate::layout::Cell;
 /// returns this instead — reach for the latter when the input comes
 /// from configuration rather than a literal in the calling code.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlotError {
     /// No patch with this id exists in the composition.
     UnknownPatch(String),
@@ -76,8 +77,9 @@ pub enum PlotError {
         /// The offending cell's grid column.
         col: u16,
     },
-    /// A table's column or row blessings describe more tracks than
-    /// its cells occupy.
+    /// A table describes grid tracks its cells don't reach: column or
+    /// row metadata past the last occupied column or row, or a cell
+    /// span running past the largest grid coordinate.
     TableSpecOutOfRange {
         /// The patch the table is bound to.
         patch: String,
@@ -136,7 +138,7 @@ impl std::fmt::Display for PlotError {
             ),
             PlotError::TableSpecOutOfRange { patch } => write!(
                 f,
-                "the table at {patch:?} blesses more columns or rows than its cells occupy"
+                "the table at {patch:?} describes columns or rows outside the grid its cells occupy"
             ),
             PlotError::TableColumnWeight { patch, col } => write!(
                 f,
@@ -1010,11 +1012,27 @@ fn expand_within_domain(
 /// Paint a patch's [`Slot::Background`] from `theme.background` —
 /// the patch-wide band covering panel + axes + titles + padding, but not
 /// the outer margin sized by `theme.margin`. `Element::Blank` skips
-/// both fill and border. Shared by [`Plot::draw_patch_background_into`]
-/// and [`Table::draw_into`](crate::plot::table::Table::draw_into) so a
-/// table's patch background is identical to a plot's.
+/// both fill and border. A table's patch background goes through the
+/// same painter, so it is identical to a plot's.
 pub(crate) fn paint_patch_background(
     patch_id: &str,
+    scene: &mut dyn SceneBuilder,
+    layout: &crate::composition::CompositionLayout,
+    theme: &crate::plot::theme::Theme,
+    dpi: f64,
+) {
+    paint_background_slot(patch_id, scene, layout, theme, dpi);
+}
+
+/// Paint the [`Slot::Background`] band solved for `owner_id` — a patch
+/// or a named composition — from `theme.background`: the fill, then
+/// the border under the full per-side model (widths, colors, dashes,
+/// single / double style), with fill and border rounding by the same
+/// corner radius. A side draws only where the background sets both a
+/// width and a color. `Element::Blank`, or no solved band, paints
+/// nothing.
+pub(crate) fn paint_background_slot(
+    owner_id: &str,
     scene: &mut dyn SceneBuilder,
     layout: &crate::composition::CompositionLayout,
     theme: &crate::plot::theme::Theme,
@@ -1024,27 +1042,16 @@ pub(crate) fn paint_patch_background(
         return;
     };
     // Cascade background through the rect root so partial
-    // overrides pick up theme.rect's border / linewidth fields.
+    // overrides pick up theme.rect's dash / style / radius fields.
     let bg = bg_slot.cascade(&theme.rect);
-    let defaults = crate::plot::theme::rect_concrete_defaults();
-    let Some(rect) = layout.get(patch_id, Slot::Background) else {
+    let Some(rect) = layout.get(owner_id, Slot::Background) else {
         return;
     };
     if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
         return;
     }
     use crate::geometry::Shape as _;
-    let radius_pt = bg
-        .corner_radius
-        .or(defaults.corner_radius)
-        .map(|l| l.resolve(0.0))
-        .unwrap_or(0.0);
-    let radius_px = (radius_pt * dpi / 72.0).max(0.0);
-    let path: crate::path::Path = if radius_px > 0.0 {
-        crate::primitives::rounded_rect(rect, radius_px)
-    } else {
-        rect.to_path(0.0)
-    };
+    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(&bg, dpi);
     // Fill and border are siblings under one part: "the plot background"
     // is one target, and a hover does not care which of the two
     // primitives it landed on.
@@ -1052,7 +1059,12 @@ pub(crate) fn paint_patch_background(
     scene.push_pick_scope(&crate::plot::pick::part_scope(
         crate::plot::pick::PlotPart::Background,
     ));
-    if let Some(fill) = bg.fill {
+    if let Some(fill) = &bg.fill {
+        let path: crate::path::Path = if radius_px > 0.0 {
+            crate::primitives::rounded_rect(rect, radius_px)
+        } else {
+            rect.to_path(0.0)
+        };
         let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
         scene.fill(
             crate::path::FillRule::NonZero,
@@ -1063,27 +1075,14 @@ pub(crate) fn paint_patch_background(
             crate::pick::PickId::Skip,
         );
     }
-    let lw = bg
-        .linewidth_pt
-        .or(defaults.linewidth_pt)
-        .expect("rect linewidth default");
-    let width_pt = lw.resolve(1.0);
-    if width_pt > 0.0 {
-        use crate::stroke::{Cap, Join, Stroke};
-        let stroke = Stroke::new(width_pt * dpi / 72.0)
-            .with_caps(Cap::Butt)
-            .with_join(Join::Miter);
-        let color = bg.color.or(defaults.color).expect("rect color default");
-        let brush = crate::brush::Brush::Solid(color.resolve(&theme.palette));
-        scene.stroke(
-            &stroke,
-            crate::geometry::Affine::IDENTITY,
-            &brush,
-            None,
-            &path,
-            crate::pick::PickId::Skip,
-        );
-    }
+    crate::plot::chrome::panel::stroke_rect_sides_with_radius(
+        scene,
+        &crate::plot::chrome::panel::specified_border(&bg),
+        &theme.palette,
+        rect,
+        radius_px,
+        dpi,
+    );
     scene.pop_pick_scope();
     scene.pop_pick_scope();
 }

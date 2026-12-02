@@ -623,6 +623,15 @@ impl<T: Encode> Encode for Box<T> {
     }
 }
 
+/// A borrow encodes as what it points at, so an accessor handing out
+/// `Option<&T>` writes without cloning.
+#[cfg(feature = "document-write")]
+impl<T: Encode + ?Sized> Encode for &T {
+    fn encode(&self, w: &mut Writer) {
+        (**self).encode(w);
+    }
+}
+
 #[cfg(feature = "document-read")]
 impl<T: Decode> Decode for Box<T> {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {

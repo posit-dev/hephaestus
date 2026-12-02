@@ -1,8 +1,8 @@
 //! A table beside a plot, exported as both PNG and SVG.
 //!
 //! The table occupies its own patch and styles through
-//! `theme.table` — here the default gt-like look plus a themed
-//! even-row stripe — while the plot beside it is an ordinary
+//! `theme.table` — here the default theme's gray table, matching the
+//! plot's panel, plus a themed even-row stripe — while the plot beside it is an ordinary
 //! `PointGeom` panel. Both travel in the same `PlotComposition`, so
 //! the pair is also the mixed-content smoke test for documents.
 //!
@@ -76,7 +76,7 @@ fn main() {
                 // One highlighted cell: fixed accent text, above every
                 // theme layer — body row 2, grid column 2.
                 let body_cell = if body_row == 2 && c == 1 {
-                    body_cell.fixed(hephaestus::plot::TableScaledAesthetic::Color, accent)
+                    body_cell.fixed(hephaestus::plot::TableCellAesthetic::Color, accent)
                 } else {
                     body_cell
                 };
@@ -130,12 +130,19 @@ fn main() {
         AxisPlacement::Cartesian(AxisSide::Left),
     ));
 
-    // A themed stripe: every even body row picks up a faint ink wash,
-    // everything else stays at the gt-like default.
+    // A themed stripe: every even body row picks up a faint ink wash
+    // over the body's panel-grey fill, everything else stays at the
+    // default. Mixing from `panel` rather than paper keeps the stripe
+    // a shade darker than the rows between, and moves it with the
+    // body when the palette re-levels the ramp.
     let mut theme = Theme::default();
     theme.table.body.even = TableCellTheme {
         background: Element::Set(RectElement {
-            fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.05)),
+            fill: Some(ThemeColor::mix(
+                ThemeColor::named("panel"),
+                ThemeColor::Ink,
+                0.05,
+            )),
             ..RectElement::default()
         }),
         ..TableCellTheme::default()

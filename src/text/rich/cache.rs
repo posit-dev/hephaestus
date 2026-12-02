@@ -14,6 +14,13 @@
 //! as immutable once installed; building a new one is what invalidates
 //! the entries that shaped against the old one.
 //!
+//! **Palettes are keyed by an interned id.** A palette carries a map of
+//! named colors, too costly to clone into every key and compare on
+//! every hit. Each distinct palette value gets an id no other value
+//! ever receives, so two keys compare palettes by one integer. Callers
+//! that hold the interned `Arc` ([`RichKey::shared_palette`]) skip even
+//! the value comparison interning otherwise costs.
+//!
 //! Entries are `Rc`, not `Arc`: a `RichTextRun` holds `RefCell`s and
 //! is single-threaded by construction, and rendering happens on one
 //! thread. A cache therefore isn't `Send`, which is why it lives
@@ -25,6 +32,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::run::{RichTextRun, RichTextWidth};
@@ -38,6 +46,49 @@ use crate::text::{FontFamilyEntry, TextStyle};
 /// beyond that the working set isn't reused frame to frame anyway.
 const CAPACITY: usize = 256;
 
+/// How many distinct palettes one thread keeps interned. A figure
+/// draws against one or two; past this the least recently used is
+/// forgotten, and re-interning it costs a fresh id — a cache miss for
+/// the runs keyed on the old one, never a wrong hit.
+const PALETTE_CAPACITY: usize = 16;
+
+/// Source of palette ids. Process-wide so an id names one palette
+/// value on every thread, and never reused.
+static NEXT_PALETTE_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Interned palettes, most recently used last.
+    static PALETTES: RefCell<Vec<(u64, Arc<Palette>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The id and shared handle for `palette`'s value, interning it on
+/// first sight. A reference into an interned `Arc` matches by address;
+/// anything else by value. Holding the table's own `Arc` is what makes
+/// the address match sound: no other palette can live there while the
+/// entry does.
+fn intern_palette(palette: &Palette) -> (u64, Arc<Palette>) {
+    PALETTES.with(|table| {
+        let mut table = table.borrow_mut();
+        let found = table
+            .iter()
+            .rposition(|(_, p)| std::ptr::eq(Arc::as_ptr(p), palette))
+            .or_else(|| table.iter().rposition(|(_, p)| **p == *palette));
+        if let Some(i) = found {
+            let entry = table.remove(i);
+            let out = (entry.0, Arc::clone(&entry.1));
+            table.push(entry);
+            return out;
+        }
+        let id = NEXT_PALETTE_ID.fetch_add(1, Ordering::Relaxed);
+        let shared = Arc::new(palette.clone());
+        if table.len() >= PALETTE_CAPACITY {
+            table.remove(0);
+        }
+        table.push((id, Arc::clone(&shared)));
+        (id, shared)
+    })
+}
+
 /// Everything that decides what a shaped run looks like.
 ///
 /// Compared in full on a hash hit, so a collision can't hand back the
@@ -50,7 +101,8 @@ pub struct RichKey {
     /// Pointer identity of the sheet the run resolved its selectors
     /// through.
     sheet: usize,
-    palette: Palette,
+    /// Interned id of the palette the run resolved its colors against.
+    palette: u64,
     dpi: u64,
     /// Quantized wrap width in pixels; `None` = natural.
     width: Option<i32>,
@@ -81,7 +133,7 @@ impl RichKey {
             style: style.clone(),
             brush,
             sheet: Arc::as_ptr(sheet) as usize,
-            palette: palette.clone(),
+            palette: intern_palette(palette).0,
             dpi: dpi.to_bits(),
             // Quantized to whole pixels: a solver that converges on
             // 180.0001 and one that converges on 180.0 want the same
@@ -95,6 +147,13 @@ impl RichKey {
         }
     }
 
+    /// A shared handle on `palette`'s value, for a context that keys
+    /// many runs against one palette. Handing the result back to
+    /// [`Self::new`] resolves its id by address rather than by value.
+    pub(crate) fn shared_palette(palette: &Palette) -> Arc<Palette> {
+        intern_palette(palette).1
+    }
+
     fn hash_value(&self) -> u64 {
         let mut h = DefaultHasher::new();
         self.source.hash(&mut h);
@@ -103,11 +162,7 @@ impl RichKey {
             c.to_bits().hash(&mut h);
         }
         self.sheet.hash(&mut h);
-        for anchor in [self.palette.paper, self.palette.ink, self.palette.accent] {
-            for c in anchor.components {
-                c.to_bits().hash(&mut h);
-            }
-        }
+        self.palette.hash(&mut h);
         self.dpi.hash(&mut h);
         self.width.hash(&mut h);
         self.alignment.hash(&mut h);
@@ -308,6 +363,34 @@ mod tests {
         cache.get_or_shape(key("hi", &sheet, &light), || shape("hi", &sheet, &light));
         cache.get_or_shape(key("hi", &sheet, &dark), || shape("hi", &sheet, &dark));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn a_different_named_color_is_a_different_entry() {
+        let cache = RichShapeCache::new();
+        let sheet = Arc::new(RichTextStyleSheet::new());
+        let stock = Palette::default();
+        let mut releveled = Palette::default();
+        releveled.set_named("panel", crate::style_vocab::ThemeColor::Ink);
+        cache.get_or_shape(key("hi", &sheet, &stock), || shape("hi", &sheet, &stock));
+        cache.get_or_shape(key("hi", &sheet, &releveled), || {
+            shape("hi", &sheet, &releveled)
+        });
+        assert_eq!(cache.len(), 2, "named colors are part of the key");
+    }
+
+    #[test]
+    fn equal_palettes_share_an_entry_however_they_are_held() {
+        let cache = RichShapeCache::new();
+        let sheet = Arc::new(RichTextStyleSheet::new());
+        let owned = Palette::default();
+        let shared = RichKey::shared_palette(&Palette::default());
+        let a = cache.get_or_shape(key("hi", &sheet, &owned), || shape("hi", &sheet, &owned));
+        let b = cache.get_or_shape(key("hi", &sheet, &shared), || {
+            panic!("an equal palette must hit the cache")
+        });
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(key("hi", &sheet, &owned), key("hi", &sheet, &shared));
     }
 
     #[test]

@@ -120,9 +120,18 @@ pub(crate) fn referenced_families(comp: &PlotComposition) -> (Vec<String>, Vec<G
     collect_table_theme_families(&comp.theme.table, &mut named, &mut generic);
     for table in comp.tables.values() {
         if let Some(part) = table.theme_override_ref() {
+            // The override's root text element cascades into every cell.
+            if let Some(text) = &part.text {
+                collect_font_spec(&text.font.family, &mut named, &mut generic);
+            }
             if let Some(table_part) = &part.table {
                 collect_table_theme_part_families(table_part, &mut named, &mut generic);
             }
+        }
+        // A cell's own `FontFamily` binding, which sits above the theme
+        // cascade.
+        for cell in table.cells_ref() {
+            collect_cell_aesthetic_families(cell, &comp.scales, &mut named, &mut generic);
         }
     }
     for plot in comp.plots.values().flatten() {
@@ -373,6 +382,51 @@ fn collect_channel_families(channel: &crate::plot::Channel, out: &mut BTreeSet<S
     }
 }
 
+/// Collect the family a cell's `FontFamily` binding resolves to: a raw
+/// value as given, a scaled one mapped through the composition's scales
+/// the way the table resolves it when drawing. A family name spelled as
+/// a CSS generic pins that generic, matching how the cell reads it.
+#[cfg(feature = "document-write")]
+fn collect_cell_aesthetic_families(
+    cell: &crate::plot::table::TableCell,
+    scales: &crate::plot::ScaleRegistry,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    use crate::plot::table::{CellAesthetic, TableCellAesthetic};
+
+    for (aesthetic, binding) in &cell.aesthetics {
+        if *aesthetic != TableCellAesthetic::FontFamily {
+            continue;
+        }
+        let mapped = match binding {
+            CellAesthetic::Fixed(v) => v.clone(),
+            // An unregistered scale draws nothing from the binding, so
+            // there is nothing to embed for it.
+            CellAesthetic::Scaled(v, name) => match scales.get(name) {
+                Some(scale) => scale.map(v),
+                None => continue,
+            },
+        };
+        let Some(family) = mapped.as_str() else {
+            continue;
+        };
+        let kind = match family.to_ascii_lowercase().as_str() {
+            "serif" => GenericFamilyKind::Serif,
+            "sans-serif" | "sans" => GenericFamilyKind::SansSerif,
+            "monospace" | "mono" => GenericFamilyKind::Mono,
+            "cursive" => GenericFamilyKind::Cursive,
+            "fantasy" => GenericFamilyKind::Fantasy,
+            "system-ui" => GenericFamilyKind::SystemUi,
+            _ => {
+                named.insert(family.to_string());
+                continue;
+            }
+        };
+        push_generic(generic, kind);
+    }
+}
+
 /// Resolve each family to the font files backing it.
 ///
 /// A family the writing machine can't resolve is skipped rather than
@@ -430,5 +484,69 @@ pub(crate) fn register(fonts: &EmbeddedFonts) {
     // After the files, so the names the mapping points at exist.
     for mapping in &fonts.generics {
         crate::text::set_generic_family(mapping.kind, &mapping.families);
+    }
+}
+
+#[cfg(all(test, feature = "document-write"))]
+mod tests {
+    use super::*;
+    use crate::composition::{beside, Patch};
+    use crate::plot::scale;
+    use crate::plot::table::{TableCell, TableCellAesthetic, TableCellKind};
+    use crate::plot::theme::{FontSpec, TextElement, ThemePart};
+    use crate::plot::Table;
+    use crate::scales::value::Value;
+
+    /// Every family a table can draw with is collected: the override's
+    /// root text, a raw cell binding, a scaled one mapped through the
+    /// composition's scales, and a generic spelled as a cell value.
+    #[test]
+    fn a_tables_families_are_collected() {
+        let layout = || beside(Patch::new("t"), Patch::new("u"));
+        let part = ThemePart {
+            text: Some(TextElement {
+                font: FontSpec {
+                    family: Some(FontFamily::Named(vec!["Override Sans".into()])),
+                    ..Default::default()
+                },
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let table = Table::new(&layout(), "t")
+            .cells([
+                TableCell::new(TableCellKind::Body { row: 0 }, 0, 0, "a")
+                    .fixed(TableCellAesthetic::FontFamily, "Raw Mono"),
+                TableCell::new(TableCellKind::Body { row: 0 }, 0, 1, "b").scaled(
+                    TableCellAesthetic::FontFamily,
+                    "k",
+                    "family",
+                ),
+                TableCell::new(TableCellKind::Body { row: 1 }, 1, 0, "c")
+                    .fixed(TableCellAesthetic::FontFamily, "Serif"),
+                // An unregistered scale draws nothing, so embeds nothing.
+                TableCell::new(TableCellKind::Body { row: 1 }, 1, 1, "d").scaled(
+                    TableCellAesthetic::FontFamily,
+                    "k",
+                    "missing",
+                ),
+            ])
+            .theme_override(part);
+        let comp = PlotComposition::new(&layout())
+            .add_scale(
+                "family",
+                scale::discrete([Value::from("k")]).range_strings(["Scaled Serif".into()]),
+            )
+            .with_table(table);
+
+        let (named, generic) = referenced_families(&comp);
+        for family in ["Override Sans", "Raw Mono", "Scaled Serif"] {
+            assert!(
+                named.iter().any(|n| n == family),
+                "{family} missing from {named:?}"
+            );
+        }
+        assert!(!named.iter().any(|n| n == "k" || n == "Serif"));
+        assert!(generic.contains(&GenericFamilyKind::Serif));
     }
 }

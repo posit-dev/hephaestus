@@ -9,13 +9,14 @@
 //! every chrome slot its own flat field.
 //!
 //! The cascade for a body cell walks: row parity → column parity →
-//! `body.all` (both parities via [`Alternating`]) → concrete defaults,
-//! with per-row and per-cell overrides from the table model on top.
-//! A stub cell inserts the `stub` layer above its row's parity, so
-//! stub text inherits the row's striping unless the stub overrides
-//! it. Heading roles resolve `spanner` / `column_label` / `stub_head`
-//! over `heading.all`; row-group headers and summary rows resolve
-//! their roles over `body.all`.
+//! `body.all` (both parities via [`Alternating`]) → the theme's root
+//! elements → concrete defaults. A stub cell inserts the `stub` layer
+//! above its row's parity, so stub text inherits the row's striping
+//! unless the stub overrides it. Heading kinds resolve `spanner` /
+//! `column_label` / `stub_head` over `heading.all`; row-group labels
+//! and summary cells resolve their layers over `body.all`. A cell's
+//! own aesthetics (`TableCell::aesthetics`) sit above all of it.
+//! [`TableTheme::resolved_cell`] is the one entry point.
 
 use super::cascade::Alternating;
 use super::element::{
@@ -24,50 +25,41 @@ use super::element::{
 use super::font::{FontSpec, FontWeight};
 use super::length::{Length, Margin};
 use super::palette::ThemeColor;
+use crate::plot::table::TableCellKind;
 
-/// Sparse cell theme — the text and fill of one structural region of
-/// cells: a heading role, a body row, a column, the stub, a row group,
-/// or a single overridden cell. Every field falls through when
-/// `Inherit`, exactly as on [`super::AxisTheme`].
+/// Sparse cell theme — the text, background and padding of one
+/// structural layer of cells: a heading kind, a body-row or
+/// body-column parity, the stub, row-group labels, summaries, or one
+/// cell's own aesthetics. Every field falls through when `Inherit`,
+/// exactly as on [`super::AxisTheme`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableCellTheme {
     /// Cell text.
     pub text: Element<TextElement>,
-    /// Row background fill and cell borders. A border is not stroked
+    /// Cell background fill and borders. A border is not stroked
     /// around the cell's rect: each side claims the grid edge it lies
     /// on, competing with the neighboring cell's side and with any
     /// [`TableRules`] line on that edge. The wider claim wins; ties
-    /// break toward the cell over the rule, the heading side over the
-    /// body side, and the top/left cell over the bottom/right one.
+    /// break toward a cell border over any rule, then a cell in the
+    /// `labels` region (spanners, column labels, stub head) over any
+    /// other cell, then the top/left cell over the bottom/right one.
     pub background: Element<RectElement>,
     /// Cell padding. `None` resolves to [`TableTheme::cell_padding`].
     pub padding: Option<Margin>,
 }
 
-/// The heading block cascade — `all` styles every heading row, the
-/// role layers override it per row kind.
+/// The heading block cascade — `all` styles every heading cell, the
+/// kind layers override it per cell kind.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableHeading {
-    /// Applies to every heading row.
+    /// Applies to every heading cell.
     pub all: TableCellTheme,
-    /// Spanner rows — a label spanning several columns.
+    /// Spanners — labels spanning several columns.
     pub spanner: TableCellTheme,
-    /// The column-label row.
+    /// Column labels.
     pub column_label: TableCellTheme,
     /// The corner cell above the stub column.
     pub stub_head: TableCellTheme,
-}
-
-/// Which heading row a cell sits on, for
-/// [`TableTheme::resolved_heading`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HeadingRole {
-    /// A spanner row.
-    Spanner,
-    /// The column-label row.
-    ColumnLabel,
-    /// The corner cell above the stub column.
-    StubHead,
 }
 
 /// One structural region's rules: the separators between its own rows
@@ -102,7 +94,10 @@ pub struct RegionRules {
 ///   keeps its rule. The grand summary outranks the summary on every
 ///   account. Frame paint order derives from the same rank — regions
 ///   paint in ascending rank, cell borders last — so there is one
-///   ordering, not two.
+///   ordering, not two. Ranks must be at least 3: the edge walk ranks
+///   cell-border claims 0–2 in the same space, which is what makes
+///   a cell border beat every region rule at equal width. A const
+///   assertion below the table enforces it.
 /// - `frame_within_body` — the region's frame claims only edges
 ///   internal to the body box: facing any region within the body its
 ///   frame claims; facing the body's outer border the claim delegates
@@ -145,9 +140,17 @@ macro_rules! rule_regions {
             )+
         }
 
+        // Cell-border claims take tie ranks 0–2 on the same scale;
+        // a region ranked among them would tie with a cell border
+        // instead of losing to it.
+        const _: () = {
+            $(assert!($rank >= 3, "region tie ranks start at 3");)+
+        };
+
         impl RuleRegion {
-            /// Every region, in declaration order.
-            pub const ALL: &'static [RuleRegion] = &[$(RuleRegion::$variant),+];
+            /// The number of regions, for tables indexed by
+            /// `region as usize`.
+            pub(crate) const COUNT: usize = [$(RuleRegion::$variant),+].len();
 
             /// The region's cascade parent — the region its interiors
             /// and frame fall through to next, ending at `All`.
@@ -160,7 +163,8 @@ macro_rules! rule_regions {
             /// The region's tie rank on a competing claim — lower
             /// wins. Frame paint order is ascending rank, so the more
             /// specific region's frame draws first and the table box
-            /// last.
+            /// last. Always at least 3: ranks 0–2 belong to cell-border
+            /// claims, which beat every region at equal width.
             pub fn rank(self) -> u8 {
                 match self {
                     $(RuleRegion::$variant => $rank,)+
@@ -265,7 +269,7 @@ pub enum FrameSide {
 
 impl FrameSide {
     /// The side's index into `[top, right, bottom, left]` arrays.
-    pub fn index(self) -> usize {
+    pub(crate) fn index(self) -> usize {
         match self {
             FrameSide::Top => 0,
             FrameSide::Right => 1,
@@ -284,8 +288,7 @@ pub enum InteriorOrientation {
     Vertical,
 }
 
-/// Which rule to resolve, for [`TableTheme::resolved_frame_side`] and
-/// [`TableTheme::resolved_interior`].
+/// Which rule to resolve, for [`TableTheme::resolved_rule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RulePosition {
     /// A side of a region's frame.
@@ -327,33 +330,31 @@ pub struct ResolvedTableCells {
 }
 
 impl ResolvedTableCells {
-    /// Merge a sparse per-row or per-cell override over this resolved
-    /// row, per field. `Inherit` leaves the resolved value untouched;
-    /// `Blank` hides (no text, or no fill); `Set` merges per field.
-    /// This is the outermost layer of the cascade, above every
-    /// structural role.
-    pub fn with_override(&self, o: &TableCellTheme) -> ResolvedTableCells {
-        let text = match (&o.text, &self.text) {
+    /// Merge a cell's own aesthetics over its resolved style, per
+    /// field. `Inherit` leaves the resolved value untouched; `Blank`
+    /// hides (no text, or no fill); `Set` merges per field. This is
+    /// the outermost layer of the cascade, above every structural
+    /// layer.
+    pub(crate) fn with_override(self, o: &TableCellTheme) -> ResolvedTableCells {
+        let text = match (&o.text, self.text) {
             (Element::Blank, _) => None,
             (Element::Set(v), base) => {
-                let base = base
-                    .clone()
-                    .unwrap_or_else(crate::plot::theme::text_concrete_defaults);
+                let base = base.unwrap_or_else(crate::plot::theme::text_concrete_defaults);
                 Some(v.cascade(&base))
             }
-            (Element::Inherit, base) => base.clone(),
+            (Element::Inherit, base) => base,
         };
-        let background = match (&o.background, &self.background) {
+        let background = match (&o.background, self.background) {
             (Element::Blank, _) => None,
             (Element::Set(v), base) => {
                 // An empty base, not the concrete defaults: the
                 // override sets exactly what it names, and the
                 // defaults' 1pt border would otherwise conjure a
                 // border on every side the override left alone.
-                let base = base.clone().unwrap_or_default();
+                let base = base.unwrap_or_default();
                 Some(v.cascade(&base))
             }
-            (Element::Inherit, base) => base.clone(),
+            (Element::Inherit, base) => base,
         };
         ResolvedTableCells {
             text,
@@ -368,13 +369,21 @@ impl ResolvedTableCells {
 /// title / subtitle / caption / footnotes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableTheme {
-    /// Table title, above the heading block.
+    /// Text of [`TableCellKind::Title`] cells.
+    ///
+    /// [`TableCellKind::Title`]: crate::plot::TableCellKind::Title
     pub title: Element<TextElement>,
-    /// Table subtitle, below the title.
+    /// Text of [`TableCellKind::Subtitle`] cells.
+    ///
+    /// [`TableCellKind::Subtitle`]: crate::plot::TableCellKind::Subtitle
     pub subtitle: Element<TextElement>,
-    /// Table caption, below the body.
+    /// Text of [`TableCellKind::Caption`] cells.
+    ///
+    /// [`TableCellKind::Caption`]: crate::plot::TableCellKind::Caption
     pub caption: Element<TextElement>,
-    /// Footnotes, below the caption — one full-width row each.
+    /// Text of [`TableCellKind::Footnote`] cells.
+    ///
+    /// [`TableCellKind::Footnote`]: crate::plot::TableCellKind::Footnote
     pub footnote: Element<TextElement>,
     /// Heading-block cascade: `all` → spanner / column-label /
     /// stub-head.
@@ -385,21 +394,25 @@ pub struct TableTheme {
     /// Body-column cascade, the second parity axis. A body cell
     /// resolves its row parity above its column parity above
     /// `body.all`, so column striping shows through wherever the row
-    /// layers set nothing.
+    /// layers set nothing. Parity counts from the first non-stub
+    /// column, the way row parity counts from the first body row:
+    /// stub columns never take a column layer and don't shift the
+    /// parity of the body columns after them.
     pub columns: Alternating<TableCellTheme>,
     /// Stub-column cells, resolved above the cell's body-row parity
     /// layer so a stub inherits its row's striping unless it sets a
     /// background of its own.
     pub stub: TableCellTheme,
-    /// Row-group header rows, resolved over `body.all` — group labels
-    /// read as part of the body unless styled otherwise.
+    /// Row-group labels, full-width and stub-placed alike, resolved
+    /// over `body.all` — group labels read as part of the body unless
+    /// styled otherwise.
     pub row_group: TableCellTheme,
-    /// Summary rows, resolved over `body.all` for the same reason.
+    /// Summary cells, resolved over `body.all` for the same reason.
     /// The rules separating a summary run from the body live in
     /// [`TableRules::summary`], not here — a cell border would draw
     /// between consecutive summary rows too.
     pub summary: TableCellTheme,
-    /// Grand summary rows, resolved over `summary` — the summary look
+    /// Grand summary cells, resolved over `summary` — the summary look
     /// unless styled otherwise.
     pub grand_summary: TableCellTheme,
     /// The rules between regions.
@@ -554,12 +567,13 @@ impl TableTheme {
     /// boxing each grand summary run, and a 2px vertical at the
     /// stub's right edge; a 1px rule between body rows. The body
     /// itself carries no frame: the labels' bottom rule closes it
-    /// above, and its bottom edge above the footnotes stays open. Adjacent spanners' rules
-    /// are trimmed apart by a 6pt gap. Headings bottom-align onto
-    /// their separator rules and pad tighter than the body; title,
-    /// subtitle and caption are centered; stub cells right-align
-    /// against the data they name; no fills anywhere. The px
-    /// sizes read as pt at 96dpi (2px = 1.5pt).
+    /// above, and its bottom edge above the footnotes stays open.
+    /// Adjacent spanners' rules are trimmed apart by a 6pt gap.
+    /// Headings bottom-align onto their separator rules and pad
+    /// tighter than the body; title, subtitle and caption are
+    /// centered; stub cells right-align against the data they name;
+    /// no fills anywhere. The px sizes read as pt at 96dpi (2px =
+    /// 1.5pt).
     pub fn gt() -> Self {
         // gt's greys, as paper → ink mixes so a palette swap moves
         // them: #333 text, #d3d3d3 internal rules and the darker
@@ -1155,7 +1169,7 @@ impl Default for TableTheme {
     }
 }
 
-/// Cascade a chain of sparse `Element<T>` layers, given least
+/// Cascade a chain of sparse `Element<T>` layers, given most
 /// specific first, merging per field where several layers `Set`.
 /// `Blank` at any layer short-circuits to `None` — it never falls
 /// through.
@@ -1164,13 +1178,12 @@ where
     T: Clone + MergeOver + 'a,
 {
     let mut acc: Option<T> = None;
-    // Walk most specific first: the accumulated value merges *over*
-    // each less specific parent.
-    for layer in layers.into_iter().collect::<Vec<_>>().into_iter().rev() {
+    // The accumulated value merges *over* each less specific parent.
+    for layer in layers {
         match layer {
             Element::Set(v) => {
                 acc = Some(match acc {
-                    Some(child) => child.merge_over(&v.clone()),
+                    Some(child) => child.merge_over(v),
                     None => v.clone(),
                 });
             }
@@ -1218,7 +1231,7 @@ impl TableCellTheme {
             if matches!(child, Element::Blank) || matches!(parent, Element::Blank) {
                 return Element::Blank;
             }
-            match cascade_layers([parent, child]) {
+            match cascade_layers([child, parent]) {
                 Some(v) => Element::Set(v),
                 None => Element::Inherit,
             }
@@ -1232,71 +1245,80 @@ impl TableCellTheme {
 }
 
 impl TableTheme {
-    /// Resolve a heading row's style for the given role, cascading
-    /// role → `heading.all` → the theme's root elements → concrete
-    /// defaults.
-    pub fn resolved_heading(
+    /// Resolve a cell's style from its kind — the single entry point
+    /// the table renderer reads. `body_col` is the cell's 0-based
+    /// column ordinal among the non-stub columns, which only body
+    /// cells read (column-striping parity; the first column after
+    /// the stub is column 0). The cascade per kind:
+    ///
+    /// - heading kinds (spanner, column label, stub head): the kind's
+    ///   `heading` layer → `heading.all`;
+    /// - body: row parity → column parity → `body.all`;
+    /// - stub: `stub` → row parity → `body.all`, so striping shows
+    ///   through unless the stub sets a background;
+    /// - row-group labels: `row_group` → `body.all`;
+    /// - summary: `summary` → `body.all`; grand summary:
+    ///   `grand_summary` → `summary` → `body.all`;
+    ///
+    /// each then through the theme's root elements and the concrete
+    /// defaults. The four free-text kinds (title, subtitle, caption,
+    /// footnote) resolve through [`Self::resolved_text_slot`] instead,
+    /// carry no background, and take their padding from the matching
+    /// `*_padding` field.
+    pub fn resolved_cell(
         &self,
-        role: HeadingRole,
+        kind: TableCellKind,
+        body_col: usize,
         theme: &super::theme::Theme,
     ) -> ResolvedTableCells {
-        let role_layer = match role {
-            HeadingRole::Spanner => &self.heading.spanner,
-            HeadingRole::ColumnLabel => &self.heading.column_label,
-            HeadingRole::StubHead => &self.heading.stub_head,
+        let text_slot = |slot: &Element<TextElement>,
+                         shared: &Element<TextElement>,
+                         padding: Margin| ResolvedTableCells {
+            text: Self::resolved_text_slot(slot, shared, theme),
+            background: None,
+            padding: Some(padding),
         };
-        self.resolve_row(&role_layer.over(&self.heading.all), theme)
-    }
-
-    /// Resolve a body cell's style by 0-based row and column index,
-    /// cascading row parity → column parity → `body.all` → the
-    /// theme's root elements → concrete defaults.
-    pub fn resolved_body(
-        &self,
-        row: usize,
-        col: usize,
-        theme: &super::theme::Theme,
-    ) -> ResolvedTableCells {
-        let [all, row_parity] = self.body.layers(row);
-        let [_, col_parity] = self.columns.layers(col);
-        self.resolve_row(&row_parity.over(&col_parity.over(all)), theme)
-    }
-
-    /// Resolve a row-group header row's style, cascading
-    /// `row_group` → `body.all` → the root elements → concrete defaults.
-    pub fn resolved_row_group(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
-        self.resolve_row(&self.row_group.over(&self.body.all), theme)
-    }
-
-    /// Resolve a summary row's style, cascading `summary` →
-    /// `body.all` → the root elements → concrete defaults.
-    pub fn resolved_summary(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
-        self.resolve_row(&self.summary.over(&self.body.all), theme)
-    }
-
-    /// Resolve a grand summary row's style, cascading
-    /// `grand_summary` → `summary` → `body.all` → the root elements →
-    /// concrete defaults.
-    pub fn resolved_grand_summary(&self, theme: &super::theme::Theme) -> ResolvedTableCells {
-        self.resolve_row(
-            &self.grand_summary.over(&self.summary.over(&self.body.all)),
-            theme,
-        )
-    }
-
-    /// Resolve a stub cell's style by 0-based body row index. The
-    /// `stub` layer sits above the row's parity layer, so striping
-    /// shows through unless the stub sets a background.
-    pub fn resolved_stub(&self, row: usize, theme: &super::theme::Theme) -> ResolvedTableCells {
-        let [all, parity] = self.body.layers(row);
-        self.resolve_row(&self.stub.over(&parity.over(all)), theme)
+        let layer = match kind {
+            TableCellKind::Title => {
+                return text_slot(&self.title, &theme.title, self.title_padding)
+            }
+            TableCellKind::Subtitle => {
+                return text_slot(&self.subtitle, &theme.subtitle, self.subtitle_padding)
+            }
+            TableCellKind::Caption => {
+                return text_slot(&self.caption, &theme.caption, self.caption_padding)
+            }
+            TableCellKind::Footnote => {
+                return text_slot(&self.footnote, &Element::Inherit, self.footnote_padding)
+            }
+            TableCellKind::Spanner => self.heading.spanner.over(&self.heading.all),
+            TableCellKind::ColumnLabel => self.heading.column_label.over(&self.heading.all),
+            TableCellKind::StubHead => self.heading.stub_head.over(&self.heading.all),
+            TableCellKind::Body { row } => {
+                let [all, row_parity] = self.body.layers(row);
+                let [_, col_parity] = self.columns.layers(body_col);
+                row_parity.over(&col_parity.over(all))
+            }
+            TableCellKind::Stub { row } => {
+                let [all, parity] = self.body.layers(row);
+                self.stub.over(&parity.over(all))
+            }
+            TableCellKind::RowGroup | TableCellKind::StubRowGroup => {
+                self.row_group.over(&self.body.all)
+            }
+            TableCellKind::Summary { .. } => self.summary.over(&self.body.all),
+            TableCellKind::GrandSummary { .. } => {
+                self.grand_summary.over(&self.summary.over(&self.body.all))
+            }
+        };
+        Self::resolve_through_roots(&layer, theme)
     }
 
     /// Resolve a region's interior separators, cascading the region
     /// slot over its ancestors' — the lineage walk from the region
     /// table, ending at `all` — and the result through the theme's
     /// root line. `None` means no rule is drawn there.
-    pub fn resolved_interior(
+    fn resolved_interior(
         &self,
         region: RuleRegion,
         orientation: InteriorOrientation,
@@ -1309,8 +1331,7 @@ impl TableTheme {
                 InteriorOrientation::Vertical => &rules.vertical,
             }
         };
-        let layers: Vec<_> = region.lineage().map(slot).collect();
-        cascade_layers(layers.into_iter().rev())
+        cascade_layers(region.lineage().map(slot))
             .map(|l| l.cascade(&theme.line).cascade(&line_concrete_defaults()))
     }
 
@@ -1340,21 +1361,21 @@ impl TableTheme {
     /// region table, ending at `all` — and the result through the
     /// theme's root rect. `None` means no rule is drawn there; a side
     /// whose width resolves to zero is not drawn either.
-    pub fn resolved_frame_side(
+    fn resolved_frame_side(
         &self,
         region: RuleRegion,
         side: FrameSide,
         theme: &super::theme::Theme,
     ) -> Option<ResolvedRule> {
-        let layers: Vec<_> = region
-            .lineage()
-            .map(|r| &self.rules.region(r).frame)
-            .collect();
-        Self::resolve_rect_side(layers.into_iter().rev(), side, theme)
+        Self::resolve_rect_side(
+            region.lineage().map(|r| &self.rules.region(r).frame),
+            side,
+            theme,
+        )
     }
 
     /// Per-side resolution for a rect-backed rule slot: the slot chain
-    /// over the root rect, then the side's `border_widths_pt` entry
+    /// (most specific first) over the root rect, then the side's `border_widths_pt` entry
     /// over the rect's `linewidth_pt` over the root line and the
     /// concrete defaults — a frame is a rect stroked like a line, so
     /// its stroke fields terminate at the root line.
@@ -1411,25 +1432,28 @@ impl TableTheme {
         Some(merged.cascade(&text_concrete_defaults()))
     }
 
-    /// Shared tail of the resolvers: cascade the region's elements
-    /// through the theme's root elements and the concrete defaults.
-    /// The root rect is border- and fill-inert, so cascading a cell
-    /// background through it only fills fields the layer left unset —
-    /// never a fill or border the layer didn't ask for.
-    fn resolve_row(&self, row: &TableCellTheme, theme: &super::theme::Theme) -> ResolvedTableCells {
-        let text = match &row.text {
+    /// Cascade an already-layered cell theme through the theme's
+    /// root elements and the concrete defaults. The root rect is
+    /// border- and fill-inert, so cascading a cell background through
+    /// it only fills fields the layer left unset — never a fill or
+    /// border the layer didn't ask for.
+    fn resolve_through_roots(
+        layer: &TableCellTheme,
+        theme: &super::theme::Theme,
+    ) -> ResolvedTableCells {
+        let text = match &layer.text {
             Element::Blank => None,
             Element::Set(v) => Some(v.cascade(&theme.text).cascade(&text_concrete_defaults())),
             Element::Inherit => Some(theme.text.clone().cascade(&text_concrete_defaults())),
         };
-        let background = match &row.background {
+        let background = match &layer.background {
             Element::Set(r) => Some(r.cascade(&theme.rect)),
             Element::Blank | Element::Inherit => None,
         };
         ResolvedTableCells {
             text,
             background,
-            padding: row.padding,
+            padding: layer.padding,
         }
     }
 }

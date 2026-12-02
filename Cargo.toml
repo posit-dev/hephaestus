@@ -125,7 +125,7 @@ window = ["dep:winit"]
 # wgpu needs anyway.
 # Only `wasm32` compiles the host itself — `wgpu::SurfaceTarget::Canvas`
 # exists solely there — so on any other target the gate is inert.
-canvas = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
+canvas = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 # Optional datetime-library interop on the scales layer: `From` impls
 # between its temporal newtypes (`Date` / `DateTime` / `Time` / `Duration`)
 # and the matching types in the named library. All three default off —
@@ -236,7 +236,6 @@ winit = { version = "0.30", optional = true }
 # `wasm32`, but declared unconditionally so `--features canvas` still builds
 # (inertly) on a native target rather than failing to resolve.
 wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = [
     "Window",

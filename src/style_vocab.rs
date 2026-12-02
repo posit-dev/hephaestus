@@ -198,7 +198,7 @@ impl Default for Margin {
 /// | `"strip_text"` | 0.9 (grey10) | strip and table row-group text |
 /// | `"tick"` | 0.8 (grey20) | tick marks, `bw()`'s borders |
 /// | `"tick_text"` | 0.7 (grey30) | tick labels |
-/// | `"grid"` | 0.0 (paper) | panel grid lines, the gray table's rules |
+/// | `"grid"` | 0.0 (paper) | panel grid lines, the default table's rules |
 #[derive(Debug, Clone, PartialEq)]
 pub struct Palette {
     /// Background anchor.
@@ -210,6 +210,11 @@ pub struct Palette {
     /// Named colors addressable as [`ThemeColor::Named`]. Definitions
     /// may reference the anchors, mixes and other named colors; an
     /// unknown name or a reference cycle resolves to `ink`.
+    ///
+    /// Held by value, so cloning a palette clones the map. Hot paths
+    /// that key on a palette — the rich-text shaping cache — intern it
+    /// once and compare by id rather than cloning or comparing the map
+    /// per lookup.
     pub named: std::collections::BTreeMap<String, ThemeColor>,
 }
 

@@ -42,6 +42,9 @@ cargo run --example hello                                # renders examples/hell
 cargo run --example svg_export --features svg            # one plot as both SVG and PNG, for side-by-side review
 cargo run --example table --features svg                 # a table beside a plot, as both SVG and PNG
 cargo run --example pdf_export --features pdf,vello,png  # the same plot as both PDF and PNG
+cargo run --example markdown_measure --features svg      # markdown table with a rowspanned cell, sized to content
+cargo run --example theme_gallery                        # every built-in theme against one plot-plus-table composition
+cargo run --example table_anatomy                        # an anatomy-chrome table beside a fully-chromed plot, at natural size
 cargo check --no-default-features --features document-read,svg  # renderer-free: document in, SVG out
 cargo check --no-default-features --features document-read,pdf  # …and document in, PDF out
 cargo run --example image_formats --features jpeg,tiff,webp  # all four raster writers

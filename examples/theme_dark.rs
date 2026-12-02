@@ -1,6 +1,8 @@
-//! Demonstrates `Theme::dark()` — the inverted palette form of the
-//! default theme. Same chrome structure, swapped paper / ink anchors;
-//! every element that references the palette flips automatically.
+//! Demonstrates `Theme::invert()` on the default theme — the same
+//! chrome structure with the paper / ink anchors swapped, so every
+//! element that references the palette flips automatically. (For
+//! ggplot2's `theme_dark`, a light canvas around a dark panel, see
+//! `Theme::dark()`.)
 
 use hephaestus::backend::vello::VelloRenderer;
 use hephaestus::color::{rgb8, Color};

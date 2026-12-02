@@ -16,7 +16,7 @@ use super::cascade::PerChannel;
 use super::element::{Element, LineElement, RectElement};
 use super::length::{Length, Margin};
 use super::palette::{Palette, ThemeColor};
-use super::theme::Theme;
+use super::theme::{Theme, HALF_LINE_PT};
 use crate::color::Color;
 
 impl Theme {
@@ -26,7 +26,6 @@ impl Theme {
     /// and a near-black strip with grey90 text; text, titles and the
     /// plot canvas stay as in `theme_grey`. For a palette-inverted
     /// theme instead, use [`Theme::invert`].
-    #[allow(clippy::field_reassign_with_default)]
     pub fn dark() -> Self {
         let mut t = Theme::default();
         // theme_dark is theme_grey with different grey levels: restate
@@ -61,7 +60,6 @@ impl Theme {
 
     /// White panel with a grey20 border, grey92 grid lines, and a
     /// bordered grey85 strip. Mirrors ggplot2's `theme_bw()`.
-    #[allow(clippy::field_reassign_with_default)]
     pub fn bw() -> Self {
         let mut t = Theme::default();
         // The border is the tick marks' grey, the grid the panel's:
@@ -223,7 +221,6 @@ impl Theme {
         // With the padding gone, the title and subtitle take their
         // breathing room as a top margin instead of the default
         // bottom one.
-        const HALF_LINE_PT: f64 = super::element::DEFAULT_TEXT_SIZE_PT / 2.0;
         if let Element::Set(title) = &mut t.title {
             title.margin = Some(Margin::new(
                 Length::Abs(HALF_LINE_PT),

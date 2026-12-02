@@ -447,6 +447,49 @@ fn rect_element_cascade_reanchors_per_side_fields_on_a_child_scalar() {
             Some(ThemeColor::Ink),
         ]
     );
+
+    // A child that sets only scalars, with no per-side arrays of its
+    // own, re-anchors too: every side takes the child's scalar, none
+    // the parent's per-side values.
+    let white = ThemeColor::Fixed(crate::color::Color::WHITE);
+    let parent = RectElement {
+        color: Some(ThemeColor::Ink),
+        linewidth_pt: Some(Length::Abs(1.0)),
+        linetype: Some(std::sync::Arc::from([])),
+        style: Some(LineStyle::Single),
+        border_colors: Some([Some(ThemeColor::Accent), None, None, None]),
+        border_widths_pt: Some([Some(Length::Abs(0.0)), None, None, None]),
+        border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
+        border_styles: Some([Some(LineStyle::Double), None, None, None]),
+        ..RectElement::default()
+    };
+    let dashed = crate::linetype::dashed();
+    let child_scalars = RectElement {
+        color: Some(white.clone()),
+        linewidth_pt: Some(Length::Abs(2.0)),
+        linetype: Some(dashed.clone()),
+        style: Some(LineStyle::Double),
+        ..RectElement::default()
+    };
+    let merged = child_scalars.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        std::array::from_fn(|_| Some(white.clone()))
+    );
+    assert_eq!(merged.side_widths_pt(), [Some(Length::Abs(2.0)); 4]);
+    assert_eq!(
+        merged.side_linetypes(),
+        std::array::from_fn(|_| Some(dashed.clone()))
+    );
+    assert_eq!(merged.side_styles(), [Some(LineStyle::Double); 4]);
+
+    // A child setting neither scalars nor arrays keeps the parent's
+    // per-side values.
+    let merged = RectElement::default().cascade(&parent);
+    assert_eq!(merged.border_colors, parent.border_colors);
+    assert_eq!(merged.border_widths_pt, parent.border_widths_pt);
+    assert_eq!(merged.border_linetypes, parent.border_linetypes);
+    assert_eq!(merged.border_styles, parent.border_styles);
 }
 
 #[test]
@@ -475,8 +518,9 @@ fn bw_table_rules_halve_and_recolor() {
     assert_eq!(interior.linewidth_pt, Length::Abs(0.25));
     assert_eq!(interior.color, ThemeColor::named("tick"));
 
-    // The body frame is sideless in every theme: no rule closes the
-    // body box, in bw either.
+    // The default body frame is sideless, and bw keeps it so: no rule
+    // closes the body box. (Only classic() sets one, its top and
+    // bottom.)
     let frame = theme
         .table
         .resolved_rule(
@@ -489,7 +533,7 @@ fn bw_table_rules_halve_and_recolor() {
     // The spanner underline joins the other rules' color and width.
     let spanner = theme
         .table
-        .resolved_heading(HeadingRole::Spanner, &theme)
+        .resolved_cell(crate::plot::TableCellKind::Spanner, 0, &theme)
         .background
         .expect("bw draws a spanner underline");
     assert_eq!(

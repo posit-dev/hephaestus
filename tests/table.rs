@@ -11,7 +11,7 @@ use hephaestus::geometry::Size;
 use hephaestus::plot::theme::{
     Element, LineElement, RectElement, TableCellTheme, TableTheme, ThemeColor,
 };
-use hephaestus::plot::{PlotComposition, Table, TableCell, TableCellKind};
+use hephaestus::plot::{PlotComposition, Table, TableCell, TableCellAesthetic, TableCellKind};
 use hephaestus::scene::recording::{Op, RecordingScene};
 
 /// Render the composition and keep the recorded ops.
@@ -265,7 +265,7 @@ fn a_fixed_fill_paints_exactly_one_background() {
         cell(Body { row: 0 }, 1, 1, "1.0"),
         cell(Body { row: 1 }, 2, 0, "b"),
         cell(Body { row: 1 }, 2, 1, "2.5")
-            .fixed(hephaestus::plot::TableScaledAesthetic::Fill, accent),
+            .fixed(hephaestus::plot::TableCellAesthetic::Fill, accent),
     ]);
     let mut view = PlotComposition::new(&comp()).with_table(table);
     gt_table(&mut view);
@@ -284,7 +284,7 @@ fn a_scaled_text_size_resizes_the_cells_text() {
     let table = Table::new(&comp(), "summary").cells([
         cell(Body { row: 0 }, 0, 0, "small"),
         cell(Body { row: 1 }, 1, 0, "large").scaled(
-            hephaestus::plot::TableScaledAesthetic::TextSize,
+            hephaestus::plot::TableCellAesthetic::TextSize,
             10.0_f64,
             "sizes",
         ),
@@ -312,7 +312,7 @@ fn a_scaled_text_size_resizes_the_cells_text() {
 
 #[test]
 fn a_string_scale_drives_the_font_axes() {
-    use hephaestus::plot::TableScaledAesthetic::FontStyle;
+    use hephaestus::plot::TableCellAesthetic::FontStyle;
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
     let table = Table::new(&comp(), "summary").cells([
@@ -346,7 +346,7 @@ fn a_string_scale_drives_the_font_axes() {
 
 #[test]
 fn a_string_alignment_shifts_the_text() {
-    use hephaestus::plot::TableScaledAesthetic::Align;
+    use hephaestus::plot::TableCellAesthetic::Align;
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
     let with_align = |align: &str| {
@@ -373,13 +373,69 @@ fn a_string_alignment_shifts_the_text() {
 }
 
 #[test]
+fn an_align_binding_beats_the_align_field() {
+    use hephaestus::plot::theme::HAlign;
+    use hephaestus::plot::TableCellAesthetic::Align;
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let glyph_x = |c: TableCell| {
+        let mut view = PlotComposition::new(&comp()).with_table(
+            Table::new(&comp(), "summary")
+                .column_width(0, hephaestus::layout::Extent::px(200.0))
+                .cells([c]),
+        );
+        draw_calls(&mut view, 500, 300)
+            .iter()
+            .find_map(|op| match op {
+                Op::DrawGlyphs(run) => run.glyphs.first().map(|g| g.x),
+                _ => None,
+            })
+            .expect("a glyph run")
+    };
+    let field = glyph_x(cell(Body { row: 0 }, 0, 0, "cell").align(HAlign::Start));
+    let bound = glyph_x(
+        cell(Body { row: 0 }, 0, 0, "cell")
+            .align(HAlign::Start)
+            .fixed(Align, "end"),
+    );
+    assert!(
+        bound > field + 50.0,
+        "the binding end-aligns over the field's start: field {field}, bound {bound}"
+    );
+}
+
+#[test]
+fn a_nan_font_weight_keeps_the_inherited_weight() {
+    use hephaestus::plot::TableCellAesthetic::FontWeight;
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut view =
+        PlotComposition::new(&comp()).with_table(Table::new(&comp(), "summary").cells([
+            cell(Body { row: 0 }, 0, 0, "plain"),
+            cell(Body { row: 1 }, 1, 0, "nan").fixed(FontWeight, f64::NAN),
+        ]));
+    let weights: Vec<_> = draw_calls(&mut view, 500, 300)
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) => Some(run.source.as_ref()?.font.weight),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(weights.len(), 2, "one run per cell");
+    assert_eq!(
+        weights[0], weights[1],
+        "a NaN weight applies nothing: {weights:?}"
+    );
+}
+
+#[test]
 fn a_later_aesthetic_binding_wins() {
-    use hephaestus::plot::TableScaledAesthetic::Fill;
+    use hephaestus::plot::TableCellAesthetic::Fill;
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
     // Scaled first, then raw over it: the raw value wins.
     let table = Table::new(&comp(), "summary").cells([cell(Body { row: 0 }, 0, 0, "a")
-        .scaled_fill(0.0_f64, "heat")
+        .scaled(TableCellAesthetic::Fill, 0.0_f64, "heat")
         .fixed(Fill, hephaestus::color::rgb8(0, 128, 0))]);
     let mut view = PlotComposition::new(&comp())
         .add_scale(
@@ -882,9 +938,9 @@ fn scaled_fill_view() -> PlotComposition {
         cell(ColumnLabel, 0, 0, "Id"),
         cell(ColumnLabel, 0, 1, "Value"),
         cell(Body { row: 0 }, 1, 0, "a"),
-        cell(Body { row: 0 }, 1, 1, "1.0").scaled_fill(0.0_f64, "heat"),
+        cell(Body { row: 0 }, 1, 1, "1.0").scaled(TableCellAesthetic::Fill, 0.0_f64, "heat"),
         cell(Body { row: 1 }, 2, 0, "b"),
-        cell(Body { row: 1 }, 2, 1, "2.0").scaled_fill(10.0_f64, "heat"),
+        cell(Body { row: 1 }, 2, 1, "2.0").scaled(TableCellAesthetic::Fill, 10.0_f64, "heat"),
     ]);
     let mut view = PlotComposition::new(&comp())
         .add_scale(
@@ -932,7 +988,7 @@ fn a_scaled_color_recolors_the_cells_text() {
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
     let table = Table::new(&comp(), "summary").cells([
         cell(Body { row: 0 }, 0, 0, "plain"),
-        cell(Body { row: 1 }, 1, 0, "scaled").scaled_color(10.0_f64, "heat"),
+        cell(Body { row: 1 }, 1, 0, "scaled").scaled(TableCellAesthetic::Color, 10.0_f64, "heat"),
     ]);
     let mut view = PlotComposition::new(&comp())
         .add_scale(
@@ -974,7 +1030,7 @@ fn a_raw_aesthetic_beats_the_theme_cascade() {
     // would paint this cell; the raw aesthetic wins over the cascade.
     let mut view = PlotComposition::new(&comp()).with_table(
         Table::new(&comp(), "summary").cells([cell(Body { row: 1 }, 0, 0, "a")
-            .fixed(hephaestus::plot::TableScaledAesthetic::Fill, accent)]),
+            .fixed(hephaestus::plot::TableCellAesthetic::Fill, accent)]),
     );
     view.update_theme(|theme| {
         theme.table.body.even = TableCellTheme {
@@ -998,8 +1054,11 @@ fn a_raw_aesthetic_beats_the_theme_cascade() {
 fn an_unregistered_scaled_name_draws_nothing_and_validates() {
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
-    let table = Table::new(&comp(), "summary")
-        .cells([cell(Body { row: 0 }, 0, 0, "a").scaled_fill(1.0_f64, "nope")]);
+    let table = Table::new(&comp(), "summary").cells([cell(Body { row: 0 }, 0, 0, "a").scaled(
+        TableCellAesthetic::Fill,
+        1.0_f64,
+        "nope",
+    )]);
     let mut view = PlotComposition::new(&comp()).with_table(table);
     gt_table(&mut view);
     let issues = view.validate();
@@ -1149,7 +1208,7 @@ fn a_string_valign_aesthetic_moves_the_cells_text() {
     let bottom = label_y(
         cell(Body { row: 0 }, 0, 0, "lbl")
             .span(2, 1)
-            .fixed(hephaestus::plot::TableScaledAesthetic::Valign, "bottom"),
+            .fixed(hephaestus::plot::TableCellAesthetic::Valign, "bottom"),
     );
     assert!(
         bottom > plain + 5.0,
@@ -1405,6 +1464,57 @@ fn column_parity_stripes_columns() {
     assert_eq!(fills, 2, "one fill per even-column body cell");
 }
 
+#[test]
+fn column_parity_counts_from_the_first_body_column() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    // A stub column then three body columns: the even layer takes the
+    // second body column (grid column 2), not grid columns 1 and 3.
+    let mut cells = vec![
+        cell(StubHead, 0, 0, ""),
+        cell(ColumnLabel, 0, 1, "A"),
+        cell(ColumnLabel, 0, 2, "B"),
+        cell(ColumnLabel, 0, 3, "C"),
+    ];
+    for r in 0..2u16 {
+        let row = r as usize;
+        cells.push(cell(Stub { row }, r + 1, 0, "s"));
+        for c in 1..4u16 {
+            cells.push(cell(Body { row }, r + 1, c, "v"));
+        }
+    }
+    let mut view = PlotComposition::new(&comp())
+        .with_table(Table::new(&comp(), "summary").cells(cells).stub_column(0));
+    gt_table(&mut view);
+    let accent = ThemeColor::Accent.resolve(&hephaestus::plot::theme::Palette::default());
+    view.update_theme(|theme| {
+        theme.table.columns.even = TableCellTheme {
+            background: Element::Set(RectElement {
+                fill: Some(ThemeColor::Accent),
+                ..RectElement::default()
+            }),
+            ..TableCellTheme::default()
+        };
+    });
+    let ops = draw_calls(&mut view, 600, 300);
+    let fills: Vec<f64> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Fill {
+                brush: hephaestus::brush::Brush::Solid(c),
+                path,
+                ..
+            } if *c == accent => Some(hephaestus::path::bounding_box(path).x0),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fills.len(), 2, "one even body column times two rows");
+    assert!(
+        (fills[0] - fills[1]).abs() < 1e-6,
+        "both fills sit in the same column: {fills:?}"
+    );
+}
+
 /// The load-bearing document test: a composition mixing a plot and a
 /// table round-trips, and the reloaded composition emits exactly the
 /// same draw calls at sizes the writer never saw — the table's cells
@@ -1426,12 +1536,12 @@ fn a_mixed_composition_round_trips_through_a_document() {
             cell(ColumnLabel, 2, 1, "Value"),
             cell(RowGroup, 3, 0, "grp").span(1, 2),
             cell(Body { row: 0 }, 4, 0, "a"),
-            // Scaled and raw aesthetics must travel too.
-            cell(Body { row: 0 }, 4, 1, "1.0").scaled_fill(1.0_f64, "heat"),
+            // Scaled and fixed aesthetics must travel too.
+            cell(Body { row: 0 }, 4, 1, "1.0").scaled(TableCellAesthetic::Fill, 1.0_f64, "heat"),
             cell(Body { row: 1 }, 5, 0, "b"),
             cell(Body { row: 1 }, 5, 1, "2.5")
-                .fixed(hephaestus::plot::TableScaledAesthetic::Fill, accent)
-                .scaled_color(2.0_f64, "heat"),
+                .fixed(hephaestus::plot::TableCellAesthetic::Fill, accent)
+                .scaled(TableCellAesthetic::Color, 2.0_f64, "heat"),
             cell(Summary { row: 0 }, 6, 0, "All"),
             cell(Summary { row: 0 }, 6, 1, "3.5"),
             cell(GrandSummary { row: 0 }, 7, 0, "Grand"),
@@ -1704,8 +1814,8 @@ fn a_cell_border_claims_its_four_edges() {
     let table = Table::new(&comp(), "summary").cells([
         cell(ColumnLabel, 0, 0, "h"),
         cell(Body { row: 0 }, 1, 0, "a")
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderColor, red)
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderWidth, 3.0),
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderColor, red)
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderWidth, 3.0),
         cell(Body { row: 1 }, 2, 0, "b"),
     ]);
     let mut view = PlotComposition::new(&comp()).with_table(table);
@@ -1777,8 +1887,8 @@ fn a_narrower_cell_border_loses_the_edge_to_a_rule() {
         cell(ColumnLabel, 0, 0, "h"),
         cell(ColumnLabel, 0, 1, "i"),
         cell(Body { row: 0 }, 1, 0, "a")
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderColor, red)
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderWidth, 0.5),
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderColor, red)
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderWidth, 0.5),
         cell(Body { row: 0 }, 1, 1, "b"),
     ]);
     let mut view = PlotComposition::new(&comp()).with_table(table);
@@ -1930,11 +2040,8 @@ fn a_subtitle_border_claims_the_frame_top() {
     let mut cells = fixture();
     cells[1] = cell(TableCellKind::Subtitle, 1, 0, "Four sessions")
         .span(1, 4)
-        .fixed(hephaestus::plot::TableScaledAesthetic::BorderColor, red)
-        .fixed(
-            hephaestus::plot::TableScaledAesthetic::BorderWidthBottom,
-            3.0,
-        );
+        .fixed(hephaestus::plot::TableCellAesthetic::BorderColor, red)
+        .fixed(hephaestus::plot::TableCellAesthetic::BorderWidthBottom, 3.0);
     let table = Table::new(&comp(), "summary").cells(cells).stub_column(0);
     let mut view = PlotComposition::new(&comp()).with_table(table);
     let ops = draw_calls(&mut view, 700, 400);
@@ -2022,8 +2129,8 @@ fn a_per_side_cell_border_draws_only_that_side_on_that_cell() {
     let red = hephaestus::color::Color::from_rgb8(255, 0, 0);
     let table = Table::new(&comp(), "summary").cells([
         cell(Body { row: 0 }, 0, 0, "a")
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderColor, red)
-            .fixed(hephaestus::plot::TableScaledAesthetic::BorderWidthTop, 2.0),
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderColor, red)
+            .fixed(hephaestus::plot::TableCellAesthetic::BorderWidthTop, 2.0),
         cell(Body { row: 1 }, 1, 0, "b"),
     ]);
     let mut view = PlotComposition::new(&comp()).with_table(table);
@@ -2909,11 +3016,11 @@ fn nested_group_table(comp: &hephaestus::composition::Composition) -> Table {
         // recorded output.
         cell(StubRowGroup, 1, 0, "Adelie")
             .span(6, 1)
-            .fixed(hephaestus::plot::TableScaledAesthetic::Fill, green),
+            .fixed(hephaestus::plot::TableCellAesthetic::Fill, green),
         cell(StubRowGroup, 1, 1, "Torgersen").span(3, 1),
         cell(StubRowGroup, 4, 1, "Biscoe")
             .span(3, 1)
-            .fixed(hephaestus::plot::TableScaledAesthetic::Fill, blue),
+            .fixed(hephaestus::plot::TableCellAesthetic::Fill, blue),
     ];
     for r in 0..6u16 {
         cells.push(cell(Body { row: r as usize }, 1 + r, 2, "x"));
@@ -3425,7 +3532,7 @@ fn anatomy_chrome_round_trips_through_a_document() {
     let table = reloaded.table("t").expect("table survived");
     assert!(table.has_anatomy_chrome(), "the flag travels");
     assert_eq!(
-        table.align_to_of(),
+        table.aligned_to(),
         Some(hephaestus::plot::theme::AlignTo::Plot),
         "the alignment travels"
     );
@@ -4010,6 +4117,41 @@ fn a_non_positive_fr_weight_is_refused() {
     let mut view =
         PlotComposition::new(&comp()).with_table(two_col_table(&comp(), "x").column_fr(1, 0.0));
     draw_calls(&mut view, 400, 300);
+}
+
+#[test]
+#[should_panic(expected = "fr weight")]
+fn a_non_finite_fr_weight_is_refused() {
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let mut view = PlotComposition::new(&comp())
+        .with_table(two_col_table(&comp(), "x").column_fr(1, f64::INFINITY));
+    draw_calls(&mut view, 400, 300);
+}
+
+#[test]
+fn an_fr_column_wide_enough_for_its_text_draws_one_line() {
+    // The solver probes the cell's height at widths that wrap before
+    // settling on one that doesn't; the draw must still lay the text
+    // out on its natural single line.
+    let comp = || hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+    let mut view =
+        PlotComposition::new(&comp()).with_table(two_col_table(&comp(), LONG).column_fr(1, 1.0));
+    let ops = draw_calls(&mut view, 2000, 300);
+    let ys: Vec<f32> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) if run.glyphs.len() > 20 => {
+                Some(run.glyphs.iter().map(|g| g.y).collect::<Vec<_>>())
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(!ys.is_empty(), "the long cell draws");
+    assert!(
+        ys.iter().all(|&y| (y - ys[0]).abs() < 1e-3),
+        "every glyph sits on one baseline: {ys:?}"
+    );
 }
 
 #[cfg(feature = "document")]

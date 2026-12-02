@@ -48,7 +48,7 @@ pub use axis::{
 pub use cascade::{Alternating, PerChannel, Sided};
 pub use element::{
     line_concrete_defaults, rect_concrete_defaults, text_concrete_defaults, AlignTo, Element,
-    HAlign, LineElement, LineStyle, RectElement, Rotation, TextElement, VAlign,
+    HAlign, LineElement, LineStyle, RectElement, Rotation, Substrokes, TextElement, VAlign,
     DEFAULT_LINEWIDTH_PT, DEFAULT_TEXT_LINEHEIGHT, DEFAULT_TEXT_SIZE_PT,
 };
 pub use font::{
@@ -63,7 +63,7 @@ pub use length::{pt, rel, Length, Margin};
 pub use palette::{Palette, ThemeColor};
 pub use plot::{PlotTheme, PlotThemePart, DEFAULT_LEGEND_GAP_PT, DEFAULT_LEGEND_SPACING_PT};
 pub use table::{
-    FrameSide, HeadingRole, InteriorOrientation, RegionRules, ResolvedRule, ResolvedTableCells,
-    RulePosition, RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart,
+    FrameSide, InteriorOrientation, RegionRules, ResolvedRule, ResolvedTableCells, RulePosition,
+    RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart,
 };
 pub use theme::{SharedTheme, Theme, ThemePart};

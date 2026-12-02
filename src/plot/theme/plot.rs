@@ -37,7 +37,10 @@ pub struct PlotTheme {
     // ── Panel chrome ───────────────────────────────────────────────
     /// Panel background — the plotting area's fill.
     pub panel_background: Element<RectElement>,
-    /// Panel border — outline drawn around the panel. Fill is ignored.
+    /// Panel border — outline drawn around the panel. Its fill and
+    /// corner radius are ignored: the outline takes its radius from
+    /// [`Self::panel_background`], so it always traces the fill and the
+    /// clip.
     pub panel_border: Element<RectElement>,
     /// Major grid lines, per channel.
     pub panel_grid_major: PerChannel<LineElement>,
@@ -90,8 +93,6 @@ impl Default for PlotTheme {
     fn default() -> Self {
         use super::axis::axis_concrete_defaults;
         use super::element::Rotation;
-
-        const HALF_LINE_PT: f64 = super::element::DEFAULT_TEXT_SIZE_PT / 2.0;
 
         // The grey anchors are named palette colors, so one
         // `Palette::set_named` re-levels the panel, grid, strip and
@@ -146,7 +147,7 @@ impl Default for PlotTheme {
                 angle: Some(Rotation::Along),
                 ..TextElement::default()
             }),
-            strip_padding: Margin::all(Length::Abs(HALF_LINE_PT)),
+            strip_padding: Margin::all(Length::Abs(super::theme::HALF_LINE_PT)),
 
             geom: GeomTheme::default(),
         }
