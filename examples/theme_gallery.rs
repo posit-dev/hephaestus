@@ -5,6 +5,10 @@
 //! stub head, stub column, two row groups, body rows, two stacked
 //! summary rows, a grand summary row, caption and a footnote.
 //!
+//! The table reserves the patch's shared anatomical bands for its
+//! title, subtitle and caption, so they align with the plot's, and
+//! its composition column sizes to the table's width.
+//!
 //! One PNG per theme: `examples/theme_gallery_<name>.png`, cleared
 //! to the theme's own paper so `dark()` reads as intended.
 //!
@@ -17,9 +21,10 @@ use hephaestus::color::{rgb8, Color};
 use hephaestus::composition::{beside, Composition, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
+use hephaestus::layout::Track;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::chrome::legend::{Legend, LegendKeySpec};
-use hephaestus::plot::theme::{HAlign, Theme, VAlign};
+use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom, Table, TableCell, TableCellKind};
 use hephaestus::scales::chrome::{AxisSide, LegendSide};
 use hephaestus::scales::value::Value;
@@ -29,7 +34,8 @@ use hephaestus::Renderer;
 const CATS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 
 fn comp() -> Composition {
-    beside(Patch::new("summary"), Patch::new("price"))
+    // The table's column sizes to the table; the plot takes the rest.
+    beside(Patch::new("summary"), Patch::new("price")).widths(vec![Track::Auto, Track::Fr(1.0)])
 }
 
 /// The table. Grid, 4 columns (0 = stub):
@@ -118,7 +124,10 @@ fn make_table() -> Table {
     );
     cells.push(cell(Caption, grid_row + 1, 0, "Source: simulated data").span(1, 4));
 
-    let mut table = Table::new(&comp(), "summary").cells(cells).stub_column(0);
+    let mut table = Table::new(&comp(), "summary")
+        .cells(cells)
+        .stub_column(0)
+        .anatomy_chrome(true);
     for (row, group) in group_tags {
         table = table.row_group(row, group);
     }
@@ -198,11 +207,6 @@ fn main() {
     let mut renderer = VelloRenderer::new().expect("vello renderer init");
     for (name, theme) in themes {
         let paper: Color = theme.palette.paper;
-        // The table patch is wider than the table; center the table
-        // within it.
-        let mut theme = theme;
-        theme.table.halign = HAlign::Center;
-        theme.table.valign = VAlign::Middle;
         let mut view = PlotComposition::new(&comp())
             .theme(theme)
             .add_scale("time", scale::continuous(0.0..=100.0))

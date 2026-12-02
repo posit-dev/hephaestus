@@ -475,15 +475,16 @@ fn bw_table_rules_halve_and_recolor() {
     assert_eq!(interior.linewidth_pt, Length::Abs(0.25));
     assert_eq!(interior.color, ThemeColor::named("tick"));
 
+    // The body frame is sideless in every theme: no rule closes the
+    // body box, in bw either.
     let frame = theme
         .table
         .resolved_rule(
             RulePosition::Frame(RuleRegion::Body, FrameSide::Bottom),
             &theme,
         )
-        .expect("bw draws a body bottom rule");
-    assert_eq!(frame.linewidth_pt, Length::Abs(0.75));
-    assert_eq!(frame.color, ThemeColor::named("tick"));
+        .expect("the body frame resolves");
+    assert_eq!(frame.linewidth_pt, Length::Abs(0.0));
 
     // The spanner underline joins the other rules' color and width.
     let spanner = theme

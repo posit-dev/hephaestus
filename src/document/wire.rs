@@ -54,7 +54,8 @@ pub(crate) const VERSION_MAJOR: u16 = 3;
 ///
 /// Major 3 adds the critical `TABL` chunk (tables in a composition)
 /// and the trailing `plot` / `table` sub-theme fields on the `Theme`
-/// and `ThemePart` records.
+/// and `ThemePart` records. Its `TableRules` record holds one
+/// `RegionRules` per region, the row-group separator included.
 #[cfg(feature = "document-write")]
 pub(crate) const VERSION_MINOR: u16 = 0;
 

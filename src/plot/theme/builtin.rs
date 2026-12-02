@@ -194,8 +194,21 @@ impl Theme {
         // the typography unpinned: every text slot and cell inherits
         // the theme's shared elements rather than gt's own sizes,
         // #333 and centered alignment, so the table's text reads
-        // exactly like the plot's.
+        // exactly like the plot's. One addition over gt: the body
+        // box closes with a light 1.5pt rule along its top and
+        // bottom edges.
         t.table = gt_inheriting_text();
+        let light = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 44.0 / 255.0);
+        t.table.rules.body.frame = Element::Set(RectElement {
+            border_widths_pt: Some([
+                Some(Length::Abs(1.5)),
+                Some(Length::Abs(0.0)),
+                Some(Length::Abs(1.5)),
+                Some(Length::Abs(0.0)),
+            ]),
+            border_colors: Some([Some(light.clone()), None, Some(light.clone()), None]),
+            ..RectElement::default()
+        });
         t
     }
 
@@ -272,7 +285,10 @@ impl Theme {
 /// slots fall back to the theme's shared title / subtitle / caption
 /// and root text, and every cell-text color pin (gt's #333) is
 /// dropped so the root text's color flows through. Structural
-/// styling — gt's rules, paddings and alignment — is untouched.
+/// styling — gt's rules, paddings and alignment — is untouched,
+/// except that the body, row-group and summary cells take the default
+/// table's rel(0.8) text size, so the table's rows space exactly as
+/// the other built-in themes' do.
 fn gt_inheriting_text() -> super::table::TableTheme {
     let mut table = super::table::TableTheme::gt();
     table.title = Element::Inherit;
@@ -292,6 +308,15 @@ fn gt_inheriting_text() -> super::table::TableTheme {
             text.color = None;
         }
     }
+    for cell in [
+        &mut table.body.all,
+        &mut table.row_group,
+        &mut table.summary,
+    ] {
+        if let Element::Set(text) = &mut cell.text {
+            text.size_pt = Some(Length::Rel(0.8));
+        }
+    }
     table
 }
 
@@ -308,7 +333,7 @@ fn recolor_grid_rules(table: &mut super::table::TableTheme, color: ThemeColor) {
     };
     line(&mut table.rules.body.horizontal);
     line(&mut table.rules.stub.vertical);
-    line(&mut table.rules.row_group);
+    line(&mut table.rules.row_group.horizontal);
     for frame in [
         &mut table.rules.body.frame,
         &mut table.rules.stub.frame,
@@ -349,7 +374,7 @@ fn scale_rule_widths(table: &mut super::table::TableTheme, factor: f64) {
     for line in [
         &mut table.rules.body.horizontal,
         &mut table.rules.stub.vertical,
-        &mut table.rules.row_group,
+        &mut table.rules.row_group.horizontal,
     ] {
         if let Element::Set(line) = line {
             if let Some(w) = &mut line.linewidth_pt {

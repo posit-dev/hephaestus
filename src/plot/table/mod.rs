@@ -1053,22 +1053,11 @@ impl Table {
                 TableCellKind::Footnote | TableCellKind::Caption => RuleRegion::Footer,
             }
         };
-        // Tie ranks for the regions — the gt attribution: the
-        // subtitle → labels edge belongs to the labels block, the
+        // Tie ranks come from the region table — the gt attribution:
+        // the subtitle → labels edge belongs to the labels block, the
         // stub | body edge to the stub, and the summary | grand
         // summary edge to the grand summary that marks it.
-        let rank = |region: RuleRegion| -> u8 {
-            match region {
-                RuleRegion::Labels => 3,
-                RuleRegion::Header => 4,
-                RuleRegion::Stub => 5,
-                RuleRegion::Body => 6,
-                RuleRegion::GrandSummary => 7,
-                RuleRegion::Summary => 8,
-                RuleRegion::Footer => 9,
-                RuleRegion::All => 10,
-            }
-        };
+        let rank = RuleRegion::rank;
 
         let bbox = solved.bounding_box();
 
@@ -1303,15 +1292,16 @@ impl Table {
                     .cells
                     .iter()
                     .any(|c| c.rect.x0 <= x0 && c.rect.x1 >= x1 && c.rect.y0 < y && y < c.rect.y1);
-                const ROW_GROUP_RULE: u8 = 3;
+                const ROW_GROUP: RulePosition =
+                    RulePosition::Interior(RuleRegion::RowGroup, InteriorOrientation::Horizontal);
                 if row_group_boundary
                     && !in_cell_interior
                     && gridded_box.is_some_and(|g| x0 >= g.x0 && x1 <= g.x1)
                 {
                     consider!(
-                        rule_width(RulePosition::RowGroup),
-                        ROW_GROUP_RULE,
-                        EdgeStyle::Rule(RulePosition::RowGroup),
+                        rule_width(ROW_GROUP),
+                        RuleRegion::RowGroup.rank(),
+                        EdgeStyle::Rule(ROW_GROUP),
                     );
                 }
                 // Same region on both sides: the region's interior
@@ -1328,16 +1318,32 @@ impl Table {
                         );
                     }
                     (a, b) => {
-                        for (region, side) in [
-                            a.map(|r| (r, FrameSide::Bottom)),
-                            b.map(|r| (r, FrameSide::Top)),
+                        for (region, side, facing) in [
+                            a.map(|r| (r, FrameSide::Bottom, b)),
+                            b.map(|r| (r, FrameSide::Top, a)),
                         ]
                         .into_iter()
                         .flatten()
                         {
+                            // A region inside the body participates
+                            // only in rules internal to the full body
+                            // region: facing any region of the body —
+                            // body itself or one of its descendants —
+                            // its frame claims; facing the edge of the
+                            // body, the claim delegates to the body's
+                            // frame, so the box closes with the body's
+                            // own border.
+                            let (region, tie_rank) = if region.frame_within_body() {
+                                match facing {
+                                    Some(f) if f.is_within_body() => (region, rank(region)),
+                                    _ => (RuleRegion::Body, rank(RuleRegion::Body)),
+                                }
+                            } else {
+                                (region, rank(region))
+                            };
                             consider!(
                                 rule_width(RulePosition::Frame(region, side)),
-                                rank(region),
+                                tie_rank,
                                 EdgeStyle::Rule(RulePosition::Frame(region, side)),
                             );
                         }
@@ -1413,6 +1419,24 @@ impl Table {
         // trims horizontal strokes only, and the inset spanner edges
         // would otherwise spawn spurious interior column rules.
         let track_rects: Vec<Rect> = solved.cells.iter().map(|c| c.rect).collect();
+        // The right edges of the stub columns, keyed by bits. A
+        // summary cell sitting in a stub column is summary region, so
+        // the stub | body edge inside a summary run is a same-region
+        // interior and the stub's separator would stop at the run;
+        // these edges re-claim it there.
+        let stub_rights: std::collections::HashSet<u64> = solved
+            .cells
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.kind,
+                    TableCellKind::Stub { .. }
+                        | TableCellKind::StubRowGroup
+                        | TableCellKind::StubHead
+                )
+            })
+            .map(|c| c.rect.x1.to_bits())
+            .collect();
         let mut xs: Vec<f64> = track_rects.iter().flat_map(|r| [r.x0, r.x1]).collect();
         xs.sort_by(f64::total_cmp);
         xs.dedup();
@@ -1484,6 +1508,20 @@ impl Table {
                 );
 
                 best = None;
+                // The stub separator runs through a summary or grand
+                // summary run: the edge is a same-region interior
+                // there (the run's stub-column cell is summary region),
+                // so the stub's frame right side re-claims it.
+                if stub_rights.contains(&x.to_bits())
+                    && matches!(left_region, Some(r) if r.frame_within_body())
+                    && left_region == right_region
+                {
+                    consider!(
+                        rule_width(RulePosition::Frame(RuleRegion::Stub, FrameSide::Right)),
+                        rank(RuleRegion::Stub),
+                        EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Stub, FrameSide::Right)),
+                    );
+                }
                 match (left_region, right_region) {
                     (Some(a), Some(b)) if a == b => {
                         consider!(
@@ -1696,20 +1734,15 @@ impl Table {
                 kind,
             } => draw_cell(scene, *color, *width_px, linetype, *style, *kind, from, to),
         };
+        // Horizontal interiors first, then verticals, then frames in
+        // ascending rank — the region table's one ordering — with
+        // cell borders on top.
         let rule_order = |style: &EdgeStyle| -> u8 {
             match style {
                 EdgeStyle::Rule(RulePosition::Interior(_, InteriorOrientation::Horizontal)) => 0,
-                EdgeStyle::Rule(RulePosition::RowGroup) => 0,
                 EdgeStyle::Rule(RulePosition::Interior(_, InteriorOrientation::Vertical)) => 1,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Labels, _)) => 2,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Header, _)) => 3,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Stub, _)) => 4,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Body, _)) => 5,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Summary, _)) => 6,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::GrandSummary, _)) => 7,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::Footer, _)) => 8,
-                EdgeStyle::Rule(RulePosition::Frame(RuleRegion::All, _)) => 9,
-                EdgeStyle::Cell { .. } => 10,
+                EdgeStyle::Rule(RulePosition::Frame(region, _)) => 2 + region.rank(),
+                EdgeStyle::Cell { .. } => u8::MAX,
             }
         };
         let mut ordered: Vec<(&EdgeStyle, crate::geometry::Point, crate::geometry::Point)> =
@@ -1731,8 +1764,91 @@ impl Table {
                 ));
             }
         }
-        ordered.sort_by_key(|(style, _, _)| rule_order(style));
+        // Intersections follow CSS's border-collapse precedence: the
+        // wider border wins the crossing, a double border beats a
+        // solid one of the same width, and the loser is clipped at
+        // the winner's band rather than painting through it — so a
+        // grand summary's double rule cuts through the stub
+        // separator instead of being crossed by it.
+        let info = |style: &EdgeStyle| -> (f64, bool) {
+            match style {
+                EdgeStyle::Rule(pos) => (
+                    rule_width(*pos),
+                    table_theme
+                        .resolved_rule(*pos, theme)
+                        .is_some_and(|r| r.style == crate::plot::theme::LineStyle::Double),
+                ),
+                EdgeStyle::Cell {
+                    width_px, style, ..
+                } => (*width_px, *style == crate::plot::theme::LineStyle::Double),
+            }
+        };
+        let mut clipped: Vec<(&EdgeStyle, crate::geometry::Point, crate::geometry::Point)> =
+            Vec::new();
         for (style, from, to) in &ordered {
+            let vertical = from.x == to.x;
+            let (w, double) = info(style);
+            let (lo, hi) = if vertical {
+                (from.y.min(to.y), from.y.max(to.y))
+            } else {
+                (from.x.min(to.x), from.x.max(to.x))
+            };
+            // The bands where a stronger crossing segment covers this
+            // one: strictly wider, or double against solid at the
+            // same width.
+            let mut bands: Vec<(f64, f64)> = ordered
+                .iter()
+                .filter(|(_, ofrom, oto)| (ofrom.x == oto.x) != vertical)
+                .filter_map(|(ostyle, ofrom, oto)| {
+                    let (ow, odouble) = info(ostyle);
+                    let wins = ow > w + 1e-9 || ((ow - w).abs() <= 1e-9 && odouble && !double);
+                    if !wins {
+                        return None;
+                    }
+                    let cross = if vertical {
+                        let (hx0, hx1) = (ofrom.x.min(oto.x), ofrom.x.max(oto.x));
+                        (from.x > hx0 && from.x < hx1).then_some(ofrom.y)
+                    } else {
+                        let (vy0, vy1) = (ofrom.y.min(oto.y), ofrom.y.max(oto.y));
+                        (from.y > vy0 && from.y < vy1).then_some(ofrom.x)
+                    };
+                    cross.map(|c| (c - ow / 2.0, c + ow / 2.0))
+                })
+                .collect();
+            bands.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cur = lo;
+            let mut push_piece = |a: f64, b: f64| {
+                let (from, to) = if vertical {
+                    (
+                        crate::geometry::Point::new(from.x, a),
+                        crate::geometry::Point::new(to.x, b),
+                    )
+                } else {
+                    (
+                        crate::geometry::Point::new(a, from.y),
+                        crate::geometry::Point::new(b, to.y),
+                    )
+                };
+                clipped.push((style, from, to));
+            };
+            for (b0, b1) in bands {
+                // A band outside the segment clips nothing.
+                if b1 <= lo || b0 >= hi {
+                    continue;
+                }
+                let (b0, b1) = (b0.max(lo), b1.min(hi));
+                if b0 > cur {
+                    push_piece(cur, b0);
+                }
+                cur = cur.max(b1);
+            }
+            if cur < hi {
+                push_piece(cur, hi);
+            }
+        }
+
+        clipped.sort_by_key(|(style, _, _)| rule_order(style));
+        for (style, from, to) in &clipped {
             emit(scene, style, *from, *to);
         }
     }
