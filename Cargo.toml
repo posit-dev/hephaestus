@@ -329,6 +329,12 @@ required-features = ["svg", "vello", "png"]
 name = "pattern_origin"
 required-features = ["svg", "vello", "png"]
 
+# Every built-in theme against one fixed composition, as one PNG per
+# theme — a visual review aid, not a renderable artifact elsewhere.
+[[example]]
+name = "theme_gallery"
+required-features = ["vello", "png"]
+
 [[example]]
 name = "axis_title_inside"
 required-features = ["vello", "png"]
