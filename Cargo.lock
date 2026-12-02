@@ -1034,7 +1034,6 @@ dependencies = [
  "vello_common",
  "vello_hybrid",
  "wasm-bindgen",
- "wasm-bindgen-futures",
  "web-sys",
  "wgpu",
  "winit",

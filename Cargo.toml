@@ -125,7 +125,7 @@ window = ["dep:winit"]
 # wgpu needs anyway.
 # Only `wasm32` compiles the host itself — `wgpu::SurfaceTarget::Canvas`
 # exists solely there — so on any other target the gate is inert.
-canvas = ["dep:wasm-bindgen", "dep:wasm-bindgen-futures", "dep:js-sys", "dep:web-sys"]
+canvas = ["dep:wasm-bindgen", "dep:js-sys", "dep:web-sys"]
 # Optional datetime-library interop on the scales layer: `From` impls
 # between its temporal newtypes (`Date` / `DateTime` / `Time` / `Duration`)
 # and the matching types in the named library. All three default off —
@@ -236,7 +236,6 @@ winit = { version = "0.30", optional = true }
 # `wasm32`, but declared unconditionally so `--features canvas` still builds
 # (inertly) on a native target rather than failing to resolve.
 wasm-bindgen = { version = "0.2", optional = true }
-wasm-bindgen-futures = { version = "0.4", optional = true }
 js-sys = { version = "0.3", optional = true }
 web-sys = { version = "0.3", optional = true, features = [
     "Window",
@@ -294,6 +293,17 @@ required-features = ["vello", "png"]
 name = "svg_export"
 required-features = ["svg", "vello", "png"]
 
+# A table beside a plot, as both SVG and PNG — `svg` for the vector half.
+[[example]]
+name = "table"
+required-features = ["svg", "vello", "png"]
+
+# Markdown table cells must measure like plain ones — a regression
+# reproducer kept as a visual check.
+[[example]]
+name = "markdown_measure"
+required-features = ["svg"]
+
 # The same shape as `svg_export`, and for the same reason: the PDF and
 # the PNG come from one composition so the pair can be compared.
 [[example]]
@@ -317,6 +327,17 @@ required-features = ["svg", "vello", "png"]
 [[example]]
 name = "pattern_origin"
 required-features = ["svg", "vello", "png"]
+
+# Every built-in theme against one fixed composition, as one PNG per
+# theme — a visual review aid, not a renderable artifact elsewhere.
+[[example]]
+name = "theme_gallery"
+required-features = ["vello", "png"]
+
+# A fully-chromed table beside a fully-chromed plot, as one PNG.
+[[example]]
+name = "table_anatomy"
+required-features = ["vello", "png"]
 
 [[example]]
 name = "axis_title_inside"
@@ -531,7 +552,7 @@ name = "theme_geom_defaults"
 required-features = ["vello", "png"]
 
 [[example]]
-name = "theme_plot_background"
+name = "theme_background"
 required-features = ["vello", "png"]
 
 [[example]]

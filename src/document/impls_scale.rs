@@ -24,8 +24,6 @@ use super::DocumentError;
 use crate::plot::scale::LabelSpec;
 use crate::plot::scale::{BreaksSpec, MinorBreaksSpec, Scale, ScaleRegistry, ScaleTypeKind};
 use crate::scales::break_target::BreakTarget;
-#[cfg(feature = "document-read")]
-use crate::scales::breaks::DEFAULT_BREAK_COUNT;
 use crate::scales::breaks::{CalendarUnit, TemporalInterval};
 use crate::scales::direction::Direction;
 use crate::scales::input::InputRange;
@@ -168,8 +166,6 @@ impl Encode for Scale {
                 .template()
                 .map(|t| t.source().to_string())
                 .encode(w);
-            // Trailing: readers from before these fields existed skip
-            // them.
             self.na_value().clone().encode(w);
             self.break_target().encode(w);
             // `generation` and the break memo are not written: the counter
@@ -182,14 +178,7 @@ impl Encode for Scale {
 #[cfg(feature = "document-read")]
 impl Decode for Scale {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        // Hand-rolled record framing rather than `read_record`: the
-        // trailing `na_value` predates nobody, so the reader needs the
-        // record's end to tell "absent from an older document" apart
-        // from "present" — a blind read would consume the next record's
-        // bytes instead of failing.
-        let len = r.count()?;
-        let end = r.pos() + len;
-        let out = (|r: &mut Reader<'_>| {
+        super::codec::read_record(r, "Scale", |r| {
             let kind = ScaleTypeKind::decode(r)?;
             let transform = Transform::decode(r)?;
             let input = Option::<InputRange>::decode(r)?;
@@ -201,20 +190,8 @@ impl Decode for Scale {
             let direction = Direction::decode(r)?;
             let renames = Vec::<(Value, Option<String>)>::decode(r)?;
             let template = Option::<String>::decode(r)?;
-            // Trailing fields, oldest first. A document written before
-            // `na_value` existed ends the record here; missing data
-            // mapped to `Value::Null` and the target was the default
-            // count then.
-            let na_value = if r.pos() < end {
-                Value::decode(r)?
-            } else {
-                Value::Null
-            };
-            let break_target = if r.pos() < end {
-                BreakTarget::decode(r)?
-            } else {
-                BreakTarget::Count(DEFAULT_BREAK_COUNT)
-            };
+            let na_value = Value::decode(r)?;
+            let break_target = BreakTarget::decode(r)?;
 
             let mut labels = LabelSpec::new();
             for (v, label) in renames {
@@ -289,9 +266,7 @@ impl Decode for Scale {
             }
 
             Ok(s)
-        })(r)?;
-        r.skip_to(end, "Scale")?;
-        Ok(out)
+        })
     }
 }
 
@@ -328,6 +303,7 @@ mod tests {
     use super::*;
     use crate::color::{rgba, ColorSpace};
     use crate::plot::scale;
+    use crate::scales::breaks::DEFAULT_BREAK_COUNT;
     use crate::scales::value::Value;
 
     /// Every value a `Scale` accessor can report, checked field by
@@ -545,6 +521,8 @@ mod tests {
             Direction::Forward.encode(w);
             Vec::<(Value, Option<String>)>::new().encode(w);
             Option::<String>::None.encode(w);
+            Value::Null.encode(w);
+            BreakTarget::Count(DEFAULT_BREAK_COUNT).encode(w);
         });
 
         let bytes = w.finish();
@@ -578,6 +556,8 @@ mod tests {
             Direction::Forward.encode(w);
             Vec::<(Value, Option<String>)>::new().encode(w);
             Option::<String>::None.encode(w);
+            Value::Null.encode(w);
+            BreakTarget::Count(DEFAULT_BREAK_COUNT).encode(w);
         });
 
         let bytes = w.finish();

@@ -623,6 +623,15 @@ impl<T: Encode> Encode for Box<T> {
     }
 }
 
+/// A borrow encodes as what it points at, so an accessor handing out
+/// `Option<&T>` writes without cloning.
+#[cfg(feature = "document-write")]
+impl<T: Encode + ?Sized> Encode for &T {
+    fn encode(&self, w: &mut Writer) {
+        (**self).encode(w);
+    }
+}
+
 #[cfg(feature = "document-read")]
 impl<T: Decode> Decode for Box<T> {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
@@ -693,6 +702,32 @@ impl<V: Decode> Decode for std::collections::HashMap<String, V> {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
         let n = r.count()?;
         let mut out = std::collections::HashMap::with_capacity(n);
+        for _ in 0..n {
+            let k = String::decode(r)?;
+            out.insert(k, V::decode(r)?);
+        }
+        Ok(out)
+    }
+}
+
+/// `BTreeMap` iterates in key order already, so the deterministic-bytes
+/// rule needs no sort of its own.
+#[cfg(feature = "document-write")]
+impl<V: Encode> Encode for std::collections::BTreeMap<String, V> {
+    fn encode(&self, w: &mut Writer) {
+        w.varint(self.len() as u64);
+        for (k, v) in self {
+            k.encode(w);
+            v.encode(w);
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl<V: Decode> Decode for std::collections::BTreeMap<String, V> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let n = r.count()?;
+        let mut out = std::collections::BTreeMap::new();
         for _ in 0..n {
             let k = String::decode(r)?;
             out.insert(k, V::decode(r)?);

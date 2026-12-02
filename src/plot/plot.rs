@@ -45,6 +45,7 @@ use crate::layout::Cell;
 /// returns this instead — reach for the latter when the input comes
 /// from configuration rather than a literal in the calling code.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PlotError {
     /// No patch with this id exists in the composition.
     UnknownPatch(String),
@@ -58,6 +59,56 @@ pub enum PlotError {
     ///
     /// [`LegendSide::InPanel`]: crate::scales::chrome::LegendSide::InPanel
     InPanelLegendUnsupported,
+    /// Two table cells claim the same grid position.
+    TableCellOverlap {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The contested grid row.
+        row: u16,
+        /// The contested grid column.
+        col: u16,
+    },
+    /// A table cell spans zero rows or columns.
+    TableCellSpan {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The offending cell's grid row.
+        row: u16,
+        /// The offending cell's grid column.
+        col: u16,
+    },
+    /// A table describes grid tracks its cells don't reach: column or
+    /// row metadata past the last occupied column or row, or a cell
+    /// span running past the largest grid coordinate.
+    TableSpecOutOfRange {
+        /// The patch the table is bound to.
+        patch: String,
+    },
+    /// A table column's `fr` weight is zero, negative, or non-finite.
+    TableColumnWeight {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The offending grid column.
+        col: usize,
+    },
+    /// Two cells in one grid row name different body-row ordinals.
+    TableRowOrdinal {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The grid row in disagreement.
+        row: u16,
+    },
+    /// With [`Table::anatomy_chrome`] on, a title/subtitle cell sits
+    /// below a body row, a caption cell above one, or a row span
+    /// crosses one of those boundaries.
+    ///
+    /// [`Table::anatomy_chrome`]: crate::plot::table::Table::anatomy_chrome
+    TableChromePlacement {
+        /// The patch the table is bound to.
+        patch: String,
+        /// The offending cell's grid row.
+        row: u16,
+    },
 }
 
 impl std::fmt::Display for PlotError {
@@ -76,6 +127,30 @@ impl std::fmt::Display for PlotError {
             PlotError::InPanelLegendUnsupported => write!(
                 f,
                 "an in-panel legend anchors to a panel rect, which this target doesn't have"
+            ),
+            PlotError::TableCellOverlap { patch, row, col } => write!(
+                f,
+                "two cells in the table at {patch:?} claim grid position ({row}, {col})"
+            ),
+            PlotError::TableCellSpan { patch, row, col } => write!(
+                f,
+                "a cell in the table at {patch:?} spans zero rows or columns (at ({row}, {col}))"
+            ),
+            PlotError::TableSpecOutOfRange { patch } => write!(
+                f,
+                "the table at {patch:?} describes columns or rows outside the grid its cells occupy"
+            ),
+            PlotError::TableColumnWeight { patch, col } => write!(
+                f,
+                "the table at {patch:?} gives grid column {col} a non-positive or non-finite fr weight"
+            ),
+            PlotError::TableRowOrdinal { patch, row } => write!(
+                f,
+                "two cells in the table at {patch:?} share grid row {row} but name different row ordinals"
+            ),
+            PlotError::TableChromePlacement { patch, row } => write!(
+                f,
+                "the table at {patch:?} reserves anatomy chrome, so title/subtitle cells must lead and caption cells trail its rows (cell at row {row} breaks that)"
             ),
         }
     }
@@ -934,11 +1009,89 @@ fn expand_within_domain(
 
 // ─── Wire / draw ─────────────────────────────────────────────────────────────
 
+/// Paint a patch's [`Slot::Background`] from `theme.background` —
+/// the patch-wide band covering panel + axes + titles + padding, but not
+/// the outer margin sized by `theme.margin`. `Element::Blank` skips
+/// both fill and border. A table's patch background goes through the
+/// same painter, so it is identical to a plot's.
+pub(crate) fn paint_patch_background(
+    patch_id: &str,
+    scene: &mut dyn SceneBuilder,
+    layout: &crate::composition::CompositionLayout,
+    theme: &crate::plot::theme::Theme,
+    dpi: f64,
+) {
+    paint_background_slot(patch_id, scene, layout, theme, dpi);
+}
+
+/// Paint the [`Slot::Background`] band solved for `owner_id` — a patch
+/// or a named composition — from `theme.background`: the fill, then
+/// the border under the full per-side model (widths, colors, dashes,
+/// single / double style), with fill and border rounding by the same
+/// corner radius. A side draws only where the background sets both a
+/// width and a color. `Element::Blank`, or no solved band, paints
+/// nothing.
+pub(crate) fn paint_background_slot(
+    owner_id: &str,
+    scene: &mut dyn SceneBuilder,
+    layout: &crate::composition::CompositionLayout,
+    theme: &crate::plot::theme::Theme,
+    dpi: f64,
+) {
+    let Some(bg_slot) = theme.background.as_set() else {
+        return;
+    };
+    // Cascade background through the rect root so partial
+    // overrides pick up theme.rect's dash / style / radius fields.
+    let bg = bg_slot.cascade(&theme.rect);
+    let Some(rect) = layout.get(owner_id, Slot::Background) else {
+        return;
+    };
+    if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
+        return;
+    }
+    use crate::geometry::Shape as _;
+    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(&bg, dpi);
+    // Fill and border are siblings under one part: "the plot background"
+    // is one target, and a hover does not care which of the two
+    // primitives it landed on.
+    scene.push_pick_scope(&crate::plot::pick::region_scope(Slot::Background));
+    scene.push_pick_scope(&crate::plot::pick::part_scope(
+        crate::plot::pick::PlotPart::Background,
+    ));
+    if let Some(fill) = &bg.fill {
+        let path: crate::path::Path = if radius_px > 0.0 {
+            crate::primitives::rounded_rect(rect, radius_px)
+        } else {
+            rect.to_path(0.0)
+        };
+        let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
+        scene.fill(
+            crate::path::FillRule::NonZero,
+            crate::geometry::Affine::IDENTITY,
+            &brush,
+            None,
+            &path,
+            crate::pick::PickId::Skip,
+        );
+    }
+    crate::plot::chrome::panel::stroke_rect_sides_with_radius(
+        scene,
+        &crate::plot::chrome::panel::specified_border(&bg),
+        &theme.palette,
+        rect,
+        radius_px,
+        dpi,
+    );
+    scene.pop_pick_scope();
+    scene.pop_pick_scope();
+}
+
 impl Plot {
     /// Paint this plot's [`Slot::Background`] from
-    /// `theme.plot_background` — the patch-wide background covering
+    /// `theme.background` — the patch-wide background covering
     /// panel + axes + titles + padding, but not the outer margin
-    /// sized by `theme.plot_margin`. `Element::Blank` skips both
+    /// sized by `theme.margin`. `Element::Blank` skips both
     /// fill and border. Called by the orchestrator in a first pass
     /// across all plots so backgrounds settle before any panel
     /// chrome / geom draws on top.
@@ -950,82 +1103,7 @@ impl Plot {
         dpi: f64,
     ) {
         scene.push_pick_scope(&self.pick_scope());
-        self.draw_patch_background_into_inner(scene, layout, theme, dpi);
-        scene.pop_pick_scope();
-    }
-
-    fn draw_patch_background_into_inner(
-        &self,
-        scene: &mut dyn SceneBuilder,
-        layout: &crate::composition::CompositionLayout,
-        theme: &crate::plot::theme::Theme,
-        dpi: f64,
-    ) {
-        let Some(bg_slot) = theme.plot_background.as_set() else {
-            return;
-        };
-        // Cascade plot_background through the rect root so partial
-        // overrides pick up theme.rect's border / linewidth fields.
-        let bg = bg_slot.cascade(&theme.rect);
-        let defaults = crate::plot::theme::rect_concrete_defaults();
-        let Some(rect) = layout.get(&self.patch_id, Slot::Background) else {
-            return;
-        };
-        if rect.x1 <= rect.x0 || rect.y1 <= rect.y0 {
-            return;
-        }
-        use crate::geometry::Shape as _;
-        let radius_pt = bg
-            .corner_radius
-            .or(defaults.corner_radius)
-            .map(|l| l.resolve(0.0))
-            .unwrap_or(0.0);
-        let radius_px = (radius_pt * dpi / 72.0).max(0.0);
-        let path: crate::path::Path = if radius_px > 0.0 {
-            crate::primitives::rounded_rect(rect, radius_px)
-        } else {
-            rect.to_path(0.0)
-        };
-        // Fill and border are siblings under one part: "the plot
-        // background" is one target, and a hover does not care which of the
-        // two primitives it landed on.
-        scene.push_pick_scope(&crate::plot::pick::region_scope(Slot::Background));
-        scene.push_pick_scope(&crate::plot::pick::part_scope(
-            crate::plot::pick::PlotPart::PlotBackground,
-        ));
-        if let Some(fill) = bg.fill {
-            let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
-            scene.fill(
-                crate::path::FillRule::NonZero,
-                crate::geometry::Affine::IDENTITY,
-                &brush,
-                None,
-                &path,
-                crate::pick::PickId::Skip,
-            );
-        }
-        let lw = bg
-            .linewidth_pt
-            .or(defaults.linewidth_pt)
-            .expect("rect linewidth default");
-        let width_pt = lw.resolve(1.0);
-        if width_pt > 0.0 {
-            use crate::stroke::{Cap, Join, Stroke};
-            let stroke = Stroke::new(width_pt * dpi / 72.0)
-                .with_caps(Cap::Butt)
-                .with_join(Join::Miter);
-            let color = bg.color.or(defaults.color).expect("rect color default");
-            let brush = crate::brush::Brush::Solid(color.resolve(&theme.palette));
-            scene.stroke(
-                &stroke,
-                crate::geometry::Affine::IDENTITY,
-                &brush,
-                None,
-                &path,
-                crate::pick::PickId::Skip,
-            );
-        }
-        scene.pop_pick_scope();
+        paint_patch_background(&self.patch_id, scene, layout, theme, dpi);
         scene.pop_pick_scope();
     }
 
@@ -1377,7 +1455,7 @@ impl Plot {
         }
 
         // Title row + variants — styles come from the theme.
-        // `theme.plot_text_align_to` picks the column span: `Plot`
+        // `theme.text_align_to` picks the column span: `Plot`
         // (default) uses the full `Slot::Title` anatomical span
         // (rows 3 / 4 / 14, cols PLOT_LEFT..=PLOT_RIGHT) so chrome
         // text spans the whole plot interior; `Panel` narrows the
@@ -1387,12 +1465,12 @@ impl Plot {
         // semantic as ggplot2's `plot.title.position`.
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         for (slot, text_opt, theme_slot) in [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ] {
             if let (Some(t), Some(el)) = (text_opt, effective_text(theme_slot, &theme.text)) {
-                let (r, c, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
+                let (r, c, rs, cs) = title_band_placement(slot, theme.text_align_to);
                 patch = patch.place_at(
                     slot.name(),
                     r,
@@ -1421,7 +1499,7 @@ impl Plot {
         // Strips — facet labels populated via `Plot::strip(side, _)`.
         // Each side that has a label reserves a `StripTop` / `StripRight`
         // / `StripBottom` / `StripLeft` slot sized to the rotated text
-        // dim plus `theme.strip_padding`.
+        // dim plus `theme.plot.strip_padding`.
         patch = self.wire_strips(patch, theme, dpi);
 
         // Panel is always present (the geom panel lives here).
@@ -2061,9 +2139,9 @@ impl Plot {
             Option<&String>,
             &crate::plot::theme::Element<crate::plot::theme::TextElement>,
         ); 3] = [
-            (Slot::Title, self.title.as_ref(), &theme.plot_title),
-            (Slot::Subtitle, self.subtitle.as_ref(), &theme.plot_subtitle),
-            (Slot::Caption, self.caption.as_ref(), &theme.plot_caption),
+            (Slot::Title, self.title.as_ref(), &theme.title),
+            (Slot::Subtitle, self.subtitle.as_ref(), &theme.subtitle),
+            (Slot::Caption, self.caption.as_ref(), &theme.caption),
         ];
         for (slot, text, theme_slot) in entries {
             let (Some(text), Some(rect), Some(el)) = (
@@ -3177,7 +3255,7 @@ mod tests {
         fn markdown_title_theme() -> crate::plot::theme::Theme {
             use crate::plot::theme::{Element, TextElement};
             let mut theme = default_theme();
-            theme.plot_title = Element::Set(TextElement {
+            theme.title = Element::Set(TextElement {
                 markdown: Some(true),
                 ..TextElement::default()
             });

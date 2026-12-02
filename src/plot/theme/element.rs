@@ -91,7 +91,7 @@ pub enum AlignTo {
     #[default]
     Panel,
     /// Align to the full plot interior (everything inside
-    /// `plot_margin` + `plot_padding`, including axis chrome and
+    /// `margin` + `padding`, including axis chrome and
     /// legends). A centered title sits over the whole figure.
     /// Mirrors ggplot2's `plot.title.position = "plot"`.
     Plot,
@@ -316,10 +316,80 @@ pub struct LineElement {
     /// Dash pattern. Empty = solid stroke. Reuses the same
     /// `LinetypeStep` machinery the geom layer already ships.
     pub linetype: Option<Arc<[LinetypeStep]>>,
+    /// Single or double stroke. `None` resolves to
+    /// [`LineStyle::Single`].
+    pub style: Option<LineStyle>,
     /// Line end cap.
     pub cap: Option<Cap>,
     /// Line join.
     pub join: Option<Join>,
+}
+
+/// How a themed line is stroked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LineStyle {
+    /// One stroke at the line's width.
+    #[default]
+    Single,
+    /// Two parallel strokes, each a third of the line's width set a
+    /// third apart — the CSS `border-style: double` decomposition.
+    /// Defined for straight segments and rect outlines (every place
+    /// a themed line is drawn); a double frame's corners miter
+    /// because each sub-stroke's own joins do.
+    Double,
+}
+
+impl LineStyle {
+    /// The sub-strokes a line of `width` decomposes into, as
+    /// `(sub_width, offset)` pairs: one for `Single` at offset zero,
+    /// two for `Double` at ±⅓ of the width. Iterate it directly, or
+    /// read it as a slice.
+    pub fn substrokes(self, width: f64) -> Substrokes {
+        match self {
+            LineStyle::Single => Substrokes {
+                strokes: [(width, 0.0), (0.0, 0.0)],
+                len: 1,
+            },
+            LineStyle::Double => Substrokes {
+                strokes: [(width / 3.0, -width / 3.0), (width / 3.0, width / 3.0)],
+                len: 2,
+            },
+        }
+    }
+
+    /// The number of sub-strokes the style decomposes into.
+    pub fn count(self) -> usize {
+        match self {
+            LineStyle::Single => 1,
+            LineStyle::Double => 2,
+        }
+    }
+}
+
+/// The `(sub_width, offset)` pairs a [`LineStyle`] strokes as — see
+/// [`LineStyle::substrokes`]. Dereferences to a slice holding exactly
+/// the style's sub-strokes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Substrokes {
+    strokes: [(f64, f64); 2],
+    len: usize,
+}
+
+impl std::ops::Deref for Substrokes {
+    type Target = [(f64, f64)];
+
+    fn deref(&self) -> &Self::Target {
+        &self.strokes[..self.len]
+    }
+}
+
+impl IntoIterator for Substrokes {
+    type Item = (f64, f64);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(f64, f64), 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.strokes.into_iter().take(self.len)
+    }
 }
 
 impl LineElement {
@@ -330,6 +400,7 @@ impl LineElement {
             color: self.color.clone().or_else(|| parent.color.clone()),
             linewidth_pt: self.linewidth_pt.or(parent.linewidth_pt),
             linetype: self.linetype.clone().or_else(|| parent.linetype.clone()),
+            style: self.style.or(parent.style),
             cap: self.cap.or(parent.cap),
             join: self.join.or(parent.join),
         }
@@ -349,6 +420,7 @@ fn build_line_concrete_defaults() -> LineElement {
         color: Some(ThemeColor::Ink),
         linewidth_pt: Some(Length::Abs(DEFAULT_LINEWIDTH_PT)),
         linetype: Some(Arc::from([])),
+        style: Some(LineStyle::Single),
         cap: Some(Cap::Butt),
         join: Some(Join::Miter),
     }
@@ -374,12 +446,34 @@ pub struct RectElement {
     /// final resolved `Option<ThemeColor>` is `None` → no fill (the
     /// interior stays transparent), `Some(c)` → fill with `c`.
     pub fill: Option<ThemeColor>,
-    /// Border colour. Ignored when `linewidth_pt` resolves to 0.
+    /// Border colour. Ignored when `linewidth_pt` resolves to 0. A
+    /// `Some` side in `border_colors` overrides it on that side.
     pub color: Option<ThemeColor>,
     /// Border width. `Abs(0.0)` = no border drawn.
     pub linewidth_pt: Option<Length>,
-    /// Border dash pattern. Empty = solid border.
+    /// Border dash pattern. Empty = solid border. A `Some` side in
+    /// `border_linetypes` overrides it on that side.
     pub linetype: Option<Arc<[LinetypeStep]>>,
+    /// Single or double border. A `Some` side in `border_styles`
+    /// overrides it on that side; `None` everywhere resolves to
+    /// [`LineStyle::Single`].
+    pub style: Option<LineStyle>,
+    /// Per-side border widths, `[top, right, bottom, left]`. A `Some`
+    /// side overrides `linewidth_pt` on that side; a `None` side falls
+    /// back to `linewidth_pt`.
+    pub border_widths_pt: Option<[Option<Length>; 4]>,
+    /// Per-side border colours, `[top, right, bottom, left]`. A `Some`
+    /// side overrides `color` on that side; a `None` side falls back
+    /// to `color`.
+    pub border_colors: Option<[Option<ThemeColor>; 4]>,
+    /// Per-side border dash patterns, `[top, right, bottom, left]`. A
+    /// `Some` side overrides `linetype` on that side; a `None` side
+    /// falls back to `linetype`.
+    pub border_linetypes: Option<[Option<Arc<[LinetypeStep]>>; 4]>,
+    /// Per-side border styles, `[top, right, bottom, left]`. A `Some`
+    /// side overrides `style` on that side; a `None` side falls back
+    /// to `style`.
+    pub border_styles: Option<[Option<LineStyle>; 4]>,
     /// Corner radius. `Abs(0.0)` = sharp corners.
     pub corner_radius: Option<Length>,
 }
@@ -393,7 +487,107 @@ impl RectElement {
             color: self.color.clone().or_else(|| parent.color.clone()),
             linewidth_pt: self.linewidth_pt.or(parent.linewidth_pt),
             linetype: self.linetype.clone().or_else(|| parent.linetype.clone()),
+            style: self.style.or(parent.style),
+            // A layer that sets its own `linewidth_pt` re-anchors the
+            // per-side fallback: its `None` sides stay `None` rather
+            // than inheriting the parent's per-side values — whether
+            // it sets a per-side array of its own or none at all — so
+            // a parent zeroing a side can't silence a child that set
+            // a width and left the side unset. `side_widths_pt` then
+            // resolves the `None` against the merged `linewidth_pt`,
+            // which is this layer's.
+            border_widths_pt: match (&self.border_widths_pt, &parent.border_widths_pt) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].or(if self.linewidth_pt.is_some() {
+                        None
+                    } else {
+                        p[i]
+                    })
+                })),
+                (Some(s), None) => Some(*s),
+                (None, _) if self.linewidth_pt.is_some() => None,
+                (None, p) => *p,
+            },
+            // Same re-anchor rule as the widths, with `color` /
+            // `linetype` as each side's scalar fallback.
+            border_colors: match (&self.border_colors, &parent.border_colors) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].clone().or(if self.color.is_some() {
+                        None
+                    } else {
+                        p[i].clone()
+                    })
+                })),
+                (Some(s), None) => Some(s.clone()),
+                (None, _) if self.color.is_some() => None,
+                (None, p) => p.clone(),
+            },
+            border_linetypes: match (&self.border_linetypes, &parent.border_linetypes) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].clone().or(if self.linetype.is_some() {
+                        None
+                    } else {
+                        p[i].clone()
+                    })
+                })),
+                (Some(s), None) => Some(s.clone()),
+                (None, _) if self.linetype.is_some() => None,
+                (None, p) => p.clone(),
+            },
+            // Same re-anchor rule, with `style` as each side's scalar
+            // fallback.
+            border_styles: match (&self.border_styles, &parent.border_styles) {
+                (Some(s), Some(p)) => Some(std::array::from_fn(|i| {
+                    s[i].or(if self.style.is_some() { None } else { p[i] })
+                })),
+                (Some(s), None) => Some(*s),
+                (None, _) if self.style.is_some() => None,
+                (None, p) => *p,
+            },
             corner_radius: self.corner_radius.or(parent.corner_radius),
+        }
+    }
+
+    /// The effective border width per side, `[top, right, bottom,
+    /// left]`: `border_widths_pt` where a side is set, `linewidth_pt`
+    /// elsewhere. A `None` side draws no border there.
+    pub fn side_widths_pt(&self) -> [Option<Length>; 4] {
+        match &self.border_widths_pt {
+            Some(per_side) => std::array::from_fn(|i| per_side[i].or(self.linewidth_pt)),
+            None => [self.linewidth_pt; 4],
+        }
+    }
+
+    /// The effective border colour per side, `[top, right, bottom,
+    /// left]`: `border_colors` where a side is set, `color` elsewhere.
+    pub fn side_colors(&self) -> [Option<ThemeColor>; 4] {
+        match &self.border_colors {
+            Some(per_side) => {
+                std::array::from_fn(|i| per_side[i].clone().or_else(|| self.color.clone()))
+            }
+            None => std::array::from_fn(|_| self.color.clone()),
+        }
+    }
+
+    /// The effective border dash pattern per side, `[top, right,
+    /// bottom, left]`: `border_linetypes` where a side is set,
+    /// `linetype` elsewhere.
+    pub fn side_linetypes(&self) -> [Option<Arc<[LinetypeStep]>>; 4] {
+        match &self.border_linetypes {
+            Some(per_side) => {
+                std::array::from_fn(|i| per_side[i].clone().or_else(|| self.linetype.clone()))
+            }
+            None => std::array::from_fn(|_| self.linetype.clone()),
+        }
+    }
+
+    /// The effective border style per side, `[top, right, bottom,
+    /// left]`: `border_styles` where a side is set, `style`
+    /// elsewhere. `None` resolves to [`LineStyle::Single`].
+    pub fn side_styles(&self) -> [Option<LineStyle>; 4] {
+        match &self.border_styles {
+            Some(per_side) => std::array::from_fn(|i| per_side[i].or(self.style)),
+            None => [self.style; 4],
         }
     }
 }
@@ -407,6 +601,11 @@ fn build_rect_concrete_defaults() -> RectElement {
         color: Some(ThemeColor::Ink),
         linewidth_pt: Some(Length::Abs(1.0)),
         linetype: Some(Arc::from([])),
+        style: Some(LineStyle::Single),
+        border_widths_pt: None,
+        border_colors: None,
+        border_linetypes: None,
+        border_styles: None,
         corner_radius: Some(Length::Abs(0.0)),
     }
 }

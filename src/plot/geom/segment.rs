@@ -46,7 +46,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.segment`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.segment`.
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
@@ -230,6 +230,7 @@ impl Geom for SegmentGeom {
         // aren't data-driven.
         let stroke_theme = ctx
             .theme
+            .plot
             .geom
             .segment
             .stroke
@@ -238,9 +239,10 @@ impl Geom for SegmentGeom {
         let fixed_linetype = (!channel_varies_per_row(linetype_ch))
             .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
         let fixed_cap = (!channel_varies_per_row(cap_ch))
-            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.geom.segment.cap));
-        let fixed_join = (!channel_varies_per_row(join_ch))
-            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.geom.segment.join));
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.segment.cap));
+        let fixed_join = (!channel_varies_per_row(join_ch)).then(|| {
+            resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.segment.join)
+        });
         let fixed_start_name = (!channel_varies_per_row(start_marker_ch)).then(|| {
             resolve_str_channel_or(start_marker_ch, start_marker_scale, 0, "").into_owned()
         });
@@ -305,7 +307,7 @@ impl Geom for SegmentGeom {
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.geom.segment.linewidth_pt,
+                ctx.theme.plot.geom.segment.linewidth_pt,
             );
             let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
             if !linewidth_px.is_finite() || linewidth_px <= 0.0 {
@@ -318,10 +320,10 @@ impl Geom for SegmentGeom {
             let dash_offset_pt =
                 resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
             let cap = fixed_cap.unwrap_or_else(|| {
-                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.geom.segment.cap)
+                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.segment.cap)
             });
             let join = fixed_join.unwrap_or_else(|| {
-                resolve_join_channel(join_ch, join_scale, i, ctx.theme.geom.segment.join)
+                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.segment.join)
             });
 
             // Endpoint-marker constants. Resolved BEFORE the clip
@@ -483,7 +485,7 @@ impl Geom for SegmentGeom {
                 xform,
                 pick,
                 ctx.shapes,
-                ctx.theme.geom.marker_outline_pt,
+                ctx.theme.plot.geom.marker_outline_pt,
                 ctx.dpi,
             );
 

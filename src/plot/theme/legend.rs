@@ -68,7 +68,7 @@ pub struct KeyTheme {
     /// Key cell width in pt. Every key kind sits inside this cell:
     /// line keys run the full width as a horizontal rule; point
     /// keys render their marker (sized by
-    /// `theme.geom.point.size_pt` or a bound size scale) centered
+    /// `theme.plot.geom.point.size_pt` or a bound size scale) centered
     /// within the cell; rect keys fill the cell.
     pub width: Length,
     /// Key cell height in pt.
@@ -93,7 +93,7 @@ impl Default for KeyTheme {
     fn default() -> Self {
         Self {
             frame: Element::Set(RectElement {
-                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
+                fill: Some(ThemeColor::named("panel")),
                 color: None,
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()

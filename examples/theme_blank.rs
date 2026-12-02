@@ -8,7 +8,7 @@ use hephaestus::composition::{Composition, Patch, Span};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::theme::{Element, PerChannel, Theme};
+use hephaestus::plot::theme::{Element, PerChannel, PlotTheme, Theme};
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scene::SceneBuilder;
@@ -51,10 +51,13 @@ fn main() {
     // the render path so the drawing for that piece is skipped
     // entirely.
     let theme = Theme {
-        panel_border: Element::Blank,
-        panel_grid_minor: PerChannel {
-            all: Element::Blank,
-            by_channel: [Element::Inherit, Element::Inherit],
+        plot: PlotTheme {
+            panel_border: Element::Blank,
+            panel_grid_minor: PerChannel {
+                all: Element::Blank,
+                by_channel: [Element::Inherit, Element::Inherit],
+            },
+            ..PlotTheme::default()
         },
         ..Theme::default()
     };

@@ -1,6 +1,6 @@
-//! Demonstrates `theme.plot_background` and `theme.plot_margin`.
-//! `plot_margin` sizes the patch anatomy's outermost ring (rows 1,
-//! 16 and cols 1, 13); `plot_background` paints into the area inside
+//! Demonstrates `theme.background` and `theme.margin`.
+//! `margin` sizes the patch anatomy's outermost ring (rows 1,
+//! 16 and cols 1, 13); `background` paints into the area inside
 //! the margin (the patch's `Slot::Background`).
 
 use hephaestus::backend::vello::VelloRenderer;
@@ -92,57 +92,62 @@ fn main() {
             .key(LegendKeySpec::point().scaled("stroke", "stroke_scale")),
     );
 
-    // Two outer bands: 24pt `plot_margin` sits outside the
-    // background; 18pt `plot_padding` sits inside it. Both feed the
+    // Two outer bands: 24pt `margin` sits outside the
+    // background; 18pt `padding` sits inside it. Both feed the
     // anatomical ring tracks, so chrome lands in the correct rhythm
     // automatically.
-    let theme = Theme {
-        plot_margin: Margin::all(Length::Abs(24.0)),
-        plot_padding: Margin::all(Length::Abs(18.0)),
-        plot_background: Element::Set(RectElement {
+    let mut theme = Theme {
+        margin: Margin::all(Length::Abs(24.0)),
+        padding: Margin::all(Length::Abs(18.0)),
+        background: Element::Set(RectElement {
             fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Accent, 0.3)),
             color: Some(ThemeColor::Ink),
             linewidth_pt: Some(Length::Abs(2.0)),
             corner_radius: Some(Length::Abs(12.0)),
             ..RectElement::default()
         }),
-        // Round the panel corners too — the geom clip mask uses the
-        // same rounded path so data points crop cleanly.
-        panel_background: Element::Set(RectElement {
-            corner_radius: Some(Length::Abs(8.0)),
-            ..Theme::default().panel_background.as_set().unwrap().clone()
-        }),
-        // Colorbar bar + discrete key frames share `RectElement`
-        // semantics: fill paints under the inner content (gradient
-        // for the colorbar, marker for the key) so transparent
-        // colours show the frame fill; stroke + corner_radius paint
-        // on top.
-        legend: hephaestus::plot::theme::LegendTheme {
-            bar: hephaestus::plot::theme::BarTheme {
-                frame: Element::Set(RectElement {
-                    fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
-                    color: Some(ThemeColor::Ink),
-                    linewidth_pt: Some(Length::Abs(1.5)),
-                    corner_radius: Some(Length::Abs(6.0)),
-                    ..RectElement::default()
-                }),
-                ..hephaestus::plot::theme::BarTheme::default()
-            },
-            key: hephaestus::plot::theme::KeyTheme {
-                width: Length::Abs(20.0),
-                height: Length::Abs(20.0),
-                frame: Element::Set(RectElement {
-                    fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
-                    color: Some(ThemeColor::Ink),
-                    linewidth_pt: Some(Length::Abs(0.75)),
-                    corner_radius: Some(Length::Abs(4.0)),
-                    ..RectElement::default()
-                }),
-                ..hephaestus::plot::theme::KeyTheme::default()
-            },
-            ..Theme::default().legend
-        },
         ..Theme::default()
+    };
+    // Round the panel corners too — the geom clip mask uses the
+    // same rounded path so data points crop cleanly.
+    theme.plot.panel_background = Element::Set(RectElement {
+        corner_radius: Some(Length::Abs(8.0)),
+        ..Theme::default()
+            .plot
+            .panel_background
+            .as_set()
+            .unwrap()
+            .clone()
+    });
+    // Colorbar bar + discrete key frames share `RectElement`
+    // semantics: fill paints under the inner content (gradient
+    // for the colorbar, marker for the key) so transparent
+    // colours show the frame fill; stroke + corner_radius paint
+    // on top.
+    theme.plot.legend = hephaestus::plot::theme::LegendTheme {
+        bar: hephaestus::plot::theme::BarTheme {
+            frame: Element::Set(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
+                color: Some(ThemeColor::Ink),
+                linewidth_pt: Some(Length::Abs(1.5)),
+                corner_radius: Some(Length::Abs(6.0)),
+                ..RectElement::default()
+            }),
+            ..hephaestus::plot::theme::BarTheme::default()
+        },
+        key: hephaestus::plot::theme::KeyTheme {
+            width: Length::Abs(20.0),
+            height: Length::Abs(20.0),
+            frame: Element::Set(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
+                color: Some(ThemeColor::Ink),
+                linewidth_pt: Some(Length::Abs(0.75)),
+                corner_radius: Some(Length::Abs(4.0)),
+                ..RectElement::default()
+            }),
+            ..hephaestus::plot::theme::KeyTheme::default()
+        },
+        ..Theme::default().plot.legend
     };
 
     let fill_scale = scale::continuous(0.0..=1.0).range_colors([
@@ -170,8 +175,8 @@ fn main() {
     view.attach_plot(plot);
 
     let mut renderer = VelloRenderer::new().expect("vello renderer init");
-    // Contrasting canvas bg makes the plot_margin band visible
-    // outside the (warm-cream) plot_background.
+    // Contrasting canvas bg makes the margin band visible
+    // outside the (warm-cream) background.
     let bg: Color = rgb8(60, 70, 90);
     {
         let scene = renderer.scene();
@@ -184,7 +189,7 @@ fn main() {
         .expect("render");
     let path = std::env::current_dir()
         .unwrap()
-        .join("examples/theme_plot_background.png");
+        .join("examples/theme_background.png");
     hephaestus::image::write_png(&path, w, h, &pixels, PngCompression::Balanced, Some(dpi))
         .expect("write png");
     println!("wrote {}", path.display());

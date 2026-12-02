@@ -509,7 +509,7 @@ pub(super) struct LegendStackMeasure {
     pub(super) side: LegendSide,
     pub(super) children: Vec<LegendMeasure>,
     /// Resolved inter-legend gap in pixels — sourced from
-    /// `Theme.legend_spacing` at construction; used by
+    /// `Theme.plot.legend_spacing` at construction; used by
     /// `cross_dim_for_layout` to size the slot for the stack +
     /// gaps. (Not currently consumed for the cross dim sizing
     /// because the layout reserves max(primary) and the renderer
@@ -578,7 +578,7 @@ mod tests {
         // Blank the key frame so tests count only emissions driven by
         // the key specs themselves, not the theme's swatch background.
         let mut t = Theme::default();
-        t.legend.key.frame = crate::plot::theme::Element::Blank;
+        t.plot.legend.key.frame = crate::plot::theme::Element::Blank;
         t
     }
 
@@ -723,9 +723,9 @@ mod tests {
             &shape_reg(),
             &crate::image_registry::no_images(),
             dpi_96(),
-            theme.legend_for(legend.theme_variant.as_deref()),
+            theme.plot.legend_for(legend.theme_variant.as_deref()),
             theme,
-            &theme.geom,
+            &theme.plot.geom,
             0.0,
             crate::plot::chrome::root_text_pt(theme),
         );
@@ -776,9 +776,9 @@ mod tests {
             &shape_reg(),
             &crate::image_registry::no_images(),
             dpi_96(),
-            theme.legend_for(None),
+            theme.plot.legend_for(None),
             &theme,
-            &theme.geom,
+            &theme.plot.geom,
             0.0,
             crate::plot::chrome::root_text_pt(&theme),
         );
@@ -790,7 +790,7 @@ mod tests {
         ))
         .len();
         assert_eq!(n_bins, 3);
-        let key_h_floor = pt_to_px(theme.legend.key.height.resolve(0.0), dpi_96());
+        let key_h_floor = pt_to_px(theme.plot.legend.key.height.resolve(0.0), dpi_96());
         // No title, so the reserved cross extent is bar + padding only.
         let expected = (n_bins as f64) * key_h_floor + 2.0 * m.padding_px;
         assert!(

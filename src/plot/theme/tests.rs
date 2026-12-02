@@ -7,23 +7,47 @@ use crate::color::rgb;
 
 #[test]
 fn theme_color_resolves_palette_anchors() {
-    let p = Palette {
-        paper: rgb(1.0, 0.0, 0.0),
-        ink: rgb(0.0, 1.0, 0.0),
-        accent: rgb(0.0, 0.0, 1.0),
-    };
+    let p = Palette::new(rgb(1.0, 0.0, 0.0), rgb(0.0, 1.0, 0.0), rgb(0.0, 0.0, 1.0));
     assert_eq!(ThemeColor::Paper.resolve(&p), p.paper);
     assert_eq!(ThemeColor::Ink.resolve(&p), p.ink);
     assert_eq!(ThemeColor::Accent.resolve(&p), p.accent);
 }
 
 #[test]
+fn named_colors_resolve_through_the_palette_map() {
+    let mut p = Palette::default();
+    // The default ramp: "panel" is the grey92 mix.
+    let panel = ThemeColor::named("panel").resolve(&p);
+    let grey92 = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08).resolve(&p);
+    assert_eq!(panel, grey92);
+
+    // Redefining the level moves every reference.
+    p.set_named(
+        "panel",
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.2),
+    );
+    let moved = ThemeColor::named("panel").resolve(&p);
+    assert_eq!(
+        moved,
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.2).resolve(&p)
+    );
+
+    // A named color may reference another named color.
+    p.set_named("panel_border", ThemeColor::named("panel"));
+    assert_eq!(ThemeColor::named("panel_border").resolve(&p), moved);
+
+    // An unknown name resolves to ink.
+    assert_eq!(ThemeColor::named("no_such_color").resolve(&p), p.ink);
+
+    // A reference cycle terminates and resolves to ink.
+    p.set_named("loop_a", ThemeColor::named("loop_b"));
+    p.set_named("loop_b", ThemeColor::named("loop_a"));
+    assert_eq!(ThemeColor::named("loop_a").resolve(&p), p.ink);
+}
+
+#[test]
 fn theme_color_mix_is_linear_in_t() {
-    let p = Palette {
-        paper: rgb(0.0, 0.0, 0.0),
-        ink: rgb(1.0, 1.0, 1.0),
-        accent: rgb(0.0, 0.0, 0.0),
-    };
+    let p = Palette::new(rgb(0.0, 0.0, 0.0), rgb(1.0, 1.0, 1.0), rgb(0.0, 0.0, 0.0));
     let mid = ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.5).resolve(&p);
     let [r, g, b, _] = mid.components;
     assert!((r - 0.5).abs() < 1e-6);
@@ -164,14 +188,35 @@ fn per_axis_cascades_label_location_per_field() {
 fn theme_part_merge_replaces_set_fields() {
     let base = Theme::default();
     let part = ThemePart {
-        legend_spacing: Some(Length::Abs(20.0)),
+        plot: Some(crate::plot::theme::PlotThemePart {
+            legend_spacing: Some(Length::Abs(20.0)),
+            ..crate::plot::theme::PlotThemePart::default()
+        }),
         ..ThemePart::default()
     };
 
     let merged = base.merge(&part);
-    assert_eq!(merged.legend_spacing, Length::Abs(20.0));
+    assert_eq!(merged.plot.legend_spacing, Length::Abs(20.0));
     // Other fields untouched.
     assert_eq!(merged.palette, base.palette);
+}
+
+#[test]
+fn theme_part_merge_replaces_table_fields() {
+    let base = Theme::default();
+    let part = ThemePart {
+        table: Some(crate::plot::theme::TableThemePart {
+            spanner_gap: Some(Length::Abs(12.0)),
+            ..crate::plot::theme::TableThemePart::default()
+        }),
+        ..ThemePart::default()
+    };
+
+    let merged = base.merge(&part);
+    assert_eq!(merged.table.spanner_gap, Length::Abs(12.0));
+    // Other table fields untouched.
+    assert_eq!(merged.table.rules, base.table.rules);
+    assert_eq!(merged.table.cell_padding, base.table.cell_padding);
 }
 
 #[test]
@@ -180,13 +225,16 @@ fn theme_part_merges_legend_variants_additively() {
     let mut variants = std::collections::HashMap::new();
     variants.insert("b".to_string(), LegendTheme::default());
     let part = ThemePart {
-        legend_variants: variants,
+        plot: Some(crate::plot::theme::PlotThemePart {
+            legend_variants: variants,
+            ..crate::plot::theme::PlotThemePart::default()
+        }),
         ..ThemePart::default()
     };
 
     let merged = base.merge(&part);
-    assert!(merged.legend_variants.contains_key("a"));
-    assert!(merged.legend_variants.contains_key("b"));
+    assert!(merged.plot.legend_variants.contains_key("a"));
+    assert!(merged.plot.legend_variants.contains_key("b"));
 }
 
 #[test]
@@ -267,7 +315,7 @@ fn direction_auto_resolves_from_side() {
 
 #[test]
 fn themed_grid_dash_pattern_reaches_stroke() {
-    // theme.panel_grid_major with a dashed linetype produces a
+    // theme.plot.panel_grid_major with a dashed linetype produces a
     // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
     // proving linetype actually wires through to the renderer.
     use crate::plot::chrome::linear_axis::stroke_from_line_element;
@@ -335,6 +383,116 @@ fn text_element_cascade_merges_outline_fields_independently() {
 }
 
 #[test]
+fn rect_element_per_side_border_fields_fall_back_to_the_scalars() {
+    use std::sync::Arc;
+    let el = RectElement {
+        color: Some(ThemeColor::Ink),
+        linewidth_pt: Some(Length::Abs(1.0)),
+        linetype: Some(Arc::from([])),
+        border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
+        border_colors: Some([Some(ThemeColor::Accent), None, None, None]),
+        border_linetypes: None,
+        ..RectElement::default()
+    };
+    assert_eq!(el.side_widths_pt()[0], Some(Length::Abs(2.0)));
+    assert_eq!(el.side_widths_pt()[1], Some(Length::Abs(1.0)));
+    assert_eq!(el.side_colors()[0], Some(ThemeColor::Accent));
+    assert_eq!(el.side_colors()[3], Some(ThemeColor::Ink));
+    assert!(el.side_linetypes().iter().all(|l| l.is_some()));
+}
+
+#[test]
+fn rect_element_cascade_reanchors_per_side_fields_on_a_child_scalar() {
+    // The parent zeroes a side and colors another; a child that sets
+    // its own scalar color resolves its `None` sides against that
+    // color, not against the parent's per-side colors — but a child
+    // without a scalar inherits the parent's sides.
+    let parent = RectElement {
+        color: Some(ThemeColor::Ink),
+        border_colors: Some([
+            Some(ThemeColor::Accent),
+            Some(ThemeColor::Paper),
+            None,
+            None,
+        ]),
+        ..RectElement::default()
+    };
+    let child_scalar = RectElement {
+        color: Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+        border_colors: Some([None, Some(ThemeColor::Ink), None, None]),
+        ..RectElement::default()
+    };
+    let merged = child_scalar.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        [
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+            Some(ThemeColor::Fixed(crate::color::Color::WHITE)),
+        ]
+    );
+
+    let child_quiet = RectElement {
+        border_colors: Some([None, Some(ThemeColor::Ink), None, None]),
+        ..RectElement::default()
+    };
+    let merged = child_quiet.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        [
+            Some(ThemeColor::Accent),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Ink),
+            Some(ThemeColor::Ink),
+        ]
+    );
+
+    // A child that sets only scalars, with no per-side arrays of its
+    // own, re-anchors too: every side takes the child's scalar, none
+    // the parent's per-side values.
+    let white = ThemeColor::Fixed(crate::color::Color::WHITE);
+    let parent = RectElement {
+        color: Some(ThemeColor::Ink),
+        linewidth_pt: Some(Length::Abs(1.0)),
+        linetype: Some(std::sync::Arc::from([])),
+        style: Some(LineStyle::Single),
+        border_colors: Some([Some(ThemeColor::Accent), None, None, None]),
+        border_widths_pt: Some([Some(Length::Abs(0.0)), None, None, None]),
+        border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
+        border_styles: Some([Some(LineStyle::Double), None, None, None]),
+        ..RectElement::default()
+    };
+    let dashed = crate::linetype::dashed();
+    let child_scalars = RectElement {
+        color: Some(white.clone()),
+        linewidth_pt: Some(Length::Abs(2.0)),
+        linetype: Some(dashed.clone()),
+        style: Some(LineStyle::Double),
+        ..RectElement::default()
+    };
+    let merged = child_scalars.cascade(&parent);
+    assert_eq!(
+        merged.side_colors(),
+        std::array::from_fn(|_| Some(white.clone()))
+    );
+    assert_eq!(merged.side_widths_pt(), [Some(Length::Abs(2.0)); 4]);
+    assert_eq!(
+        merged.side_linetypes(),
+        std::array::from_fn(|_| Some(dashed.clone()))
+    );
+    assert_eq!(merged.side_styles(), [Some(LineStyle::Double); 4]);
+
+    // A child setting neither scalars nor arrays keeps the parent's
+    // per-side values.
+    let merged = RectElement::default().cascade(&parent);
+    assert_eq!(merged.border_colors, parent.border_colors);
+    assert_eq!(merged.border_widths_pt, parent.border_widths_pt);
+    assert_eq!(merged.border_linetypes, parent.border_linetypes);
+    assert_eq!(merged.border_styles, parent.border_styles);
+}
+
+#[test]
 fn text_concrete_defaults_leaves_text_stroke_unset() {
     let d = text_concrete_defaults();
     // `None` is the terminal "fill only" value — a concrete color here
@@ -343,4 +501,44 @@ fn text_concrete_defaults_leaves_text_stroke_unset() {
     // The width, by contrast, has a concrete fallback so a resolved
     // outline color always has a pen to draw with.
     assert_eq!(d.text_linewidth_pt, Some(Length::Abs(DEFAULT_LINEWIDTH_PT)));
+}
+
+#[test]
+fn bw_table_rules_halve_and_recolor() {
+    use crate::plot::theme::{FrameSide, InteriorOrientation, RulePosition, RuleRegion};
+
+    let theme = Theme::bw();
+    let interior = theme
+        .table
+        .resolved_rule(
+            RulePosition::Interior(RuleRegion::Body, InteriorOrientation::Horizontal),
+            &theme,
+        )
+        .expect("bw draws a body interior rule");
+    assert_eq!(interior.linewidth_pt, Length::Abs(0.25));
+    assert_eq!(interior.color, ThemeColor::named("tick"));
+
+    // The default body frame is sideless, and bw keeps it so: no rule
+    // closes the body box. (Only classic() sets one, its top and
+    // bottom.)
+    let frame = theme
+        .table
+        .resolved_rule(
+            RulePosition::Frame(RuleRegion::Body, FrameSide::Bottom),
+            &theme,
+        )
+        .expect("the body frame resolves");
+    assert_eq!(frame.linewidth_pt, Length::Abs(0.0));
+
+    // The spanner underline joins the other rules' color and width.
+    let spanner = theme
+        .table
+        .resolved_cell(crate::plot::TableCellKind::Spanner, 0, &theme)
+        .background
+        .expect("bw draws a spanner underline");
+    assert_eq!(
+        spanner.border_widths_pt.as_ref().map(|w| w[2]),
+        Some(Some(Length::Abs(0.75)))
+    );
+    assert_eq!(spanner.color, Some(ThemeColor::named("tick")));
 }

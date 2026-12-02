@@ -28,8 +28,8 @@
 //! have the duplicate dropped, so the returning edge is the closing one
 //! either way.
 //!
-//! Per-variant theme defaults are read from `theme.geom.point` /
-//! `theme.geom.line` / `theme.geom.polygon`, so a single themed
+//! Per-variant theme defaults are read from `theme.plot.geom.point` /
+//! `theme.plot.geom.line` / `theme.plot.geom.polygon`, so a single themed
 //! `GeometryGeom` picks up the same defaults as the corresponding typed
 //! geoms.
 
@@ -247,7 +247,7 @@ impl Geom for GeometryGeom {
         // Loop-invariant resolves, shared by every row: theme colour
         // fallbacks, and the static-style channels whenever they aren't
         // data-driven.
-        let theme = &ctx.theme.geom;
+        let theme = &ctx.theme.plot.geom;
         let resolve_theme = |tc: Option<&crate::plot::theme::ThemeColor>| {
             tc.map(|tc| tc.resolve(&ctx.theme.palette))
         };
@@ -668,7 +668,7 @@ fn draw_point(
         dc.size_ch,
         dc.size_scale,
         dc.i,
-        ctx.theme.geom.point.size_pt,
+        ctx.theme.plot.geom.point.size_pt,
     );
     let size_px = pt_to_px(size_pt, ctx.dpi);
     if !size_px.is_finite() || size_px <= 0.0 {
@@ -679,7 +679,7 @@ fn draw_point(
         dc.shape_ch,
         dc.shape_scale,
         dc.i,
-        &ctx.theme.geom.point.shape,
+        &ctx.theme.plot.geom.point.shape,
     );
     let shape: &Shape = match ctx.shapes.get(shape_name.as_ref()) {
         Some(s) => s,
@@ -689,7 +689,7 @@ fn draw_point(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.geom.point.stroke_width_pt,
+        ctx.theme.plot.geom.point.stroke_width_pt,
     );
     let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;
 
@@ -785,17 +785,22 @@ fn draw_lines(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.geom.line.linewidth_pt,
+        ctx.theme.plot.geom.line.linewidth_pt,
     );
     let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
     if !linewidth_px.is_finite() || linewidth_px <= 0.0 {
         return;
     }
     let cap = dc.fixed.line_cap.unwrap_or_else(|| {
-        resolve_cap_channel(dc.cap_ch, dc.cap_scale, dc.i, ctx.theme.geom.line.cap)
+        resolve_cap_channel(dc.cap_ch, dc.cap_scale, dc.i, ctx.theme.plot.geom.line.cap)
     });
     let join = dc.fixed.line_join.unwrap_or_else(|| {
-        resolve_join_channel(dc.join_ch, dc.join_scale, dc.i, ctx.theme.geom.line.join)
+        resolve_join_channel(
+            dc.join_ch,
+            dc.join_scale,
+            dc.i,
+            ctx.theme.plot.geom.line.join,
+        )
     });
     let dash_pattern = dc
         .fixed
@@ -919,7 +924,7 @@ fn draw_lines(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme.plot.geom.marker_outline_pt,
             &projected,
             &spec,
         );
@@ -1011,13 +1016,23 @@ fn draw_polygons(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.geom.polygon.linewidth_pt,
+        ctx.theme.plot.geom.polygon.linewidth_pt,
     );
     let cap = dc.fixed.polygon_cap.unwrap_or_else(|| {
-        resolve_cap_channel(dc.cap_ch, dc.cap_scale, dc.i, ctx.theme.geom.polygon.cap)
+        resolve_cap_channel(
+            dc.cap_ch,
+            dc.cap_scale,
+            dc.i,
+            ctx.theme.plot.geom.polygon.cap,
+        )
     });
     let join = dc.fixed.polygon_join.unwrap_or_else(|| {
-        resolve_join_channel(dc.join_ch, dc.join_scale, dc.i, ctx.theme.geom.polygon.join)
+        resolve_join_channel(
+            dc.join_ch,
+            dc.join_scale,
+            dc.i,
+            ctx.theme.plot.geom.polygon.join,
+        )
     });
     let dash_pattern = dc
         .fixed

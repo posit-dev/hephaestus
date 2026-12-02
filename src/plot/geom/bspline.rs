@@ -105,7 +105,7 @@ use super::resolve::{
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.bspline`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.bspline`.
 // DEGREE is a semantic default — the curve's order — and stays as a
 // per-geom constant.
 const DEFAULT_DEGREE: usize = 3;
@@ -428,7 +428,7 @@ fn draw_one_bspline_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let Some(mut spec) = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.bspline).into(),
+        (&ctx.theme.plot.geom.bspline).into(),
         &outline_ch,
         &outline_sc,
         fill,
@@ -594,7 +594,7 @@ fn draw_one_bspline_mark(
                 channel_color_space(stroke_scale),
                 &spec,
                 spec.xform,
-                ctx.theme.geom.marker_outline_pt,
+                ctx.theme.plot.geom.marker_outline_pt,
             );
         }
         return;
@@ -608,7 +608,7 @@ fn draw_one_bspline_mark(
         scene,
         ctx.shapes,
         ctx.dpi,
-        ctx.theme.geom.marker_outline_pt,
+        ctx.theme.plot.geom.marker_outline_pt,
         &sample_points,
         &spec,
     );

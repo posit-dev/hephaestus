@@ -34,25 +34,25 @@ pub(crate) const MAGIC: &[u8; 8] = b"HEPHPLOT";
 
 /// Incremented when a change would make an older reader misread a
 /// document: a renumbered discriminant, a reordered or removed record
-/// field, a new critical chunk. A reader refuses a major it doesn't
-/// know.
-pub(crate) const VERSION_MAJOR: u16 = 2;
+/// field, a new critical chunk. A reader refuses any major but this one.
+///
+/// Major 3 carries tables in the critical `TABL` chunk, `plot` /
+/// `table` sub-theme fields on the `Theme` and `ThemePart` records, and
+/// a `TableRules` record holding one `RegionRules` per region, the
+/// row-group separator included. Alongside those: `LinetypeStep` values
+/// in line-width units, the ancillary `brsh` chunk with the `Brush`
+/// values and columns that index it, and the spacing `BreakTarget`
+/// variants.
+pub(crate) const VERSION_MAJOR: u16 = 3;
 
 /// Incremented for additive changes — a trailing field on a record, a
 /// new section at a chunk body's tail, a new ancillary chunk.
 ///
 /// Only the writer names it: a reader accepts any minor, which is what
-/// makes such a change additive.
-///
-/// Minor 1 bundles the additive changes since minor 0: it flags that
-/// `LinetypeStep` values are stored in line-width units (minor-0
-/// documents carry the same values in pt, so a reader that cares can
-/// tell the two apart), and it is the first minor that can carry a
-/// `brsh` chunk, `Brush` values and columns, and the spacing
-/// `BreakTarget` variants — all skipped or refused by older readers in
-/// the usual ways.
+/// makes such a change additive. Minor 0 is the layout
+/// [`VERSION_MAJOR`] describes, with nothing added to it.
 #[cfg(feature = "document-write")]
-pub(crate) const VERSION_MINOR: u16 = 1;
+pub(crate) const VERSION_MINOR: u16 = 0;
 
 /// Container-level flags. Every bit is reserved; a reader refuses any it
 /// doesn't know, since a set bit means the body is encoded in a way it
@@ -91,6 +91,9 @@ pub(crate) const CHUNK_SCALES: &[u8; 4] = b"SCAL";
 pub(crate) const CHUNK_COMPOSITION: &[u8; 4] = b"COMP";
 /// The plots, with their geoms.
 pub(crate) const CHUNK_PLOTS: &[u8; 4] = b"PLOT";
+/// The tables. Critical: a composition with a table in it rebuilt
+/// without one silently loses content.
+pub(crate) const CHUNK_TABLES: &[u8; 4] = b"TABL";
 
 /// Embedded font files. Ancillary: a document names families, and a
 /// reader with fonts of its own resolves them itself.
@@ -125,6 +128,7 @@ const KNOWN_TAGS: &[&[u8; 4]] = &[
     CHUNK_SCALES,
     CHUNK_COMPOSITION,
     CHUNK_PLOTS,
+    CHUNK_TABLES,
     CHUNK_FONTS,
     CHUNK_SHAPES,
     CHUNK_IMAGES,

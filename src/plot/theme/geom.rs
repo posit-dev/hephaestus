@@ -1,7 +1,7 @@
 //! [`GeomTheme`] and its per-geom default sub-structs.
 //!
 //! Every geom's hardcoded `DEFAULT_*` constant has a counterpart
-//! here. Geoms read defaults from `ctx.theme.geom.<geom>.<field>` at
+//! here. Geoms read defaults from `ctx.theme.plot.geom.<geom>.<field>` at
 //! draw time when no channel binding supplies the value.
 //!
 //! The defaults are intentionally minimal: only style-related values

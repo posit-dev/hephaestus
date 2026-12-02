@@ -425,7 +425,7 @@ pub struct GeomContext<'a> {
     /// callers that construct a context via [`Self::new`].
     pub projection: &'a crate::plot::projection::Projection,
     /// Effective theme — geoms read defaults (point size, linewidth,
-    /// fill / stroke style) from `theme.geom.*` when a channel
+    /// fill / stroke style) from `theme.plot.geom.*` when a channel
     /// binding doesn't supply the value. Defaults to a
     /// `Theme::default()` reference for callers that construct a
     /// context via [`Self::new`].

@@ -277,9 +277,9 @@ fn auto_max_over_children() {
 }
 
 #[test]
-fn auto_multi_span_skipped() {
-    // Two Auto cols, one child spanning both with width 100 → contributes
-    // 0 to both cols (multi-span children are skipped in the width pass).
+fn auto_multi_span_distributes_the_deficit() {
+    // Two Auto cols, one child spanning both with width 100 → the deficit
+    // splits equally: 50 per col.
     let mut root = Grid::new([Track::Auto, Track::Auto], [Track::Fr(1.0)]).id(CellId(0));
     root.place_mut(
         Placement::at(1, 1)
@@ -289,7 +289,114 @@ fn auto_multi_span_skipped() {
     );
     let layout = root.solve(Size::new(400.0, 100.0), 96.0);
     let r = layout.rect(CellId(0)).unwrap();
-    approx_eq(r.x1 - r.x0, 0.0, 0.5, "both auto cols zero");
+    approx_eq(r.x1 - r.x0, 100.0, 0.5, "auto cols share the span");
+}
+
+#[test]
+fn auto_multi_span_with_fr_in_span_is_skipped() {
+    // [Auto, Fr] with a child spanning both: the Fr absorbs slack at solve
+    // time, so the child grows no Auto track.
+    let mut root = Grid::new([Track::Auto, Track::Fr(1.0)], [Track::Fr(1.0)]).id(CellId(0));
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(1, 2)
+            .inset(Inset::default().width(Extent::px(100.0))),
+        Grid::cell(),
+    );
+    let layout = root.solve(Size::new(400.0, 100.0), 96.0);
+    let r = layout.rect(CellId(0)).unwrap();
+    approx_eq(r.x1 - r.x0, 400.0, 0.5, "the fr track fills the canvas");
+}
+
+#[test]
+fn auto_multi_span_over_fixed_only_contributes_nothing() {
+    // A Fixed track can't grow; a span over only Fixed tracks keeps its
+    // pinned size.
+    let mut root = Grid::new(
+        [
+            Track::Fixed(Extent::px(30.0)),
+            Track::Fixed(Extent::px(30.0)),
+        ],
+        [Track::Fr(1.0)],
+    )
+    .id(CellId(0));
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(1, 2)
+            .inset(Inset::default().width(Extent::px(100.0))),
+        Grid::cell(),
+    );
+    let layout = root.solve(Size::new(400.0, 100.0), 96.0);
+    let r = layout.rect(CellId(0)).unwrap();
+    approx_eq(r.x1 - r.x0, 60.0, 0.5, "fixed tracks stay pinned");
+}
+
+#[test]
+fn auto_multi_span_deficit_counts_existing_track_sizes() {
+    // The spanning child (width 100) spans an Auto col already holding 40
+    // and a Fixed 20 col: deficit 100 - 40 - 20 = 40 lands on the Auto col.
+    let mut root = Grid::new(
+        [Track::Auto, Track::Fixed(Extent::px(20.0))],
+        [Track::Fr(1.0)],
+    )
+    .id(CellId(0));
+    root.place_mut(
+        Placement::at(1, 1).inset(Inset::default().width(Extent::px(40.0))),
+        Grid::cell(),
+    );
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(1, 2)
+            .inset(Inset::default().width(Extent::px(100.0))),
+        Grid::cell(),
+    );
+    let layout = root.solve(Size::new(400.0, 100.0), 96.0);
+    let r = layout.rect(CellId(0)).unwrap();
+    approx_eq(r.x1 - r.x0, 100.0, 0.5, "deficit over existing sizes");
+}
+
+#[test]
+fn auto_row_span_distributes_the_deficit() {
+    // Two Auto rows, one child spanning both with height 80 → 40 per row.
+    let mut root = Grid::new([Track::Fr(1.0)], [Track::Auto, Track::Auto]).id(CellId(0));
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(2, 1)
+            .inset(Inset::default().height(Extent::px(80.0))),
+        Grid::cell(),
+    );
+    let layout = root.solve(Size::new(100.0, 400.0), 96.0);
+    let r = layout.rect(CellId(0)).unwrap();
+    approx_eq(r.y1 - r.y0, 80.0, 0.5, "auto rows share the span");
+}
+
+#[test]
+fn overlapping_spans_distribute_in_ascending_span_order() {
+    // A span-2 child (width 60) over cols 1–2 and a span-3 child (width
+    // 120) over cols 1–3. The smaller span resolves first (30 per col),
+    // then the wider one's deficit (120 - 30 - 30 = 60) splits over all
+    // three: 20 each → col sizes 50, 50, 20.
+    let mut root =
+        Grid::new([Track::Auto, Track::Auto, Track::Auto], [Track::Fr(1.0)]).id(CellId(0));
+    root.place_mut(
+        Placement::at(1, 3).inset(Inset::default().width(Extent::px(0.0))),
+        Grid::cell(),
+    );
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(1, 2)
+            .inset(Inset::default().width(Extent::px(60.0))),
+        Grid::cell(),
+    );
+    root.place_mut(
+        Placement::at(1, 1)
+            .span(1, 3)
+            .inset(Inset::default().width(Extent::px(120.0))),
+        Grid::cell(),
+    );
+    let layout = root.solve(Size::new(600.0, 100.0), 96.0);
+    let r = layout.rect(CellId(0)).unwrap();
+    approx_eq(r.x1 - r.x0, 120.0, 0.5, "overlapping spans resolve");
 }
 
 #[test]
@@ -1021,4 +1128,277 @@ fn nested_respect_slack_feeds_uncapped_fr_sibling() {
     let flex = layout.rect(CellId(2)).unwrap();
     approx_eq(flex.x0, 100.0, 0.5, "flex sibling starts after sub-grid");
     approx_eq(flex.x1, 400.0, 0.5, "flex sibling absorbs the slack");
+}
+
+// ─── Natural size ────────────────────────────────────────────────────
+
+#[test]
+fn natural_size_of_auto_and_fixed_tracks() {
+    // Auto tracks take their content, Fixed their absolute extent,
+    // percent terms floor at zero.
+    let mut root = Grid::new(
+        [
+            Track::Auto,
+            Track::Fixed(Extent::px(50.0)),
+            Track::Fixed(Extent::percent(0.5)),
+        ],
+        [Track::Auto],
+    );
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 30.0, h: 20.0 }).id(CellId(1)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 80.0, 1e-9, "auto 30 + fixed 50 + percent 0");
+    approx_eq(size.height, 20.0, 1e-9, "content height");
+}
+
+#[test]
+fn natural_size_fr_reports_the_largest_minimum_share() {
+    // Two Fr(1.0) tracks, one holding 40-wide content: each claims
+    // the wider track's minimum, so neither squeezes below it at
+    // render.
+    let mut root = Grid::new([Track::Fr(1.0), Track::Fr(1.0)], [Track::Fr(1.0)]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 40.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(Placement::at(1, 2), Grid::cell().id(CellId(2)));
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 80.0, 1e-9, "2 × max(40, 0)");
+    approx_eq(size.height, 10.0, 1e-9, "row minimum");
+
+    // Unequal weights: the 2-weight track needs 40, the 1-weight 10;
+    // the binding demand is 40/2 = 20 per fr, so 3 fr × 20 = 60.
+    let mut root = Grid::new([Track::Fr(2.0), Track::Fr(1.0)], [Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 40.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(1, 2),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(2)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 60.0, 1e-9, "3 × max(40/2, 10/1)");
+}
+
+#[test]
+fn natural_size_span_crossing_fr_raises_the_share() {
+    // A child spanning Auto–Fr–Auto is skipped by the render solve's
+    // deficit rule (the Fr absorbs slack there), but the intrinsic
+    // floor must fit it: the per-fr share rises by the deficit.
+    let mut root = Grid::new([Track::Fr(1.0)], [Track::Auto, Track::Fr(1.0), Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 50.0, h: 100.0 }).id(CellId(3)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 50.0, 1e-9, "widest child");
+    approx_eq(size.height, 100.0, 1e-9, "10 + (100 − 10 − 20) + 20");
+
+    // Rendering at the natural size fits the spanning child exactly.
+    let layout = root.solve(Size::new(size.width, size.height), 96.0);
+    let r = layout.rect(CellId(3)).expect("spanning cell rect");
+    approx_eq(r.height(), 100.0, 0.5, "no squeeze at natural size");
+}
+
+#[test]
+fn natural_size_fr_spans_combine_in_ascending_order() {
+    // Two children spanning the same Auto–Fr–Auto run: the larger
+    // binds, the smaller fits inside what it already raised.
+    let mut root = Grid::new([Track::Fr(1.0)], [Track::Auto, Track::Fr(1.0), Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 120.0 }).id(CellId(3)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 100.0 }).id(CellId(4)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.height, 120.0, 1e-9, "the larger span binds");
+
+    // Two fr tracks: the raised share is per-fr, so both panel tracks
+    // receive it — Σf × max(min/f) accounting stays exact.
+    let mut root = Grid::new(
+        [Track::Fr(1.0)],
+        [Track::Auto, Track::Fr(1.0), Track::Auto, Track::Fr(1.0)],
+    );
+    root.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 20.0 }).id(CellId(2)),
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(3, 1),
+        Cell::measured(FixedSize { w: 10.0, h: 100.0 }).id(CellId(3)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(
+        size.height,
+        100.0 + 70.0,
+        1e-9,
+        "second fr track claims the same share",
+    );
+}
+
+#[test]
+fn natural_size_recurses_into_nested_grids() {
+    let inner = || {
+        let mut g = Grid::new([Track::Auto], [Track::Auto]);
+        g.place_mut(
+            Placement::at(1, 1),
+            Cell::measured(FixedSize { w: 25.0, h: 15.0 }).id(CellId(1)),
+        );
+        g
+    };
+    let mut root = Grid::new([Track::Auto, Track::Fixed(Extent::px(10.0))], [Track::Auto]);
+    root.place_mut(Placement::at(1, 1).span(1, 2), inner());
+    let size = root.natural_size(96.0);
+    // The 25-wide child spans an Auto and a Fixed 10 column: the 15 of
+    // deficit lands on the Auto one. It occupies one row, so its height
+    // counts.
+    approx_eq(size.width, 25.0, 1e-9, "span deficit grows the auto column");
+    approx_eq(
+        size.height,
+        15.0,
+        1e-9,
+        "single-row span contributes its height",
+    );
+
+    let mut root = Grid::new([Track::Auto], [Track::Auto]);
+    root.place_mut(Placement::at(1, 1), inner());
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 25.0, 1e-9, "nested width");
+    approx_eq(size.height, 15.0, 1e-9, "nested height");
+}
+
+#[test]
+fn natural_size_counts_placement_insets() {
+    // An inset with an explicit size pins the track, as the
+    // anatomical chrome bands do.
+    let mut root = Grid::new([Track::Auto, Track::Auto], [Track::Auto]);
+    root.place_mut(
+        Placement::at(1, 1).inset(Inset::default().width(Extent::pt(11.0))),
+        Grid::cell().id(CellId(1)),
+    );
+    root.place_mut(
+        Placement::at(1, 2),
+        Cell::measured(FixedSize { w: 20.0, h: 5.0 }).id(CellId(2)),
+    );
+    let size = root.natural_size(96.0);
+    let pt = 96.0 / 72.0;
+    approx_eq(size.width, 11.0 * pt + 20.0, 1e-6, "inset band + content");
+}
+
+#[test]
+fn natural_size_resolves_track_of_sizers() {
+    // A root whose second column mirrors a tagged inner grid's 50 px
+    // column through a `TrackOf` sizer: the natural width counts the
+    // mirrored track rather than treating the reference as zero.
+    let inner_id = CellId(101);
+    let mut inner = Grid::new([Track::Auto], [Track::Auto]).id(inner_id);
+    inner.place_mut(
+        Placement::at(1, 1),
+        Cell::measured(FixedSize { w: 50.0, h: 10.0 }).id(CellId(1)),
+    );
+    let mut root = Grid::new([Track::Auto, Track::Auto], [Track::Auto]);
+    root.place_mut(Placement::at(1, 1), inner);
+    root.place_mut(
+        Placement::at(1, 2).inset(Inset::default().width(Extent::track_of(
+            inner_id,
+            Axis::Width,
+            1,
+        ))),
+        Grid::cell().id(CellId(2)),
+    );
+    let size = root.natural_size(96.0);
+    approx_eq(size.width, 100.0, 1e-6, "content 50 + mirrored 50");
+    approx_eq(size.height, 10.0, 1e-6, "content height");
+}
+
+#[test]
+fn natural_size_of_nested_composition_counts_mirrored_chrome() {
+    // `p` carries a 20 px title, `q` a 30 px bottom axis, and `q` sits
+    // one composition deeper than `p`. The shared title and axis rows
+    // reach across the nesting through `TrackOf` sizers, so the natural
+    // height is the full chrome sum, and solving there keeps every
+    // piece of chrome on the canvas.
+    use crate::composition::{beside, wrap, Patch, Slot};
+    let sized = |w: f64, h: f64| Cell::measured(FixedSize { w, h });
+    let build = || {
+        let p = Patch::new("p")
+            .slot(Slot::Title, sized(0.0, 20.0))
+            .slot(Slot::Panel, Cell::empty());
+        let q = Patch::new("q")
+            .slot(Slot::AxisBottom, sized(0.0, 30.0))
+            .slot(Slot::Panel, Cell::empty());
+        beside(p, beside(q, wrap("r", Cell::empty())))
+    };
+    let size = build().natural_size(96.0);
+    approx_eq(size.height, 50.0, 0.5, "title 20 + bottom axis 30");
+
+    let layout = build().solve(size, 96.0);
+    for (id, slot) in [("p", Slot::Title), ("q", Slot::AxisBottom)] {
+        let r = layout.get(id, slot).expect("chrome rect");
+        assert!(
+            r.y0 >= -0.5 && r.y1 <= size.height + 0.5,
+            "{id} {slot:?} {r:?} leaves the {}-high canvas",
+            size.height
+        );
+    }
+    let title = layout.get("p", Slot::Title).unwrap();
+    approx_eq(title.height(), 20.0, 0.5, "title keeps its height");
+    let axis = layout.get("q", Slot::AxisBottom).unwrap();
+    approx_eq(axis.height(), 30.0, 0.5, "axis keeps its height");
+}
+
+#[test]
+fn auto_multi_span_counts_percent_fixed_tracks_at_solve_size() {
+    // A 120-wide child spans a 50% Fixed column and an Auto one. At a
+    // 200 px viewport the Fixed column is 100 px, so the Auto column
+    // only has to make up the remaining 20 — not the full 120.
+    let mut root = Grid::new(
+        [
+            Track::Fixed(Extent::percent(0.5)),
+            Track::Auto,
+            Track::Fr(1.0),
+        ],
+        [Track::Fr(1.0)],
+    );
+    root.place_mut(
+        Placement::at(1, 1).span(1, 2),
+        Cell::measured(FixedSize { w: 120.0, h: 10.0 }).id(CellId(1)),
+    );
+    root.place_mut(Placement::at(1, 2), Grid::cell().id(CellId(2)));
+    let layout = root.solve(Size::new(200.0, 100.0), 96.0);
+    let auto = layout.rect(CellId(2)).unwrap();
+    approx_eq(
+        auto.width(),
+        20.0,
+        0.5,
+        "auto column covers only the deficit",
+    );
+    let spanning = layout.rect(CellId(1)).unwrap();
+    approx_eq(spanning.width(), 120.0, 0.5, "spanning child fits exactly");
 }

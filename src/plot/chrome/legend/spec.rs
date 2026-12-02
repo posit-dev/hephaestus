@@ -169,7 +169,7 @@ pub struct Legend {
     pub(crate) bin_spacing: BinSpacing,
     /// Optional named theme variant. When set, the legend renderer
     /// resolves
-    /// `theme.legend_variants.get(name).unwrap_or(&theme.legend)` to
+    /// `theme.plot.legend_variants.get(name).unwrap_or(&theme.plot.legend)` to
     /// pick the [`LegendTheme`](crate::plot::theme::LegendTheme)
     /// that styles this legend. `None` (the default) uses the
     /// theme's default `legend`.
@@ -308,9 +308,9 @@ impl Legend {
         }
     }
     /// Opt into a named theme variant. The renderer looks up
-    /// `theme.legend_variants.get(name)` and uses that
+    /// `theme.plot.legend_variants.get(name)` and uses that
     /// `LegendTheme` to style this legend (falling back to
-    /// `theme.legend` if the variant isn't registered).
+    /// `theme.plot.legend` if the variant isn't registered).
     pub fn theme_variant(mut self, name: impl Into<String>) -> Self {
         self.theme_variant = Some(name.into());
         self

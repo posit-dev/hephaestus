@@ -32,6 +32,7 @@ pub(crate) mod images;
 pub(crate) mod impls_core;
 pub(crate) mod impls_plot;
 pub(crate) mod impls_scale;
+pub(crate) mod impls_table;
 pub(crate) mod impls_theme;
 pub(crate) mod intern;
 #[cfg(feature = "document-read")]
@@ -251,6 +252,20 @@ pub fn write_composition(
             }
         }
     });
+    let table_bytes = w.detached(|w| {
+        // Only ordered patches that hold a table, so the count written
+        // always matches the entries that follow it.
+        let entries: Vec<(&String, &crate::plot::Table)> = comp
+            .table_order
+            .iter()
+            .filter_map(|patch| comp.tables.get(patch).map(|table| (patch, table)))
+            .collect();
+        w.varint(entries.len() as u64);
+        for (patch, table) in entries {
+            patch.encode(w);
+            table.encode(w);
+        }
+    });
 
     // Sheets can add strings (a `StyleDelta` border pattern names a
     // marker shape), so they are encoded before the string table is
@@ -334,6 +349,7 @@ pub fn write_composition(
             (wire::CHUNK_SCALES, scales),
             (wire::CHUNK_COMPOSITION, composition),
             (wire::CHUNK_PLOTS, plots),
+            (wire::CHUNK_TABLES, table_bytes),
             (wire::CHUNK_SHAPES, shape_bytes),
             (wire::CHUNK_IMAGES, image_bytes),
         ],
@@ -428,7 +444,7 @@ pub struct ReadDocument {
     /// plot consults it. It is here because a client and the process writing
     /// its documents have to agree on the format major, and a mismatch is
     /// otherwise reported with nothing to say which build produced the bytes.
-    /// `None` only for a document whose head predates the field.
+    /// `None` only for a head that ends before the field.
     pub writer_version: Option<String>,
 }
 
@@ -444,10 +460,10 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
     use codec::{Decode, Reader};
 
     let chunks = wire::parse(bytes)?;
-    let mut tables = intern::ReadTables::default();
+    let mut interned = intern::ReadTables::default();
 
-    /// A chunk the format requires. Absence is a corrupt document, not
-    /// an older one — every required chunk has existed since version 1.
+    /// A chunk the format requires. Absence is a corrupt document: every
+    /// writer of this major emits each of them.
     fn required<'a>(
         chunks: &[wire::Chunk<'a>],
         tag: &'static [u8; 4],
@@ -465,7 +481,8 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
         fonts::register(&fonts::EmbeddedFonts::decode(&mut r)?);
     }
 
-    // Tables next: everything after them may hold references.
+    // The interning tables next: everything after them may hold
+    // references into them.
     {
         let body = required(&chunks, wire::CHUNK_STRINGS)?;
         let mut r = Reader::with_context(body, ctx);
@@ -474,11 +491,11 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
         for _ in 0..n {
             strings.push(std::sync::Arc::from(r.str()?));
         }
-        tables.set_strings(strings);
+        interned.set_strings(strings);
     }
     {
         let body = required(&chunks, wire::CHUNK_GEOMETRY)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let n = r.count()?;
         let mut geometries = Vec::with_capacity(n);
         for _ in 0..n {
@@ -486,46 +503,45 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
                 crate::scales::geometry::Geometry::decode(&mut r)?,
             ));
         }
-        tables.set_geometries(geometries);
+        interned.set_geometries(geometries);
     }
     {
         let body = required(&chunks, wire::CHUNK_SHEETS)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let n = r.count()?;
         let mut sheets = Vec::with_capacity(n);
         for _ in 0..n {
             sheets.push(std::sync::Arc::new(impls_theme::decode_sheet(&mut r)?));
         }
-        tables.set_sheets(sheets);
+        interned.set_sheets(sheets);
     }
-    // Optional: documents written before brushes existed have no such
-    // chunk, and an empty table is what their absence means.
+    // Ancillary, and read tolerantly: absence means an empty table.
     if let Some(body) = wire::chunk(&chunks, wire::CHUNK_BRUSHES) {
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let n = r.count()?;
         let mut brushes = Vec::with_capacity(n);
         for _ in 0..n {
             brushes.push(std::sync::Arc::new(crate::brush::Brush::decode(&mut r)?));
         }
-        tables.set_brushes(brushes);
+        interned.set_brushes(brushes);
     }
 
     let (root_id, hints, writer_version) = decode_head(required(&chunks, wire::CHUNK_HEAD)?, ctx)?;
 
     let theme = {
         let body = required(&chunks, wire::CHUNK_THEME)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
-        crate::plot::theme::Theme::decode(&mut r)?
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
+        decode_theme(&mut r)?
     };
     let scales = {
         let body = required(&chunks, wire::CHUNK_SCALES)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         crate::plot::ScaleRegistry::decode(&mut r)?
     };
 
     let (template, chrome, chrome_order) = {
         let body = required(&chunks, wire::CHUNK_COMPOSITION)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let template = crate::plot::composition::CompositionTemplate::decode(&mut r)?;
         let n = r.count()?;
         let mut chrome = std::collections::HashMap::with_capacity(n);
@@ -545,45 +561,38 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
     let bare = template.bare();
     let (plots, plot_order) = {
         let body = required(&chunks, wire::CHUNK_PLOTS)?;
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
-        let n = r.count()?;
-        let mut plots: std::collections::HashMap<String, Vec<crate::plot::Plot>> =
-            std::collections::HashMap::with_capacity(n);
-        let mut order = Vec::with_capacity(n);
-        for _ in 0..n {
-            let patch = String::decode(&mut r)?;
-            let count = r.count()?;
-            let mut list = Vec::with_capacity(count);
-            for _ in 0..count {
-                list.push(impls_plot::decode_plot(&mut r, &bare)?);
-            }
-            order.push(patch.clone());
-            plots.insert(patch, list);
-        }
-        (plots, order)
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
+        decode_plots(&mut r, &bare)?
+    };
+    let (tables_out, table_order) = {
+        let body = required(&chunks, wire::CHUNK_TABLES)?;
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
+        decode_tables(&mut r, &bare)?
     };
 
     let mut composition = crate::plot::PlotComposition::from_document(
         template,
         root_id,
         scales,
-        std::sync::Arc::new(theme),
+        theme,
         plots,
         plot_order,
+        tables_out,
+        table_order,
         chrome,
         chrome_order,
     );
 
     // Shapes come last: every registry they add to already holds the
-    // built-ins, so this inserts rather than replaces. An older document
-    // has no such chunk, which reads as no customisation.
+    // built-ins, so this inserts rather than replaces. An absent chunk
+    // reads as no customisation.
     if let Some(body) = wire::chunk(&chunks, wire::CHUNK_SHAPES) {
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let embedded = shapes::EmbeddedShapes::decode(&mut r)?;
         shapes::apply(&embedded, &mut composition);
     }
     if let Some(body) = wire::chunk(&chunks, wire::CHUNK_IMAGES) {
-        let mut r = Reader::with_tables(body, ctx, tables.clone());
+        let mut r = Reader::with_tables(body, ctx, interned.clone());
         let embedded = images::EmbeddedImages::decode(&mut r)?;
         images::apply_if_supported(&embedded, &mut composition);
     }
@@ -593,4 +602,131 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
         hints,
         writer_version,
     })
+}
+
+// The three decoders below each get a frame of their own. A `Theme`,
+// `Plot` or `Table` is tens of kB inline, and a debug build gives every
+// by-value call site in a function slots of its own, so decoding all
+// three inside `read_document` would hold them all at once.
+
+/// Decode the `THEM` chunk straight into the `Arc` the composition shares.
+#[cfg(feature = "document-read")]
+fn decode_theme(
+    r: &mut codec::Reader<'_>,
+) -> Result<std::sync::Arc<crate::plot::theme::Theme>, DocumentError> {
+    use codec::Decode;
+    Ok(std::sync::Arc::new(crate::plot::theme::Theme::decode(r)?))
+}
+
+/// Each patch's plots, and the order the patches were written in.
+#[cfg(feature = "document-read")]
+type DecodedPlots = (
+    std::collections::HashMap<String, Vec<crate::plot::Plot>>,
+    Vec<String>,
+);
+
+/// Each patch's table, and the order the patches were written in.
+#[cfg(feature = "document-read")]
+type DecodedTables = (
+    std::collections::HashMap<String, crate::plot::Table>,
+    Vec<String>,
+);
+
+/// Decode the `PLOT` chunk: each patch's plots, and the order the
+/// patches were written in.
+#[cfg(feature = "document-read")]
+fn decode_plots(
+    r: &mut codec::Reader<'_>,
+    bare: &crate::composition::Composition,
+) -> Result<DecodedPlots, DocumentError> {
+    use codec::Decode;
+    let n = r.count()?;
+    let mut plots = std::collections::HashMap::with_capacity(n);
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let patch = String::decode(r)?;
+        let count = r.count()?;
+        let mut list = Vec::with_capacity(count);
+        for _ in 0..count {
+            list.push(*impls_plot::decode_plot(r, bare)?);
+        }
+        order.push(patch.clone());
+        plots.insert(patch, list);
+    }
+    Ok((plots, order))
+}
+
+/// Decode the `TABL` chunk: each patch's table, and the order the
+/// patches were written in.
+#[cfg(feature = "document-read")]
+fn decode_tables(
+    r: &mut codec::Reader<'_>,
+    bare: &crate::composition::Composition,
+) -> Result<DecodedTables, DocumentError> {
+    use codec::Decode;
+    let n = r.count()?;
+    let mut tables = std::collections::HashMap::with_capacity(n);
+    let mut order = Vec::with_capacity(n);
+    for _ in 0..n {
+        let patch = String::decode(r)?;
+        // A patch holds at most one table, so a repeated key is a
+        // corrupt document rather than a second table to keep.
+        if tables.contains_key(&patch) {
+            return Err(DocumentError::Invalid {
+                what: "table",
+                why: format!("patch `{patch}` holds more than one table"),
+            });
+        }
+        let table = impls_table::decode_table_for(r, bare, patch.clone())?;
+        order.push(patch.clone());
+        tables.insert(patch, table);
+    }
+    Ok((tables, order))
+}
+
+#[cfg(all(test, feature = "document-read", feature = "document-write"))]
+mod tests {
+    use super::*;
+    use crate::composition::{beside, Patch};
+    use crate::plot::table::{TableCell, TableCellKind};
+    use crate::plot::{PlotComposition, Table};
+
+    /// A patch holds at most one table, so a `TABL` body naming the
+    /// same patch twice is refused rather than read as two entries.
+    #[test]
+    fn a_repeated_table_patch_is_refused() {
+        let layout = || beside(Patch::new("t"), Patch::new("u"));
+        let table =
+            Table::new(&layout(), "t").cells([TableCell::new(TableCellKind::Title, 0, 0, "x")]);
+        let comp = PlotComposition::new(&layout()).with_table(table);
+        let bytes = write_composition(&comp, &WriteOptions::new()).expect("writable");
+
+        let chunks = wire::parse(&bytes).expect("parseable");
+        let rebuilt: Vec<([u8; 4], Vec<u8>)> = chunks
+            .iter()
+            .map(|c| {
+                let body = if c.tag == *wire::CHUNK_TABLES {
+                    // One entry, so the count is the single byte 1.
+                    assert_eq!(c.body[0], 1);
+                    let entry = &c.body[1..];
+                    let mut doubled = vec![2];
+                    doubled.extend_from_slice(entry);
+                    doubled.extend_from_slice(entry);
+                    doubled
+                } else {
+                    c.body.to_vec()
+                };
+                (c.tag, body)
+            })
+            .collect();
+        let borrowed: Vec<(&[u8; 4], Vec<u8>)> =
+            rebuilt.iter().map(|(t, b)| (t, b.clone())).collect();
+        let mut w = codec::Writer::new();
+        wire::assemble(&mut w, &borrowed);
+
+        assert!(matches!(
+            read_composition(&w.finish(), ReadContext::builtin()),
+            Err(DocumentError::Invalid { what: "table", .. })
+        ));
+    }
 }

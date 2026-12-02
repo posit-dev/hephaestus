@@ -295,8 +295,10 @@ pub(crate) struct RichChrome {
     /// Sheet the slot's spans resolve through — the theme's, or a
     /// derivative carrying the element's outline on its `base`.
     pub(crate) sheet: std::sync::Arc<crate::text::rich::RichTextStyleSheet>,
-    /// Palette the sheet's `ThemeColor` references resolve against.
-    pub(crate) palette: crate::plot::theme::Palette,
+    /// Palette the sheet's `ThemeColor` references resolve against —
+    /// the interned handle, so cloning the context and keying a run
+    /// against it never copies the palette's named colors.
+    pub(crate) palette: std::sync::Arc<crate::plot::theme::Palette>,
     /// Fill the base style paints with.
     pub(crate) fill: crate::color::Color,
     /// Register the slot's image tags resolve against. Shared rather
@@ -347,7 +349,7 @@ pub(crate) fn rich_chrome_for(
     };
     Some(RichChrome {
         sheet,
-        palette: theme.palette,
+        palette: crate::text::rich::RichKey::shared_palette(&theme.palette),
         fill,
         images: std::sync::Arc::clone(images),
     })
@@ -367,6 +369,50 @@ pub(crate) enum ChromeRun {
     Plain(crate::text::TextRun),
     /// Marquee-flavoured markdown, memoized across frames.
     Rich(std::rc::Rc<crate::text::rich::RichTextRun>),
+}
+
+/// The shaped rich run for `text` at `width`, memoized through the
+/// chrome cache. Width is part of the cache key, and a `Fixed(w)`
+/// entry is broken at `w` with `align` in the build closure, so a
+/// cached run is only ever broken at its keyed width — callers must
+/// not `set_max_width` the returned run to any other width.
+pub(crate) fn chrome_rich_run(
+    text: &str,
+    style: &crate::text::TextStyle,
+    rc: &RichChrome,
+    dpi: f64,
+    width: crate::text::rich::RichTextWidth,
+    align: crate::style_vocab::HAlign,
+) -> std::rc::Rc<crate::text::rich::RichTextRun> {
+    use crate::text::rich::{RichKey, RichTextRun, RichTextWidth};
+    let key = RichKey::new(
+        text,
+        style,
+        rc.fill,
+        &rc.sheet,
+        &rc.palette,
+        dpi,
+        width,
+        align,
+        &rc.images,
+    );
+    CHROME_RICH_CACHE.with(|cache| {
+        cache.get_or_shape(key, || {
+            let run = RichTextRun::new_with_images(
+                text,
+                style,
+                rc.fill,
+                &rc.sheet,
+                &rc.palette,
+                dpi,
+                &rc.images,
+            );
+            if let RichTextWidth::Fixed(w) = width {
+                run.set_max_width(w, align);
+            }
+            run
+        })
+    })
 }
 
 impl ChromeRun {
@@ -1037,7 +1083,7 @@ mod tests {
             &crate::image_registry::no_images(),
         );
         let mut flush_theme = Theme::default();
-        flush_theme.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
+        flush_theme.plot.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
         let flush = axis_title_cell(
             "Title",
             AxisSide::Bottom,

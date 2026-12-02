@@ -97,7 +97,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.wedge`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.wedge`.
 /// Flatten tolerance used before `offset_polygon` when `"expand"` is
 /// set. Matches the primitive module's `CURVE_TOLERANCE`. Sub-pixel
 /// segment deviation, visually indistinguishable from the curve at
@@ -266,6 +266,7 @@ impl Geom for WedgeGeom {
         // cap / join whenever their channels aren't data-driven.
         let fill_theme = ctx
             .theme
+            .plot
             .geom
             .wedge
             .fill
@@ -273,6 +274,7 @@ impl Geom for WedgeGeom {
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let stroke_theme = ctx
             .theme
+            .plot
             .geom
             .wedge
             .stroke
@@ -281,9 +283,9 @@ impl Geom for WedgeGeom {
         let fixed_linetype = (!channel_varies_per_row(linetype_ch))
             .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
         let fixed_cap = (!channel_varies_per_row(cap_ch))
-            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.geom.wedge.cap));
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.wedge.cap));
         let fixed_join = (!channel_varies_per_row(join_ch))
-            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.geom.wedge.join));
+            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.wedge.join));
 
         // Prepared position scales: transform constants resolved once per draw.
         let x_pos = PositionMap::new(x_scale);
@@ -452,7 +454,7 @@ impl Geom for WedgeGeom {
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.geom.wedge.linewidth_pt,
+                    ctx.theme.plot.geom.wedge.linewidth_pt,
                 );
                 let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
                 let dash_pattern = fixed_linetype
@@ -461,10 +463,10 @@ impl Geom for WedgeGeom {
                 let dash_offset_pt =
                     resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
                 let cap = fixed_cap.unwrap_or_else(|| {
-                    resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.geom.wedge.cap)
+                    resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.wedge.cap)
                 });
                 let join = fixed_join.unwrap_or_else(|| {
-                    resolve_join_channel(join_ch, join_scale, i, ctx.theme.geom.wedge.join)
+                    resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.wedge.join)
                 });
                 draw_stroke_with_linetype(
                     scene,
@@ -480,7 +482,7 @@ impl Geom for WedgeGeom {
                     xform,
                     pick,
                     ctx.shapes,
-                    ctx.theme.geom.marker_outline_pt,
+                    ctx.theme.plot.geom.marker_outline_pt,
                     ctx.dpi,
                 );
             }

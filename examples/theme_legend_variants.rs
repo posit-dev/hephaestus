@@ -1,9 +1,9 @@
 //! Demonstrates named legend variants — a plot with two legends
 //! where one opts into a `"hero"` variant registered on the theme,
-//! and the other uses the default. This phase wires the API
-//! surface (`Legend::theme_variant(name)` + `Theme::legend_for`);
-//! full per-variant styling consumption happens in F.2 when the
-//! legend renderer migrates to consume LegendTheme fields directly.
+//! and the other uses the default. `Legend::theme_variant(name)`
+//! selects the variant and `PlotTheme::legend_for` resolves it, so
+//! the hero legend draws with its registered `LegendTheme` in place
+//! of the theme's default one.
 
 use hephaestus::backend::vello::VelloRenderer;
 use hephaestus::color::{rgb, rgb8, Color};
