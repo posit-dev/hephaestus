@@ -55,6 +55,7 @@ Every geom maps the same kind of raw `(Channel, Option<&Scale>, row_idx)` triple
 
 - **`resolve_position(raw, scale, band_offset)`** — Value → `[0, 1]` panel fraction. Optional band-offset folded in for scales that report band width.
 - **`resolve_color_channel`** — Value → `Color`.
+- **`resolve_color_choice`** — Value → `ResolvedColor` (`Concrete(Color)` or `Choice(Color, Color)`): the backdrop-aware form for geoms that know what sits behind the mark. A `Value::Contrast` (raw channels only — scales never output one) surfaces as `Choice`, and `ResolvedColor::pick(bg)` settles it through `color::best_contrast` (`None` takes the first candidate). The text geom resolves its `fill` / `text_stroke` this way, against each label's `bg_fill` or the panel fill.
 - **`resolve_linetype_channel`** — Value → `Arc<[LinetypeStep]>` dash pattern.
 - **`channel_color_space(scale)`** — the `ColorSpace` a colour channel's blends should walk through: the bound scale's, or the crate default for raw / unbound channels. Geoms that blend two rows' resolved colours (densified vertices under a non-linear projection, spline samples between control points, synthesised endpoint-clip vertices) read it once per mark so the blend follows the same ramp the scale walks.
 - **`pt_to_px(pt, dpi)`** — convert pt to px using `pt * dpi / 72.0`. Same convention for every absolute graphical size (point diameter, stroke linewidth). Dash pattern lengths are the exception: they're multiples of the stroke's linewidth (see `crate::linetype`), resolved against the mark's own width at draw time.

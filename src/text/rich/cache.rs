@@ -98,6 +98,15 @@ pub struct RichKey {
     source: String,
     style: TextStyle,
     brush: Color,
+    /// The backdrop span colors resolved against. `None` = the
+    /// palette's `paper`. Distinct from `brush`: two rows can share
+    /// a resolved brush while their spans' `Contrast` picks differ.
+    backdrop: Option<Color>,
+    /// The base text color in palette terms, re-resolved per
+    /// backgrounded span. `None` = pinned to `brush`. Two different
+    /// `ThemeColor`s can share a brush yet flip differently inside a
+    /// backgrounded block, so the key can't carry the brush alone.
+    base_color: Option<crate::style_vocab::ThemeColor>,
     /// Pointer identity of the sheet the run resolved its selectors
     /// through.
     sheet: usize,
@@ -121,6 +130,8 @@ impl RichKey {
         source: &str,
         style: &TextStyle,
         brush: Color,
+        backdrop: Option<Color>,
+        base_color: Option<crate::style_vocab::ThemeColor>,
         sheet: &Arc<RichTextStyleSheet>,
         palette: &Palette,
         dpi: f64,
@@ -132,6 +143,8 @@ impl RichKey {
             source: source.to_string(),
             style: style.clone(),
             brush,
+            backdrop,
+            base_color,
             sheet: Arc::as_ptr(sheet) as usize,
             palette: intern_palette(palette).0,
             dpi: dpi.to_bits(),
@@ -161,6 +174,22 @@ impl RichKey {
         for c in self.brush.components {
             c.to_bits().hash(&mut h);
         }
+        match self.backdrop {
+            Some(b) => {
+                true.hash(&mut h);
+                for c in b.components {
+                    c.to_bits().hash(&mut h);
+                }
+            }
+            None => false.hash(&mut h),
+        }
+        match &self.base_color {
+            Some(tc) => {
+                true.hash(&mut h);
+                hash_theme_color(tc, &mut h);
+            }
+            None => false.hash(&mut h),
+        }
         self.sheet.hash(&mut h);
         self.palette.hash(&mut h);
         self.dpi.hash(&mut h);
@@ -168,6 +197,44 @@ impl RichKey {
         self.alignment.hash(&mut h);
         self.images.hash(&mut h);
         h.finish()
+    }
+}
+
+/// Hash a `ThemeColor` tree: variants by discriminant, floats by
+/// bits, boxes and names recursively.
+fn hash_theme_color(tc: &crate::style_vocab::ThemeColor, h: &mut DefaultHasher) {
+    use crate::style_vocab::ThemeColor::*;
+    match tc {
+        Fixed(c) => {
+            0u8.hash(h);
+            for v in c.components {
+                v.to_bits().hash(h);
+            }
+        }
+        Paper => 1u8.hash(h),
+        Ink => 2u8.hash(h),
+        Accent => 3u8.hash(h),
+        Mix(a, b, t, space) => {
+            4u8.hash(h);
+            hash_theme_color(a, h);
+            hash_theme_color(b, h);
+            t.to_bits().hash(h);
+            format!("{space:?}").hash(h);
+        }
+        Alpha(inner, a) => {
+            5u8.hash(h);
+            hash_theme_color(inner, h);
+            a.to_bits().hash(h);
+        }
+        Named(name) => {
+            6u8.hash(h);
+            name.hash(h);
+        }
+        Contrast(a, b) => {
+            7u8.hash(h);
+            hash_theme_color(a, h);
+            hash_theme_color(b, h);
+        }
     }
 }
 
@@ -315,6 +382,8 @@ mod tests {
             source,
             &TextStyle::new(12.0),
             Color::from_rgba8(0, 0, 0, 255),
+            None,
+            None,
             sheet,
             palette,
             96.0,
@@ -348,6 +417,32 @@ mod tests {
         });
         assert!(Rc::ptr_eq(&a, &b));
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_different_backdrop_is_a_different_entry() {
+        let cache = RichShapeCache::new();
+        let sheet = Arc::new(RichTextStyleSheet::new());
+        let palette = Palette::default();
+        let with = |backdrop: Option<Color>| {
+            let mut k = key("hi", &sheet, &palette);
+            k.backdrop = backdrop;
+            k
+        };
+        cache.get_or_shape(with(None), || shape("hi", &sheet, &palette));
+        cache.get_or_shape(with(Some(Color::from_rgba8(0, 0, 0, 255))), || {
+            shape("hi", &sheet, &palette)
+        });
+        assert_eq!(cache.len(), 2, "the backdrop is part of the key");
+        // Same backdrop twice: one entry.
+        let a = cache.get_or_shape(with(Some(Color::from_rgba8(0, 0, 0, 255))), || {
+            panic!("a repeated backdrop must hit the cache")
+        });
+        let b = cache.get_or_shape(with(Some(Color::from_rgba8(0, 0, 0, 255))), || {
+            panic!("a repeated backdrop must hit the cache")
+        });
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(cache.len(), 2);
     }
 
     #[test]

@@ -872,10 +872,13 @@ impl Default for TableTheme {
     /// default — title, subtitle and caption inherited from the
     /// theme's shared slots, so they read exactly like their plot
     /// counterparts; labels — stub cells, the stub head
-    /// and column labels — in plain ink like legend titles, the stub
+    /// and column labels — in ink like legend titles, the stub
     /// cells right-aligned against the data they name; body
     /// cells filled grey92 like the panel with text at the tick
-    /// labels' rel(0.8); row groups dressed as facet strips (grey85
+    /// labels' rel(0.8). Text colors are the ink/paper contrast, so
+    /// they read as ink on every default fill but flip to paper over
+    /// a dark per-cell or themed fill; row groups dressed as facet
+    /// strips (grey85
     /// fill, grey10 text, white separators boxing the band); the body's
     /// rules — its interior, the stub separator and the summary
     /// frames — white like the grid lines, with the body's verticals
@@ -903,8 +906,12 @@ impl Default for TableTheme {
         let strip = || ThemeColor::named("strip");
         let strip_text = || ThemeColor::named("strip_text");
         let grid = || ThemeColor::named("grid");
+        // Ink on paper backdrops, but flipping to paper over a dark
+        // fill: the contrast measures itself against the cell's own
+        // fill, so a data-driven or themed dark cell keeps its text
+        // legible without any per-cell binding.
         let ink_text = |extra: TextElement| TextElement {
-            color: Some(ThemeColor::Ink),
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
             ..extra
         };
         // A rule in the grid lines' color, of the given width.

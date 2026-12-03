@@ -284,7 +284,11 @@ pub const DEFAULT_TEXT_LINEHEIGHT: f64 = 1.2;
 fn build_text_concrete_defaults() -> TextElement {
     TextElement {
         font: FontSpec::default(),
-        color: Some(ThemeColor::Ink),
+        // Ink against a paper backdrop — indistinguishable from plain
+        // `Ink` anywhere the backdrop is paper, but legible by
+        // construction wherever the element knows a darker backdrop
+        // (a filled table cell) and resolves against it.
+        color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
         size_pt: Some(Length::Abs(DEFAULT_TEXT_SIZE_PT)),
         align: Some(HAlign::Center),
         valign: Some(VAlign::Middle),
