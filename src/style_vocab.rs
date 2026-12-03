@@ -335,7 +335,11 @@ impl ThemeColor {
     /// `true` when a [`ThemeColor::Contrast`] occurs anywhere in the
     /// tree, i.e. when the resolved colour depends on the backdrop —
     /// the signal callers use to decide between resolving once and
-    /// resolving per element.
+    /// resolving per element. A [`ThemeColor::Named`] reference reports
+    /// `false` without looking the name up: a `Contrast` hiding behind
+    /// one still resolves correctly per element, but callers keying
+    /// per-element resolution off this signal will resolve it once,
+    /// against the constant backdrop.
     pub fn needs_background(&self) -> bool {
         match self {
             ThemeColor::Contrast(_, _) => true,

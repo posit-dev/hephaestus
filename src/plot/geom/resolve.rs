@@ -196,7 +196,10 @@ fn resolve_value<'a>(
 }
 
 /// Resolve a color channel. Returns `None` when unset or when the
-/// resolved value isn't a color. Used for `"fill"` / `"stroke"`.
+/// resolved value isn't a color — a [`Value::Contrast`] included, so
+/// on a geom without a backdrop it drops to the theme fallback. Geoms
+/// that know what sits behind their marks use
+/// [`resolve_color_choice`] instead. Used for `"fill"` / `"stroke"`.
 pub(crate) fn resolve_color_channel(
     channel: Option<&Channel>,
     scale: Option<&Scale>,

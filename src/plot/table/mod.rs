@@ -2193,9 +2193,11 @@ pub enum CellAesthetic {
     Scaled(Value, String),
     /// A palette-relative [`ThemeColor`] set directly — the one binding
     /// that can carry a [`ThemeColor::Contrast`], so a cell's text (or
-    /// fill) can pick its color against the cell's own backdrop. Only
-    /// the color aesthetics take a themed binding; one set on any
-    /// other aesthetic contributes nothing.
+    /// fill) can pick its color against the cell's own backdrop. A
+    /// contrast on `Fill` itself resolves against the palette's
+    /// `paper` — the cell's own fill is the deepest backdrop the
+    /// resolution knows about. Only the color aesthetics take a themed
+    /// binding; one set on any other aesthetic contributes nothing.
     Themed(ThemeColor),
 }
 
@@ -2607,7 +2609,9 @@ impl TableCell {
         let style = text_style_from(&el, root_pt);
         // The fill the draw pass paints under this cell, cascaded the
         // same way — the backdrop a `Contrast` text color or outline
-        // measures itself against.
+        // measures itself against. A cell without a fill measures
+        // against the palette's `paper`, whatever actually sits behind
+        // it.
         let fill_color = background.as_ref().and_then(|bg| {
             bg.cascade(&rect_concrete_defaults())
                 .fill

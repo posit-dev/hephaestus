@@ -4140,7 +4140,9 @@ dependencies = [
 
 [[package]]
 name = "zygos"
-version = "0.5.0"
+version = "0.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5e88a4ed2edf616c37ec8ed9b7e07d7a151b723892e7512e75ebcfa339a11439"
 dependencies = [
  "chrono",
  "jiff",
