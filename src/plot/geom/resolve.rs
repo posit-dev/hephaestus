@@ -205,6 +205,53 @@ pub(crate) fn resolve_color_channel(
     resolve_value(channel, scale, i)?.as_color()
 }
 
+/// A resolved color channel's offer: one concrete color, or a choice
+/// between two that the backdrop settles. A [`Value::Contrast`] — raw
+/// channels only; a scale never outputs one — surfaces as
+/// [`Self::Choice`], everything else resolves exactly as
+/// [`resolve_color_channel`] reports it.
+pub(crate) enum ResolvedColor {
+    /// A concrete color, ready to paint.
+    Concrete(Color),
+    /// Two candidates; [`Self::pick`] chooses the one contrasting more
+    /// strongly with the given backdrop.
+    Choice(Color, Color),
+}
+
+impl ResolvedColor {
+    /// The concrete color, picking by backdrop when the channel
+    /// offered a choice. `bg = None` takes the first candidate — the
+    /// documented fallback for a choice whose consumer has no backdrop
+    /// to measure against.
+    pub(crate) fn pick(self, bg: Option<Color>) -> Color {
+        match self {
+            ResolvedColor::Concrete(c) => c,
+            ResolvedColor::Choice(a, b) => match bg {
+                Some(bg) => crate::color::best_contrast(bg, a, b),
+                None => a,
+            },
+        }
+    }
+}
+
+/// Resolve a color channel to a [`ResolvedColor`], surfacing a
+/// [`Value::Contrast`] as a backdrop-dependent choice. Returns `None`
+/// when unset or when the resolved value is neither a color nor a
+/// well-formed choice (both candidates colors).
+pub(crate) fn resolve_color_choice(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<ResolvedColor> {
+    let value = resolve_value(channel, scale, i)?;
+    if let Some(c) = value.as_color() {
+        return Some(ResolvedColor::Concrete(c));
+    }
+    value
+        .as_color_choice()
+        .map(|(a, b)| ResolvedColor::Choice(a, b))
+}
+
 /// The space a color channel's gradient interpolates through: the bound
 /// scale's, or the crate default when the channel carries raw colors or
 /// no scale is bound. Geoms that blend between two rows' resolved

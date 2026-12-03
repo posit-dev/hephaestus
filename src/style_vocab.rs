@@ -300,6 +300,13 @@ pub enum ThemeColor {
     /// their own. An unknown name — or a reference cycle through other
     /// named colors — resolves to the palette's `ink`.
     Named(String),
+    /// Whichever of the two colours contrasts more strongly with the
+    /// backdrop the colour is resolved against — the larger absolute
+    /// Oklab lightness difference wins, ties pick the first. Elements
+    /// that know their own backdrop (a table cell's fill, a label's
+    /// background) supply it through [`ThemeColor::resolve_against`];
+    /// anywhere else the palette's `paper` is the backdrop.
+    Contrast(Box<ThemeColor>, Box<ThemeColor>),
 }
 
 /// Depth cap on [`ThemeColor::Named`] resolution — a named color may
@@ -310,27 +317,56 @@ const MAX_NAMED_DEPTH: u8 = 8;
 
 impl ThemeColor {
     /// Materialize a concrete `Color` against `palette`. Cheap — a
-    /// few floating-point ops at worst.
+    /// few floating-point ops at worst. A [`ThemeColor::Contrast`]
+    /// resolves against the palette's `paper`, the backdrop anything
+    /// without a backdrop of its own sits on.
     pub fn resolve(&self, palette: &Palette) -> Color {
-        self.resolve_at(palette, 0)
+        self.resolve_at(palette, palette.paper, 0)
+    }
+
+    /// [`Self::resolve`] with an explicit backdrop for
+    /// [`ThemeColor::Contrast`] — the colour behind whatever this
+    /// colour paints, when the element knows it (a table cell's fill,
+    /// a label's background).
+    pub fn resolve_against(&self, palette: &Palette, bg: Color) -> Color {
+        self.resolve_at(palette, bg, 0)
+    }
+
+    /// `true` when a [`ThemeColor::Contrast`] occurs anywhere in the
+    /// tree, i.e. when the resolved colour depends on the backdrop —
+    /// the signal callers use to decide between resolving once and
+    /// resolving per element.
+    pub fn needs_background(&self) -> bool {
+        match self {
+            ThemeColor::Contrast(_, _) => true,
+            ThemeColor::Mix(a, b, _, _) => a.needs_background() || b.needs_background(),
+            ThemeColor::Alpha(inner, _) => inner.needs_background(),
+            ThemeColor::Fixed(_)
+            | ThemeColor::Paper
+            | ThemeColor::Ink
+            | ThemeColor::Accent
+            | ThemeColor::Named(_) => false,
+        }
     }
 
     /// [`Self::resolve`] with a named-reference depth budget; see
-    /// [`MAX_NAMED_DEPTH`].
-    fn resolve_at(&self, palette: &Palette, depth: u8) -> Color {
+    /// [`MAX_NAMED_DEPTH`]. `bg` is the backdrop a
+    /// [`ThemeColor::Contrast`] measures itself against, threaded
+    /// unchanged through the other variants.
+    fn resolve_at(&self, palette: &Palette, bg: Color, depth: u8) -> Color {
         match self {
             ThemeColor::Fixed(c) => *c,
             ThemeColor::Paper => palette.paper,
             ThemeColor::Ink => palette.ink,
             ThemeColor::Accent => palette.accent,
             ThemeColor::Mix(a, b, t, space) => lerp_color(
-                a.resolve_at(palette, depth),
-                b.resolve_at(palette, depth),
+                a.resolve_at(palette, bg, depth),
+                b.resolve_at(palette, bg, depth),
                 *t,
                 *space,
             ),
             ThemeColor::Alpha(inner, a) => {
-                let c = inner.resolve_at(palette, depth);
+                let c = inner.resolve_at(palette, bg, depth);
                 let [r, g, b, alpha] = c.components;
                 Color::new([r, g, b, alpha * a])
             }
@@ -339,10 +375,15 @@ impl ThemeColor {
                     return palette.ink;
                 }
                 match palette.named.get(name) {
-                    Some(c) => c.resolve_at(palette, depth + 1),
+                    Some(c) => c.resolve_at(palette, bg, depth + 1),
                     None => palette.ink,
                 }
             }
+            ThemeColor::Contrast(a, b) => crate::color::best_contrast(
+                bg,
+                a.resolve_at(palette, bg, depth),
+                b.resolve_at(palette, bg, depth),
+            ),
         }
     }
 
@@ -373,6 +414,14 @@ impl ThemeColor {
     #[inline]
     pub fn named(name: impl Into<String>) -> Self {
         ThemeColor::Named(name.into())
+    }
+
+    /// Pick between two colours by contrast with the resolve-time
+    /// backdrop — `contrast(ThemeColor::Ink, ThemeColor::Paper)` keeps
+    /// text legible across a light-to-dark scaled fill.
+    #[inline]
+    pub fn contrast(a: ThemeColor, b: ThemeColor) -> Self {
+        ThemeColor::Contrast(Box::new(a), Box::new(b))
     }
 }
 
@@ -598,6 +647,67 @@ mod tests {
         )
         .resolve(&Palette::default());
         assert_components(c, [1.0, 1.0, 1.0, 0.5]);
+    }
+
+    #[test]
+    fn contrast_picks_the_more_distant_candidate_from_the_backdrop() {
+        let tc = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+        let palette = Palette::default();
+        let dark = rgb(0.0, 0.0, 0.0);
+        let light = rgb(1.0, 1.0, 1.0);
+        assert_eq!(tc.resolve_against(&palette, dark), light);
+        assert_eq!(tc.resolve_against(&palette, light), dark);
+    }
+
+    #[test]
+    fn contrast_resolves_against_paper_without_a_backdrop() {
+        // Default palette: white paper — ink wins.
+        let tc = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+        assert_eq!(tc.resolve(&Palette::default()), rgb(0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn contrast_candidates_resolve_palette_terms_first() {
+        let tc = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Accent);
+        // Primary palette: red paper. Green accent (L≈0.87) is
+        // further from red (L≈0.63) than blue ink (L≈0.45)? Decide by
+        // the same helper the implementation uses, and pin the winner.
+        let palette = primary_palette();
+        let want = crate::color::best_contrast(palette.paper, palette.ink, palette.accent);
+        assert_eq!(tc.resolve(&palette), want);
+    }
+
+    #[test]
+    fn a_contrast_nested_in_a_mix_sees_the_backdrop() {
+        let palette = Palette::default();
+        let dark = rgb(0.1, 0.1, 0.1);
+        let c = ThemeColor::mix(
+            ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper),
+            ThemeColor::Ink,
+            0.0,
+        )
+        .resolve_against(&palette, dark);
+        // t = 0 returns the contrast pick untouched: paper against a
+        // dark backdrop.
+        assert_eq!(c, rgb(1.0, 1.0, 1.0));
+    }
+
+    #[test]
+    fn needs_background_only_for_a_contrast_in_the_tree() {
+        assert!(!ThemeColor::Ink.needs_background());
+        assert!(!ThemeColor::named("grey50").needs_background());
+        assert!(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper).needs_background());
+        assert!(ThemeColor::alpha(
+            ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper),
+            0.5
+        )
+        .needs_background());
+        assert!(ThemeColor::mix(
+            ThemeColor::Ink,
+            ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper),
+            0.5,
+        )
+        .needs_background());
     }
 
     #[test]

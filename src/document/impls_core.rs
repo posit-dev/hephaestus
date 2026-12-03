@@ -70,6 +70,7 @@ impl_codec! {
         4 => Mix(a, b, t, space),
         5 => Alpha(inner, alpha),
         6 => Named(name),
+        7 => Contrast(a, b),
     }
 }
 
@@ -648,6 +649,7 @@ impl_codec! {
         10 => Geometry(g),
         11 => Relative(f),
         12 => Brush(b),
+        13 => Contrast(pair),
     }
 
     enum DataColumn {
@@ -693,6 +695,23 @@ impl Decode for Arc<str> {
             what: "string reference",
             why: format!("index {index} is past the end of the string table"),
         })
+    }
+}
+
+// A contrast pair is written inline: it shows up in raw constants,
+// one per channel at most, so there is no sharing to restore.
+#[cfg(feature = "document-write")]
+impl Encode for Arc<(Color, Color)> {
+    fn encode(&self, w: &mut Writer) {
+        self.0.encode(w);
+        self.1.encode(w);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for Arc<(Color, Color)> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        Ok(Arc::new((Color::decode(r)?, Color::decode(r)?)))
     }
 }
 
@@ -769,6 +788,11 @@ mod tests {
             assert_roundtrip(c);
         }
         assert_roundtrip(ThemeColor::named("panel"));
+        assert_roundtrip(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper));
+        assert_roundtrip(ThemeColor::contrast(
+            ThemeColor::named("grey30"),
+            ThemeColor::alpha(ThemeColor::Paper, 0.9),
+        ));
     }
 
     #[test]
@@ -898,6 +922,7 @@ mod tests {
             Value::Time(3_600_000_000_000),
             Value::Duration(-5_000_000),
             Value::Relative(0.8),
+            Value::contrast(rgba(0.0, 0.0, 0.0, 1.0), rgba(1.0, 1.0, 1.0, 1.0)),
         ];
         for v in cases {
             assert!(

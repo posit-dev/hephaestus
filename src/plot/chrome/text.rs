@@ -218,7 +218,33 @@ pub(crate) fn text_outline_from(
     palette: &crate::plot::theme::Palette,
     dpi: f64,
 ) -> Option<TextOutline> {
-    let color = el.text_stroke.as_ref()?.resolve(palette);
+    text_outline_from_impl(el, palette, None, dpi)
+}
+
+/// [`text_outline_from`] with the backdrop a
+/// [`ThemeColor::Contrast`](crate::style_vocab::ThemeColor::Contrast)
+/// stroke measures itself against — the fill behind the text, when the
+/// caller knows it.
+pub(crate) fn text_outline_from_against(
+    el: &crate::plot::theme::TextElement,
+    palette: &crate::plot::theme::Palette,
+    bg: crate::color::Color,
+    dpi: f64,
+) -> Option<TextOutline> {
+    text_outline_from_impl(el, palette, Some(bg), dpi)
+}
+
+fn text_outline_from_impl(
+    el: &crate::plot::theme::TextElement,
+    palette: &crate::plot::theme::Palette,
+    bg: Option<crate::color::Color>,
+    dpi: f64,
+) -> Option<TextOutline> {
+    let stroke_color = el.text_stroke.as_ref()?;
+    let color = match bg {
+        Some(bg) => stroke_color.resolve_against(palette, bg),
+        None => stroke_color.resolve(palette),
+    };
     let width_pt = el
         .text_linewidth_pt
         .or_else(|| crate::plot::theme::text_concrete_defaults().text_linewidth_pt)

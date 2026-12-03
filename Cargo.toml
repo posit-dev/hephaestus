@@ -739,3 +739,6 @@ required-features = ["document", "svg"]
 [[example]]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
+
+[patch.crates-io]
+zygos = { path = "../zygos" }

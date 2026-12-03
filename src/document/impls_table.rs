@@ -67,6 +67,7 @@ impl_codec! {
     enum CellAesthetic {
         0 => Fixed(value),
         1 => Scaled(value, name),
+        2 => Themed(color),
     }
 
     enum TableRowRole {
