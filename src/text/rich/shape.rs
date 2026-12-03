@@ -23,7 +23,7 @@ use super::style::ResolvedStyle;
 use super::wrap::{stack_blocks, EdgeSpacing};
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
-use crate::style_vocab::{HAlign, Palette};
+use crate::style_vocab::{HAlign, Palette, ThemeColor};
 use crate::text::shape_common::{generic_family_from_str, parley_features, push_style_defaults};
 use crate::text::TextStyle;
 
@@ -50,10 +50,16 @@ pub(crate) fn shape_run(
     runs: BuiltRuns,
     base_style: &TextStyle,
     base_brush: Color,
+    base_color: Option<ThemeColor>,
     palette: &Palette,
+    backdrop: Option<Color>,
     dpi: f64,
     images: &ImageRegistry,
 ) -> RichTextRun {
+    // The color span `ThemeColor`s — a `Contrast` above all —
+    // measure themselves against when no background sits between
+    // them and the page: the caller's backdrop, or `paper`.
+    let base_backdrop = backdrop.unwrap_or(palette.paper);
     // Split blocks into leaves + containers. Leaves are the shape
     // units.
     let all_blocks = runs.blocks;
@@ -234,6 +240,19 @@ pub(crate) fn shape_run(
                 }
             }
         }
+        // The backdrop this leaf's glyph ink measures against:
+        // ancestor backgrounds outermost-in, then the leaf's own.
+        // `block_backdrop` — everything behind the leaf itself — is
+        // what the leaf's background paint resolves against.
+        let mut block_backdrop = base_backdrop;
+        for anc in &ancestors {
+            if let Some(bg) = &anc.style.background {
+                block_backdrop = bg.resolve_against(palette, block_backdrop);
+            }
+        }
+        let glyph_backdrop = leaf.style.background.as_ref().map_or(block_backdrop, |bg| {
+            bg.resolve_against(palette, block_backdrop)
+        });
         // Slice text + inlines + baseline shifts to just this
         // block's byte range; rebase ranges to block-local coords.
         let (block_text_owned, inlines, baselines) =
@@ -250,13 +269,21 @@ pub(crate) fn shape_run(
         // `set_max_width` is called with a finite constraint —
         // at natural width there's no wrap and thus no "gap on
         // right" issue.
+        // The block's default brush: the base color resolved against
+        // the glyph backdrop, so a backgrounded leaf (a dark div)
+        // flips its unset-color text without a stylesheet opt-in.
+        let block_brush = base_color
+            .as_ref()
+            .map_or(base_brush, |tc| tc.resolve_against(palette, glyph_backdrop));
         let mut layout = shape_block_layout(
             &block_text,
             &inlines,
             &objects,
             base_style,
-            base_brush,
+            block_brush,
+            base_color.as_ref(),
             palette,
+            glyph_backdrop,
             dpi,
         );
         layout.break_all_lines(None);
@@ -331,8 +358,10 @@ pub(crate) fn shape_run(
                 std::slice::from_ref(&run),
                 &[],
                 base_style,
-                base_brush,
+                block_brush,
+                base_color.as_ref(),
                 palette,
+                glyph_backdrop,
                 dpi,
             );
             m_layout.break_all_lines(None);
@@ -346,6 +375,8 @@ pub(crate) fn shape_run(
         });
         layouts.push(BlockLayout {
             layout,
+            backdrop: block_backdrop,
+            brush: block_brush,
             baseline_shifts: baselines.clone(),
             text_range: leaf.range.clone(),
             kind: leaf.kind.clone(),
@@ -386,7 +417,19 @@ pub(crate) fn shape_run(
     // and zero width; without the empty guard the `hr` placeholder
     // below would conjure a 20 em width out of nothing.
     let total_height = if layouts.is_empty() {
-        let mut empty = shape_block_layout("", &[], &[], base_style, base_brush, palette, dpi);
+        let mut empty = shape_block_layout(
+            "",
+            &[],
+            &[],
+            base_style,
+            base_color
+                .as_ref()
+                .map_or(base_brush, |tc| tc.resolve_against(palette, base_backdrop)),
+            base_color.as_ref(),
+            palette,
+            base_backdrop,
+            dpi,
+        );
         empty.break_all_lines(None);
         empty.height()
     } else {
@@ -436,6 +479,8 @@ pub(crate) fn shape_run(
         base_style: base_style.clone(),
         palette: palette.clone(),
         base_brush,
+        base_color,
+        backdrop,
         dpi,
         last_break: RefCell::new(None),
         derived: RefCell::new(None),
@@ -455,7 +500,9 @@ pub(crate) fn shape_block_layout(
     objects: &[ObjectLayout],
     base_style: &TextStyle,
     base_brush: Color,
+    base_color: Option<&ThemeColor>,
     palette: &Palette,
+    backdrop: Color,
     dpi: f64,
 ) -> parley::Layout<RichBrush> {
     let fcx_mutex = crate::text::font_context();
@@ -467,15 +514,34 @@ pub(crate) fn shape_block_layout(
         let mut family_pool: Vec<String> = Vec::new();
         let base_resolved = ResolvedStyle::from_base(base_style);
         for InlineRun { range, style } in inlines {
+            // A span's own background is the innermost thing behind
+            // its glyphs; without one, the block's backdrop is.
+            let span_backdrop = style
+                .background
+                .as_ref()
+                .map_or(backdrop, |bg| bg.resolve_against(palette, backdrop));
             apply_style_range(
                 &mut builder,
                 range.clone(),
                 style,
                 &base_resolved,
                 palette,
+                span_backdrop,
                 dpi,
                 &mut family_pool,
             );
+            // A backgrounded span without an explicit color re-resolves
+            // the base color against its chip — a dark chip flips the
+            // inherited text the way a dark div does. Only an actual
+            // change is pushed, so no run splits for the common case.
+            if style.color.is_none() && style.background.is_some() {
+                if let Some(tc) = base_color {
+                    let flipped = tc.resolve_against(palette, span_backdrop);
+                    if flipped != base_brush {
+                        builder.push(StyleProperty::Brush(RichBrush(flipped)), range.clone());
+                    }
+                }
+            }
         }
         // Inline span padding reserves shape space by inserting
         // zero-height in-flow `InlineBox` placeholders at each span's
@@ -531,13 +597,19 @@ pub(crate) fn push_base_defaults(
 
 /// Push one inline run's resolved style onto `builder` for its byte
 /// range. Every length is already in points, so this is a pure
-/// pt → px conversion plus the parley property mapping.
+/// pt → px conversion plus the parley property mapping. `backdrop`
+/// is the innermost color behind the span's glyphs — what a
+/// [`ThemeColor::Contrast`] measures itself against.
+///
+/// [`ThemeColor::Contrast`]: crate::style_vocab::ThemeColor::Contrast
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_style_range(
     builder: &mut parley::RangedBuilder<'_, RichBrush>,
     range: Range<usize>,
     style: &ResolvedStyle,
     base: &ResolvedStyle,
     palette: &Palette,
+    backdrop: Color,
     dpi: f64,
     family_pool: &mut Vec<String>,
 ) {
@@ -569,7 +641,7 @@ pub(crate) fn apply_style_range(
     }
     if let Some(color) = &style.color {
         builder.push(
-            StyleProperty::Brush(RichBrush(color.resolve(palette))),
+            StyleProperty::Brush(RichBrush(color.resolve_against(palette, backdrop))),
             range.clone(),
         );
     }

@@ -66,8 +66,8 @@ use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::plot::chrome::root_text_pt;
 use crate::plot::chrome::text::{
-    chrome_rich_run, rich_chrome_for, text_outline_from, text_outline_from_against,
-    text_style_from, RichChrome,
+    chrome_rich_run, rich_chrome_for, rich_chrome_for_against, text_outline_from,
+    text_outline_from_against, text_style_from, RichChrome,
 };
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
@@ -2630,7 +2630,10 @@ impl TableCell {
             Some(bg) => text_outline_from_against(&el, &theme.palette, bg, dpi),
             None => text_outline_from(&el, &theme.palette, dpi),
         };
-        let rich = rich_chrome_for(&el, theme, dpi, images);
+        let rich = match fill_color {
+            Some(bg) => rich_chrome_for_against(&el, theme, bg, dpi, images),
+            None => rich_chrome_for(&el, theme, dpi, images),
+        };
         StyledCell {
             kind: self.kind,
             row: self.row,

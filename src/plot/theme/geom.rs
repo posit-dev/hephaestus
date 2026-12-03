@@ -192,6 +192,8 @@ pub struct TextDefaults {
     pub weight: u16,
     /// Default text fill colour when no `"fill"` channel is bound.
     /// `None` = no text rendered (rare; text usually needs a fill).
+    /// The default is an ink/paper [`ThemeColor::Contrast`], which
+    /// flips per row against a data-driven `"bg_fill"`.
     pub fill: Option<ThemeColor>,
     /// `"anchor_x"` fallback (0 = left, 0.5 = center, 1 = right).
     pub anchor_x: f64,
@@ -232,15 +234,16 @@ pub struct TextDefaults {
 }
 
 impl Default for TextDefaults {
-    /// 12pt regular black text, centered, 1pt bg outline width. No
-    /// background rect by default (caller-bound only). Note: `fill`
-    /// is `Some(Ink)` since text without a fill renders nothing —
-    /// the historic behaviour fell back to a hardcoded black fill.
+    /// 12pt regular dark-on-light text, centered, 1pt bg outline
+    /// width. No background rect by default (caller-bound only).
+    /// `fill` is an ink/paper contrast so a data-driven `"bg_fill"`
+    /// flips the text per row to stay legible; text without a fill
+    /// renders nothing, so the fallback is never `None`.
     fn default() -> Self {
         Self {
             size_pt: 12.0,
             weight: 400,
-            fill: Some(ThemeColor::Ink),
+            fill: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
             anchor_x: 0.5,
             anchor_y: 0.5,
             bg_fill: None,

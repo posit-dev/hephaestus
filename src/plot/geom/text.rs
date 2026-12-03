@@ -128,7 +128,7 @@ use super::resolve::{
     band_width_at, draw_stroke_with_linetype, override_alpha, pt_to_px, resolve_angle_channel,
     resolve_bool_channel_or, resolve_color_channel, resolve_color_choice, resolve_len_channel_or,
     resolve_linetype_channel, resolve_number_channel, resolve_number_channel_or, resolve_pick_id,
-    PositionMap,
+    PositionMap, ResolvedColor,
 };
 use super::rich::{panel_space_transform, OutlineSheets};
 use super::state::{
@@ -439,6 +439,21 @@ impl Geom for TextGeom {
             Some(rc) => Some(rc.pick(pick_bg(i))),
             None => theme_color_at(&fill_theme_tc, fill_theme, i),
         };
+        // The row's fill in palette terms, for markdown runs: a
+        // channel's contrast pair becomes a `Contrast` of fixed
+        // colors, the theme fallback passes through, and a concrete
+        // channel value pins the brush (`None`). Rich spans without
+        // their own color re-resolve it against their backdrop.
+        let fill_base_color = |i: usize| -> Option<ThemeColor> {
+            match resolve_color_choice(fill_ch, fill_scale, i) {
+                Some(ResolvedColor::Choice(a, b)) => Some(ThemeColor::contrast(
+                    ThemeColor::Fixed(a),
+                    ThemeColor::Fixed(b),
+                )),
+                Some(ResolvedColor::Concrete(_)) => None,
+                None => fill_theme_tc.clone(),
+            }
+        };
         let stroke_at = |i: usize| match resolve_color_choice(text_stroke_ch, text_stroke_scale, i)
         {
             Some(rc) => Some(rc.pick(pick_bg(i))),
@@ -572,6 +587,8 @@ impl Geom for TextGeom {
                     &text,
                     &style,
                     fill_color,
+                    pick_bg(i),
+                    fill_base_color(i),
                     &row_sheet,
                     &ctx.theme.palette,
                     ctx.dpi,
@@ -580,13 +597,16 @@ impl Geom for TextGeom {
                     ctx.images,
                 );
                 let rich = self.rich_cache.get_or_shape(key, || {
-                    let run = RichTextRun::new_with_images(
+                    let run = RichTextRun::new_with_backdrop(
                         &text,
                         &style,
                         fill_color,
+                        fill_base_color(i),
                         &row_sheet,
                         &ctx.theme.palette,
+                        pick_bg(i),
                         ctx.dpi,
+                        RichTextWidth::Natural,
                         ctx.images,
                     );
                     if wraps {
@@ -1326,7 +1346,7 @@ mod tests {
     }
 
     #[test]
-    fn a_contrast_theme_fill_flips_with_a_data_driven_bg_fill() {
+    fn the_default_fill_flips_with_a_data_driven_bg_fill() {
         let g = TextGeom::builder()
             .set("x", vec![0.25_f64, 0.75])
             .set("y", vec![0.5_f64, 0.5])
@@ -1339,8 +1359,9 @@ mod tests {
                 ],
             )
             .build();
-        let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.text.fill = Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper));
+        // The default theme fill is the ink/paper contrast — no
+        // theme edit needed.
+        let theme = crate::plot::theme::Theme::default();
         let shapes = shapes();
         let scales = DirectScaleResolver::new();
         let mut scene = RecordingScene::default();

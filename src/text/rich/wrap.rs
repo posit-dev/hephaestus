@@ -171,8 +171,10 @@ impl RichTextRun {
                         &bl.source_inlines,
                         &bl.source_objects,
                         &self.base_style,
-                        self.base_brush,
+                        bl.brush,
+                        self.base_color.as_ref(),
                         &self.palette,
+                        bl.glyph_backdrop(&self.palette),
                         self.dpi,
                     );
                     relaid.break_all_lines(Some(target));
@@ -209,8 +211,10 @@ impl RichTextRun {
                     &bl.source_inlines,
                     &bl.source_objects,
                     &self.base_style,
-                    self.base_brush,
+                    bl.brush,
+                    self.base_color.as_ref(),
                     &self.palette,
+                    bl.glyph_backdrop(&self.palette),
                     self.dpi,
                 );
                 first_layout.break_all_lines(Some(usable_first));
@@ -258,8 +262,10 @@ impl RichTextRun {
                         &rest_inlines,
                         &rest_objects,
                         &self.base_style,
-                        self.base_brush,
+                        bl.brush,
+                        self.base_color.as_ref(),
                         &self.palette,
+                        bl.glyph_backdrop(&self.palette),
                         self.dpi,
                     );
                     cont_layout.break_all_lines(Some(usable_cont));

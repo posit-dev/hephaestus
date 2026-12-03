@@ -983,6 +983,44 @@ fn a_scaled_fill_maps_the_value_through_the_registry() {
 }
 
 #[test]
+fn the_default_text_color_flips_with_the_cell_fill() {
+    use TableCellKind::*;
+    // No theme edit, no per-cell binding: the concrete default text
+    // color is the ink/paper contrast, measured against the cell fill.
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary").cells([
+        cell(Body { row: 0 }, 0, 0, "light").fixed(
+            TableCellAesthetic::Fill,
+            hephaestus::color::rgb(1.0, 1.0, 1.0),
+        ),
+        cell(Body { row: 1 }, 1, 0, "dark").fixed(
+            TableCellAesthetic::Fill,
+            hephaestus::color::rgb(0.0, 0.0, 0.0),
+        ),
+    ]);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 500, 300);
+    let colors: Vec<hephaestus::color::Color> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) => match &run.brush {
+                hephaestus::brush::Brush::Solid(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            hephaestus::color::rgb(0.0, 0.0, 0.0),
+            hephaestus::color::rgb(1.0, 1.0, 1.0)
+        ],
+        "ink on the white cell, paper on the black one"
+    );
+}
+
+#[test]
 fn a_contrast_text_color_flips_with_the_scaled_fill() {
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));
