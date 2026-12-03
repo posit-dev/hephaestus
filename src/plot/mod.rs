@@ -42,9 +42,11 @@ pub use chrome::legend::{Legend, LegendId, LegendKeySpec};
 pub use composition::{PlotComposition, ValidationIssue};
 pub use diff::{diff_columns, diff_positional, KeyIndex};
 pub use geom::{
-    linetype, BSplineGeom, BuildableGeom, Channel, ChannelDecl, EllipseGeom, ExpectedOutput, Geom,
-    GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys, LineGeom, PointGeom, PolygonGeom, Raw,
-    RectGeom, RibbonBSplineGeom, RibbonGeom, ScaleResolver, SegmentGeom, WedgeGeom,
+    linetype, BSplineGeom, BuildableGeom, CatmullRomGeom, Channel, ChannelDecl, EllipseGeom,
+    ExpectedOutput, Geom, GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys, LineGeom,
+    PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom, PolygonS9Geom, Raw,
+    RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom, RibbonS9Geom, S9Geom,
+    ScaleResolver, SegmentGeom, WedgeGeom,
 };
 pub use geom::{TextFitGeom, TextGeom, TextPathGeom};
 pub use pick::{PlotPart, PlotPath};

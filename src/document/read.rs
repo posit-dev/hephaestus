@@ -81,9 +81,10 @@ impl ReadContext {
 
     fn register_builtin_geoms(&mut self) {
         use crate::plot::geom::{
-            BSplineGeom, BuildableGeom, EllipseGeom, GeometryGeom, ImageGeom, LineGeom, PointGeom,
-            PolygonGeom, RectGeom, RibbonBSplineGeom, RibbonGeom, SegmentGeom, TextFitGeom,
-            TextGeom, TextPathGeom, WedgeGeom,
+            BSplineGeom, BuildableGeom, CatmullRomGeom, EllipseGeom, GeometryGeom, ImageGeom,
+            LineGeom, PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom,
+            PolygonS9Geom, RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom,
+            RibbonS9Geom, S9Geom, SegmentGeom, TextFitGeom, TextGeom, TextPathGeom, WedgeGeom,
         };
 
         /// Rebuild one geom the way `GeomBuilder` would have.
@@ -110,12 +111,19 @@ impl ReadContext {
             "point" => PointGeom,
             "line" => LineGeom,
             "bspline" => BSplineGeom,
+            "s9" => S9Geom,
+            "catmull-rom" => CatmullRomGeom,
             "segment" => SegmentGeom,
             "rect" => RectGeom,
             "ellipse" => EllipseGeom,
             "polygon" => PolygonGeom,
+            "polygon-bspline" => PolygonBSplineGeom,
+            "polygon-s9" => PolygonS9Geom,
+            "polygon-catmull-rom" => PolygonCatmullRomGeom,
             "ribbon" => RibbonGeom,
             "ribbon-bspline" => RibbonBSplineGeom,
+            "ribbon-s9" => RibbonS9Geom,
+            "ribbon-catmull-rom" => RibbonCatmullRomGeom,
             "wedge" => WedgeGeom,
             "geometry" => GeometryGeom,
             "image" => ImageGeom,
@@ -145,9 +153,10 @@ mod tests {
     #[test]
     fn every_builtin_geom_is_registered() {
         use crate::plot::geom::{
-            BSplineGeom, EllipseGeom, GeometryGeom, ImageGeom, LineGeom, PointGeom, PolygonGeom,
-            RectGeom, RibbonBSplineGeom, RibbonGeom, SegmentGeom, TextFitGeom, TextGeom,
-            TextPathGeom, WedgeGeom,
+            BSplineGeom, CatmullRomGeom, EllipseGeom, GeometryGeom, ImageGeom, LineGeom, PointGeom,
+            PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom, PolygonS9Geom, RectGeom,
+            RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom, RibbonS9Geom, S9Geom, SegmentGeom,
+            TextFitGeom, TextGeom, TextPathGeom, WedgeGeom,
         };
         use crate::scales::geometry::Geometry;
 
@@ -171,12 +180,19 @@ mod tests {
             built!(PointGeom, "x" => xs(), "y" => ys()),
             built!(LineGeom, "x" => xs(), "y" => ys()),
             built!(BSplineGeom, "x" => xs(), "y" => ys()),
+            built!(S9Geom, "x" => xs(), "y" => ys()),
+            built!(CatmullRomGeom, "x" => xs(), "y" => ys()),
             built!(SegmentGeom, "x" => xs(), "y" => ys(), "x2" => x2s(), "y2" => y2s()),
             built!(RectGeom, "x" => xs(), "y" => ys(), "x2" => x2s(), "y2" => y2s()),
             built!(EllipseGeom, "x" => xs(), "y" => ys(), "x2" => x2s(), "y2" => y2s()),
             built!(PolygonGeom, "x" => xs(), "y" => ys()),
+            built!(PolygonBSplineGeom, "x" => xs(), "y" => ys()),
+            built!(PolygonS9Geom, "x" => xs(), "y" => ys()),
+            built!(PolygonCatmullRomGeom, "x" => xs(), "y" => ys()),
             built!(RibbonGeom, "x" => xs(), "y" => ys(), "y2" => y2s()),
             built!(RibbonBSplineGeom, "x" => xs(), "y" => ys(), "y2" => y2s()),
+            built!(RibbonS9Geom, "x" => xs(), "y" => ys(), "y2" => y2s()),
+            built!(RibbonCatmullRomGeom, "x" => xs(), "y" => ys(), "y2" => y2s()),
             built!(WedgeGeom, "x" => xs(), "y" => ys()),
             built!(GeometryGeom, "geometry" => vec![
                 Geometry::Point((0.0, 0.0)),

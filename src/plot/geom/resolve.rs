@@ -635,6 +635,57 @@ pub(crate) fn apply_per_row_offsets(
     }
 }
 
+/// The closed-ring counterpart of [`apply_per_row_offsets`]: sample
+/// parameters run one lap, `u ∈ [0, n]`, and the bracketing rows wrap
+/// — a sample in the final segment lerps from the last control row
+/// back to row 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_per_row_offsets_wrapped(
+    samples: &mut [Point],
+    us: &[f64],
+    row_for_ctrl: &[usize],
+    x_offset_ch: Option<&Channel>,
+    x_offset_scale: Option<&Scale>,
+    y_offset_ch: Option<&Channel>,
+    y_offset_scale: Option<&Scale>,
+    dpi: f64,
+) {
+    if x_offset_ch.is_none() && y_offset_ch.is_none() {
+        return;
+    }
+    let n_rows = row_for_ctrl.len();
+    if n_rows == 0 {
+        return;
+    }
+    let row_x = |row: usize| -> f64 {
+        resolve_number_channel(x_offset_ch, x_offset_scale, row).unwrap_or(0.0)
+    };
+    let row_y = |row: usize| -> f64 {
+        resolve_number_channel(y_offset_ch, y_offset_scale, row).unwrap_or(0.0)
+    };
+    let lap = n_rows as f64;
+    for (idx, &u) in us.iter().enumerate().take(samples.len()) {
+        // Wrap `u` into `[0, n)`: the lap-closing sample at exactly
+        // `u = n` lands on row 0.
+        let u_wrapped = u.rem_euclid(lap);
+        let lo = u_wrapped.floor() as usize % n_rows;
+        let hi = (lo + 1) % n_rows;
+        let t = u_wrapped - u_wrapped.floor();
+        let dx_pt = {
+            let a = row_x(row_for_ctrl[lo]);
+            let b = row_x(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        let dy_pt = {
+            let a = row_y(row_for_ctrl[lo]);
+            let b = row_y(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        samples[idx].x += pt_to_px(dx_pt, dpi);
+        samples[idx].y -= pt_to_px(dy_pt, dpi);
+    }
+}
+
 /// Look up the band width (in `[0, 1]` panel fraction) for `raw` on
 /// `scale`. Continuous scales return 0 (no bands → no contribution).
 /// Discrete / Ordinal / Binned return the band width at the value.

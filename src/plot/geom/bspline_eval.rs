@@ -61,55 +61,22 @@ pub(crate) fn build_polyline_fallback(
     (0..ctrl_px.len()).map(|i| (i as f64, ctrl_px[i])).collect()
 }
 
-/// Build the spline samples in pixel space via de Boor + adaptive
-/// chord-error refinement. Returns `(row_position, pixel_point)`
-/// pairs in source order, including the clamped endpoints.
-pub(crate) fn build_spline_flatten(
-    ctrl_frac: &[Point],
-    degree: usize,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    let n = ctrl_frac.len();
-    let t_end = (n - degree) as f64;
-    let n_ctrl_minus_1 = (n - 1) as f64;
+/// Flatten an open spline curve whose evaluator takes a row-position
+/// parameter `g ∈ [0, g_end]` directly: eight initial sub-intervals
+/// per unit of the parameter, then chord-error refinement. Row
+/// positions in the output are the parameter itself. Shared by the
+/// per-family solved-curve flatteners in [`super::spline_family`].
+pub(crate) fn flatten_curve(sample: &impl Fn(f64) -> Point, g_end: f64) -> Vec<(f64, Point)> {
+    let to_u = |g: f64| -> f64 { g };
 
-    // Resolve a curve sampler closure for the chosen mode. Both
-    // branches return a pixel-space `Point` for a given parameter `t`.
-    let ctrl_px = project_ctrl_pts(ctrl_frac, panel, ctx);
-    let sample = |t: f64| -> Point {
-        match mode {
-            InterpolationSpace::Panel => de_boor(&ctrl_px, degree, t),
-            InterpolationSpace::Domain => {
-                let p_frac = de_boor(ctrl_frac, degree, t);
-                let (px, py) = ctx
-                    .projection
-                    .project_to_panel_px(panel, &[p_frac.x, p_frac.y]);
-                Point::new(px, py)
-            }
-        }
-    };
-
-    // Convert spline parameter `t ∈ [0, n − d]` to a control-point
-    // position `u ∈ [0, n − 1]` for downstream lerp lookups.
-    let to_u = |t: f64| -> f64 {
-        if t_end > 0.0 {
-            t * n_ctrl_minus_1 / t_end
-        } else {
-            0.0
-        }
-    };
-
-    let n_spans = (t_end as usize).max(1);
-    let total_initial = INITIAL_SUBS_PER_SPAN * n_spans;
+    let total_initial = INITIAL_SUBS_PER_SPAN * (g_end as usize).max(1);
     let mut samples: Vec<(f64, Point)> = Vec::with_capacity(total_initial * 2);
-    samples.push((to_u(0.0), sample(0.0)));
-    let mut t_prev = 0.0;
+    samples.push((0.0, sample(0.0)));
+    let mut g_prev = 0.0;
     for i in 1..=total_initial {
-        let t_next = (i as f64 / total_initial as f64) * t_end;
-        refine_segment(&sample, &to_u, t_prev, t_next, 0, &mut samples);
-        t_prev = t_next;
+        let g_next = (i as f64 / total_initial as f64) * g_end;
+        refine_segment(sample, &to_u, g_prev, g_next, 0, &mut samples);
+        g_prev = g_next;
         if samples.len() >= MAX_SAMPLES_PER_MARK {
             break;
         }
@@ -173,6 +140,89 @@ pub(crate) fn refine_segment(
         refine_segment(sample, to_u, t0, tm, depth + 1, out);
         refine_segment(sample, to_u, tm, t1, depth + 1, out);
     }
+}
+
+/// Build the samples of a **closed** (periodic) uniform-knot B-spline
+/// in pixel space. The control polygon wraps cyclically, so the curve
+/// is C2 across the seam and there is no first or last control point:
+/// the parameter `u ∈ [0, n]` runs one lap, with `u = n` revisiting
+/// `u = 0`. Row positions double as lerp indices the same way the open
+/// flatten's do, except the bracketing row of `u` near `n` wraps to
+/// row 0 — callers lerp with `hi = (lo + 1) % n`.
+pub(crate) fn build_bspline_closed_flatten(
+    ctrl_frac: &[Point],
+    degree: usize,
+    panel: Rect,
+    ctx: &GeomContext<'_>,
+    mode: InterpolationSpace,
+) -> Vec<(f64, Point)> {
+    let n = ctrl_frac.len();
+    debug_assert!(n >= 3);
+    // A periodic B-spline of degree `d` needs at least `d + 1` distinct
+    // control points; clamp the way the open path does.
+    let degree = degree.min(n - 1);
+
+    let ctrl_px = project_ctrl_pts(ctrl_frac, panel, ctx);
+    let sample = |t: f64| -> Point {
+        match mode {
+            InterpolationSpace::Panel => de_boor_periodic(&ctrl_px, degree, t),
+            InterpolationSpace::Domain => {
+                let p_frac = de_boor_periodic(ctrl_frac, degree, t);
+                let (px, py) = ctx
+                    .projection
+                    .project_to_panel_px(panel, &[p_frac.x, p_frac.y]);
+                Point::new(px, py)
+            }
+        }
+    };
+
+    // The row position is the parameter itself, wrapping at `n`.
+    let to_u = |t: f64| -> f64 { t };
+
+    let total_initial = INITIAL_SUBS_PER_SPAN * n;
+    let mut samples: Vec<(f64, Point)> = Vec::with_capacity(total_initial * 2);
+    samples.push((0.0, sample(0.0)));
+    let mut t_prev = 0.0;
+    for i in 1..=total_initial {
+        let t_next = (i as f64 / total_initial as f64) * n as f64;
+        refine_segment(&sample, &to_u, t_prev, t_next, 0, &mut samples);
+        t_prev = t_next;
+        if samples.len() >= MAX_SAMPLES_PER_MARK {
+            break;
+        }
+    }
+    samples
+}
+
+/// Evaluate a periodic uniform-knot B-spline at `t ∈ [0, n]` via de
+/// Boor's algorithm. Control points index cyclically, so the curve is
+/// closed and C2 across the seam. Caller guarantees
+/// `ctrl.len() >= degree + 1`.
+pub(crate) fn de_boor_periodic(ctrl: &[Point], degree: usize, t: f64) -> Point {
+    let n = ctrl.len();
+    // Shift into the evaluable domain: with integer knots the span
+    // indices run `[d, n + d − 1]`, and control point `j` is
+    // `ctrl[j mod n]`.
+    let s = (t.clamp(0.0, n as f64)) + degree as f64;
+    let k = (s.floor() as usize).clamp(degree, n + degree - 1);
+    let mut working: Vec<Point> = (0..=degree).map(|i| ctrl[(k - degree + i) % n]).collect();
+    for r in 1..=degree {
+        for i in (r..=degree).rev() {
+            // Integer knots: `U[j] = j`, so the de Boor denominator is
+            // simply the support width `d − r + 1`.
+            let j = k - degree + i;
+            let lo = j as f64;
+            let hi = lo + (degree - r + 1) as f64;
+            let alpha = (s - lo) / (hi - lo);
+            let p_im1 = working[i - 1];
+            let p_i = working[i];
+            working[i] = Point::new(
+                (1.0 - alpha) * p_im1.x + alpha * p_i.x,
+                (1.0 - alpha) * p_im1.y + alpha * p_i.y,
+            );
+        }
+    }
+    working[degree]
 }
 
 /// Project every channel-fraction control point to pixel space via
@@ -388,6 +438,31 @@ mod tests {
                 "span {k} does not bracket t = {t}"
             );
         }
+    }
+
+    #[test]
+    fn periodic_spline_closes_on_itself() {
+        // The lap ends where it begins: t = n revisits t = 0.
+        let ctrl = [pt(0.0, 0.0), pt(4.0, 3.0), pt(8.0, 0.0), pt(4.0, -3.0)];
+        for degree in 1..=3 {
+            let start = de_boor_periodic(&ctrl, degree, 0.0);
+            let end = de_boor_periodic(&ctrl, degree, ctrl.len() as f64);
+            assert!(
+                approx(start, end, 1e-9),
+                "degree {degree}: {start:?} vs {end:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn periodic_degree_one_is_the_closed_control_polygon() {
+        // Degree 1 connects control points straight, wrapping around:
+        // the midpoints of the wrap edge and a regular edge are exact.
+        let ctrl = [pt(0.0, 0.0), pt(4.0, 0.0), pt(2.0, 4.0)];
+        // t ∈ [0, 1] spans ctrl[0] → ctrl[1]; t ∈ [2, 3] wraps
+        // ctrl[2] → ctrl[0].
+        assert!(approx(de_boor_periodic(&ctrl, 1, 0.5), pt(2.0, 0.0), 1e-12));
+        assert!(approx(de_boor_periodic(&ctrl, 1, 2.5), pt(1.0, 2.0), 1e-12));
     }
 
     #[test]
