@@ -646,6 +646,8 @@ impl Geom for TextFitGeom {
                         &text,
                         &style,
                         fill_color,
+                        None,
+                        None,
                         &row_sheet,
                         &ctx.theme.palette,
                         ctx.dpi,

@@ -27,12 +27,17 @@
 //!   pixel-y direction; `anchor_y = 0` puts the top of the text at the
 //!   anchor (label extends downward), matching the SVG / CSS
 //!   convention.
-//! - `"fill"` — text colour (optional; default black).
+//! - `"fill"` — text colour (optional; default black). A raw
+//!   `Value::Contrast(a, b)` picks whichever candidate contrasts more
+//!   strongly with the label's own `"bg_fill"` (or the panel fill when
+//!   the label has no background), keeping text legible across a
+//!   scaled background.
 //! - `"fill_opacity"` — overrides the alpha component of `"fill"`
 //!   (optional; expects `0..=1`).
 //! - `"text_stroke"`, `"text_linewidth"` — per-glyph outline colour
 //!   and thickness in pt, drawn behind the fill (halo). A relative
 //!   linewidth (`rel(f)`) multiplies the row's resolved font size.
+//!   `"text_stroke"` takes a `Value::Contrast` the way `"fill"` does.
 //! - `"width"` — soft-wrap width in pt (optional; default 0 = no wrap).
 //!   When positive, the text is laid out with this as the maximum line
 //!   width and lines break at word boundaries.
@@ -104,6 +109,7 @@
 use std::sync::Arc;
 
 use crate::brush::Brush;
+use crate::color::Color;
 use crate::geometry::{Affine, Point, Rect};
 use crate::path::FillRule;
 use crate::plot::theme::HAlign;
@@ -111,6 +117,7 @@ use crate::plot::value::Value;
 use crate::primitives::{rect as rect_path, rounded_rect};
 use crate::scene::SceneBuilder;
 use crate::stroke::{Cap, Join};
+use crate::style_vocab::ThemeColor;
 use crate::text::rich::{
     draw_rich_text, HAnchor, RichAnchor, RichKey, RichShapeCache, RichTextRun, RichTextStyleSheet,
     RichTextWidth, VAnchor,
@@ -119,9 +126,9 @@ use crate::text::{draw_text, TextRun, TextStyle};
 
 use super::resolve::{
     band_width_at, draw_stroke_with_linetype, override_alpha, pt_to_px, resolve_angle_channel,
-    resolve_bool_channel_or, resolve_color_channel, resolve_color_channel_or_theme,
-    resolve_len_channel_or, resolve_linetype_channel, resolve_number_channel,
-    resolve_number_channel_or, resolve_pick_id, PositionMap,
+    resolve_bool_channel_or, resolve_color_channel, resolve_color_choice, resolve_len_channel_or,
+    resolve_linetype_channel, resolve_number_channel, resolve_number_channel_or, resolve_pick_id,
+    PositionMap, ResolvedColor,
 };
 use super::rich::{panel_space_transform, OutlineSheets};
 use super::state::{
@@ -365,23 +372,93 @@ impl Geom for TextGeom {
         let justify_x_ch = channels.get("justify_x");
         let pick_id_ch = channels.get("pick_id");
 
-        // Loop-invariant theme colour fallbacks.
-        let fill_theme = ctx
+        // Theme colour fallbacks. A `Contrast` theme colour resolves
+        // against the label's backdrop — its `bg_fill` when the label
+        // has one, the panel fill otherwise. Only a data-driven
+        // `bg_fill` makes the backdrop vary between rows, so anything
+        // else still resolves once, before the loop.
+        let fill_theme_tc = ctx.theme.plot.geom.text.fill.clone();
+        let text_stroke_theme_tc = ctx.theme.plot.geom.text.text_stroke.clone();
+        let bg_varies = bg_fill_ch.is_some_and(Channel::is_data);
+        let per_row = |tc: &Option<ThemeColor>| {
+            tc.as_ref()
+                .is_some_and(|tc| tc.needs_background() && bg_varies)
+        };
+        let fill_theme_per_row = per_row(&fill_theme_tc);
+        let stroke_theme_per_row = per_row(&text_stroke_theme_tc);
+        let row_bg = |i: usize| {
+            override_alpha(
+                resolve_color_channel(bg_fill_ch, bg_fill_scale, i),
+                resolve_number_channel(bg_fill_opacity_ch, bg_fill_opacity_scale, i),
+            )
+        };
+        // The backdrop a label without its own `bg_fill` sits on.
+        let panel_fill = ctx
             .theme
             .plot
-            .geom
-            .text
-            .fill
-            .as_ref()
-            .map(|tc| tc.resolve(&ctx.theme.palette));
-        let text_stroke_theme = ctx
-            .theme
-            .plot
-            .geom
-            .text
-            .text_stroke
-            .as_ref()
-            .map(|tc| tc.resolve(&ctx.theme.palette));
+            .panel_background
+            .as_set()
+            .and_then(|bg| bg.fill.clone())
+            .map(|f| f.resolve(&ctx.theme.palette));
+        let constant_bg = (if bg_varies { None } else { row_bg(0) }).or(panel_fill);
+        let resolve_tc = |tc: &ThemeColor, bg: Option<Color>| match bg {
+            Some(bg) => tc.resolve_against(&ctx.theme.palette, bg),
+            None => tc.resolve(&ctx.theme.palette),
+        };
+        // Loop-invariant fallbacks — `None` in the per-row case, which
+        // `theme_color_at` re-resolves with the row's own backdrop.
+        let fill_theme = (!fill_theme_per_row)
+            .then(|| fill_theme_tc.as_ref().map(|tc| resolve_tc(tc, constant_bg)))
+            .flatten();
+        let text_stroke_theme = (!stroke_theme_per_row)
+            .then(|| {
+                text_stroke_theme_tc
+                    .as_ref()
+                    .map(|tc| resolve_tc(tc, constant_bg))
+            })
+            .flatten();
+        let theme_color_at =
+            |tc: &Option<ThemeColor>, resolved: Option<Color>, i: usize| match (tc, resolved) {
+                (Some(tc), None) => Some(resolve_tc(tc, row_bg(i).or(panel_fill))),
+                _ => resolved,
+            };
+        // The backdrop a channel-offered `Value::Contrast` picks
+        // against: the row's own when backgrounds vary, the constant
+        // one otherwise.
+        let pick_bg = |i: usize| {
+            if bg_varies {
+                row_bg(i).or(panel_fill)
+            } else {
+                constant_bg
+            }
+        };
+        // Fill / stroke per row: the channel wins when set — a
+        // `Value::Contrast` on it picks against the row's backdrop —
+        // and the theme fallback covers the unset case.
+        let fill_at = |i: usize| match resolve_color_choice(fill_ch, fill_scale, i) {
+            Some(rc) => Some(rc.pick(pick_bg(i))),
+            None => theme_color_at(&fill_theme_tc, fill_theme, i),
+        };
+        // The row's fill in palette terms, for markdown runs: a
+        // channel's contrast pair becomes a `Contrast` of fixed
+        // colors, the theme fallback passes through, and a concrete
+        // channel value pins the brush (`None`). Rich spans without
+        // their own color re-resolve it against their backdrop.
+        let fill_base_color = |i: usize| -> Option<ThemeColor> {
+            match resolve_color_choice(fill_ch, fill_scale, i) {
+                Some(ResolvedColor::Choice(a, b)) => Some(ThemeColor::contrast(
+                    ThemeColor::Fixed(a),
+                    ThemeColor::Fixed(b),
+                )),
+                Some(ResolvedColor::Concrete(_)) => None,
+                None => fill_theme_tc.clone(),
+            }
+        };
+        let stroke_at = |i: usize| match resolve_color_choice(text_stroke_ch, text_stroke_scale, i)
+        {
+            Some(rc) => Some(rc.pick(pick_bg(i))),
+            None => theme_color_at(&text_stroke_theme_tc, text_stroke_theme, i),
+        };
 
         // Prepared position scales: transform constants resolved once per draw.
         let x_pos = PositionMap::new(x_scale);
@@ -471,19 +548,14 @@ impl Geom for TextGeom {
                 // Fill colour (resolved early — RichTextRun needs it
                 // as the base brush for plain-styled runs).
                 let fill_color = override_alpha(
-                    resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
+                    fill_at(i),
                     resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
                 )
                 .unwrap_or_else(default_fill);
                 // The row's outline channels fold onto the sheet's
                 // root selector so every span inherits them; a span
                 // that sets its own `text_stroke` still wins.
-                let row_stroke = resolve_color_channel_or_theme(
-                    text_stroke_ch,
-                    text_stroke_scale,
-                    i,
-                    text_stroke_theme,
-                );
+                let row_stroke = stroke_at(i);
                 let row_sheet = self.rich_outline_sheets.resolve(
                     rich_sheet,
                     row_stroke,
@@ -515,6 +587,8 @@ impl Geom for TextGeom {
                     &text,
                     &style,
                     fill_color,
+                    pick_bg(i),
+                    fill_base_color(i),
                     &row_sheet,
                     &ctx.theme.palette,
                     ctx.dpi,
@@ -523,13 +597,16 @@ impl Geom for TextGeom {
                     ctx.images,
                 );
                 let rich = self.rich_cache.get_or_shape(key, || {
-                    let run = RichTextRun::new_with_images(
+                    let run = RichTextRun::new_with_backdrop(
                         &text,
                         &style,
                         fill_color,
+                        fill_base_color(i),
                         &row_sheet,
                         &ctx.theme.palette,
+                        pick_bg(i),
                         ctx.dpi,
+                        RichTextWidth::Natural,
                         ctx.images,
                     );
                     if wraps {
@@ -715,18 +792,13 @@ impl Geom for TextGeom {
 
             // ── Fill colour. ──
             let fill_color = override_alpha(
-                resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
+                fill_at(i),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             )
             .unwrap_or_else(default_fill);
 
             // ── Per-glyph outline. ──
-            let text_stroke_color = resolve_color_channel_or_theme(
-                text_stroke_ch,
-                text_stroke_scale,
-                i,
-                text_stroke_theme,
-            );
+            let text_stroke_color = stroke_at(i);
             // Relative linewidth (`rel(f)`) multiplies the font size.
             let text_linewidth_pt = resolve_len_channel_or(
                 text_linewidth_ch,
@@ -1271,6 +1343,118 @@ mod tests {
             .position(|op| matches!(op, Op::DrawGlyphs(_)))
             .unwrap();
         assert!(fill_idx < glyph_idx, "bg fill should precede glyphs");
+    }
+
+    #[test]
+    fn the_default_fill_flips_with_a_data_driven_bg_fill() {
+        let g = TextGeom::builder()
+            .set("x", vec![0.25_f64, 0.75])
+            .set("y", vec![0.5_f64, 0.5])
+            .set("text", vec!["light", "dark"])
+            .set(
+                "bg_fill",
+                vec![
+                    Color::new([1.0, 1.0, 1.0, 1.0]),
+                    Color::new([0.0, 0.0, 0.0, 1.0]),
+                ],
+            )
+            .build();
+        // The default theme fill is the ink/paper contrast — no
+        // theme edit needed.
+        let theme = crate::plot::theme::Theme::default();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales).with_theme(&theme),
+        );
+        let colors: Vec<Color> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawGlyphs(run) => match &run.brush {
+                    Brush::Solid(c) => Some(*c),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![
+                Color::new([0.0, 0.0, 0.0, 1.0]),
+                Color::new([1.0, 1.0, 1.0, 1.0])
+            ],
+            "ink on the white label, paper on the black one"
+        );
+    }
+
+    #[test]
+    fn a_contrast_fill_value_flips_with_a_data_driven_bg_fill() {
+        let black = Color::new([0.0, 0.0, 0.0, 1.0]);
+        let white = Color::new([1.0, 1.0, 1.0, 1.0]);
+        let g = TextGeom::builder()
+            .set("x", vec![0.25_f64, 0.75])
+            .set("y", vec![0.5_f64, 0.5])
+            .set("text", vec!["light", "dark"])
+            .set("fill", crate::plot::value::Value::contrast(black, white))
+            .set("bg_fill", vec![white, black])
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales),
+        );
+        let colors: Vec<Color> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawGlyphs(run) => match &run.brush {
+                    Brush::Solid(c) => Some(*c),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            colors,
+            vec![black, white],
+            "the choice picks black on the white label, white on the black one"
+        );
+    }
+
+    #[test]
+    fn a_contrast_fill_value_takes_its_first_candidate_without_a_backdrop() {
+        let black = Color::new([0.0, 0.0, 0.0, 1.0]);
+        let white = Color::new([1.0, 1.0, 1.0, 1.0]);
+        // No bg_fill and no panel background in the default theme of
+        // `GeomContext::new`'s callers — nothing to measure against.
+        let g = TextGeom::builder()
+            .set("x", vec![0.5_f64])
+            .set("y", vec![0.5_f64])
+            .set("text", vec!["hi"])
+            .set("fill", crate::plot::value::Value::contrast(black, white))
+            .build();
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.panel_background = crate::plot::theme::Element::Blank;
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales).with_theme(&theme),
+        );
+        let color = scene.ops.iter().find_map(|op| match op {
+            Op::DrawGlyphs(run) => match &run.brush {
+                Brush::Solid(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        });
+        assert_eq!(color, Some(black));
     }
 
     #[test]
