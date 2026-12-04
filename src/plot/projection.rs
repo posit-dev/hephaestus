@@ -79,7 +79,7 @@
 //! **spatial-only concerns** (geodesic-vs-chord rendering of connected
 //! shapes). Future color / size / stroke combiners won't have them.
 
-use crate::geometry::Rect;
+use crate::geometry::{Point, Rect};
 use crate::scales::geometry::{Coord, Polygon as GeoPolygon};
 
 /// Where this projection wants its axis chrome drawn. Cartesian uses
@@ -1154,6 +1154,49 @@ impl Projection {
         }
     }
 
+    /// Unwrap a closed ring's angular coordinate so the lap walks
+    /// continuously across the seam: under a full-circle polar
+    /// projection every vertex's theta fraction is shifted by whole
+    /// turns so cyclically consecutive vertices — including the
+    /// closing edge — take the short way round. The shifted fractions
+    /// leave `[0, 1]`, which the projection maps linearly past the
+    /// seam. Smoothed-ring geoms call this before fitting, since the
+    /// smoothing itself interpolates the angular coordinate. No-op
+    /// for any other projection, and for a ring winding a full turn:
+    /// one theta value per vertex cannot make every edge of a
+    /// full-turn ring short.
+    pub fn unwrap_closed_ring(&self, ring: &mut [Point]) {
+        let Projection::Polar(p) = self else {
+            return;
+        };
+        if !p.is_full_circle() || ring.len() < 2 {
+            return;
+        }
+
+        let n = ring.len();
+        let thetas: Vec<f64> = ring
+            .iter()
+            .map(|pt| p.theta_r_from_xy(pt.x, pt.y).0)
+            .collect();
+
+        // Wrapped deltas between cyclically consecutive vertices.
+        let wrapped = |d: f64| d - d.round();
+        let winding: f64 = (0..n)
+            .map(|i| wrapped(thetas[(i + 1) % n] - thetas[i]))
+            .sum();
+        if winding.round() != 0.0 {
+            return;
+        }
+
+        let mut unwrapped = thetas[0];
+        for i in 1..n {
+            unwrapped += wrapped(thetas[i] - thetas[i - 1]);
+            let r = p.theta_r_from_xy(ring[i].x, ring[i].y).1;
+            let (x, y) = p.theta_r_from_xy(unwrapped, r);
+            ring[i] = Point::new(x, y);
+        }
+    }
+
     /// Seam-aware counterpart of
     /// [`Self::interpolate_segment_with_t`], used for a ring's
     /// synthetic closing edge. See
@@ -1738,6 +1781,47 @@ mod tests {
             1e-9,
             "gauge middle (12 o'clock)",
         );
+    }
+
+    #[test]
+    fn unwrap_closed_ring_crosses_the_seam_the_short_way() {
+        // A ring hugging the perimeter across the seam: the raw
+        // thetas jump 0.95 → 0.05, which a spline would interpolate
+        // backwards through the interior. Unwrapped, the lap walks
+        // 0.9 → 1.15 and the closing edge (1.15 → 0.9, a quarter
+        // turn back) is short too.
+        let projection = Projection::polar();
+        let mut ring = vec![
+            Point::new(0.90, 0.8),
+            Point::new(0.95, 0.8),
+            Point::new(0.05, 0.8),
+            Point::new(0.15, 0.8),
+        ];
+        projection.unwrap_closed_ring(&mut ring);
+        let thetas: Vec<f64> = ring.iter().map(|p| p.x).collect();
+        approx(thetas[0], 0.90, "first vertex stays");
+        approx(thetas[1], 0.95, "second vertex stays");
+        approx(thetas[2], 1.05, "third vertex crosses the seam");
+        approx(thetas[3], 1.15, "fourth vertex crosses the seam");
+        let closing = (thetas[0] - thetas[3]).abs();
+        assert!(closing < 0.5, "closing edge is short: {closing}");
+    }
+
+    #[test]
+    fn unwrap_closed_ring_leaves_a_full_turn_ring_alone() {
+        // A ring winding the whole circle has no single-theta-per-
+        // vertex assignment with every edge short; leave it as stated.
+        let projection = Projection::polar();
+        let mut ring = vec![
+            Point::new(0.0, 0.8),
+            Point::new(0.3, 0.8),
+            Point::new(0.6, 0.8),
+            Point::new(0.9, 0.8),
+        ];
+        projection.unwrap_closed_ring(&mut ring);
+        for (i, p) in ring.iter().enumerate() {
+            approx(p.x, [0.0, 0.3, 0.6, 0.9][i], "full-turn ring unchanged");
+        }
     }
 
     #[test]

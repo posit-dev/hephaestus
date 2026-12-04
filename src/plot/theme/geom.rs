@@ -38,6 +38,12 @@ pub struct GeomTheme {
     pub segment: LineDefaults,
     /// Defaults for `PolygonGeom` (fill + stroke).
     pub polygon: ShapeDefaults,
+    /// Defaults for `PolygonBSplineGeom` (fill + stroke).
+    pub polygon_bspline: ShapeDefaults,
+    /// Defaults for `PolygonS9Geom` (fill + stroke).
+    pub polygon_s9: ShapeDefaults,
+    /// Defaults for `PolygonCatmullRomGeom` (fill + stroke).
+    pub polygon_catmull_rom: ShapeDefaults,
     /// Defaults for `RectGeom` (fill + stroke).
     pub rect: ShapeDefaults,
     /// Defaults for `EllipseGeom` (fill + stroke).
@@ -46,11 +52,19 @@ pub struct GeomTheme {
     pub wedge: ShapeDefaults,
     /// Defaults for `BSplineGeom` (stroke-only).
     pub bspline: LineDefaults,
+    /// Defaults for `S9Geom` (stroke-only).
+    pub s9: LineDefaults,
+    /// Defaults for `CatmullRomGeom` (stroke-only).
+    pub catmull_rom: LineDefaults,
     /// Defaults for `RibbonGeom` (fill + stroke).
     pub ribbon: ShapeDefaults,
     /// Defaults for `RibbonBSplineGeom` (fill + stroke). Independent
     /// from `ribbon` so smoothed ribbons can carry their own style.
     pub ribbon_bspline: ShapeDefaults,
+    /// Defaults for `RibbonS9Geom` (fill + stroke).
+    pub ribbon_s9: ShapeDefaults,
+    /// Defaults for `RibbonCatmullRomGeom` (fill + stroke).
+    pub ribbon_catmull_rom: ShapeDefaults,
     /// Defaults for `TextGeom`.
     pub text: TextDefaults,
     /// Defaults for `TextFitGeom`.
@@ -72,12 +86,19 @@ impl Default for GeomTheme {
             line: LineDefaults::default(),
             segment: LineDefaults::default(),
             polygon: ShapeDefaults::default(),
+            polygon_bspline: ShapeDefaults::default(),
+            polygon_s9: ShapeDefaults::default(),
+            polygon_catmull_rom: ShapeDefaults::default(),
             rect: ShapeDefaults::default(),
             ellipse: ShapeDefaults::default(),
             wedge: ShapeDefaults::default(),
             bspline: LineDefaults::default(),
+            s9: LineDefaults::default(),
+            catmull_rom: LineDefaults::default(),
             ribbon: ShapeDefaults::default(),
             ribbon_bspline: ShapeDefaults::default(),
+            ribbon_s9: ShapeDefaults::default(),
+            ribbon_catmull_rom: ShapeDefaults::default(),
             text: TextDefaults::default(),
             text_fit: TextFitDefaults::default(),
             text_path: TextDefaults::default(),

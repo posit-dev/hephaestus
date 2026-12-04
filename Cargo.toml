@@ -480,6 +480,18 @@ name = "ribbon_bspline"
 required-features = ["vello", "png"]
 
 [[example]]
+name = "catmull_rom"
+required-features = ["vello", "png"]
+
+[[example]]
+name = "s9"
+required-features = ["vello", "png"]
+
+[[example]]
+name = "polygon_spline"
+required-features = ["vello", "png"]
+
+[[example]]
 name = "chord_diagram"
 required-features = ["vello", "png"]
 
