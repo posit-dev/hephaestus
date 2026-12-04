@@ -635,6 +635,20 @@ pub(crate) fn apply_per_row_offsets(
     }
 }
 
+/// Bracket a lap position `u ∈ [0, n]` between control rows,
+/// wrapping: the lap-closing sample at exactly `u = n` lands on row
+/// 0, and a sample in the final segment brackets the last control
+/// row and row 0. Returns `(lo, hi, t)` — indices into the control
+/// rows and the lerp fraction between them.
+pub(crate) fn bracket_wrapped(u: f64, n_rows: usize) -> (usize, usize, f64) {
+    debug_assert!(n_rows > 0);
+    let u_wrapped = u.rem_euclid(n_rows as f64);
+    let lo = u_wrapped.floor() as usize % n_rows;
+    let hi = (lo + 1) % n_rows;
+    let t = u_wrapped - u_wrapped.floor();
+    (lo, hi, t)
+}
+
 /// The closed-ring counterpart of [`apply_per_row_offsets`]: sample
 /// parameters run one lap, `u ∈ [0, n]`, and the bracketing rows wrap
 /// — a sample in the final segment lerps from the last control row
@@ -663,14 +677,8 @@ pub(crate) fn apply_per_row_offsets_wrapped(
     let row_y = |row: usize| -> f64 {
         resolve_number_channel(y_offset_ch, y_offset_scale, row).unwrap_or(0.0)
     };
-    let lap = n_rows as f64;
     for (idx, &u) in us.iter().enumerate().take(samples.len()) {
-        // Wrap `u` into `[0, n)`: the lap-closing sample at exactly
-        // `u = n` lands on row 0.
-        let u_wrapped = u.rem_euclid(lap);
-        let lo = u_wrapped.floor() as usize % n_rows;
-        let hi = (lo + 1) % n_rows;
-        let t = u_wrapped - u_wrapped.floor();
+        let (lo, hi, t) = bracket_wrapped(u, n_rows);
         let dx_pt = {
             let a = row_x(row_for_ctrl[lo]);
             let b = row_x(row_for_ctrl[hi]);

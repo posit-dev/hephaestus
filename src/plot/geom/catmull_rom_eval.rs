@@ -13,21 +13,15 @@
 //! from the first control point to the last, the same end condition
 //! the clamped B-spline uses.
 //!
-//! The evaluation frame mirrors `s9_eval`: pixel space for
-//! [`InterpolationSpace::Panel`], Y-mirrored channel-fraction space
-//! for [`InterpolationSpace::Domain`], so under a Cartesian projection
-//! the two modes agree whenever the panel's x/y scaling is uniform.
-//! With `alpha = 0` the curve is fully affine-invariant and the two
-//! modes agree under any Cartesian scaling; with `alpha > 0` the knot
-//! intervals depend on Euclidean distances, which anisotropic scaling
-//! genuinely changes.
+//! Under a Cartesian projection the two interpolation modes agree
+//! whenever the panel's x/y scaling is uniform. With `alpha = 0` the
+//! curve is fully affine-invariant and the two modes agree under any
+//! Cartesian scaling; with `alpha > 0` the knot intervals depend on
+//! Euclidean distances, which anisotropic scaling genuinely changes.
 
 use crate::geometry::{Point, Rect};
 
-use super::bspline_eval::{
-    project_ctrl_pts, refine_segment, InterpolationSpace, INITIAL_SUBS_PER_SPAN,
-    MAX_SAMPLES_PER_MARK,
-};
+use super::bspline_eval::{dedup_knots, project_ctrl_pts, InterpolationSpace};
 use super::GeomContext;
 
 /// Knot-spacing parameter when no `"alpha"` channel is bound:
@@ -49,39 +43,47 @@ pub(crate) struct SolvedCatmullRom {
     /// `n` segments and runs one lap, `g ∈ [0, n]`, C1 across the
     /// seam; an open one has `n − 1` segments and clamped ends.
     closed: bool,
+    /// The frame the knots live in.
+    mode: InterpolationSpace,
 }
 
 impl SolvedCatmullRom {
     /// Build the spline through the control points in the mode's
     /// frame. `alpha` selects the knot spacing and is clamped to
-    /// `[0, 1]`.
+    /// `[0, 1]`. Returns `None` when fewer than two distinct control
+    /// points remain.
     pub(crate) fn solve(
         ctrl_frac: &[Point],
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
         alpha: f64,
-    ) -> Self {
+    ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 2);
         Self::new(ctrl_frac, panel, ctx, mode, alpha, false)
     }
 
     /// Build the **closed** spline: the knot polygon wraps cyclically,
     /// so there is no first or last control point. `alpha` selects the
-    /// knot spacing and is clamped to `[0, 1]`.
+    /// knot spacing and is clamped to `[0, 1]`. Returns `None` when
+    /// fewer than three distinct control points remain.
     pub(crate) fn solve_closed(
         ctrl_frac: &[Point],
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
         alpha: f64,
-    ) -> Self {
+    ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 3);
         Self::new(ctrl_frac, panel, ctx, mode, alpha, true)
     }
 
     /// Shared constructor: project the control points into the mode's
-    /// frame and clamp `alpha`.
+    /// frame, drop duplicate knots, and clamp `alpha`. The frame is
+    /// pixel space for `Panel` and channel-fraction space for
+    /// `Domain` — no Y-mirror, since distances and affine
+    /// combinations are reflection-invariant, so mirroring would
+    /// evaluate the same curve.
     fn new(
         ctrl_frac: &[Point],
         panel: Rect,
@@ -89,19 +91,25 @@ impl SolvedCatmullRom {
         mode: InterpolationSpace,
         alpha: f64,
         closed: bool,
-    ) -> Self {
-        let knots: Vec<(f64, f64)> = match mode {
+    ) -> Option<Self> {
+        let mut knots: Vec<(f64, f64)> = match mode {
             InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx)
                 .iter()
                 .map(|p| (p.x, p.y))
                 .collect(),
-            InterpolationSpace::Domain => ctrl_frac.iter().map(|p| (p.x, -p.y)).collect(),
+            InterpolationSpace::Domain => ctrl_frac.iter().map(|p| (p.x, p.y)).collect(),
         };
-        Self {
+        dedup_knots(&mut knots, closed);
+        let minimum = if closed { 3 } else { 2 };
+        if knots.len() < minimum {
+            return None;
+        }
+        Some(Self {
             knots,
             alpha: alpha.clamp(0.0, 1.0),
             closed,
-        }
+            mode,
+        })
     }
 
     /// Number of knots the spline was built through.
@@ -109,25 +117,24 @@ impl SolvedCatmullRom {
         self.knots.len()
     }
 
+    /// Whether the spline is a closed ring.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
     /// Evaluate the spline at the global parameter `g`, in pixel
     /// space. Domain mode mirrors the point back into channel-fraction
     /// space and projects it.
-    pub(crate) fn eval_px(
-        &self,
-        g: f64,
-        panel: Rect,
-        ctx: &GeomContext<'_>,
-        mode: InterpolationSpace,
-    ) -> Point {
+    pub(crate) fn eval_px(&self, g: f64, panel: Rect, ctx: &GeomContext<'_>) -> Point {
         let n = self.knots.len();
         let last_segment = if self.closed { n - 1 } else { n - 2 };
         let segment = (g.floor().max(0.0) as usize).min(last_segment);
         let s = (g - segment as f64).clamp(0.0, 1.0);
         let p = self.eval_frame(segment, s);
-        match mode {
+        match self.mode {
             InterpolationSpace::Panel => Point::new(p.0, p.1),
             InterpolationSpace::Domain => {
-                let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.0, -p.1]);
+                let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.0, p.1]);
                 Point::new(px, py)
             }
         }
@@ -162,9 +169,8 @@ impl SolvedCatmullRom {
 
         let iv = |a: (f64, f64), b: (f64, f64)| -> f64 {
             let d = (b.0 - a.0).hypot(b.1 - a.1);
-            // The floor guards the 0/0 a duplicate knot would give the
-            // interval ratio; the affected lerp weights multiply a zero
-            // displacement, so the guard never moves the curve.
+            // The floor keeps a repeated knot's interval nonzero so
+            // the interval ratios below never divide by zero.
             d.powf(self.alpha).max(1e-12)
         };
 
@@ -175,6 +181,14 @@ impl SolvedCatmullRom {
         let t = t1 + s * (t2 - t1);
 
         let lerp = |a: (f64, f64), b: (f64, f64), ta: f64, tb: f64| -> (f64, f64) {
+            // A repeated knot (a clamped end's phantom neighbour)
+            // gives a near-zero interval while `t` sits far outside
+            // it, so the extrapolating weights would be enormous and
+            // cancel catastrophically. The endpoints coincide, so the
+            // point is exact without them.
+            if a == b {
+                return b;
+            }
             let wa = (tb - t) / (tb - ta);
             let wb = (t - ta) / (tb - ta);
             (wa * a.0 + wb * b.0, wa * a.1 + wb * b.1)
@@ -189,68 +203,10 @@ impl SolvedCatmullRom {
     }
 }
 
-/// Build the samples of a **closed** Catmull-Rom spline in pixel
-/// space. Row positions run one lap, `u ∈ [0, n]`, with the wrap
-/// segment from the last control row back to the first carrying
-/// `u ∈ [n − 1, n]`.
-pub(crate) fn build_catmull_rom_closed_flatten(
-    ctrl_frac: &[Point],
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-    alpha: f64,
-) -> Vec<(f64, Point)> {
-    debug_assert!(ctrl_frac.len() >= 3);
-
-    let solved = SolvedCatmullRom::solve_closed(ctrl_frac, panel, ctx, mode, alpha);
-    flatten_solved_closed(&solved, ctrl_frac.len(), panel, ctx, mode)
-}
-
-/// Flatten a solved **closed** spline adaptively over its full lap
-/// `g ∈ [0, n]`. The final sample at `g = n` revisits the first, so
-/// the sample list closes on itself.
-pub(crate) fn flatten_solved_closed(
-    solved: &SolvedCatmullRom,
-    n_ctrl: usize,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    flatten_over(solved, n_ctrl as f64, panel, ctx, mode)
-}
-
-/// Shared adaptive flatten: eight initial sub-intervals per unit of
-/// the global parameter, then chord-error refinement up to `g_end`.
-fn flatten_over(
-    solved: &SolvedCatmullRom,
-    g_end: f64,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    let sample = |g: f64| -> Point { solved.eval_px(g, panel, ctx, mode) };
-
-    // The row position is the global parameter itself.
-    let to_u = |g: f64| -> f64 { g };
-
-    let total_initial = INITIAL_SUBS_PER_SPAN * (g_end as usize).max(1);
-    let mut samples: Vec<(f64, Point)> = Vec::with_capacity(total_initial * 2);
-    samples.push((0.0, sample(0.0)));
-    let mut g_prev = 0.0;
-    for i in 1..=total_initial {
-        let g_next = (i as f64 / total_initial as f64) * g_end;
-        refine_segment(&sample, &to_u, g_prev, g_next, 0, &mut samples);
-        g_prev = g_next;
-        if samples.len() >= MAX_SAMPLES_PER_MARK {
-            break;
-        }
-    }
-    samples
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plot::geom::bspline_eval::flatten_curve;
     use crate::plot::geom::DirectScaleResolver;
 
     fn ctx_for() -> (crate::shape::ShapeRegistry, DirectScaleResolver<'static>) {
@@ -275,13 +231,11 @@ mod tests {
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         for alpha in [0.0, 0.5, 1.0] {
             let solved =
-                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, alpha);
-            let samples = flatten_over(
-                &solved,
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, alpha)
+                    .unwrap();
+            let samples = flatten_curve(
+                &|g| solved.eval_px(g, panel, &ctx),
                 (ctrl_frac.len() - 1) as f64,
-                panel,
-                &ctx,
-                InterpolationSpace::Panel,
             );
             for (i, ctrl) in ctrl_frac.iter().enumerate() {
                 let (px, py) = ctx.projection.project_to_panel_px(panel, &[ctrl.x, ctrl.y]);
@@ -306,9 +260,10 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let solved =
-            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.5);
-        let first = solved.eval_px(0.0, panel, &ctx, InterpolationSpace::Panel);
-        let last = solved.eval_px(2.0, panel, &ctx, InterpolationSpace::Panel);
+            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.5)
+                .unwrap();
+        let first = solved.eval_px(0.0, panel, &ctx);
+        let last = solved.eval_px(2.0, panel, &ctx);
         assert!((first.x - 10.0).abs() < 1e-9 && (first.y - 80.0).abs() < 1e-9);
         assert!((last.x - 90.0).abs() < 1e-9 && (last.y - 70.0).abs() < 1e-9);
     }
@@ -325,8 +280,9 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let solved =
-            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.5);
-        let samples = flatten_over(&solved, 2.0, panel, &ctx, InterpolationSpace::Domain);
+            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.5)
+                .unwrap();
+        let samples = flatten_curve(&|g| solved.eval_px(g, panel, &ctx), 2.0);
 
         assert!((samples.first().unwrap().0 - 0.0).abs() < 1e-12);
         assert!((samples.last().unwrap().0 - 2.0).abs() < 1e-12);
@@ -352,18 +308,20 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let uniform =
-            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.0);
+            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.0)
+                .unwrap();
         let chordal =
-            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 1.0);
-        let p_uniform = uniform.eval_px(1.5, panel, &ctx, InterpolationSpace::Panel);
-        let p_chordal = chordal.eval_px(1.5, panel, &ctx, InterpolationSpace::Panel);
+            SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 1.0)
+                .unwrap();
+        let p_uniform = uniform.eval_px(1.5, panel, &ctx);
+        let p_chordal = chordal.eval_px(1.5, panel, &ctx);
         assert!(
             (p_uniform.x - p_chordal.x).hypot(p_uniform.y - p_chordal.y) > 0.5,
             "alpha should move the curve between knots"
         );
         for &g in &[0.0, 1.0, 2.0, 3.0] {
-            let a = uniform.eval_px(g, panel, &ctx, InterpolationSpace::Panel);
-            let b = chordal.eval_px(g, panel, &ctx, InterpolationSpace::Panel);
+            let a = uniform.eval_px(g, panel, &ctx);
+            let b = chordal.eval_px(g, panel, &ctx);
             assert!(
                 (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9,
                 "alpha must not move the knots at g = {g}"
@@ -373,10 +331,17 @@ mod tests {
 
     #[test]
     fn duplicate_knots_do_not_blow_up() {
-        // A repeated control point degenerates a knot interval; the
-        // guard keeps every sample finite.
+        // A repeated control point is dropped, so the curve through
+        // the distinct points is unaffected: every sample is finite
+        // and within chord tolerance of the curve the distinct points
+        // alone produce.
         let ctrl_frac = [
             Point::new(0.1, 0.5),
+            Point::new(0.1, 0.5),
+            Point::new(0.6, 0.2),
+            Point::new(0.9, 0.7),
+        ];
+        let distinct = [
             Point::new(0.1, 0.5),
             Point::new(0.6, 0.2),
             Point::new(0.9, 0.7),
@@ -386,11 +351,21 @@ mod tests {
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         for alpha in [0.0, 0.5, 1.0] {
             let solved =
-                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, alpha);
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, alpha)
+                    .unwrap();
+            let reference =
+                SolvedCatmullRom::solve(&distinct, panel, &ctx, InterpolationSpace::Panel, alpha)
+                    .unwrap();
             for k in 0..=40 {
                 let g = k as f64 * 3.0 / 40.0;
-                let p = solved.eval_px(g, panel, &ctx, InterpolationSpace::Panel);
+                let p = solved.eval_px(g, panel, &ctx);
                 assert!(p.x.is_finite() && p.y.is_finite(), "alpha {alpha}, g = {g}");
+                let q = reference.eval_px(g, panel, &ctx);
+                let error = (q.x - p.x).hypot(q.y - p.y);
+                assert!(
+                    error < 1e-9,
+                    "alpha {alpha}, g = {g}: {error} px from the deduplicated curve"
+                );
             }
         }
     }
@@ -409,13 +384,15 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         for alpha in [0.0, 0.5, 1.0] {
-            let samples = build_catmull_rom_closed_flatten(
+            let solved = SolvedCatmullRom::solve_closed(
                 &ctrl_frac,
                 panel,
                 &ctx,
                 InterpolationSpace::Panel,
                 alpha,
-            );
+            )
+            .unwrap();
+            let samples = flatten_curve(&|g| solved.eval_px(g, panel, &ctx), 4.0);
             assert!((samples.first().unwrap().0 - 0.0).abs() < 1e-12);
             assert!((samples.last().unwrap().0 - 4.0).abs() < 1e-12);
             let first = samples.first().unwrap().1;
@@ -452,19 +429,21 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let n_end = (ctrl_frac.len() - 1) as f64;
-        let domain = flatten_over(
-            &SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.0),
+        let domain = flatten_curve(
+            &|g| {
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.0)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Domain,
         );
-        let panel_mode = flatten_over(
-            &SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.0),
+        let panel_mode = flatten_curve(
+            &|g| {
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.0)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Panel,
         );
         for (u, p) in &panel_mode {
             let nearest = domain
@@ -491,19 +470,21 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let n_end = (ctrl_frac.len() - 1) as f64;
-        let domain = flatten_over(
-            &SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.5),
+        let domain = flatten_curve(
+            &|g| {
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain, 0.5)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Domain,
         );
-        let panel_mode = flatten_over(
-            &SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.5),
+        let panel_mode = flatten_curve(
+            &|g| {
+                SolvedCatmullRom::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel, 0.5)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Panel,
         );
         for (u, p) in &panel_mode {
             let nearest = domain

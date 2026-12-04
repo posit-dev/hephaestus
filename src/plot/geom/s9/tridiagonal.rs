@@ -163,8 +163,6 @@ mod tests {
             }
             row += sub[0] * f64::from(i == 0) * x[n - 1];
             row += sup[n - 1] * f64::from(i == n - 1) * x[0];
-            // subtract the non-corner contributions double-counted
-            // at the wrap
             let want = rhs[i];
             assert!((row - want).abs() < 1e-12, "row {i}: {row} vs {want}");
         }

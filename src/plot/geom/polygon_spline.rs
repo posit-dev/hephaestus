@@ -78,7 +78,7 @@ use super::outline::{
 };
 use super::polygon::{build_marks_from_columns, PolygonMarkSlot};
 use super::resolve::{
-    apply_per_row_offsets_wrapped, brush_override_alpha, channel_color_space,
+    apply_per_row_offsets_wrapped, bracket_wrapped, brush_override_alpha, channel_color_space,
     channel_varies_across, override_alpha, pt_to_px, resolve_angle_channel,
     resolve_brush_channel_or_theme, resolve_cap_channel, resolve_color_channel,
     resolve_color_channel_or_theme, resolve_join_channel, resolve_linetype_channel,
@@ -402,6 +402,11 @@ fn draw_one_mark(
         if ctrl_frac.len() < 3 {
             continue;
         }
+        // The smoothing interpolates the angular coordinate, so a
+        // ring crossing the polar seam must walk it the short way.
+        if interpolation_mode == InterpolationSpace::Domain {
+            ctx.projection.unwrap_closed_ring(&mut ctrl_frac);
+        }
         let mut samples = flatten_closed_ring(
             family,
             &ctrl_frac,
@@ -456,14 +461,10 @@ fn draw_one_mark(
                 // ribbon shut instead of flipping its shoulders.
                 (pt_to_px(w_pt, ctx.dpi) * 0.5).max(0.0)
             };
-            let lap = n_rows as f64;
             let mut widths = Vec::with_capacity(ring_us.len());
             let mut colors = Vec::with_capacity(ring_us.len());
             for &u in &ring_us {
-                let u_wrapped = u.rem_euclid(lap);
-                let lo = u_wrapped.floor() as usize % n_rows;
-                let hi = (lo + 1) % n_rows;
-                let t = u_wrapped - u_wrapped.floor();
+                let (lo, hi, t) = bracket_wrapped(u, n_rows);
                 widths.push(
                     row_half_width_px(lo) + t * (row_half_width_px(hi) - row_half_width_px(lo)),
                 );
@@ -735,14 +736,14 @@ macro_rules! common_channels {
 /// Catalog of channels `PolygonBSplineGeom` recognises: the common
 /// surface plus the per-mark `degree`.
 const BSPLINE_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 21];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[20] = ("degree", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("degree", ExpectedOutput::Numbers);
     out
 };
 
@@ -752,14 +753,14 @@ const S9_CHANNELS: &[(&str, ExpectedOutput)] = &common_channels!();
 /// Catalog of channels `PolygonCatmullRomGeom` recognises: the common
 /// surface plus the per-mark `alpha`.
 const CATMULL_ROM_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 21];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[20] = ("alpha", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("alpha", ExpectedOutput::Numbers);
     out
 };
 

@@ -7,7 +7,7 @@
 //! neighbouring segments match at each knot. Each segment is a
 //! non-polynomial curve defined by its curvature law as a function of
 //! arc length ([`curve::S9Curve`]), then approximated by cubic Beziers
-//! ([`cubic_fit`]) for emission into a `BezPath`.
+//! ([`cubic_fit`]) that the evaluator flattens.
 //!
 //! The port layer is pure f64 math in a Y-down coordinate convention
 //! matching the source; projection and pixel-space concerns belong to
@@ -21,4 +21,4 @@ mod tridiagonal;
 
 pub(crate) use cubic_fit::Cubic;
 
-pub(crate) use solve::{solve_closed, solve_open, EndControls};
+pub(crate) use solve::{solve_closed, solve_open};

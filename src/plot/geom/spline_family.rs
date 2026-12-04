@@ -1,4 +1,4 @@
-//! Shared spline-family machinery for the nine spline geoms.
+//! Shared spline-family machinery for the spline geoms.
 //!
 //! The crate ships three spline families — B-spline (approximating),
 //! S9 (interpolating, G2), and Catmull-Rom (interpolating, C1) — each
@@ -22,11 +22,12 @@ use crate::plot::theme::geom::{LineDefaults, ShapeDefaults};
 use crate::plot::theme::Theme;
 
 use super::bspline_eval::{
-    build_bspline_closed_flatten, de_boor, flatten_curve, project_ctrl_pts, InterpolationSpace,
+    build_polyline_fallback, de_boor, de_boor_periodic, dedup_knots, flatten_curve,
+    project_ctrl_pts, InterpolationSpace,
 };
-use super::catmull_rom_eval::{build_catmull_rom_closed_flatten, SolvedCatmullRom, DEFAULT_ALPHA};
+use super::catmull_rom_eval::{SolvedCatmullRom, DEFAULT_ALPHA};
 use super::resolve::{resolve_number_channel_or, ChannelBind};
-use super::s9_eval::{build_s9_closed_flatten, SolvedS9};
+use super::s9_eval::SolvedS9;
 use super::GeomContext;
 
 /// Default B-spline degree when no `"degree"` channel is bound, and
@@ -78,37 +79,55 @@ impl SplineFamily {
     }
 }
 
+/// The per-mark setting of the family's parameter, resolved from the
+/// mark's first row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum FamilyParam {
+    /// B-spline curve order, a finite number ≥ 1 (not yet clamped to
+    /// the control polygon's length).
+    Degree(f64),
+    /// Catmull-Rom knot spacing, a finite number.
+    Alpha(f64),
+    /// S9 takes no parameter.
+    None,
+}
+
 /// Resolve the per-mark family parameter. `BSpline` reads `degree`
 /// (default 3; a non-finite or sub-1 value falls back to the
-/// default), `CatmullRom` reads `alpha` (default 0.5), `S9` has no
-/// parameter and ignores both binds.
+/// default), `CatmullRom` reads `alpha` (default 0.5; a non-finite
+/// value falls back to the default), `S9` has no parameter and
+/// ignores both binds.
 pub(crate) fn resolve_family_param(
     family: SplineFamily,
     degree: ChannelBind<'_>,
     alpha: ChannelBind<'_>,
     i0: usize,
-) -> f64 {
+) -> FamilyParam {
     match family {
         SplineFamily::BSpline => {
             let raw = resolve_number_channel_or(degree.ch, degree.scale, i0, DEFAULT_DEGREE as f64);
             if raw.is_finite() && raw >= 1.0 {
-                raw.round()
+                FamilyParam::Degree(raw.round())
             } else {
-                DEFAULT_DEGREE as f64
+                FamilyParam::Degree(DEFAULT_DEGREE as f64)
             }
         }
         SplineFamily::CatmullRom => {
-            resolve_number_channel_or(alpha.ch, alpha.scale, i0, DEFAULT_ALPHA)
+            let raw = resolve_number_channel_or(alpha.ch, alpha.scale, i0, DEFAULT_ALPHA);
+            FamilyParam::Alpha(if raw.is_finite() { raw } else { DEFAULT_ALPHA })
         }
-        SplineFamily::S9 => 0.0,
+        SplineFamily::S9 => FamilyParam::None,
     }
 }
 
-/// A solved open spline in the family's evaluation frame, ready for
-/// repeated evaluation at row positions. `solve` returns `None` when
-/// the family cannot fit the control polygon: a B-spline whose
-/// control polygon is shorter than `degree + 1` (the degenerate case
-/// the geoms degrade to a polyline), or an S9 solver failure.
+/// A solved spline in the family's evaluation frame, ready for
+/// repeated evaluation at row positions. `solve` builds the open
+/// curve (row positions `u ∈ [0, n − 1]`), `solve_closed` the closed
+/// ring (`u ∈ [0, n]`, `u = n` revisiting `u = 0`). Both return
+/// `None` when the family cannot fit the control polygon: too few
+/// distinct points, or an S9 solver failure. A B-spline degree the
+/// polygon is too short for is clamped to `n − 1` rather than
+/// rejected.
 pub(crate) enum SolvedCurve {
     /// B-spline: the control polygon in the mode's frame plus the
     /// effective degree. Evaluation is de Boor with the `u → t`
@@ -117,8 +136,12 @@ pub(crate) enum SolvedCurve {
         /// Control polygon in the mode's frame (pixel space for
         /// `Panel`, channel-fraction space for `Domain`).
         ctrl_frame: Vec<Point>,
-        /// Effective degree, already validated `>= 1`.
+        /// Effective degree, already validated `>= 1` and `< n`.
         degree: usize,
+        /// Whether the control polygon wraps cyclically.
+        closed: bool,
+        /// The frame the control polygon lives in.
+        mode: InterpolationSpace,
     },
     /// S9: the solver's cubic chain per segment.
     S9(SolvedS9),
@@ -127,34 +150,95 @@ pub(crate) enum SolvedCurve {
 }
 
 impl SolvedCurve {
-    /// Solve the family's spline through the control points in the
-    /// mode's frame. `param` is the per-mark family setting from
-    /// [`resolve_family_param`]. Returns `None` for the B-spline
-    /// degenerate case and S9 solver failure.
+    /// Solve the family's **open** spline through the control points
+    /// in the mode's frame. `param` is the per-mark family setting
+    /// from [`resolve_family_param`]. Returns `None` for an S9 solver
+    /// failure and when fewer than two distinct control points
+    /// remain.
     pub(crate) fn solve(
         family: SplineFamily,
         ctrl_frac: &[Point],
-        param: f64,
+        param: FamilyParam,
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
     ) -> Option<Self> {
+        Self::solve_impl(family, ctrl_frac, param, panel, ctx, mode, false)
+    }
+
+    /// Solve the family's **closed** spline: the control polygon
+    /// wraps cyclically, so the curve is smooth across the seam and
+    /// there is no first or last control point. Returns `None` for an
+    /// S9 solver failure and when fewer than three distinct control
+    /// points remain.
+    pub(crate) fn solve_closed(
+        family: SplineFamily,
+        ctrl_frac: &[Point],
+        param: FamilyParam,
+        panel: Rect,
+        ctx: &GeomContext<'_>,
+        mode: InterpolationSpace,
+    ) -> Option<Self> {
+        Self::solve_impl(family, ctrl_frac, param, panel, ctx, mode, true)
+    }
+
+    /// Shared solve: `closed` selects the open curve or the closed
+    /// ring.
+    fn solve_impl(
+        family: SplineFamily,
+        ctrl_frac: &[Point],
+        param: FamilyParam,
+        panel: Rect,
+        ctx: &GeomContext<'_>,
+        mode: InterpolationSpace,
+        closed: bool,
+    ) -> Option<Self> {
         match family {
             SplineFamily::BSpline => {
-                let degree = (param.round() as usize).max(1);
-                if ctrl_frac.len() < degree + 1 {
+                // A ring closed by repeating its first vertex (the
+                // GeoJSON convention) would weight that vertex twice.
+                let mut ctrl_frac = ctrl_frac.to_vec();
+                dedup_knots(&mut ctrl_frac, closed);
+                let n = ctrl_frac.len();
+                let minimum = if closed { 3 } else { 2 };
+                if n < minimum {
                     return None;
                 }
-                let ctrl_frame = match mode {
-                    InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx),
-                    InterpolationSpace::Domain => ctrl_frac.to_vec(),
+                // A degree the control polygon is too short for
+                // clamps down; degree 1 is a polyline through the
+                // points.
+                let raw = match param {
+                    FamilyParam::Degree(d) => d,
+                    _ => DEFAULT_DEGREE as f64,
                 };
-                Some(Self::BSpline { ctrl_frame, degree })
+                let degree = (raw.round() as usize).clamp(1, n - 1);
+                let ctrl_frame = match mode {
+                    InterpolationSpace::Panel => project_ctrl_pts(&ctrl_frac, panel, ctx),
+                    InterpolationSpace::Domain => ctrl_frac,
+                };
+                Some(Self::BSpline {
+                    ctrl_frame,
+                    degree,
+                    closed,
+                    mode,
+                })
+            }
+            SplineFamily::S9 if closed => {
+                SolvedS9::solve_closed(ctrl_frac, panel, ctx, mode).map(Self::S9)
             }
             SplineFamily::S9 => SolvedS9::solve(ctrl_frac, panel, ctx, mode).map(Self::S9),
-            SplineFamily::CatmullRom => Some(Self::CatmullRom(SolvedCatmullRom::solve(
-                ctrl_frac, panel, ctx, mode, param,
-            ))),
+            SplineFamily::CatmullRom => {
+                let alpha = match param {
+                    FamilyParam::Alpha(a) => a,
+                    _ => DEFAULT_ALPHA,
+                };
+                let solved = if closed {
+                    SolvedCatmullRom::solve_closed(ctrl_frac, panel, ctx, mode, alpha)
+                } else {
+                    SolvedCatmullRom::solve(ctrl_frac, panel, ctx, mode, alpha)
+                };
+                solved.map(Self::CatmullRom)
+            }
         }
     }
 
@@ -167,73 +251,92 @@ impl SolvedCurve {
         }
     }
 
-    /// Evaluate the spline at the row position `u ∈ [0, n − 1]`, in
-    /// pixel space.
-    pub(crate) fn eval_px(
-        &self,
-        u: f64,
-        panel: Rect,
-        ctx: &GeomContext<'_>,
-        mode: InterpolationSpace,
-    ) -> Point {
+    /// Evaluate the spline at a row position, in pixel space: `u ∈
+    /// [0, n − 1]` for an open curve, `u ∈ [0, n]` for a closed ring.
+    pub(crate) fn eval_px(&self, u: f64, panel: Rect, ctx: &GeomContext<'_>) -> Point {
         match self {
-            SolvedCurve::BSpline { ctrl_frame, degree } => {
-                let n = ctrl_frame.len();
-                let n_minus_1 = (n - 1) as f64;
-                let t_end = (n - degree) as f64;
-                let t = if n_minus_1 > 0.0 {
-                    u.clamp(0.0, n_minus_1) * t_end / n_minus_1
+            SolvedCurve::BSpline {
+                ctrl_frame,
+                degree,
+                closed,
+                mode,
+            } => {
+                let p = if *closed {
+                    de_boor_periodic(ctrl_frame, *degree, u)
                 } else {
-                    0.0
+                    let n = ctrl_frame.len();
+                    let n_minus_1 = (n - 1) as f64;
+                    let t_end = (n - degree) as f64;
+                    let t = if n_minus_1 > 0.0 {
+                        u.clamp(0.0, n_minus_1) * t_end / n_minus_1
+                    } else {
+                        0.0
+                    };
+                    de_boor(ctrl_frame, *degree, t)
                 };
                 match mode {
-                    InterpolationSpace::Panel => de_boor(ctrl_frame, *degree, t),
+                    InterpolationSpace::Panel => p,
                     InterpolationSpace::Domain => {
-                        let p = de_boor(ctrl_frame, *degree, t);
                         let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.x, p.y]);
                         Point::new(px, py)
                     }
                 }
             }
-            SolvedCurve::S9(s) => s.eval_px(u, panel, ctx, mode),
-            SolvedCurve::CatmullRom(s) => s.eval_px(u, panel, ctx, mode),
+            SolvedCurve::S9(s) => s.eval_px(u, panel, ctx),
+            SolvedCurve::CatmullRom(s) => s.eval_px(u, panel, ctx),
         }
     }
 
     /// Flatten the spline adaptively in pixel space over its full row
-    /// range `u ∈ [0, n − 1]`.
-    pub(crate) fn flatten(
-        &self,
-        panel: Rect,
-        ctx: &GeomContext<'_>,
-        mode: InterpolationSpace,
-    ) -> Vec<(f64, Point)> {
-        let sample = |u: f64| -> Point { self.eval_px(u, panel, ctx, mode) };
-        flatten_curve(&sample, (self.n_ctrl() - 1) as f64)
+    /// range.
+    pub(crate) fn flatten(&self, panel: Rect, ctx: &GeomContext<'_>) -> Vec<(f64, Point)> {
+        let sample = |u: f64| -> Point { self.eval_px(u, panel, ctx) };
+        flatten_curve(&sample, self.flatten_end())
+    }
+
+    /// End of the row-position range: `n − 1` for an open curve,
+    /// `n` for a closed ring.
+    fn flatten_end(&self) -> f64 {
+        let n = self.n_ctrl();
+        if self.is_closed() {
+            n as f64
+        } else {
+            (n - 1) as f64
+        }
+    }
+
+    /// Whether the spline is a closed ring.
+    fn is_closed(&self) -> bool {
+        match self {
+            SolvedCurve::BSpline { closed, .. } => *closed,
+            SolvedCurve::S9(s) => s.is_closed(),
+            SolvedCurve::CatmullRom(s) => s.is_closed(),
+        }
     }
 }
 
 /// Flatten one **closed** ring's control polygon through the family's
 /// spline. `param` is the per-mark family setting. Row positions run
-/// one lap, `u ∈ [0, n]`; the final sample revisits the first.
+/// one lap, `u ∈ [0, n]`; the final sample revisits the first. Falls
+/// back to a closed straight polygon through the control points when
+/// the family cannot fit the polygon.
 pub(crate) fn flatten_closed_ring(
     family: SplineFamily,
     ctrl_frac: &[Point],
-    param: f64,
+    param: FamilyParam,
     panel: Rect,
     ctx: &GeomContext<'_>,
     mode: InterpolationSpace,
 ) -> Vec<(f64, Point)> {
-    match family {
-        SplineFamily::BSpline => {
-            let degree = (param.round() as usize).max(1);
-            build_bspline_closed_flatten(ctrl_frac, degree, panel, ctx, mode)
+    let Some(solved) = SolvedCurve::solve_closed(family, ctrl_frac, param, panel, ctx, mode) else {
+        let mut ring = build_polyline_fallback(ctrl_frac, panel, ctx);
+        if let Some(first) = ring.first().copied() {
+            let u = ring.len() as f64;
+            ring.push((u, first.1));
         }
-        SplineFamily::S9 => build_s9_closed_flatten(ctrl_frac, panel, ctx, mode),
-        SplineFamily::CatmullRom => {
-            build_catmull_rom_closed_flatten(ctrl_frac, panel, ctx, mode, param)
-        }
-    }
+        return ring;
+    };
+    solved.flatten(panel, ctx)
 }
 
 #[cfg(test)]
@@ -242,8 +345,7 @@ mod tests {
     use crate::plot::geom::bspline_eval::CHORD_ERROR_PX;
     use crate::plot::geom::DirectScaleResolver;
 
-    fn ctx_for(panel: Rect) -> (crate::shape::ShapeRegistry, DirectScaleResolver<'static>) {
-        let _ = panel;
+    fn ctx_for() -> (crate::shape::ShapeRegistry, DirectScaleResolver<'static>) {
         (
             crate::shape::ShapeRegistry::with_builtins(),
             DirectScaleResolver::new(),
@@ -265,25 +367,25 @@ mod tests {
             Point::new(0.95, 0.90),
         ];
         let panel = Rect::new(0.0, 0.0, 1000.0, 600.0);
-        let (shapes, resolver) = ctx_for(panel);
+        let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let solved = SolvedCurve::solve(
             SplineFamily::BSpline,
             &ctrl_frac,
-            3.0,
+            FamilyParam::Degree(3.0),
             panel,
             &ctx,
             InterpolationSpace::Domain,
         )
         .expect("6 points fit a cubic");
-        let samples = solved.flatten(panel, &ctx, InterpolationSpace::Domain);
+        let samples = solved.flatten(panel, &ctx);
         assert!(
             samples.len() >= 16,
             "expected adaptive flatten to produce >= 16 samples for a wiggly cubic, got {}",
             samples.len()
         );
 
-        let sample = |u: f64| solved.eval_px(u, panel, &ctx, InterpolationSpace::Domain);
+        let sample = |u: f64| solved.eval_px(u, panel, &ctx);
         let mut max_err: f64 = 0.0;
         for window in samples.windows(2) {
             let (u0, p0) = window[0];
@@ -312,31 +414,25 @@ mod tests {
     }
 
     #[test]
-    fn bspline_solve_rejects_a_short_control_polygon() {
-        // Fewer than `degree + 1` control points is the degenerate
-        // case the geoms degrade to a polyline.
+    fn bspline_solve_clamps_a_tall_degree() {
+        // A degree the control polygon is too short for clamps to
+        // `n − 1`; two points still fit a line.
         let ctrl_frac = [Point::new(0.1, 0.5), Point::new(0.9, 0.5)];
         let panel = Rect::new(0.0, 0.0, 100.0, 100.0);
-        let (shapes, resolver) = ctx_for(panel);
+        let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
-        assert!(SolvedCurve::solve(
+        let solved = SolvedCurve::solve(
             SplineFamily::BSpline,
             &ctrl_frac,
-            3.0,
+            FamilyParam::Degree(3.0),
             panel,
             &ctx,
             InterpolationSpace::Panel,
         )
-        .is_none());
-        // Degree 1 fits any two points.
-        assert!(SolvedCurve::solve(
-            SplineFamily::BSpline,
-            &ctrl_frac,
-            1.0,
-            panel,
-            &ctx,
-            InterpolationSpace::Panel,
-        )
-        .is_some());
+        .expect("degree clamps, not rejects");
+        match solved {
+            SolvedCurve::BSpline { degree, .. } => assert_eq!(degree, 1),
+            _ => panic!("expected a B-spline"),
+        }
     }
 }

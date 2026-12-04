@@ -34,10 +34,10 @@
 //!   project (`"domain"`), or project first and build in pixel space
 //!   (`"panel"`). Cartesian projections collapse the two — for S9 and
 //!   Catmull-Rom with `alpha > 0` only under uniform x/y scaling.
-//! - `"fill"` — band fill (per-mark; colour or any brush value a
-//!   scale can produce). A varying fill routes through a per-vertex
-//!   mesh on a merged-`u` grid (no gradient-brush fast path — the
-//!   brush needs row-aligned stops, which doesn't map onto
+//! - `"fill"` — band fill (per-row or per-mark; colour or any brush
+//!   value a scale can produce). A varying fill routes through a
+//!   per-vertex mesh on a merged-`u` grid (no gradient-brush fast
+//!   path — the brush needs row-aligned stops, which doesn't map onto
 //!   interpolated spline samples).
 //! - `"fill_opacity"` — overrides alpha of `"fill"` (per-mark).
 //! - `"pick_id"` — per-mark pick id (resolved at the mark's first row).
@@ -377,14 +377,8 @@ fn draw_one_mark(
         )
     } else {
         (
-            solved_a
-                .as_ref()
-                .unwrap()
-                .flatten(panel, ctx, interpolation_mode),
-            solved_b
-                .as_ref()
-                .unwrap()
-                .flatten(panel, ctx, interpolation_mode),
+            solved_a.as_ref().unwrap().flatten(panel, ctx),
+            solved_b.as_ref().unwrap().flatten(panel, ctx),
         )
     };
     if samples_a.len() < 2 || samples_b.len() < 2 {
@@ -484,7 +478,6 @@ fn draw_one_mark(
                 n_ctrl,
                 panel,
                 ctx,
-                interpolation_mode,
             );
             apply_per_row_offsets(
                 &mut curve_a_merged,
@@ -615,7 +608,6 @@ fn build_merged_grid(
     n_ctrl: usize,
     panel: Rect,
     ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
 ) -> (Vec<Point>, Vec<Point>, Vec<f64>) {
     // Polyline fallback (either curve unsolved): row positions are
     // integer indices 0..n_ctrl-1, shared between both curves.
@@ -634,11 +626,11 @@ fn build_merged_grid(
 
     let curve_a_merged = merged_u
         .iter()
-        .map(|&u| solved_a.eval_px(u, panel, ctx, mode))
+        .map(|&u| solved_a.eval_px(u, panel, ctx))
         .collect();
     let curve_b_merged = merged_u
         .iter()
-        .map(|&u| solved_b.eval_px(u, panel, ctx, mode))
+        .map(|&u| solved_b.eval_px(u, panel, ctx))
         .collect();
 
     (curve_a_merged, curve_b_merged, merged_u)
@@ -868,14 +860,14 @@ macro_rules! common_channels {
 /// Catalog of channels `RibbonBSplineGeom` recognises: the common
 /// surface plus the per-mark `degree`.
 const BSPLINE_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 51];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[50] = ("degree", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("degree", ExpectedOutput::Numbers);
     out
 };
 
@@ -885,14 +877,14 @@ const S9_CHANNELS: &[(&str, ExpectedOutput)] = &common_channels!();
 /// Catalog of channels `RibbonCatmullRomGeom` recognises: the common
 /// surface plus the per-mark `alpha`.
 const CATMULL_ROM_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 51];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[50] = ("alpha", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("alpha", ExpectedOutput::Numbers);
     out
 };
 
@@ -1013,6 +1005,63 @@ mod tests {
         SplineFamily::S9,
         SplineFamily::CatmullRom,
     ];
+
+    /// Build a ribbon geom of the given family, running the same
+    /// builder statements against whichever concrete type it selects.
+    macro_rules! build_ribbon {
+        ($family:expr, |$b:ident| $body:expr) => {
+            match $family {
+                SplineFamily::BSpline => {
+                    let mut $b = RibbonBSplineGeom::builder();
+                    $body;
+                    Box::new($b.build()) as Box<dyn Geom>
+                }
+                SplineFamily::S9 => {
+                    let mut $b = RibbonS9Geom::builder();
+                    $body;
+                    Box::new($b.build()) as Box<dyn Geom>
+                }
+                SplineFamily::CatmullRom => {
+                    let mut $b = RibbonCatmullRomGeom::builder();
+                    $body;
+                    Box::new($b.build()) as Box<dyn Geom>
+                }
+            }
+        };
+    }
+
+    /// Draw a geom onto a 200×200 panel under the polar projection.
+    fn draw_and_record_polar(mut g: Box<dyn Geom>) -> RecordingScene {
+        use crate::plot::projection::Projection;
+        let polar = Projection::polar();
+        g.rebuild_diff_against_previous();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        let panel = Rect::new(0.0, 0.0, 200.0, 200.0);
+        let ctx = GeomContext::with_projection(panel, 96.0, &shapes, &scales, &polar);
+        g.draw(&mut scene, &ctx);
+        scene
+    }
+
+    /// The vertices of the first fill path in the recording scene.
+    fn fill_points(scene: &RecordingScene) -> Vec<Point> {
+        scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .expect("no fill emitted")
+            .elements()
+            .iter()
+            .filter_map(|el| match el {
+                crate::path::PathEl::MoveTo(p) | crate::path::PathEl::LineTo(p) => Some(*p),
+                _ => None,
+            })
+            .collect()
+    }
 
     // ── Builder & orientation selection ──
 
@@ -1251,5 +1300,266 @@ mod tests {
         assert_eq!(strokes.len(), 2, "one alpha per outline: {strokes:?}");
         assert!((strokes[0] - 0.6).abs() < 1e-6, "curve A {:?}", strokes[0]);
         assert!((strokes[1] - 0.9).abs() < 1e-6, "curve B {:?}", strokes[1]);
+    }
+
+    #[test]
+    fn solid_fill_emits_one_path_fill_and_no_mesh() {
+        for family in FAMILIES {
+            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.3, 0.5, 0.7, 0.9]))
+                .set("y", Raw(vec![0.6_f64, 0.8, 0.9, 0.7, 0.6]))
+                .set("y2", Raw(0.2_f64))
+                .set("fill", red())));
+            assert_eq!(
+                count(&scene, |op| matches!(
+                    op,
+                    Op::Fill {
+                        brush: Brush::Solid(_),
+                        ..
+                    }
+                )),
+                1,
+                "{family:?}"
+            );
+            assert_eq!(
+                count(&scene, |op| matches!(op, Op::DrawMesh { .. })),
+                0,
+                "{family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bspline_passes_through_clamped_endpoints() {
+        // The B-spline approximates, but its clamped knots pin the
+        // first control point onto the curve: the fill contour starts
+        // at curve A's first control point in pixel space.
+        let scene = draw_and_record_boxed(Box::new(
+            RibbonBSplineGeom::builder()
+                .set("x", Raw(vec![0.1_f64, 0.3, 0.7, 0.9]))
+                .set("y", Raw(vec![0.8_f64, 0.9, 0.9, 0.8]))
+                .set("y2", Raw(vec![0.2_f64, 0.1, 0.1, 0.2]))
+                .set("fill", red())
+                .build(),
+        ));
+        let start = fill_points(&scene)[0];
+        // (0.1, 0.8) on a 200×200 Cartesian panel → (20, 40) px.
+        assert!((start.x - 20.0).abs() < 1.0, "start {start:?}");
+        assert!((start.y - 40.0).abs() < 1.0, "start {start:?}");
+    }
+
+    #[test]
+    fn two_control_points_per_curve_renders_as_quad() {
+        // Two points per curve leave nothing to bend: each boundary is
+        // a straight segment, so the fill contour turns at exactly four
+        // corners — the two control points of each curve — however
+        // finely the segments are sampled.
+        for family in FAMILIES {
+            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.9]))
+                .set("y", Raw(vec![0.8_f64, 0.7]))
+                .set("y2", Raw(vec![0.2_f64, 0.3]))
+                .set("fill", red())));
+            let mut pts = fill_points(&scene);
+            pts.dedup_by(|a, b| (a.x - b.x).abs() < 1e-9 && (a.y - b.y).abs() < 1e-9);
+            let n = pts.len();
+            let corners: Vec<Point> = (0..n)
+                .filter(|&i| {
+                    let (a, b, c) = (pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]);
+                    ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() > 1e-6
+                })
+                .map(|i| pts[i])
+                .collect();
+            assert_eq!(corners.len(), 4, "{family:?}: corners {corners:?}");
+            for (x, y) in [(0.1, 0.8), (0.9, 0.7), (0.9, 0.3), (0.1, 0.2)] {
+                let expected = Point::new(x * 200.0, 200.0 - y * 200.0);
+                assert!(
+                    corners
+                        .iter()
+                        .any(|p| (p.x - expected.x).abs() < 1e-6 && (p.y - expected.y).abs() < 1e-6),
+                    "{family:?}: corner ({x}, {y}) missing from {corners:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_fill_no_stroke_emits_nothing() {
+        for family in FAMILIES {
+            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
+                .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
+                .set("y2", Raw(0.2_f64))));
+            assert!(scene.ops.is_empty(), "{family:?}: got {:?}", scene.ops);
+        }
+    }
+
+    #[test]
+    fn stroke_only_curve_a_emits_one_stroke() {
+        for family in FAMILIES {
+            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.3, 0.7, 0.9]))
+                .set("y", Raw(vec![0.6_f64, 0.8, 0.9, 0.7]))
+                .set("y2", Raw(0.2_f64))
+                .set("stroke", red())
+                .set("linewidth", 2.0_f64)));
+            assert_eq!(
+                count(&scene, |op| matches!(op, Op::Stroke { .. })),
+                1,
+                "{family:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stroke_both_curves_emits_two_strokes() {
+        for family in FAMILIES {
+            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.3, 0.7, 0.9]))
+                .set("y", Raw(vec![0.6_f64, 0.8, 0.9, 0.7]))
+                .set("y2", Raw(vec![0.2_f64, 0.3, 0.3, 0.2]))
+                .set("stroke", red())
+                .set("stroke2", blue())
+                .set("linewidth", 2.0_f64)
+                .set("linewidth2", 2.0_f64)));
+            assert_eq!(
+                count(&scene, |op| matches!(op, Op::Stroke { .. })),
+                2,
+                "{family:?}"
+            );
+        }
+    }
+
+    // ── Polar caps, all families ──
+
+    #[test]
+    fn polar_band_caps_are_densified_in_panel_mode() {
+        // Free orientation under polar in `"panel"` interpolation mode:
+        // the spline portions are built between projected control
+        // points, but the closing caps still curve along the polar arc,
+        // leaving off-chord vertices in the fill contour.
+        for family in FAMILIES {
+            let scene = draw_and_record_polar(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
+                .set("y", Raw(vec![0.8_f64, 0.85, 0.8]))
+                .set("x2", Raw(vec![0.2_f64, 0.5, 0.8]))
+                .set("y2", Raw(vec![0.4_f64, 0.45, 0.4]))
+                .set("interpolation", "panel")
+                .set("fill", red())));
+            let off_chord = fill_points(&scene)
+                .windows(3)
+                .filter(|w| {
+                    let (a, b, c) = (w[0], w[1], w[2]);
+                    ((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)).abs() > 0.5
+                })
+                .count();
+            assert!(
+                off_chord > 0,
+                "{family:?}: expected at least one off-chord vertex in the polar cap"
+            );
+        }
+    }
+
+    #[test]
+    fn polar_mesh_path_appends_cap_fan_triangles_for_outward_bulge() {
+        // Chord-diagram-style data: both curves' endpoints sit on the
+        // outer ring and the middle control points dip to the polar
+        // centre. Each cap joins two outer-ring points at constant high
+        // r, so its arc bulges outward while the strip sweeps inward —
+        // the cap fan adds triangles beyond the bare strip.
+        for family in FAMILIES {
+            let scene = draw_and_record_polar(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.1, 0.9, 0.9]))
+                .set("y", Raw(vec![0.9_f64, 0.0, 0.0, 0.9]))
+                .set("x2", Raw(vec![0.2_f64, 0.2, 0.8, 0.8]))
+                .set("y2", Raw(vec![0.9_f64, 0.0, 0.0, 0.9]))
+                .set("fill", vec![red(), red(), blue(), blue()])));
+            let mesh = scene
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::DrawMesh { mesh, .. } => Some(mesh),
+                    _ => None,
+                })
+                .expect("no mesh emitted");
+            // `ribbon_band_mesh` emits 4 vertices per quad; a strip of
+            // N merged-u pairs has 2 * (N - 1) triangles.
+            let strip_n_pairs = mesh.vertices.len() / 4;
+            let strip_triangles = 2 * strip_n_pairs.saturating_sub(1);
+            assert!(
+                mesh.triangle_count() > strip_triangles,
+                "{family:?}: expected cap fan triangles beyond the bare strip \
+                 (got {} triangles, {} from strip)",
+                mesh.triangle_count(),
+                strip_triangles
+            );
+        }
+    }
+
+    #[test]
+    fn polar_mesh_path_skips_cap_fan_when_cap_bulges_into_strip() {
+        // Annular-band data: curve A at high r, curve B at low r, both
+        // over the same angular range. Each cap arc bulges into the
+        // strip, so a fan would double-fill it and is skipped: the mesh
+        // holds only the strip's quads.
+        for family in FAMILIES {
+            let scene = draw_and_record_polar(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
+                .set("y", Raw(vec![0.8_f64, 0.85, 0.8]))
+                .set("x2", Raw(vec![0.2_f64, 0.5, 0.8]))
+                .set("y2", Raw(vec![0.4_f64, 0.45, 0.4]))
+                .set("fill", vec![red(), blue(), red()])));
+            let mesh = scene
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::DrawMesh { mesh, .. } => Some(mesh),
+                    _ => None,
+                })
+                .expect("no mesh emitted");
+            // Every quad contributes 4 vertices and 6 indices.
+            assert_eq!(
+                mesh.vertices.len() % 4,
+                0,
+                "{family:?}: expected only quad vertices, got {}",
+                mesh.vertices.len()
+            );
+            assert_eq!(
+                mesh.indices.len() % 6,
+                0,
+                "{family:?}: expected only quad indices, got {}",
+                mesh.indices.len()
+            );
+        }
+    }
+
+    #[test]
+    fn polar_mesh_path_wraps_in_clip_layer() {
+        // Under a non-linear projection the mesh draws inside a layer
+        // clipped to the fill contour with its densified caps, which
+        // carves inward cap overshoots off the strip.
+        for family in FAMILIES {
+            let scene = draw_and_record_polar(build_ribbon!(family, |b| b
+                .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
+                .set("y", Raw(vec![0.8_f64, 0.85, 0.8]))
+                .set("x2", Raw(vec![0.2_f64, 0.5, 0.8]))
+                .set("y2", Raw(vec![0.4_f64, 0.45, 0.4]))
+                .set("fill", vec![red(), blue(), red()])));
+            let mut saw_push = false;
+            let mut saw_mesh_after_push = false;
+            let mut saw_pop_after_mesh = false;
+            for op in &scene.ops {
+                match op {
+                    Op::PushLayer { .. } => saw_push = true,
+                    Op::DrawMesh { .. } if saw_push => saw_mesh_after_push = true,
+                    Op::PopLayer if saw_mesh_after_push => saw_pop_after_mesh = true,
+                    _ => {}
+                }
+            }
+            assert!(
+                saw_push && saw_mesh_after_push && saw_pop_after_mesh,
+                "{family:?}: expected push_layer → draw_mesh → pop_layer under polar"
+            );
+        }
     }
 }

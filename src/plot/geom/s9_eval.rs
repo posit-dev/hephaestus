@@ -8,28 +8,37 @@
 //!
 //! The solver works in a Y-down frame. Pixel space already is one;
 //! channel-fraction space is mirrored (`y → −y`) before the solve and
-//! mirrored back at sampling, so under a Cartesian projection the
-//! `"domain"` and `"panel"` interpolation modes are exact similarity
-//! transforms of each other and produce identical curves, the same
-//! guarantee `bspline_eval` makes.
+//! mirrored back at sampling. The solve is covariant under similarity
+//! transforms only — curvature is not affine-invariant — so under a
+//! Cartesian projection the `"domain"` and `"panel"` interpolation
+//! modes produce identical curves when the panel's x/y scaling is
+//! uniform, and genuinely different curves when it is not.
 
 use crate::geometry::{Point, Rect};
 
-use super::bspline_eval::{
-    build_polyline_fallback, project_ctrl_pts, refine_segment, InterpolationSpace,
-    INITIAL_SUBS_PER_SPAN, MAX_SAMPLES_PER_MARK,
-};
-use super::s9::{solve_closed, solve_open, Cubic, EndControls};
+use super::bspline_eval::{dedup_knots, project_ctrl_pts, InterpolationSpace};
+use super::s9::{solve_closed, solve_open, Cubic};
 use super::GeomContext;
 
-/// Evaluate one segment's cubic chain at local parameter `t ∈ [0, 1]`
-/// (uniform over the pieces). `start` is the segment's start point in
-/// the chain's coordinate frame.
+/// Evaluate one segment's cubic chain at local parameter `t ∈ [0, 1]`.
+/// The chain's pieces cover unequal arc-length shares (the adaptive
+/// approximation splits where the curve demands it), so `t` walks the
+/// pieces by their shares, at the curve's natural pace. `start` is
+/// the segment's start point in the chain's coordinate frame.
 fn eval_chain(pieces: &[Cubic], start: (f64, f64), t: f64) -> (f64, f64) {
     let n = pieces.len();
-    let k = (t.clamp(0.0, 1.0)) * n as f64;
-    let index = (k as usize).min(n - 1);
-    let local = k - index as f64;
+    let total: f64 = pieces.iter().map(|piece| piece.span).sum();
+    let mut remaining = t.clamp(0.0, 1.0) * total;
+    let mut index = 0;
+    while index + 1 < n && remaining > pieces[index].span {
+        remaining -= pieces[index].span;
+        index += 1;
+    }
+    let local = if pieces[index].span > 0.0 {
+        (remaining / pieces[index].span).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let p0 = if index == 0 {
         start
     } else {
@@ -50,6 +59,34 @@ fn eval_chain(pieces: &[Cubic], start: (f64, f64), t: f64) -> (f64, f64) {
     )
 }
 
+/// The control points in the frame the interpolating solvers (S9,
+/// Catmull-Rom) work in — pixel space for `Panel`, Y-mirrored
+/// channel-fraction space for `Domain`, both Y-down — with duplicate
+/// points dropped ([`dedup_knots`]). Returns `None` when fewer than
+/// the family's minimum remain (2 for an open spline, 3 for a closed
+/// ring).
+fn ctrl_in_frame(
+    ctrl_frac: &[Point],
+    panel: Rect,
+    ctx: &GeomContext<'_>,
+    mode: InterpolationSpace,
+    closed: bool,
+) -> Option<Vec<(f64, f64)>> {
+    let mut knots: Vec<(f64, f64)> = match mode {
+        InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx)
+            .iter()
+            .map(|p| (p.x, p.y))
+            .collect(),
+        InterpolationSpace::Domain => ctrl_frac.iter().map(|p| (p.x, -p.y)).collect(),
+    };
+    dedup_knots(&mut knots, closed);
+    let minimum = if closed { 3 } else { 2 };
+    if knots.len() < minimum {
+        return None;
+    }
+    Some(knots)
+}
+
 /// A solved S9 spline: the knot polygon and the per-segment cubic
 /// chains in the solve's frame, ready for repeated evaluation.
 ///
@@ -61,11 +98,14 @@ pub(crate) struct SolvedS9 {
     knots: Vec<(f64, f64)>,
     /// Cubic chain of each segment, in the same frame.
     segments: Vec<Vec<Cubic>>,
+    /// The frame the knots and cubics live in.
+    mode: InterpolationSpace,
 }
 
 impl SolvedS9 {
     /// Solve the S9 spline through the control points in the mode's
-    /// frame. Returns `None` when the solver reports no curve.
+    /// frame. Returns `None` when a segment's solve or cubic fit
+    /// fails, or when fewer than two distinct control points remain.
     pub(crate) fn solve(
         ctrl_frac: &[Point],
         panel: Rect,
@@ -74,24 +114,23 @@ impl SolvedS9 {
     ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 2);
 
-        let knots: Vec<(f64, f64)> = match mode {
-            InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx)
-                .iter()
-                .map(|p| (p.x, p.y))
-                .collect(),
-            InterpolationSpace::Domain => ctrl_frac.iter().map(|p| (p.x, -p.y)).collect(),
-        };
-        let segments = solve_open(&knots, EndControls::default())?;
+        let knots = ctrl_in_frame(ctrl_frac, panel, ctx, mode, false)?;
+        let segments = solve_open(&knots)?;
 
-        Some(Self { knots, segments })
+        Some(Self {
+            knots,
+            segments,
+            mode,
+        })
     }
 
     /// Solve the **closed** S9 spline: the knot polygon wraps
     /// cyclically, the solver runs its cyclic variant, and the curve
     /// is G2 across the seam — there is no first or last control
     /// point. The global parameter runs one lap, `g ∈ [0, n]`, with
-    /// `g = n` revisiting `g = 0`. Returns `None` when the solver
-    /// reports no curve.
+    /// `g = n` revisiting `g = 0`. Returns `None` when a segment's
+    /// solve or cubic fit fails, or when fewer than three distinct
+    /// control points remain.
     pub(crate) fn solve_closed(
         ctrl_frac: &[Point],
         panel: Rect,
@@ -100,16 +139,14 @@ impl SolvedS9 {
     ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 3);
 
-        let knots: Vec<(f64, f64)> = match mode {
-            InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx)
-                .iter()
-                .map(|p| (p.x, p.y))
-                .collect(),
-            InterpolationSpace::Domain => ctrl_frac.iter().map(|p| (p.x, -p.y)).collect(),
-        };
+        let knots = ctrl_in_frame(ctrl_frac, panel, ctx, mode, true)?;
         let segments = solve_closed(&knots)?;
 
-        Some(Self { knots, segments })
+        Some(Self {
+            knots,
+            segments,
+            mode,
+        })
     }
 
     /// Number of knots the spline was solved through.
@@ -117,21 +154,20 @@ impl SolvedS9 {
         self.knots.len()
     }
 
+    /// Whether the spline is a closed ring (a segment per knot).
+    pub(crate) fn is_closed(&self) -> bool {
+        self.segments.len() == self.knots.len()
+    }
+
     /// Evaluate the spline at the global parameter `g`, in pixel
     /// space. Domain mode mirrors the chain point back into
     /// channel-fraction space and projects it.
-    pub(crate) fn eval_px(
-        &self,
-        g: f64,
-        panel: Rect,
-        ctx: &GeomContext<'_>,
-        mode: InterpolationSpace,
-    ) -> Point {
+    pub(crate) fn eval_px(&self, g: f64, panel: Rect, ctx: &GeomContext<'_>) -> Point {
         let n_segments = self.segments.len();
         let segment = (g.floor().max(0.0) as usize).min(n_segments - 1);
         let t = (g - segment as f64).clamp(0.0, 1.0);
         let p = eval_chain(&self.segments[segment], self.knots[segment], t);
-        match mode {
+        match self.mode {
             InterpolationSpace::Panel => Point::new(p.0, p.1),
             InterpolationSpace::Domain => {
                 let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.0, -p.1]);
@@ -141,75 +177,10 @@ impl SolvedS9 {
     }
 }
 
-/// Flatten a solved **closed** spline adaptively over its full lap
-/// `g ∈ [0, n]`. The final sample at `g = n` revisits the first, so
-/// the sample list closes on itself.
-pub(crate) fn flatten_solved_closed(
-    solved: &SolvedS9,
-    n_ctrl: usize,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    flatten_over(solved, n_ctrl as f64, panel, ctx, mode)
-}
-
-/// Build the samples of a closed S9 spline in pixel space. Row
-/// positions run one lap, `u ∈ [0, n]`, with the wrap segment from
-/// the last control row back to the first carrying `u ∈ [n − 1, n]`.
-/// Falls back to a closed straight polygon through the control points
-/// when the solver reports no curve.
-pub(crate) fn build_s9_closed_flatten(
-    ctrl_frac: &[Point],
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    let n = ctrl_frac.len();
-    debug_assert!(n >= 3);
-
-    let Some(solved) = SolvedS9::solve_closed(ctrl_frac, panel, ctx, mode) else {
-        let mut ring = build_polyline_fallback(ctrl_frac, panel, ctx);
-        let first = ring[0];
-        ring.push((n as f64, first.1));
-        return ring;
-    };
-
-    flatten_solved_closed(&solved, n, panel, ctx, mode)
-}
-
-/// Shared adaptive flatten: eight initial sub-intervals per unit of
-/// the global parameter, then chord-error refinement up to `g_end`.
-fn flatten_over(
-    solved: &SolvedS9,
-    g_end: f64,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    let sample = |g: f64| -> Point { solved.eval_px(g, panel, ctx, mode) };
-
-    // The row position is the global parameter itself.
-    let to_u = |g: f64| -> f64 { g };
-
-    let total_initial = INITIAL_SUBS_PER_SPAN * (g_end as usize).max(1);
-    let mut samples: Vec<(f64, Point)> = Vec::with_capacity(total_initial * 2);
-    samples.push((0.0, sample(0.0)));
-    let mut g_prev = 0.0;
-    for i in 1..=total_initial {
-        let g_next = (i as f64 / total_initial as f64) * g_end;
-        refine_segment(&sample, &to_u, g_prev, g_next, 0, &mut samples);
-        g_prev = g_next;
-        if samples.len() >= MAX_SAMPLES_PER_MARK {
-            break;
-        }
-    }
-    samples
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::plot::geom::bspline_eval::flatten_curve;
     use crate::plot::geom::DirectScaleResolver;
 
     fn ctx_for() -> (crate::shape::ShapeRegistry, DirectScaleResolver<'static>) {
@@ -217,6 +188,34 @@ mod tests {
             crate::shape::ShapeRegistry::with_builtins(),
             DirectScaleResolver::new(),
         )
+    }
+
+    #[test]
+    fn eval_chain_walks_pieces_by_arc_length_share() {
+        // Two straight pieces along the x-axis: the first covers 90%
+        // of the arc length, so uniform-in-`t` evaluation must stay
+        // inside it proportionally rather than jump to the
+        // piece-count midpoint.
+        let pieces = [
+            Cubic {
+                p1: (0.3, 0.0),
+                p2: (0.6, 0.0),
+                p3: (0.9, 0.0),
+                span: 0.9,
+            },
+            Cubic {
+                p1: (0.93, 0.0),
+                p2: (0.97, 0.0),
+                p3: (1.0, 0.0),
+                span: 0.1,
+            },
+        ];
+        for k in 0..=20 {
+            let t = k as f64 / 20.0;
+            let (x, y) = eval_chain(&pieces, (0.0, 0.0), t);
+            assert!((x - t).abs() < 1e-9, "t = {t}: x = {x}");
+            assert_eq!(y, 0.0);
+        }
     }
 
     #[test]
@@ -233,12 +232,9 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let solved = SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel).unwrap();
-        let samples = flatten_over(
-            &solved,
+        let samples = flatten_curve(
+            &|g| solved.eval_px(g, panel, &ctx),
             (ctrl_frac.len() - 1) as f64,
-            panel,
-            &ctx,
-            InterpolationSpace::Panel,
         );
 
         for (i, ctrl) in ctrl_frac.iter().enumerate() {
@@ -262,12 +258,9 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let solved = SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain).unwrap();
-        let samples = flatten_over(
-            &solved,
+        let samples = flatten_curve(
+            &|g| solved.eval_px(g, panel, &ctx),
             (ctrl_frac.len() - 1) as f64,
-            panel,
-            &ctx,
-            InterpolationSpace::Domain,
         );
 
         assert!((samples.first().unwrap().0 - 0.0).abs() < 1e-12);
@@ -293,7 +286,9 @@ mod tests {
         let panel = Rect::new(0.0, 0.0, 200.0, 200.0);
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
-        let samples = build_s9_closed_flatten(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel);
+        let solved = SolvedS9::solve_closed(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel)
+            .expect("diamond solves");
+        let samples = flatten_curve(&|g| solved.eval_px(g, panel, &ctx), 4.0);
 
         assert!((samples.first().unwrap().0 - 0.0).abs() < 1e-12);
         assert!((samples.last().unwrap().0 - 4.0).abs() < 1e-12);
@@ -328,19 +323,21 @@ mod tests {
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
         let n_end = (ctrl_frac.len() - 1) as f64;
-        let domain = flatten_over(
-            &SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain).unwrap(),
+        let domain = flatten_curve(
+            &|g| {
+                SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Domain,
         );
-        let panel_mode = flatten_over(
-            &SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel).unwrap(),
+        let panel_mode = flatten_curve(
+            &|g| {
+                SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel)
+                    .unwrap()
+                    .eval_px(g, panel, &ctx)
+            },
             n_end,
-            panel,
-            &ctx,
-            InterpolationSpace::Panel,
         );
 
         // Same row positions; points within a loose pixel tolerance

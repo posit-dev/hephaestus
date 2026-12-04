@@ -1,11 +1,5 @@
-//! Adaptive approximation of a solved S9 curve by cubic Beziers.
-//!
-//! Recursive bisection over normalized arc length: a range is split
-//! when its tangent variation exceeds a quarter radian, when the sum
-//! of its quarters' integrated displacements disagrees with the
-//! whole-range displacement, or when the candidate cubic misses the
-//! exact quarter points by more than the caller's error tolerance,
-//! measured along the curve normal at each sample.
+//! Cubic Bezier output type and the budgets that bound the adaptive
+//! approximation of a solved S9 curve.
 
 /// One cubic Bezier segment of an approximated S9 curve.
 #[derive(Clone, Copy, Debug, Default)]
@@ -17,6 +11,11 @@ pub(crate) struct Cubic {
     /// End point; the start point is the previous cubic's `p3`
     /// (or `(0, 0)` for the first).
     pub p3: (f64, f64),
+    /// Arc length of the curve the cubic approximates, in the curve's
+    /// own units. Adaptive approximation splits unevenly, so pieces
+    /// cover unequal shares of the curve; the shares let an evaluator
+    /// walk the chain at the curve's natural pace.
+    pub span: f64,
 }
 
 /// Greatest tangent variation one panel may span before it splits.

@@ -48,7 +48,6 @@ pub mod point;
 pub mod polygon;
 pub mod polygon_spline;
 pub(crate) mod project;
-
 pub mod rect;
 pub mod resolve;
 pub mod ribbon;

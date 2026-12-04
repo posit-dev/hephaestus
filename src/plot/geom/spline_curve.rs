@@ -355,7 +355,7 @@ fn draw_one_mark(
         ctx,
         interpolation_mode,
     ) {
-        Some(solved) => solved.flatten(panel, ctx, interpolation_mode),
+        Some(solved) => solved.flatten(panel, ctx),
         None => build_polyline_fallback(&ctrl_frac, panel, ctx),
     };
     if samples.len() < 2 {
@@ -681,14 +681,14 @@ macro_rules! common_channels {
 /// Catalog of channels `BSplineGeom` recognises: the common surface
 /// plus the per-mark `degree`.
 const BSPLINE_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 28];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[27] = ("degree", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("degree", ExpectedOutput::Numbers);
     out
 };
 
@@ -698,14 +698,14 @@ const S9_CHANNELS: &[(&str, ExpectedOutput)] = &common_channels!();
 /// Catalog of channels `CatmullRomGeom` recognises: the common
 /// surface plus the per-mark `alpha`.
 const CATMULL_ROM_CHANNELS: &[(&str, ExpectedOutput)] = &{
-    let mut out = [("x", ExpectedOutput::Any); 28];
-    let common = common_channels!();
+    const COMMON: &[(&str, ExpectedOutput)] = &common_channels!();
+    let mut out = [("x", ExpectedOutput::Any); COMMON.len() + 1];
     let mut i = 0;
-    while i < common.len() {
-        out[i] = common[i];
+    while i < COMMON.len() {
+        out[i] = COMMON[i];
         i += 1;
     }
-    out[27] = ("alpha", ExpectedOutput::Numbers);
+    out[COMMON.len()] = ("alpha", ExpectedOutput::Numbers);
     out
 };
 
@@ -1121,6 +1121,51 @@ mod tests {
                 0,
                 "{family:?}: ribbon-mode upgrade bypasses Op::Stroke"
             );
+            assert_eq!(
+                count(&scene, |op| matches!(op, Op::DrawMesh { .. })),
+                1,
+                "{family:?}: expected one mesh op"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_linewidth_at_first_row_still_renders_ribbon() {
+        // A zero width on the first control point of an otherwise wide
+        // mark is a pinch at the start of the ribbon, not an invisible
+        // stroke.
+        for family in FAMILIES {
+            let xs = Raw(wave_xs());
+            let ys = Raw(wave_ys());
+            let scene = match family {
+                SplineFamily::BSpline => draw_and_record(
+                    BSplineGeom::builder()
+                        .keys(vec!["A"; 4])
+                        .set("x", xs)
+                        .set("y", ys)
+                        .set("linewidth", vec![0.0_f64, 10.0, 20.0, 30.0])
+                        .set("stroke", red())
+                        .build(),
+                ),
+                SplineFamily::S9 => draw_and_record(
+                    S9Geom::builder()
+                        .keys(vec!["A"; 4])
+                        .set("x", xs)
+                        .set("y", ys)
+                        .set("linewidth", vec![0.0_f64, 10.0, 20.0, 30.0])
+                        .set("stroke", red())
+                        .build(),
+                ),
+                SplineFamily::CatmullRom => draw_and_record(
+                    CatmullRomGeom::builder()
+                        .keys(vec!["A"; 4])
+                        .set("x", xs)
+                        .set("y", ys)
+                        .set("linewidth", vec![0.0_f64, 10.0, 20.0, 30.0])
+                        .set("stroke", red())
+                        .build(),
+                ),
+            };
             assert_eq!(
                 count(&scene, |op| matches!(op, Op::DrawMesh { .. })),
                 1,

@@ -98,17 +98,10 @@ fn panel(plot_id: &str, title: &str, xs: &[f64], ys: &[f64], s9: bool) -> Plot {
 
 /// One comparison render: both panels share the scales so the curves
 /// overlay the same data space.
-fn compare(
-    canvas: &mut Canvas<'_>,
-    xs: Vec<f64>,
-    ys: Vec<f64>,
-    domain: std::ops::RangeInclusive<f64>,
-    range: std::ops::RangeInclusive<f64>,
-    out: &str,
-) {
+fn compare(canvas: &mut Canvas<'_>, xs: Vec<f64>, ys: Vec<f64>, out: &str) {
     let mut view = PlotComposition::new(&comp())
-        .add_scale("x", scale::continuous(domain))
-        .add_scale("y", scale::continuous(range))
+        .add_scale("x", scale::continuous(0.0..=10.0))
+        .add_scale("y", scale::continuous(0.0..=10.0))
         .with_plot(panel(
             "bspline",
             "B-spline (approximating)",
@@ -127,16 +120,9 @@ fn compare(
 // control points are where they part — the B-spline's curve hangs
 // off them, the S9 curve threads them.
 fn gentle(canvas: &mut Canvas<'_>) {
-    let xs = vec![0.5_f64, 2.0, 4.0, 5.5, 7.0, 9.0];
-    let ys = vec![2.0_f64, 7.5, 3.0, 6.0, 2.5, 8.0];
-    compare(
-        canvas,
-        xs,
-        ys,
-        0.0..=10.0,
-        0.0..=10.0,
-        "examples/s9_1_vs_bspline.png",
-    );
+    let xs = vec![0.5_f64, 1.5, 3.5, 5.0, 6.5, 8.0, 9.5];
+    let ys = vec![6.0_f64, 2.5, 3.5, 7.5, 3.0, 5.5, 7.0];
+    compare(canvas, xs, ys, "examples/s9_1_vs_bspline.png");
 }
 
 // ── Render 2: zigzag ──
@@ -147,14 +133,7 @@ fn gentle(canvas: &mut Canvas<'_>) {
 fn zigzag(canvas: &mut Canvas<'_>) {
     let xs = vec![0.5_f64, 1.8, 3.1, 4.4, 5.7, 7.0, 8.3, 9.5];
     let ys = vec![2.0_f64, 8.0, 1.5, 8.5, 1.5, 8.5, 2.0, 7.0];
-    compare(
-        canvas,
-        xs,
-        ys,
-        0.0..=10.0,
-        0.0..=10.0,
-        "examples/s9_2_zigzag.png",
-    );
+    compare(canvas, xs, ys, "examples/s9_2_zigzag.png");
 }
 
 // ── Helpers ──

@@ -236,10 +236,9 @@ pub(super) fn unit_corner_turn_from_end(lambda: f64, eta: f64, scale: f64, dista
     scale * distance * mean
 }
 
-/// Integral of the unit corner term over `width` measured from the
-/// corner's end toward the far end of the chord — i.e. the turn the
-/// end corner carries over `[1 − width, 1]` — for a precomputed
-/// `scale`.
+/// Turn the end corner carries over the stretch of chord `width` long
+/// at the far end — chord parameter `[1 − width, 1]`, or `[0, width]`
+/// as distances from the corner — for a precomputed `scale`.
 pub(super) fn unit_corner_turn_to_far_end(lambda: f64, eta: f64, scale: f64, width: f64) -> f64 {
     debug_assert!(lambda >= 0.0 && eta >= 0.0 && (0.0..=1.0).contains(&width));
 
@@ -761,10 +760,6 @@ fn offer_root(
 /// Safeguarded Newton refinement of a bracketed root: Newton steps
 /// kept inside the bracket, bisection otherwise. Returns the root and
 /// its endpoint when `|y|` reaches [`ROOT_TOLERANCE`].
-// `high_value` is tracked for parity with the reference
-// implementation's bracket bookkeeping; only the side comparison
-// against `low_value` is ever read.
-#[allow(unused_assignments)]
 fn try_refine_root(
     grid: &Grid,
     curve: &mut S9Curve,
@@ -790,7 +785,7 @@ fn try_refine_root(
     let mut low_share = low;
     let mut high_share = high;
     let mut low_value = low_part;
-    let mut high_value = high_part;
+    let high_value = high_part;
     let mut guess = low_share + 0.5 * (high_share - low_share);
     let value_span = low_value - high_value;
 
@@ -823,7 +818,6 @@ fn try_refine_root(
             low_value = value;
         } else {
             high_share = guess;
-            high_value = value;
         }
 
         // Newton step from this measurement, kept inside the bracket.
@@ -1151,6 +1145,13 @@ fn try_predicted_root(fine: &Grid, curve: &mut S9Curve) -> Option<(f64, (f64, f6
 }
 
 /// State of one cubic approximation run.
+///
+/// Recursive bisection over normalized arc length: a range is split
+/// when its tangent variation exceeds a quarter radian, when the sum
+/// of its quarters' integrated displacements disagrees with the
+/// whole-range displacement, or when the candidate cubic misses the
+/// exact quarter points by more than the error tolerance, measured
+/// along the curve normal at each sample.
 struct Approximation<'a> {
     /// The solved curve being approximated.
     shape: &'a S9Curve,
@@ -1206,6 +1207,7 @@ impl Approximation<'_> {
         let end_direction = (end_angle.cos(), end_angle.sin());
 
         self.curves.push(Cubic {
+            span: arc_length,
             p1: (
                 start_point.0 + start_direction.0 * handle,
                 start_point.1 + start_direction.1 * handle,

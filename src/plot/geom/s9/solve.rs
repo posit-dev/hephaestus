@@ -22,17 +22,6 @@ use super::cubic_fit::Cubic;
 use super::curve::{normalize_angle, S9Curve, S9CurveParameters};
 use super::tridiagonal::{solve_tridiagonal, solve_tridiagonal_cyclic};
 
-/// Tangent-angle clamps at the spline's two ends, as absolute angles
-/// in the caller's coordinate space. `None` leaves an end to the
-/// derived end rule.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct EndControls {
-    /// Tangent angle at the first knot.
-    pub start: Option<f64>,
-    /// Tangent angle at the last knot.
-    pub end: Option<f64>,
-}
-
 /// Distance from an end of a rotation range at which the sign of the
 /// curvature delta is read. At the end itself the weight is zero, and
 /// rounding can make it negative, which reverses that end and can
@@ -58,16 +47,14 @@ const SMALLEST_BRACKET_STEP: f64 = 1e-9;
 /// Bracket step growth per iteration.
 const BRACKET_STEP_GROWTH: f64 = 4.0;
 
-/// Centering passes over the initial knot angles.
-const CENTERING_PASS_COUNT: usize = 3;
-
 /// Fallback sweeps after the Newton steps did not converge.
 const FALLBACK_SWEEP_COUNT: usize = 20;
 
-/// Sweeps stop when no knot angle moves more than this many radians.
-/// Near the solution each sweep makes the largest update only three
-/// to four times smaller.
-const MAXIMUM_ITP_ERROR: f64 = 1e-11;
+/// Convergence threshold on knot-angle movement, in radians. The
+/// Newton loops stop when no knot angle moves more than this in a
+/// sweep; also used as slack in the range check, since a step this
+/// small cannot change a curve measurably.
+const ANGLE_CONVERGENCE: f64 = 1e-11;
 
 /// Fraction of a knot-angle update kept when it goes against the
 /// previous update of the same knot.
@@ -120,7 +107,7 @@ const UNPIN_RANGE_WIDTH: f64 = 2e-2;
 
 /// Passes of the pinned-knot centering. Each pass settles a chain of
 /// pinned knots by about a factor of five.
-const CENTRING_PASS_COUNT: usize = 3;
+const CENTERING_PASS_COUNT: usize = 3;
 
 /// Angle of a vector in radians, Y-down: positive is visually
 /// counter-clockwise.
@@ -392,7 +379,7 @@ fn bisection_angle(
         None,
     );
 
-    let sa = v.signum();
+    let sa = 1.0_f64.copysign(v);
 
     for _ in 0..32 {
         let y = curvature_delta(
@@ -408,7 +395,7 @@ fn bisection_angle(
         );
 
         // NaN counts by its sign bit, as in the source.
-        if y.signum() == sa {
+        if 1.0_f64.copysign(y) == sa {
             min = angle;
         } else {
             max = angle;
@@ -700,8 +687,8 @@ fn solve_knot_angle(
     lower + 0.5 * (upper - lower)
 }
 
-/// Derived start tangent angle for an open spline without an explicit
-/// control: the first chord's angle plus `½·sin(2·bend)`.
+/// Derived start tangent angle for an open spline: the first chord's
+/// angle plus `½·sin(2·bend)`.
 fn acyclic_start_angle(first_segment_angle: f64, second_knot_angle: f64) -> f64 {
     let beta = absolute_to_beta(second_knot_angle, first_segment_angle);
     let alpha = 0.5 * (2.0 * beta).sin();
@@ -709,8 +696,8 @@ fn acyclic_start_angle(first_segment_angle: f64, second_knot_angle: f64) -> f64 
     alpha_to_absolute(alpha, first_segment_angle)
 }
 
-/// Derived end tangent angle for an open spline without an explicit
-/// control: the last chord's angle minus `½·sin(2·bend)`.
+/// Derived end tangent angle for an open spline: the last chord's
+/// angle minus `½·sin(2·bend)`.
 fn acyclic_end_angle(final_segment_angle: f64, first_knot_angle: f64) -> f64 {
     let alpha = absolute_to_alpha(first_knot_angle, final_segment_angle);
     let beta = 0.5 * (2.0 * alpha).sin();
@@ -741,30 +728,136 @@ fn damped_knot_angle(current_angle: f64, solved_angle: f64, previous_update: &mu
     current_angle + applied_update
 }
 
-/// Set the angles of the two end knots of an open spline from their
-/// fixed angles or the end rules. Does nothing for a closed spline.
-fn apply_end_rules(
-    cyclic: bool,
-    start_angle: Option<f64>,
-    end_angle: Option<f64>,
+/// Number of unknown knots among `count` knots: all of them for a
+/// closed spline, all but the two rule-following ends for an open one.
+fn unknown_count_of(count: usize, cyclic: bool) -> usize {
+    debug_assert!(count >= 2);
+
+    if cyclic {
+        count
+    } else {
+        count - 2
+    }
+}
+
+/// Knot index of an unknown.
+fn knot_of_unknown_in(cyclic: bool, unknown: usize) -> usize {
+    if cyclic {
+        unknown
+    } else {
+        unknown + 1
+    }
+}
+
+/// Segment that ends at a knot. For an open spline the knot must not
+/// be zero.
+fn segment_before_knot_in(count: usize, cyclic: bool, knot: usize) -> usize {
+    if knot == 0 {
+        debug_assert!(cyclic);
+
+        count - 1
+    } else {
+        knot - 1
+    }
+}
+
+/// Knot at which a segment ends.
+fn end_knot_of_segment_in(count: usize, cyclic: bool, segment: usize) -> usize {
+    let next = segment + 1;
+
+    if cyclic && next == count {
+        0
+    } else {
+        next
+    }
+}
+
+/// Solve every segment against `angles` and calculate the curvature
+/// delta of every unknown knot. Returns `false` when a segment fails
+/// to solve.
+#[allow(clippy::too_many_arguments)]
+fn evaluate_segments(
     segment_angles: &[f64],
-    angles: &mut [f64],
-) {
+    segment_lengths: &[f64],
+    cyclic: bool,
+    angles: &[f64],
+    caches: &mut [Option<S9Curve>],
+    keep: bool,
+    start_curvatures: &mut [f64],
+    end_curvatures: &mut [f64],
+    deltas: &mut [f64],
+) -> bool {
+    for segment in 0..segment_angles.len() {
+        let Some((start, end)) = solve_segment(
+            segment_angles,
+            segment_lengths,
+            cyclic,
+            angles,
+            segment,
+            &mut caches[segment],
+            keep,
+        ) else {
+            return false;
+        };
+
+        start_curvatures[segment] = start;
+        end_curvatures[segment] = end;
+    }
+
+    for (unknown, delta) in deltas.iter_mut().enumerate() {
+        let knot = knot_of_unknown_in(cyclic, unknown);
+        let before = segment_before_knot_in(angles.len(), cyclic, knot);
+
+        *delta = start_curvatures[knot] - end_curvatures[before];
+    }
+
+    true
+}
+
+/// Move every pinned knot to the middle of its rotation range, in
+/// knot order, with the end rules applied before each pass and after
+/// the last one. Pinned knots can neighbour each other, thus
+/// [`CENTERING_PASS_COUNT`] passes settle chains of them.
+fn centre_pinned(cyclic: bool, segment_angles: &[f64], pinned: &[bool], angles: &mut [f64]) {
+    let count = angles.len();
+    let unknown_count = unknown_count_of(count, cyclic);
+
+    for _ in 0..CENTERING_PASS_COUNT {
+        apply_end_rules(cyclic, segment_angles, angles);
+
+        for unknown in 0..unknown_count {
+            let knot = knot_of_unknown_in(cyclic, unknown);
+
+            if !pinned[knot] {
+                continue;
+            }
+
+            let before = segment_before_knot_in(count, cyclic, knot);
+            let next_knot = end_knot_of_segment_in(count, cyclic, knot);
+
+            angles[knot] = clamp_knot_angle(
+                angles[before],
+                angles[next_knot],
+                segment_angles[before],
+                segment_angles[knot],
+            );
+        }
+    }
+
+    apply_end_rules(cyclic, segment_angles, angles);
+}
+
+/// Set the angles of the two end knots of an open spline from the end
+/// rules. Does nothing for a closed spline.
+fn apply_end_rules(cyclic: bool, segment_angles: &[f64], angles: &mut [f64]) {
     if cyclic {
         return;
     }
 
     let last = angles.len() - 1;
 
-    angles[0] = match start_angle {
-        Some(start) => start,
-        None => acyclic_start_angle(segment_angles[0], angles[1]),
-    };
-
-    angles[last] = match end_angle {
-        Some(end) => end,
-        None => acyclic_end_angle(segment_angles[last - 1], angles[last - 1]),
-    };
+    angles[0] = acyclic_start_angle(segment_angles[0], angles[1]);
+    angles[last] = acyclic_end_angle(segment_angles[last - 1], angles[last - 1]);
 }
 
 /// Solve one segment for a set of knot angles and return its end
@@ -815,10 +908,6 @@ struct KnotSystem {
     segment_lengths: Vec<f64>,
     /// Whether the last segment closes back to the first knot.
     cyclic: bool,
-    /// Fixed tangent angle of the first knot of an open spline.
-    start_angle: Option<f64>,
-    /// Fixed tangent angle of the last knot of an open spline.
-    end_angle: Option<f64>,
     /// Absolute tangent angle at each knot; never normalized. The
     /// solver updates them.
     angles: Vec<f64>,
@@ -837,58 +926,30 @@ impl KnotSystem {
     /// Number of unknown knots. Every knot of a closed spline is
     /// unknown; the two end knots of an open spline follow rules.
     fn unknown_count(&self) -> usize {
-        debug_assert!(self.count() >= 2);
-
-        if self.cyclic {
-            self.count()
-        } else {
-            self.count() - 2
-        }
+        unknown_count_of(self.count(), self.cyclic)
     }
 
     /// Knot index of an unknown.
     fn knot_of_unknown(&self, unknown: usize) -> usize {
-        if self.cyclic {
-            unknown
-        } else {
-            unknown + 1
-        }
+        knot_of_unknown_in(self.cyclic, unknown)
     }
 
     /// Segment that ends at a knot. For an open spline the knot must
     /// not be zero.
     fn segment_before_knot(&self, knot: usize) -> usize {
-        if knot == 0 {
-            debug_assert!(self.cyclic);
-
-            self.count() - 1
-        } else {
-            knot - 1
-        }
+        segment_before_knot_in(self.count(), self.cyclic, knot)
     }
 
     /// Knot at which a segment ends.
     fn end_knot_of_segment(&self, segment: usize) -> usize {
         debug_assert!(segment < self.segment_angles.len());
 
-        let next = segment + 1;
-
-        if self.cyclic && next == self.count() {
-            0
-        } else {
-            next
-        }
+        end_knot_of_segment_in(self.count(), self.cyclic, segment)
     }
 
     /// Apply the end rules to the system's own angles.
     fn apply_own_end_rules(&mut self) {
-        apply_end_rules(
-            self.cyclic,
-            self.start_angle,
-            self.end_angle,
-            &self.segment_angles,
-            &mut self.angles,
-        );
+        apply_end_rules(self.cyclic, &self.segment_angles, &mut self.angles);
     }
 
     /// Solve one segment against the system's own knot angles.
@@ -943,33 +1004,18 @@ impl KnotSystem {
             caches,
             ..
         } = self;
-        let cyclic = *cyclic;
 
-        for segment in 0..segment_angles.len() {
-            let Some((start, end)) = solve_segment(
-                segment_angles,
-                segment_lengths,
-                cyclic,
-                angles,
-                segment,
-                &mut caches[segment],
-                keep,
-            ) else {
-                return false;
-            };
-
-            start_curvatures[segment] = start;
-            end_curvatures[segment] = end;
-        }
-
-        for (unknown, delta) in deltas.iter_mut().enumerate() {
-            let knot = self.knot_of_unknown(unknown);
-            let before = self.segment_before_knot(knot);
-
-            *delta = start_curvatures[knot] - end_curvatures[before];
-        }
-
-        true
+        evaluate_segments(
+            segment_angles,
+            segment_lengths,
+            *cyclic,
+            angles,
+            caches,
+            keep,
+            start_curvatures,
+            end_curvatures,
+            deltas,
+        )
     }
 
     /// Solve all segments against the system's own knot angles and
@@ -989,35 +1035,18 @@ impl KnotSystem {
             caches,
             ..
         } = self;
-        let cyclic = *cyclic;
-        let segment_count = segment_angles.len();
-        let count = angles.len();
 
-        for segment in 0..segment_count {
-            let Some((start, end)) = solve_segment(
-                segment_angles,
-                segment_lengths,
-                cyclic,
-                angles,
-                segment,
-                &mut caches[segment],
-                keep,
-            ) else {
-                return false;
-            };
-
-            start_curvatures[segment] = start;
-            end_curvatures[segment] = end;
-        }
-
-        for (unknown, delta) in deltas.iter_mut().enumerate() {
-            let knot = if cyclic { unknown } else { unknown + 1 };
-            let before = if knot == 0 { count - 1 } else { knot - 1 };
-
-            *delta = start_curvatures[knot] - end_curvatures[before];
-        }
-
-        true
+        evaluate_segments(
+            segment_angles,
+            segment_lengths,
+            *cyclic,
+            angles,
+            caches,
+            keep,
+            start_curvatures,
+            end_curvatures,
+            deltas,
+        )
     }
 
     /// Rotation range of one unknown knot, a probe step inside its
@@ -1090,51 +1119,14 @@ impl KnotSystem {
     /// knot order, with the end rules applied before each pass and
     /// after the last one. The middle of a pinned knot depends on the
     /// angles of its neighbours, which can be pinned too, thus
-    /// [`CENTRING_PASS_COUNT`] passes settle chains of pinned knots.
+    /// [`CENTERING_PASS_COUNT`] passes settle chains of pinned knots.
     fn centre_pinned_knots(&mut self) {
-        let Self {
-            segment_angles,
-            segment_lengths: _,
-            cyclic,
-            start_angle,
-            end_angle,
-            angles,
-            caches: _,
-            pinned,
-        } = self;
-        let cyclic = *cyclic;
-        let start_angle = *start_angle;
-        let end_angle = *end_angle;
-        let count = angles.len();
-        let unknown_count = if cyclic { count } else { count - 2 };
-
-        for _ in 0..CENTRING_PASS_COUNT {
-            apply_end_rules(cyclic, start_angle, end_angle, segment_angles, angles);
-
-            for unknown in 0..unknown_count {
-                let knot = if cyclic { unknown } else { unknown + 1 };
-
-                if !pinned[knot] {
-                    continue;
-                }
-
-                let before = if knot == 0 { count - 1 } else { knot - 1 };
-                let next_knot = if cyclic && knot + 1 == count {
-                    0
-                } else {
-                    knot + 1
-                };
-
-                angles[knot] = clamp_knot_angle(
-                    angles[before],
-                    angles[next_knot],
-                    segment_angles[before],
-                    segment_angles[knot],
-                );
-            }
-        }
-
-        apply_end_rules(cyclic, start_angle, end_angle, segment_angles, angles);
+        centre_pinned(
+            self.cyclic,
+            &self.segment_angles,
+            &self.pinned,
+            &mut self.angles,
+        );
     }
 
     /// Clamp every free knot into its rotation range and apply the
@@ -1255,13 +1247,7 @@ impl KnotSystem {
 
             trial.copy_from_slice(&self.angles);
             trial[knot] = current + difference;
-            apply_end_rules(
-                self.cyclic,
-                self.start_angle,
-                self.end_angle,
-                &self.segment_angles,
-                &mut trial,
-            );
+            apply_end_rules(self.cyclic, &self.segment_angles, &mut trial);
 
             let (_, trial_before_end, trial_after_start, _) =
                 self.solve_segments_at_knot(&trial, knot)?;
@@ -1318,7 +1304,7 @@ impl KnotSystem {
             greatest_update = update;
             sweep += 1;
 
-            if greatest_update < MAXIMUM_ITP_ERROR {
+            if greatest_update < ANGLE_CONVERGENCE {
                 return true;
             }
         }
@@ -1327,7 +1313,7 @@ impl KnotSystem {
     }
 
     /// Newton steps on all knot angles at once until they do not move
-    /// more than [`MAXIMUM_ITP_ERROR`]. The curvature delta of a knot
+    /// more than [`ANGLE_CONVERGENCE`]. The curvature delta of a knot
     /// depends only on the angles of the knot and its two neighbours,
     /// so the Jacobian is tridiagonal — cyclic for a closed spline —
     /// and its columns come from finite differences. Each step is
@@ -1429,13 +1415,7 @@ impl KnotSystem {
                 }
 
                 trial_angles[knot] = self.angles[knot] + difference;
-                apply_end_rules(
-                    self.cyclic,
-                    self.start_angle,
-                    self.end_angle,
-                    &self.segment_angles,
-                    &mut trial_angles,
-                );
+                apply_end_rules(self.cyclic, &self.segment_angles, &mut trial_angles);
 
                 let Some((before_start, before_end, after_start, after_end)) =
                     self.solve_segments_at_knot(&trial_angles, knot)
@@ -1536,7 +1516,7 @@ impl KnotSystem {
                     highs[unknown] - self.angles[knot]
                 };
 
-                let allowed = COUPLED_RANGE_FRACTION * room.max(0.0) + MAXIMUM_ITP_ERROR;
+                let allowed = COUPLED_RANGE_FRACTION * room.max(0.0) + ANGLE_CONVERGENCE;
                 let magnitude = value.abs();
 
                 if magnitude > allowed {
@@ -1578,61 +1558,12 @@ impl KnotSystem {
 
                 // Pinned knots take their exact middles, not the
                 // linear ones.
-                {
-                    let Self {
-                        segment_angles,
-                        cyclic,
-                        start_angle,
-                        end_angle,
-                        pinned,
-                        ..
-                    } = &*self;
-                    let cyclic = *cyclic;
-                    let start_angle = *start_angle;
-                    let end_angle = *end_angle;
-                    let count = trial_angles.len();
-                    let unknown_count = if cyclic { count } else { count - 2 };
-
-                    for _ in 0..CENTRING_PASS_COUNT {
-                        apply_end_rules(
-                            cyclic,
-                            start_angle,
-                            end_angle,
-                            segment_angles,
-                            &mut trial_angles,
-                        );
-
-                        for unknown in 0..unknown_count {
-                            let knot = if cyclic { unknown } else { unknown + 1 };
-
-                            if !pinned[knot] {
-                                continue;
-                            }
-
-                            let before = if knot == 0 { count - 1 } else { knot - 1 };
-                            let next_knot = if cyclic && knot + 1 == count {
-                                0
-                            } else {
-                                knot + 1
-                            };
-
-                            trial_angles[knot] = clamp_knot_angle(
-                                trial_angles[before],
-                                trial_angles[next_knot],
-                                segment_angles[before],
-                                segment_angles[knot],
-                            );
-                        }
-                    }
-
-                    apply_end_rules(
-                        cyclic,
-                        start_angle,
-                        end_angle,
-                        segment_angles,
-                        &mut trial_angles,
-                    );
-                }
+                centre_pinned(
+                    self.cyclic,
+                    &self.segment_angles,
+                    &self.pinned,
+                    &mut trial_angles,
+                );
 
                 let trial_evaluated = self.evaluate(
                     &trial_angles,
@@ -1649,7 +1580,7 @@ impl KnotSystem {
                     // The Newton step itself must be tiny, not the
                     // movement after the cap and the clamp, or a held
                     // knot looks converged.
-                    let is_tiny = greatest_step < MAXIMUM_ITP_ERROR;
+                    let is_tiny = greatest_step < ANGLE_CONVERGENCE;
 
                     if decreases || is_tiny {
                         is_accepted = true;
@@ -1669,7 +1600,7 @@ impl KnotSystem {
             end_curvatures.copy_from_slice(&trial_end_curvatures);
             deltas.copy_from_slice(&trial_deltas);
 
-            if greatest_step < MAXIMUM_ITP_ERROR {
+            if greatest_step < ANGLE_CONVERGENCE {
                 is_complete = true;
                 break;
             }
@@ -1732,13 +1663,7 @@ impl KnotSystem {
 
             trial_angles.copy_from_slice(angles);
             trial_angles[column_knot] += COUPLED_DIFFERENCE_STEP;
-            apply_end_rules(
-                self.cyclic,
-                self.start_angle,
-                self.end_angle,
-                &self.segment_angles,
-                trial_angles,
-            );
+            apply_end_rules(self.cyclic, &self.segment_angles, trial_angles);
 
             let moved = clamp_knot_angle(
                 trial_angles[before],
@@ -1809,6 +1734,7 @@ fn append_cubics(
     let mut cubics: Vec<Cubic> = pieces
         .iter()
         .map(|piece| Cubic {
+            span: piece.span,
             p1: transform(piece.p1),
             p2: transform(piece.p2),
             p3: transform(piece.p3),
@@ -1859,9 +1785,27 @@ fn segment_geometry(knots: &[(f64, f64)], cyclic: bool) -> (Vec<f64>, Vec<f64>) 
     (angles, lengths)
 }
 
+/// Borrow the caches of two distinct segments at once, in either
+/// index order. A closed spline's first knot pairs the last segment
+/// with the first, so the lower index is not always `before`'s.
+fn two_caches(
+    caches: &mut [Option<S9Curve>],
+    before: usize,
+    after: usize,
+) -> (&mut Option<S9Curve>, &mut Option<S9Curve>) {
+    debug_assert!(before != after);
+    if before < after {
+        let (head, tail) = caches.split_at_mut(after);
+        (&mut head[before], &mut tail[0])
+    } else {
+        let (head, tail) = caches.split_at_mut(before);
+        (&mut tail[0], &mut head[after])
+    }
+}
+
 /// Fallback sweeps of [`solve_knot_angle`] when the Newton steps did
 /// not converge, with oscillation damping. Runs until no knot moves
-/// more than [`MAXIMUM_ITP_ERROR`] or the sweep count runs out. For a
+/// more than [`ANGLE_CONVERGENCE`] or the sweep count runs out. For a
 /// closed spline the two wrap-around knots skip the pinned check, as
 /// in the source.
 fn fallback_sweeps(system: &mut KnotSystem) {
@@ -1896,10 +1840,7 @@ fn fallback_sweeps(system: &mut KnotSystem) {
                     system.segment_angles[after],
                 )
             } else {
-                let (before_cache, after_cache) = {
-                    let (head, tail) = system.caches.split_at_mut(after);
-                    (&mut head[before], &mut tail[0])
-                };
+                let (before_cache, after_cache) = two_caches(&mut system.caches, before, after);
 
                 solve_knot_angle(
                     system.angles[before],
@@ -1929,29 +1870,21 @@ fn fallback_sweeps(system: &mut KnotSystem) {
             system.angles[last] = angle1;
         }
 
-        if max_error < MAXIMUM_ITP_ERROR {
+        if max_error < ANGLE_CONVERGENCE {
             break;
         }
     }
 }
 
-/// Angle of the first knot of an open spline: its fixed angle, or the
-/// end rule from its neighbour.
+/// Angle of the first knot of an open spline: the end rule from its
+/// neighbour.
 fn apply_start_rule(system: &KnotSystem) -> f64 {
-    if let Some(start) = system.start_angle {
-        return start;
-    }
-
     acyclic_start_angle(system.segment_angles[0], system.angles[1])
 }
 
-/// Angle of the last knot of an open spline: its fixed angle, or the
-/// end rule from its neighbour.
+/// Angle of the last knot of an open spline: the end rule from its
+/// neighbour.
 fn apply_end_rule(system: &KnotSystem) -> f64 {
-    if let Some(end) = system.end_angle {
-        return end;
-    }
-
     let last = system.count() - 1;
 
     acyclic_end_angle(system.segment_angles[last - 1], system.angles[last - 1])
@@ -1961,7 +1894,7 @@ fn apply_end_rule(system: &KnotSystem) -> f64 {
 /// passes, the Newton tiers and, when they do not converge, the
 /// fallback sweeps. The returned system's angles and caches hold the
 /// solved state.
-fn solve_system(knots: &[(f64, f64)], cyclic: bool, controls: EndControls) -> KnotSystem {
+fn solve_system(knots: &[(f64, f64)], cyclic: bool) -> KnotSystem {
     debug_assert!(knots.len() >= 2);
 
     let count = knots.len();
@@ -1980,8 +1913,6 @@ fn solve_system(knots: &[(f64, f64)], cyclic: bool, controls: EndControls) -> Kn
         segment_angles,
         segment_lengths,
         cyclic,
-        start_angle: controls.start,
-        end_angle: controls.end,
         angles: knot_angles,
         caches: vec![None; segment_count],
         pinned: vec![false; count],
@@ -2023,12 +1954,8 @@ fn solve_system(knots: &[(f64, f64)], cyclic: bool, controls: EndControls) -> Kn
 
 /// Solve a spline's knot system and emit its segments as cubics in
 /// the caller's coordinate space.
-fn solve_spline(
-    knots: &[(f64, f64)],
-    cyclic: bool,
-    controls: EndControls,
-) -> Option<Vec<Vec<Cubic>>> {
-    let system = solve_system(knots, cyclic, controls);
+fn solve_spline(knots: &[(f64, f64)], cyclic: bool) -> Option<Vec<Vec<Cubic>>> {
+    let system = solve_system(knots, cyclic);
     let segment_count = system.segment_angles.len();
 
     // Emit the segments.
@@ -2058,20 +1985,18 @@ fn solve_spline(
 
 /// Solve an open S9 spline through `knots` and approximate every
 /// segment with cubics at the default error tolerance. Returns one
-/// cubic list per segment, in order, or `None` when the system did
-/// not converge and no fallback root could be found.
-pub(crate) fn solve_open(knots: &[(f64, f64)], controls: EndControls) -> Option<Vec<Vec<Cubic>>> {
-    solve_spline(knots, false, controls)
+/// cubic list per segment, in order, or `None` when a segment's final
+/// solve or cubic fit fails.
+pub(crate) fn solve_open(knots: &[(f64, f64)]) -> Option<Vec<Vec<Cubic>>> {
+    solve_spline(knots, false)
 }
 
 /// Solve a closed (cyclic) S9 spline through `knots`; the closing
 /// segment runs from the last knot back to the first. Returns one
-/// cubic list per segment, in order, or `None` on failure.
-// Reachable today only from this module's tests; a smoothed-ring
-// consumer (a closed variant of the S9 geom) is the intended caller.
-#[allow(dead_code)]
+/// cubic list per segment, in order, or `None` when a segment's final
+/// solve or cubic fit fails.
 pub(crate) fn solve_closed(knots: &[(f64, f64)]) -> Option<Vec<Vec<Cubic>>> {
-    solve_spline(knots, true, EndControls::default())
+    solve_spline(knots, true)
 }
 
 #[cfg(test)]
@@ -2082,7 +2007,7 @@ mod tests {
     /// chord-length scaled. G2 across a knot is `end[seg] ==
     /// start[seg + 1]`.
     fn solver_curvatures(knots: &[(f64, f64)], cyclic: bool) -> Vec<(f64, f64)> {
-        let mut system = solve_system(knots, cyclic, EndControls::default());
+        let mut system = solve_system(knots, cyclic);
         let segment_count = system.segment_angles.len();
 
         (0..segment_count)
@@ -2134,7 +2059,7 @@ mod tests {
     #[test]
     fn collinear_knots_give_a_straight_line() {
         let knots = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (3.0, 0.0)];
-        let segments = solve_open(&knots, EndControls::default()).expect("collinear solves");
+        let segments = solve_open(&knots).expect("collinear solves");
 
         for (i, segment) in segments.iter().enumerate() {
             for cubic in segment {
@@ -2151,7 +2076,7 @@ mod tests {
 
         assert_g2(&knots, false, 1e-9);
 
-        let segments = solve_open(&knots, EndControls::default()).expect("solves");
+        let segments = solve_open(&knots).expect("solves");
         assert_passes_through_knots(&knots, &segments, false);
     }
 
@@ -2173,6 +2098,26 @@ mod tests {
     }
 
     #[test]
+    fn closed_fallback_sweeps_cover_the_wrap_knot() {
+        // Knot 0 of a closed system pairs the last segment's cache
+        // with the first's; the fallback sweeps must borrow both
+        // without assuming index order.
+        let knots = [
+            (0.0, 0.0),
+            (2.0, 0.4),
+            (3.0, 2.0),
+            (1.5, 3.0),
+            (-0.5, 2.0),
+            (-1.0, 0.5),
+        ];
+        let mut system = solve_system(&knots, true);
+
+        fallback_sweeps(&mut system);
+
+        assert!(system.angles.iter().all(|a| a.is_finite()));
+    }
+
+    #[test]
     fn zigzag_exercises_the_corners() {
         let knots = [
             (0.0, 0.0),
@@ -2185,50 +2130,22 @@ mod tests {
 
         assert_g2(&knots, false, 1e-9);
 
-        let segments = solve_open(&knots, EndControls::default()).expect("zigzag solves");
+        let segments = solve_open(&knots).expect("zigzag solves");
         assert_passes_through_knots(&knots, &segments, false);
     }
 
     #[test]
     fn two_knot_open_spline_is_one_segment() {
         let knots = [(0.0, 0.0), (1.0, 1.0)];
-        let segments = solve_open(&knots, EndControls::default()).expect("two knots solve");
+        let segments = solve_open(&knots).expect("two knots solve");
 
         assert_eq!(segments.len(), 1);
         assert_passes_through_knots(&knots, &segments, false);
     }
 
     #[test]
-    fn end_controls_set_the_end_tangents() {
-        // A mild start control against an otherwise straight run: the
-        // alignment is positive, so the start tangent follows the
-        // control exactly.
-        let knots = [(0.0, 0.0), (1.0, 0.0), (2.0, 0.1), (3.0, 0.1)];
-        let controls = EndControls {
-            start: Some(0.3),
-            end: Some(0.1),
-        };
-        let segments = solve_open(&knots, controls).expect("controlled solves");
-
-        // First control edge follows the start angle (measured in the
-        // Y-down convention, atan2(-y, x)).
-        let first = segments[0][0];
-        let edge = (first.p1.0 - knots[0].0, first.p1.1 - knots[0].1);
-        let angle = (-edge.1).atan2(edge.0);
-        assert!((angle - 0.3).abs() < 1e-6, "start tangent {angle}");
-
-        // Last control edge follows the end angle.
-        let last = segments.last().unwrap().last().unwrap();
-        let target = knots.last().unwrap();
-        let edge = (last.p3.0 - last.p2.0, last.p3.1 - last.p2.1);
-        let angle = (-edge.1).atan2(edge.0);
-        assert!((angle - 0.1).abs() < 1e-6, "end tangent {angle}");
-        let _ = target;
-    }
-
-    #[test]
     fn g2_holds_under_scaling() {
-        // The solve is affine-covariant: scale the plane and the
+        // The solve is similarity-covariant: scale the plane and the
         // curvature jump relative to the curvature scale is
         // unchanged.
         let base = [(0.0, 0.0), (1.0, 0.7), (2.2, 0.1), (3.0, 0.9)];
@@ -2237,7 +2154,7 @@ mod tests {
 
         assert_g2(&knots, false, 1e-9);
 
-        let segments = solve_open(&knots, EndControls::default()).expect("scaled solves");
+        let segments = solve_open(&knots).expect("scaled solves");
         assert_passes_through_knots(&knots, &segments, false);
     }
 
@@ -2246,7 +2163,7 @@ mod tests {
         // A hairpin: the bend is close to π, pushing knots toward
         // their rotation-range ends.
         let knots = [(0.0, 0.0), (1.0, 0.05), (0.0, 0.1), (1.0, 0.15)];
-        let segments = solve_open(&knots, EndControls::default());
+        let segments = solve_open(&knots);
 
         if let Some(segments) = segments {
             assert_passes_through_knots(&knots, &segments, false);
