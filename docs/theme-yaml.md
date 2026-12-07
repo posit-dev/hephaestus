@@ -1,7 +1,10 @@
 # Theme YAML format
 
 A hand-authorable YAML format for specifying a `Theme` or `ThemePart`.
-Status: **proposal** — no implementation yet.
+Status: **prototype implemented** — the loader lives in
+`src/plot/theme/yaml/` behind the `theme-yaml` cargo feature
+(`load_theme` / `load_theme_file`). Export (`Theme → YAML`) is not
+implemented.
 
 ## Goals
 
@@ -631,8 +634,10 @@ table:
     spanner:
       text: { valign: bottom }
       background:
+        color: strip
+        width: 0
         sides:
-          bottom: { width: 1.5pt, color: strip }
+          bottom: { width: 1.5pt }
     column_label:
       text: { valign: bottom }
       padding: 3.75pt
@@ -664,8 +669,8 @@ table:
       # No outer box — an explicit zero width, not `blank`, so region
       # frames can still cascade through.
       frame: { width: 0 }
-    header:  { frame: { width: 0 } }
-    labels:  { frame: { width: 0 } }
+    header:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
+    labels:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
     stub:
       vertical: { color: grid, width: 1.5pt }
       frame:
@@ -676,7 +681,7 @@ table:
     body:
       horizontal: { color: grid, width: 0.75pt }
       vertical: { width: 0 }   # pinned off — an explicit Set
-      frame: { width: 0 }      # no box around the body
+      frame: { width: 0, sides: { width: [0, 0, 0, 0] } }   # no box around the body
     summary:
       horizontal: { width: 0 } # nothing between summary rows
       frame:
@@ -891,6 +896,25 @@ loader sees only the expanded maps.
 
 ## Notes and open questions
 
+- **Quote color expressions inside flow maps.** YAML terminates a
+  plain scalar at `, ` inside `{ … }` flow mappings, so
+  `{ fill: mix(panel, paper, 0.5) }` does not parse as one value —
+  spell it `{ fill: "mix(panel, paper, 0.5)" }`. Block-style entries
+  (`fill: mix(panel, paper, 0.5)` on its own line) need no quoting.
+- **The loader bakes the cascade.** It resolves the `extends` chain
+  first, then applies every slot onto the working theme with the
+  same per-field merge the runtime cascade uses, so wholesale
+  internal fields (`legend`, `geom`, `heading`, …) still honor
+  omission-means-inherit at load time. Subtree `blank` expands to the
+  most-specific cascade layers, which is what lets a deeper `Set`
+  read as an exemption (`axis: { blank: true, x: { bottom: { title:
+  … } } }`) — the internal per-field cascade would let a `Blank` at
+  a parent layer veto it otherwise.
+- **`serde_yaml` is deprecated upstream.** The prototype uses it
+  (0.9) because it is the battle-tested option and compiles on the
+  crate's MSRV; swapping the parser crate later touches only
+  `value.rs` — the micro-grammars are hand-written and crate-agnostic.
+
 - **`locale`** — a plain string (`de-DE`), held and passed through
   unparsed for now. Nothing consumes it yet; a structured form (map of
   `Locale` fields) can be added later without invalidating the string
@@ -907,11 +931,13 @@ loader sees only the expanded maps.
   writes when the user started from `bw` and moved two sliders). The
   diff shape is exactly the `ThemePart` the format deserializes into,
   so it falls out of the same code path.
-- **Implementation surface** — likely a `theme-yaml` cargo feature:
-  `serde_yaml` (or `serde_yml`) for parsing, a small hand-written
-  deserializer layer for the micro-grammars (color / length / margin /
-  linetype strings), and a loader that resolves `extends` chains and
-  the additive palette merge before producing a `ThemePart`.
+- **Implementation surface** — the `theme-yaml` cargo feature:
+  `serde_yaml` for parsing, a hand-written deserializer layer for the
+  micro-grammars (color / length / margin / linetype strings), and a
+  loader that resolves `extends` chains and the additive palette merge
+  before producing a `Theme`. The default-theme serialization above is
+  pinned by a round-trip fixture (`tests/fixtures/theme_default.yaml`
+  must load to exactly `Theme::default()`); edit the two together.
 
 ## Considered and deferred (or rejected)
 

@@ -35,6 +35,8 @@ pub mod plot;
 pub mod table;
 #[allow(clippy::module_inception)]
 pub mod theme;
+#[cfg(feature = "theme-yaml")]
+pub mod yaml;
 
 #[cfg(test)]
 mod tests;
@@ -67,3 +69,5 @@ pub use table::{
     RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart,
 };
 pub use theme::{SharedTheme, Theme, ThemePart};
+#[cfg(feature = "theme-yaml")]
+pub use yaml::{load_theme, load_theme_file, ThemeYamlError};

@@ -149,6 +149,11 @@ geom-geojson = ["zygos/geom-geojson"]
 document-read = []
 document-write = []
 document = ["document-read", "document-write"]
+# Hand-authorable YAML themes: parse a theme file into a `Theme`, resolving
+# `extends` chains and the additive palette merge, per `docs/theme-yaml.md`.
+# `serde_yaml` does the YAML parsing; the color / length / margin
+# micro-grammars are hand-written on top.
+theme-yaml = ["dep:serde_yaml"]
 # Placeholders for future backends — wired through cargo but not implemented yet.
 blend2d = []
 # Vector output: implements `SceneBuilder` and emits SVG text rather
@@ -257,6 +262,9 @@ skrifa = { version = "0.44", optional = true, default-features = false, features
 # optional HTML-rendering helpers we don't use.
 pulldown-cmark = { version = "0.13", default-features = false }
 clipper2-rust = "1.1"
+
+# YAML theme files — feature-gated; pulled in by `theme-yaml`.
+serde_yaml = { version = "0.9", optional = true }
 
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.
 ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
