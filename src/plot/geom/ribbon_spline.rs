@@ -79,7 +79,7 @@ use super::resolve::{
     ChannelBind, PositionMap,
 };
 use super::ribbon::{append_cap_fan_to_mesh, resolve_b_row, CapDirection, Orientation, RowFill};
-use super::spline_family::{resolve_family_param, SolvedCurve, SplineFamily};
+use super::spline_family::{resolve_family_param, SolveKey, SolvedCurve, SplineFamily};
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
@@ -173,6 +173,16 @@ impl<'a> RibbonSplineDrawCtx<'a> {
 /// Render a single spline ribbon mark — both boundary curves solved
 /// and flattened, fill contour built, optional per-vertex mesh,
 /// per-curve outlines. Each mark is independent; the caller iterates.
+/// One mark's memoized solve result: the key (holding curve A's
+/// control polygon), curve B's control polygon beside it, and the two
+/// solved curves.
+type RibbonSolveSlot = Option<(
+    SolveKey,
+    Vec<Point>,
+    Option<SolvedCurve>,
+    Option<SolvedCurve>,
+)>;
+
 fn draw_one_mark(
     scene: &mut dyn SceneBuilder,
     ctx: &GeomContext<'_>,
@@ -180,6 +190,7 @@ fn draw_one_mark(
     dc: RibbonSplineDrawCtx<'_>,
     family: SplineFamily,
     mark: &MarkSlot,
+    cache_slot: &mut RibbonSolveSlot,
 ) {
     let theme = family.ribbon_theme(ctx.theme);
     let RibbonSplineDrawCtx {
@@ -351,23 +362,52 @@ fn draw_one_mark(
     // Solve both curves. When either cannot be fitted (too few points
     // for the requested degree, or a failed S9 solve), both curves
     // degrade to straight polylines together so the merged grid stays
-    // length-aligned.
-    let solved_a = SolvedCurve::solve(
-        family,
-        &ctrl_a,
-        family_param,
-        panel,
-        ctx,
-        interpolation_mode,
+    // length-aligned. The slot memoizes both solved curves across
+    // frames under one key: `ctrl_a` inside the key, `ctrl_b` beside
+    // it (both share the family parameter, mode and panel entry).
+    let panel_key = match interpolation_mode {
+        InterpolationSpace::Panel => Some(panel),
+        InterpolationSpace::Domain => None,
+    };
+    let hit = matches!(
+        cache_slot,
+        Some((key_a, ctrl_b_key, ..))
+            if key_a.param == family_param
+                && key_a.mode == interpolation_mode
+                && key_a.panel == panel_key
+                && key_a.ctrl == ctrl_a
+                && *ctrl_b_key == ctrl_b
     );
-    let solved_b = SolvedCurve::solve(
-        family,
-        &ctrl_b,
-        family_param,
-        panel,
-        ctx,
-        interpolation_mode,
-    );
+    if !hit {
+        *cache_slot = Some((
+            SolveKey {
+                ctrl: ctrl_a.clone(),
+                param: family_param,
+                mode: interpolation_mode,
+                panel: panel_key,
+            },
+            ctrl_b.clone(),
+            SolvedCurve::solve(
+                family,
+                &ctrl_a,
+                family_param,
+                panel,
+                ctx,
+                interpolation_mode,
+            ),
+            SolvedCurve::solve(
+                family,
+                &ctrl_b,
+                family_param,
+                panel,
+                ctx,
+                interpolation_mode,
+            ),
+        ));
+    }
+    let Some((_, _, solved_a, solved_b)) = cache_slot else {
+        unreachable!("the slot is always filled above")
+    };
     let degenerate = solved_a.is_none() || solved_b.is_none();
 
     let (samples_a, samples_b) = if degenerate {
@@ -674,6 +714,10 @@ macro_rules! spline_ribbon_geom {
             pub(crate) state: GeomState,
             pub(crate) marks: Vec<MarkSlot>,
             pub(crate) orientation: Orientation,
+            /// Per-mark solved-spline memo, indexed like `marks`: a
+            /// redraw whose solve inputs are unchanged reuses both
+            /// solved boundary curves. Cleared on any data diff.
+            pub(crate) solve_cache: std::cell::RefCell<Vec<RibbonSolveSlot>>,
         }
 
         crate::impl_geom_inherents_grouped!($name);
@@ -715,6 +759,7 @@ macro_rules! spline_ribbon_geom {
                     state,
                     marks: Vec::new(),
                     orientation,
+                    solve_cache: std::cell::RefCell::new(Vec::new()),
                 }
             }
         }
@@ -745,12 +790,14 @@ macro_rules! spline_ribbon_geom {
 
             fn invalidate_caches(&mut self) {
                 self.marks.clear();
+                self.solve_cache.borrow_mut().clear();
             }
 
             fn rebuild_diff_against_previous(&mut self) {
                 if !self.state.dirty {
                     return;
                 }
+                self.solve_cache.borrow_mut().clear();
                 let next_marks = self.build_marks();
                 let prev_marks = match &self.state.prev_keys {
                     Keys::Explicit(col) if !col.is_empty() => build_marks_from_column(col),
@@ -789,8 +836,10 @@ macro_rules! spline_ribbon_geom {
                         None => return,
                     };
 
-                for mark in marks.iter() {
-                    draw_one_mark(scene, ctx, panel, dc, $family, mark);
+                let mut cache = self.solve_cache.borrow_mut();
+                cache.resize_with(marks.len(), || None);
+                for (slot, mark) in cache.iter_mut().zip(marks.iter()) {
+                    draw_one_mark(scene, ctx, panel, dc, $family, mark, slot);
                 }
             }
         }

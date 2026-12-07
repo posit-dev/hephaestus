@@ -13,6 +13,8 @@
 //! matching the source; projection and pixel-space concerns belong to
 //! the geom that calls it.
 
+#[cfg(test)]
+mod batch;
 mod cubic_fit;
 mod curve;
 mod quadrature;

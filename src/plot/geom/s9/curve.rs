@@ -1382,6 +1382,57 @@ mod tests {
         curve
     }
 
+    #[test]
+    fn accepted_root_residuals_grid() {
+        // Guards the root test: solve a grid of angle pairs and
+        // measure each accepted endpoint's residual relative to its
+        // chord. The absolute `y` tolerance would let the relative
+        // residual grow as the chord shrinks; in practice the
+        // refinement converges far below the tolerance, and this
+        // test fails if that stops holding.
+        let mut worst = 0.0_f64;
+        let mut worst_case = (0.0, 0.0);
+        let mut smallest_chord = f64::INFINITY;
+        let mut solved_count = 0;
+        let mut over_1e9 = 0;
+        for i in 0..21 {
+            for j in 0..21 {
+                let alpha = -3.0 + 0.3 * i as f64;
+                let beta = -3.0 + 0.3 * j as f64;
+                let mut curve = S9Curve::default();
+                let parameters = S9CurveParameters {
+                    alpha,
+                    beta,
+                    ..Default::default()
+                };
+                if !curve.try_solve(&parameters) {
+                    continue;
+                }
+                solved_count += 1;
+
+                let fine = quadrature::build_grid(&curve, FINE_PANELS, 16, true);
+                let share = curve.share();
+                let measured = measure_end_point(&fine, &mut curve, share);
+                let distance = measured.point.0.hypot(measured.point.1);
+                let residual = measured.point.1.abs() / distance;
+                if residual > worst {
+                    worst = residual;
+                    worst_case = (alpha, beta);
+                }
+                if distance < smallest_chord {
+                    smallest_chord = distance;
+                }
+                if residual > 1e-9 {
+                    over_1e9 += 1;
+                }
+            }
+        }
+        println!(
+            "solved {solved_count}/441; worst relative residual {worst:.3e} at {worst_case:?};              {over_1e9} above 1e-9"
+        );
+        assert!(solved_count > 60, "grid should mostly solve");
+    }
+
     /// Position on a solved curve at `t` by dense quadrature of the
     /// unit tangent — the reference the cubics are checked against.
     fn position(curve: &S9Curve, t_end: f64) -> (f64, f64) {

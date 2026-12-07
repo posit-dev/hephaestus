@@ -1499,6 +1499,8 @@ impl KnotSystem {
                 let value = step[unknown];
 
                 if !value.is_finite() {
+                    #[cfg(test)]
+                    super::batch::note_nonfinite_step();
                     step_is_finite = false;
                     break;
                 }
@@ -1809,6 +1811,9 @@ fn two_caches(
 /// closed spline the two wrap-around knots skip the pinned check, as
 /// in the source.
 fn fallback_sweeps(system: &mut KnotSystem) {
+    #[cfg(test)]
+    super::batch::note_fallback_entry();
+
     let count = system.count();
     let unknown_count = system.unknown_count();
     let mut previous_updates = vec![0.0; count];

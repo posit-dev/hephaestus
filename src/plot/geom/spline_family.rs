@@ -22,8 +22,7 @@ use crate::plot::theme::geom::{LineDefaults, ShapeDefaults};
 use crate::plot::theme::Theme;
 
 use super::bspline_eval::{
-    build_polyline_fallback, de_boor, de_boor_periodic, dedup_knots, flatten_curve,
-    project_ctrl_pts, InterpolationSpace,
+    de_boor, de_boor_periodic, dedup_knots, flatten_curve, project_ctrl_pts, InterpolationSpace,
 };
 use super::catmull_rom_eval::{SolvedCatmullRom, DEFAULT_ALPHA};
 use super::resolve::{resolve_number_channel_or, ChannelBind};
@@ -81,7 +80,7 @@ impl SplineFamily {
 
 /// The per-mark setting of the family's parameter, resolved from the
 /// mark's first row.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum FamilyParam {
     /// B-spline curve order, a finite number ≥ 1 (not yet clamped to
     /// the control polygon's length).
@@ -118,6 +117,35 @@ pub(crate) fn resolve_family_param(
         }
         SplineFamily::S9 => FamilyParam::None,
     }
+}
+
+/// Everything a spline solve depends on: the cache key under which a
+/// draw core memoizes a mark's solved curve across frames. The panel
+/// rect is part of the key only in `"panel"` mode — a `"domain"`-mode
+/// solve runs in channel-fraction space and is panel-independent, so
+/// a resize does not re-solve.
+#[derive(Debug, PartialEq)]
+pub(crate) struct SolveKey {
+    /// Control polygon in channel-fraction space (post seam-unwrap).
+    pub ctrl: Vec<Point>,
+    /// The per-mark family setting.
+    pub param: FamilyParam,
+    /// The interpolation mode.
+    pub mode: InterpolationSpace,
+    /// The panel rect for `"panel"` mode; `None` for `"domain"`.
+    pub panel: Option<Rect>,
+}
+
+/// One draw core's memoized solve result, keyed by [`SolveKey`].
+pub(crate) type SolveSlot = Option<(SolveKey, Option<SolvedCurve>)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Times [`SolvedCurve::solve_impl`] ran the actual solve, for
+    /// the draw cores' cache tests. Thread-local: the test harness
+    /// runs tests on separate threads, and each test must count only
+    /// its own solves.
+    pub(crate) static SOLVE_COUNTER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A solved spline in the family's evaluation frame, ready for
@@ -193,6 +221,8 @@ impl SolvedCurve {
         mode: InterpolationSpace,
         closed: bool,
     ) -> Option<Self> {
+        #[cfg(test)]
+        SOLVE_COUNTER.with(|c| c.set(c.get() + 1));
         match family {
             SplineFamily::BSpline => {
                 // A ring closed by repeating its first vertex (the
@@ -313,30 +343,6 @@ impl SolvedCurve {
             SolvedCurve::CatmullRom(s) => s.is_closed(),
         }
     }
-}
-
-/// Flatten one **closed** ring's control polygon through the family's
-/// spline. `param` is the per-mark family setting. Row positions run
-/// one lap, `u ∈ [0, n]`; the final sample revisits the first. Falls
-/// back to a closed straight polygon through the control points when
-/// the family cannot fit the polygon.
-pub(crate) fn flatten_closed_ring(
-    family: SplineFamily,
-    ctrl_frac: &[Point],
-    param: FamilyParam,
-    panel: Rect,
-    ctx: &GeomContext<'_>,
-    mode: InterpolationSpace,
-) -> Vec<(f64, Point)> {
-    let Some(solved) = SolvedCurve::solve_closed(family, ctrl_frac, param, panel, ctx, mode) else {
-        let mut ring = build_polyline_fallback(ctrl_frac, panel, ctx);
-        if let Some(first) = ring.first().copied() {
-            let u = ring.len() as f64;
-            ring.push((u, first.1));
-        }
-        return ring;
-    };
-    solved.flatten(panel, ctx)
 }
 
 #[cfg(test)]

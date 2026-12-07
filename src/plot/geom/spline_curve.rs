@@ -124,7 +124,7 @@ use super::resolve::{
     resolve_angle_channel, resolve_color_channel, resolve_number_channel,
     resolve_number_channel_or, resolve_pick_id, resolve_str_channel_or, ChannelBind, PositionMap,
 };
-use super::spline_family::{resolve_family_param, SolvedCurve, SplineFamily};
+use super::spline_family::{resolve_family_param, SolveKey, SolveSlot, SolvedCurve, SplineFamily};
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
@@ -217,6 +217,7 @@ fn draw_one_mark(
     dc: SplineDrawCtx<'_>,
     family: SplineFamily,
     mark: &MarkSlot,
+    cache_slot: &mut SolveSlot,
 ) {
     let SplineDrawCtx {
         x_col,
@@ -347,17 +348,41 @@ fn draw_one_mark(
     // fit the control polygon (too few points for the requested
     // degree, or a failed S9 solve) degrades to a straight polyline
     // through the control points.
-    let samples: Vec<(f64, Point)> = match SolvedCurve::solve(
-        family,
-        &ctrl_frac,
-        family_param,
-        panel,
-        ctx,
-        interpolation_mode,
-    ) {
+    let panel_key = match interpolation_mode {
+        InterpolationSpace::Panel => Some(panel),
+        InterpolationSpace::Domain => None,
+    };
+    let (key, solved) = match cache_slot.take() {
+        Some((key, solved))
+            if key.param == family_param
+                && key.mode == interpolation_mode
+                && key.panel == panel_key
+                && key.ctrl == ctrl_frac =>
+        {
+            (key, solved)
+        }
+        _ => (
+            SolveKey {
+                ctrl: ctrl_frac.clone(),
+                param: family_param,
+                mode: interpolation_mode,
+                panel: panel_key,
+            },
+            SolvedCurve::solve(
+                family,
+                &ctrl_frac,
+                family_param,
+                panel,
+                ctx,
+                interpolation_mode,
+            ),
+        ),
+    };
+    let samples: Vec<(f64, Point)> = match &solved {
         Some(solved) => solved.flatten(panel, ctx),
         None => build_polyline_fallback(&ctrl_frac, panel, ctx),
     };
+    *cache_slot = Some((key, solved));
     if samples.len() < 2 {
         return;
     }
@@ -536,6 +561,10 @@ macro_rules! spline_curve_geom {
             /// `rebuild_diff_against_previous`. One entry per unique key
             /// value in first-appearance order.
             pub(crate) marks: Vec<MarkSlot>,
+            /// Per-mark solved-spline memo, indexed like `marks`: a
+            /// redraw whose solve inputs are unchanged reuses the
+            /// solved curve. Cleared on any data diff.
+            pub(crate) solve_cache: std::cell::RefCell<Vec<SolveSlot>>,
         }
 
         crate::impl_geom_inherents_grouped!($name);
@@ -562,6 +591,7 @@ macro_rules! spline_curve_geom {
                 $name {
                     state,
                     marks: Vec::new(),
+                    solve_cache: std::cell::RefCell::new(Vec::new()),
                 }
             }
         }
@@ -592,12 +622,14 @@ macro_rules! spline_curve_geom {
 
             fn invalidate_caches(&mut self) {
                 self.marks.clear();
+                self.solve_cache.borrow_mut().clear();
             }
 
             fn rebuild_diff_against_previous(&mut self) {
                 if !self.state.dirty {
                     return;
                 }
+                self.solve_cache.borrow_mut().clear();
                 let next_marks = self.build_marks();
                 let prev_marks = match &self.state.prev_keys {
                     Keys::Explicit(col) if !col.is_empty() => build_marks_from_column(col),
@@ -635,8 +667,10 @@ macro_rules! spline_curve_geom {
                     None => return,
                 };
 
-                for mark in marks.iter() {
-                    draw_one_mark(scene, ctx, panel, dc, $family, mark);
+                let mut cache = self.solve_cache.borrow_mut();
+                cache.resize_with(marks.len(), || None);
+                for (slot, mark) in cache.iter_mut().zip(marks.iter()) {
+                    draw_one_mark(scene, ctx, panel, dc, $family, mark, slot);
                 }
             }
         }
@@ -816,6 +850,98 @@ mod tests {
         SplineFamily::S9,
         SplineFamily::CatmullRom,
     ];
+
+    // ── Solve memoization ──
+
+    use crate::plot::geom::spline_family::SOLVE_COUNTER;
+
+    /// Solve count on this thread, for memoization assertions.
+    fn solve_count() -> usize {
+        SOLVE_COUNTER.with(|c| c.get())
+    }
+
+    /// Reset the thread-local solve count.
+    fn reset_solve_count() {
+        SOLVE_COUNTER.with(|c| c.set(0));
+    }
+
+    fn draw_at(g: &mut Box<dyn Geom>, panel: Rect) -> RecordingScene {
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(&mut scene, &ctx(panel, &shapes, &scales));
+        scene
+    }
+
+    #[test]
+    fn solved_curve_is_memoized_across_draws() {
+        for family in FAMILIES {
+            let mut g = build_family(family, None);
+            g.rebuild_diff_against_previous();
+            reset_solve_count();
+            let first = draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+            let after_first = solve_count();
+            let second = draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+            let after_second = solve_count();
+
+            assert!(after_first >= 1, "{family:?}: the first draw solves");
+            assert_eq!(
+                after_first, after_second,
+                "{family:?}: the second draw reuses the solve"
+            );
+            assert_eq!(
+                format!("{:?}", first.ops),
+                format!("{:?}", second.ops),
+                "{family:?}: a memoized redraw draws identically"
+            );
+        }
+    }
+
+    #[test]
+    fn domain_mode_survives_a_resize_but_panel_mode_resolves() {
+        // Domain mode solves in channel-fraction space: a resize
+        // changes the sampling, not the solve.
+        let mut g = build_family(SplineFamily::S9, None);
+        g.rebuild_diff_against_previous();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+        reset_solve_count();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 300.0, 150.0));
+        assert_eq!(solve_count(), 0, "domain mode does not re-solve on resize");
+
+        // Panel mode solves in pixel space: a resize re-solves.
+        let g = S9Geom::builder()
+            .set("x", Raw(wave_xs()))
+            .set("y", Raw(wave_ys()))
+            .set("stroke", red())
+            .set("interpolation", "panel")
+            .build();
+        let mut g: Box<dyn Geom> = Box::new(g);
+        g.rebuild_diff_against_previous();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+        reset_solve_count();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 300.0, 150.0));
+        assert!(solve_count() >= 1, "panel mode re-solves on resize");
+    }
+
+    #[test]
+    fn a_data_diff_invalidates_the_memo() {
+        let mut g = build_family(SplineFamily::S9, None);
+        g.rebuild_diff_against_previous();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+
+        {
+            let state = g.state_mut();
+            state
+                .channels
+                .insert("y".to_string(), Raw(vec![0.4_f64, 0.6, 0.3, 0.7]).into());
+            state.dirty = true;
+        }
+        g.rebuild_diff_against_previous();
+
+        reset_solve_count();
+        draw_at(&mut g, Rect::new(0.0, 0.0, 200.0, 200.0));
+        assert!(solve_count() >= 1, "a data diff re-solves");
+    }
 
     // ── Builder validation ──
 

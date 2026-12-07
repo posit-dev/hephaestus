@@ -66,13 +66,13 @@
 //! catalogs, family parameters and `kind` tags differ.
 
 use crate::color::{lerp_color, Color};
-use crate::geometry::{Affine, Point};
+use crate::geometry::{Affine, Point, Rect};
 use crate::plot::scale::Scale;
 use crate::plot::value::DataColumn;
 use crate::primitives::{polygon_ribbon_full, RibbonOptions};
 use crate::scene::SceneBuilder;
 
-use super::bspline_eval::InterpolationSpace;
+use super::bspline_eval::{build_polyline_fallback, InterpolationSpace};
 use super::outline::{
     draw_polygon_fill_and_stroke, emit_dashed_ribbon, expand_polygons, PolygonSpec,
 };
@@ -85,7 +85,7 @@ use super::resolve::{
     resolve_number_channel, resolve_number_channel_or, resolve_pick_id, resolve_str_channel_or,
     ChannelBind, PositionMap,
 };
-use super::spline_family::{flatten_closed_ring, resolve_family_param, SplineFamily};
+use super::spline_family::{resolve_family_param, SolveKey, SolveSlot, SolvedCurve, SplineFamily};
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
@@ -190,6 +190,60 @@ fn build_spline_polygon_marks(state: &GeomState) -> Vec<PolygonMarkSlot> {
     }
 }
 
+/// Solve one ring's closed spline, memoized across frames in
+/// `ring_slot`: a redraw whose solve inputs are unchanged reuses the
+/// solved curve. Falls back to a closed straight polygon through the
+/// control points when the family cannot fit the polygon. The
+/// samples' row positions run one lap, `u ∈ [0, n]`, with the final
+/// sample revisiting the first.
+fn solve_ring_cached(
+    ring_slot: &mut SolveSlot,
+    family: SplineFamily,
+    ctrl_frac: Vec<Point>,
+    family_param: super::spline_family::FamilyParam,
+    panel: Rect,
+    ctx: &GeomContext<'_>,
+    mode: InterpolationSpace,
+) -> Vec<(f64, Point)> {
+    let panel_key = match mode {
+        InterpolationSpace::Panel => Some(panel),
+        InterpolationSpace::Domain => None,
+    };
+    let hit = matches!(
+        &*ring_slot,
+        Some((key, _))
+            if key.param == family_param
+                && key.mode == mode
+                && key.panel == panel_key
+                && key.ctrl == ctrl_frac
+    );
+    if !hit {
+        *ring_slot = Some((
+            SolveKey {
+                ctrl: ctrl_frac.clone(),
+                param: family_param,
+                mode,
+                panel: panel_key,
+            },
+            SolvedCurve::solve_closed(family, &ctrl_frac, family_param, panel, ctx, mode),
+        ));
+    }
+    let Some((_, solved)) = ring_slot else {
+        unreachable!("the slot is always filled above")
+    };
+    match solved {
+        Some(solved) => solved.flatten(panel, ctx),
+        None => {
+            let mut ring = build_polyline_fallback(&ctrl_frac, panel, ctx);
+            if let Some(first) = ring.first().copied() {
+                let u = ring.len() as f64;
+                ring.push((u, first.1));
+            }
+            ring
+        }
+    }
+}
+
 // ─── Shared draw core ────────────────────────────────────────────────────────
 
 /// Render a single smoothed-polygon mark — per-mark channel
@@ -203,6 +257,7 @@ fn draw_one_mark(
     dc: SplinePolygonDrawCtx<'_>,
     family: SplineFamily,
     mark: &PolygonMarkSlot,
+    cache_slots: &mut Vec<SolveSlot>,
 ) {
     let panel = ctx.panel_rect;
     let theme = family.polygon_theme(ctx.theme);
@@ -385,7 +440,8 @@ fn draw_one_mark(
     } else {
         Vec::new()
     };
-    for ring in &mark.rings {
+    cache_slots.resize_with(mark.rings.len(), || None);
+    for (ring_slot, ring) in cache_slots.iter_mut().zip(&mark.rings) {
         let mut ctrl_frac: Vec<Point> = Vec::with_capacity(ring.len());
         let mut ctrl_rows: Vec<usize> = Vec::with_capacity(ring.len());
         for &i in ring {
@@ -407,9 +463,10 @@ fn draw_one_mark(
         if interpolation_mode == InterpolationSpace::Domain {
             ctx.projection.unwrap_closed_ring(&mut ctrl_frac);
         }
-        let mut samples = flatten_closed_ring(
+        let mut samples = solve_ring_cached(
+            ring_slot,
             family,
-            &ctrl_frac,
+            ctrl_frac,
             family_param,
             panel,
             ctx,
@@ -592,6 +649,12 @@ macro_rules! spline_polygon_geom {
             /// Cached mark layout — rebuilt by
             /// `rebuild_diff_against_previous` or lazily inside `draw`.
             pub(crate) marks: Vec<PolygonMarkSlot>,
+            /// Per-mark, per-ring solved-spline memo, indexed like
+            /// `marks` then the mark's rings: a redraw whose solve
+            /// inputs are unchanged reuses the solved curve. Cleared
+            /// on any data diff.
+            pub(crate) solve_cache:
+                std::cell::RefCell<Vec<Vec<Option<(SolveKey, Option<SolvedCurve>)>>>>,
         }
 
         crate::impl_geom_inherents_grouped!($name);
@@ -619,6 +682,7 @@ macro_rules! spline_polygon_geom {
                 $name {
                     state,
                     marks: Vec::new(),
+                    solve_cache: std::cell::RefCell::new(Vec::new()),
                 }
             }
         }
@@ -649,12 +713,14 @@ macro_rules! spline_polygon_geom {
 
             fn invalidate_caches(&mut self) {
                 self.marks.clear();
+                self.solve_cache.borrow_mut().clear();
             }
 
             fn rebuild_diff_against_previous(&mut self) {
                 if !self.state.dirty {
                     return;
                 }
+                self.solve_cache.borrow_mut().clear();
                 let next_marks = self.build_marks();
                 let prev_marks = match &self.state.prev_keys {
                     Keys::Explicit(col) if !col.is_empty() => {
@@ -696,8 +762,10 @@ macro_rules! spline_polygon_geom {
                     None => return,
                 };
 
-                for mark in marks.iter() {
-                    draw_one_mark(scene, ctx, dc, $family, mark);
+                let mut cache = self.solve_cache.borrow_mut();
+                cache.resize_with(marks.len(), Vec::new);
+                for (slots, mark) in cache.iter_mut().zip(marks.iter()) {
+                    draw_one_mark(scene, ctx, dc, $family, mark, slots);
                 }
             }
         }
