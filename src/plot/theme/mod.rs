@@ -70,4 +70,4 @@ pub use table::{
 };
 pub use theme::{SharedTheme, Theme, ThemePart};
 #[cfg(feature = "theme-yaml")]
-pub use yaml::{load_theme, load_theme_file, ThemeYamlError};
+pub use yaml::{export_theme, export_theme_diff, load_theme, load_theme_file, ThemeYamlError};

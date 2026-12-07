@@ -39,11 +39,14 @@ impl Cascade for RectElement {
     }
 }
 
-/// Merge a YAML value into an element slot: `blank` hides the slot; a
-/// map parses as a sparse element and cascades per-field over the
-/// slot's current content (an unset or blank slot cascades over the
-/// type's empty default, so fields still `None` fall through to the
-/// concrete defaults at draw time).
+/// Merge a YAML value into an element slot: `blank` hides the slot;
+/// `inherit` resets it to `Element::Inherit` (a no-op against a base
+/// that already leaves it `Inherit` — the spelling exists so an
+/// override can drop a slot the base sets); a map parses as a sparse
+/// element and cascades per-field over the slot's current content (an
+/// unset or blank slot cascades over the type's empty default, so
+/// fields still `None` fall through to the concrete defaults at draw
+/// time).
 pub(crate) fn merge_slot<T: Cascade>(
     slot: &mut Element<T>,
     value: &Value,
@@ -54,6 +57,10 @@ pub(crate) fn merge_slot<T: Cascade>(
     match value {
         Value::String(s) if s == "blank" => {
             *slot = Element::Blank;
+            Ok(())
+        }
+        Value::String(s) if s == "inherit" => {
+            *slot = Element::Inherit;
             Ok(())
         }
         Value::Null => Err(ThemeYamlError::at(
@@ -67,7 +74,10 @@ pub(crate) fn merge_slot<T: Cascade>(
             *slot = Element::Set(parsed.cascade(&parent));
             Ok(())
         }
-        _ => Err(ThemeYamlError::at(path, "expected `blank` or a map")),
+        _ => Err(ThemeYamlError::at(
+            path,
+            "expected `blank`, `inherit` or a map",
+        )),
     }
 }
 

@@ -1,10 +1,10 @@
 # Theme YAML format
 
 A hand-authorable YAML format for specifying a `Theme` or `ThemePart`.
-Status: **prototype implemented** — the loader lives in
+Status: **prototype implemented** — the loader and exporter live in
 `src/plot/theme/yaml/` behind the `theme-yaml` cargo feature
-(`load_theme` / `load_theme_file`). Export (`Theme → YAML`) is not
-implemented.
+(`load_theme` / `load_theme_file` / `export_theme` /
+`export_theme_diff`).
 
 ## Goals
 
@@ -43,13 +43,20 @@ would produce.
 
 ### Three states for every element slot
 
-Every slot holding an `Element<T>` has exactly three spellings:
+Every slot holding an `Element<T>` has exactly three states, spelled:
 
 | YAML | internal |
 |---|---|
 | key absent | `Element::Inherit` — no opinion, falls through |
+| `slot: inherit` | `Element::Inherit`, spelled out — resets the slot against a base that sets it |
 | `slot: blank` | `Element::Blank` — hide, never falls through |
 | `slot: { …map… }` | `Element::Set(T)` — per-field merge over the parent |
+
+Omission and `inherit` are the same state; the word exists because a
+file is always merged over a base, and omission keeps the *base's*
+slot. A theme that wants `Inherit` where its base has `Set` or
+`Blank` must say so — this is also the spelling the exporter emits
+for exactly that state.
 
 YAML `null` is an **error** everywhere. It reads as "unset," which
 omission already says, and the one place a meaningful "no value" is
@@ -919,18 +926,21 @@ loader sees only the expanded maps.
   unparsed for now. Nothing consumes it yet; a structured form (map of
   `Locale` fields) can be added later without invalidating the string
   form, since the two are distinguishable by type.
-- **Export (`Theme → YAML`).** A first-class need: the primary
-  consumer is GUI theme editors that load a theme, let the user tweak
-  it, and write it back out. Comments are not preserved — an export
-  regenerates the file from the resolved values, in a canonical key
-  order, with the default-theme serialization above as the layout
-  reference. Two export shapes are worth supporting from the start:
-  **full** (the whole resolved theme, no `extends` — self-contained,
-  what a GUI wants for round-tripping) and **diff** (only the fields
-  differing from a named base, emitted with `extends` — what a GUI
-  writes when the user started from `bw` and moved two sliders). The
-  diff shape is exactly the `ThemePart` the format deserializes into,
-  so it falls out of the same code path.
+- **Export (`Theme → YAML`).** Implemented as `export_theme` (full:
+  the whole resolved theme, no `extends` — self-contained, what a GUI
+  theme editor wants for round-tripping) and `export_theme_diff`
+  (only the fields differing from a named base, emitted with
+  `extends` — what a GUI writes when the user started from `bw` and
+  moved two sliders). Emission is canonical key order with the
+  default-theme serialization above as the layout reference; comments
+  are not preserved. Three losses are inherent to the format:
+  concrete colors emit as 8-bit hex and quantize on re-load; clearing
+  a *field* the base sets has no spelling (an `Inherit` slot has one
+  — `slot: inherit` — but a `None` field inside a `Set` does not, so
+  e.g. `classic()`'s unpinned table colors round-trip to the base's
+  values, which resolve identically at draw time); and
+  `Sided::by_channel` has no spelling, since the loader only writes
+  `all` and the per-(channel, side) leaves.
 - **Implementation surface** — the `theme-yaml` cargo feature:
   `serde_yaml` for parsing, a hand-written deserializer layer for the
   micro-grammars (color / length / margin / linetype strings), and a

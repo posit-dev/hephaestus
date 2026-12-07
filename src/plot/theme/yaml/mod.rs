@@ -13,6 +13,7 @@
 
 mod element;
 mod error;
+mod export;
 mod rich;
 mod scalar;
 mod table;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde_yaml::Value;
 
 pub use error::ThemeYamlError;
+pub use export::{export_theme, export_theme_diff};
 
 use element::{merge_slot, Cascade};
 use error::Result;

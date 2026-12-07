@@ -362,3 +362,92 @@ rich_text:
         Some(LengthSpec::Em(0.6))
     );
 }
+
+// ─── Export (Theme → YAML) ─────────────────────────────────────────
+
+/// Quantize the palette anchors to their 8-bit hex spellings — the
+/// one lossy step in an export round trip (hex is the only concrete
+/// color the grammar has).
+fn quantize_anchors(theme: &mut Theme) {
+    let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let quantize = |c: hephaestus::color::Color| {
+        let [r, g, b, a] = c.components;
+        hephaestus::color::Color::from_rgba8(byte(r), byte(g), byte(b), byte(a))
+    };
+    theme.palette.paper = quantize(theme.palette.paper);
+    theme.palette.ink = quantize(theme.palette.ink);
+    theme.palette.accent = quantize(theme.palette.accent);
+}
+
+/// A full export of every built-in variant loads back to the same
+/// theme (anchors modulo 8-bit quantization) — except `classic()`
+/// and `void()`, which clear fields the default theme sets (a `None`
+/// field where the base holds a `Some` has no spelling; the field
+/// still resolves to the same value at draw time). For those the
+/// test asserts the fixed point instead: one canonicalization, then
+/// stable.
+#[test]
+fn full_export_round_trips_builtins() {
+    for build in [Theme::default, Theme::dark, Theme::minimal, Theme::bw] {
+        let mut expected = build();
+        quantize_anchors(&mut expected);
+        let yaml = hephaestus::plot::theme::export_theme(&expected);
+        let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+        assert_eq!(loaded, expected, "\n\nexported:\n{yaml}");
+    }
+    for build in [Theme::classic, Theme::void] {
+        let mut theme = build();
+        quantize_anchors(&mut theme);
+        let export = hephaestus::plot::theme::export_theme;
+        let once = load_theme(&export(&theme)).unwrap();
+        let twice = load_theme(&export(&once)).unwrap();
+        assert_eq!(once, twice, "\n\nexported:\n{}", export(&once));
+    }
+}
+
+/// `slot: inherit` resets a slot the base sets to `Element::Inherit`
+/// — the spelling a full export uses for exactly that state.
+#[test]
+fn inherit_spelling_resets_slot() {
+    let theme = load_theme("table: { footnote: inherit }\n").unwrap();
+    assert!(theme.table.footnote.is_inherit());
+}
+
+/// A diff export carries only the changed fields, and loading it
+/// reproduces the modified theme.
+#[test]
+fn diff_export_round_trips() {
+    let mut theme = Theme::bw();
+    // Tweak the existing slots, the way a GUI editor would: the
+    // base's fields stay, two values change.
+    let mut grid = theme
+        .plot
+        .panel_grid_major
+        .all
+        .as_set()
+        .cloned()
+        .unwrap_or_default();
+    grid.color = Some(ThemeColor::Accent);
+    theme.plot.panel_grid_major.all = Element::Set(grid);
+    let mut title = theme.title.as_set().cloned().unwrap_or_default();
+    title.size_pt = Some(Length::Rel(1.5));
+    theme.title = Element::Set(title);
+    let base = Theme::bw();
+    let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &base, "bw");
+    assert!(yaml.starts_with("extends: bw\n"), "{yaml}");
+    // Two tweaks plus the title's inherited-fields — a handful of
+    // lines, nowhere near a full serialization.
+    assert!(yaml.lines().count() < 20, "{yaml}");
+    let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
+}
+
+/// The full export of `Theme::default()` reproduces the fixture's
+/// content semantically: loading the export and loading the fixture
+/// agree.
+#[test]
+fn default_export_matches_fixture() {
+    let fixture = load_theme_file("tests/fixtures/theme_default.yaml").unwrap();
+    let exported = load_theme(&hephaestus::plot::theme::export_theme(&Theme::default())).unwrap();
+    assert_eq!(exported, fixture);
+}
