@@ -1321,14 +1321,21 @@ mod tests {
 
     // ── Drawing ──
 
-    fn draw_and_record(mut g: RibbonGeom) -> RecordingScene {
+    fn draw_and_record(g: RibbonGeom) -> RecordingScene {
+        draw_and_record_with_theme(g, &crate::plot::theme::Theme::default())
+    }
+
+    fn draw_and_record_with_theme(
+        mut g: RibbonGeom,
+        theme: &crate::plot::theme::Theme,
+    ) -> RecordingScene {
         g.rebuild_diff_against_previous();
         let shapes = shapes();
         let scales = DirectScaleResolver::new();
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(theme),
         );
         scene
     }
@@ -1590,7 +1597,10 @@ mod tests {
     fn curve_b_independent_endpoint_markers() {
         // Curve A unmarked, curve B with start + end markers.
         // Expect the curve-B markers to emit additional ops above the
-        // two stroke ops (one per curve).
+        // two stroke ops (one per curve). Fill default cleared so the
+        // count is marker stamps only.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.ribbon.fill = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
@@ -1602,7 +1612,7 @@ mod tests {
             .set("start_marker2", "circle")
             .set("end_marker2", "circle")
             .build();
-        let scene = draw_and_record(g);
+        let scene = draw_and_record_with_theme(g, &theme);
         let strokes = scene
             .ops
             .iter()
@@ -1641,12 +1651,16 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.ribbon.fill = None;
+        theme.plot.geom.ribbon.stroke = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
             .set("y2", Raw(0.2_f64))
             .build();
-        let scene = draw_and_record(g);
+        let scene = draw_and_record_with_theme(g, &theme);
         assert!(scene.ops.is_empty());
     }
 

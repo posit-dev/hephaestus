@@ -14,7 +14,7 @@
 
 use super::cascade::PerChannel;
 use super::element::{Element, LineElement, RectElement};
-use super::length::{Length, Margin};
+use super::length::{Length, Margin, MarginPart};
 use super::palette::{Palette, ThemeColor};
 use super::theme::{Theme, HALF_LINE_PT};
 use crate::color::Color;
@@ -222,7 +222,7 @@ impl Theme {
         // breathing room as a top margin instead of the default
         // bottom one.
         if let Element::Set(title) = &mut t.title {
-            title.margin = Some(Margin::new(
+            title.margin = Some(MarginPart::new(
                 Length::Abs(HALF_LINE_PT),
                 Length::Abs(0.0),
                 Length::Abs(0.0),
@@ -230,7 +230,7 @@ impl Theme {
             ));
         }
         if let Element::Set(subtitle) = &mut t.subtitle {
-            subtitle.margin = Some(Margin::new(
+            subtitle.margin = Some(MarginPart::new(
                 Length::Abs(HALF_LINE_PT),
                 Length::Abs(0.0),
                 Length::Abs(0.0),

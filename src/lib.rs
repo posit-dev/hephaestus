@@ -84,7 +84,9 @@ pub use primitives::{
 pub use scene::{Font, Glyph, GlyphRun, SceneBuilder};
 pub use shape::{Shape, ShapeRegistry, ShapeStyle};
 pub use stroke::Stroke;
-pub use style_vocab::{HAlign, Length, Margin, Palette, ThemeColor, VAlign};
+pub use style_vocab::{
+    HAlign, Length, Margin, MarginPart, Palette, PalettePart, ThemeColor, VAlign,
+};
 
 pub use backend::{BackendError, Renderer};
 

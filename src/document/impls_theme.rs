@@ -102,7 +102,7 @@ impl_codec! {
 impl_codec! {
     enum AlignTo {
         0 => Panel,
-        1 => Plot,
+        1 => Edge,
     }
 
     enum Rotation {
@@ -583,7 +583,7 @@ mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use crate::style_vocab::{HAlign, Length, Margin, VAlign};
+    use crate::style_vocab::{HAlign, Length, MarginPart, VAlign};
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -628,7 +628,7 @@ mod tests {
             angle: Some(Rotation::Degrees(0.0)),
             underline: Some(true),
             markdown: Some(true),
-            margin: Some(Margin::all(Length::Abs(4.0))),
+            margin: Some(MarginPart::all(Length::Abs(4.0))),
             ..TextElement::default()
         });
         theme.plot.panel_border = Element::Blank;
@@ -655,7 +655,7 @@ mod tests {
                 ..PlotThemePart::default()
             }),
             table: Some(TableThemePart {
-                cell_padding: Some(Margin::all(Length::Abs(6.0))),
+                cell_padding: Some(MarginPart::all(Length::Abs(6.0))),
                 valign: Some(VAlign::Middle),
                 ..TableThemePart::default()
             }),

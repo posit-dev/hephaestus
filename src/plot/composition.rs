@@ -2381,13 +2381,13 @@ mod tests {
     /// left margin moves the panel 40px right at 96 dpi.
     #[test]
     fn a_plots_margin_override_sizes_its_patch_band() {
-        use crate::plot::theme::{Length, Margin, ThemePart};
+        use crate::plot::theme::{Length, MarginPart, ThemePart};
 
         let panel_x0 = |margin: Option<f64>| -> f64 {
             let plot = crate::plot::Plot::new(&comp_two(), "a");
             let plot = match margin {
                 Some(m) => plot.theme_override(ThemePart {
-                    margin: Some(Margin::all(Length::Abs(m))),
+                    margin: Some(MarginPart::all(Length::Abs(m))),
                     ..Default::default()
                 }),
                 None => plot,

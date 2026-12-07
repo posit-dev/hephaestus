@@ -185,6 +185,141 @@ fn per_axis_cascades_label_location_per_field() {
 }
 
 #[test]
+fn palette_part_merges_additively_over_the_base() {
+    let base = Theme::default();
+    let part = ThemePart {
+        palette: Some(PalettePart {
+            accent: Some(rgb(0.9, 0.1, 0.2)),
+            named: [
+                // Insert a new entry.
+                (
+                    "brand".to_string(),
+                    Some(ThemeColor::Fixed(rgb(0.1, 0.2, 0.3))),
+                ),
+                // Replace a ramp level.
+                (
+                    "panel".to_string(),
+                    Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.3)),
+                ),
+                // Remove a ramp level.
+                ("strip".to_string(), None),
+            ]
+            .into_iter()
+            .collect(),
+            ..PalettePart::default()
+        }),
+        ..ThemePart::default()
+    };
+
+    let merged = base.merge(&part);
+    // Anchors merge individually: accent moved, paper and ink did not.
+    assert_eq!(merged.palette.accent, rgb(0.9, 0.1, 0.2));
+    assert_eq!(merged.palette.paper, base.palette.paper);
+    assert_eq!(merged.palette.ink, base.palette.ink);
+    // Named entries merge per entry: inserted, replaced, removed.
+    assert_eq!(
+        ThemeColor::named("brand").resolve(&merged.palette),
+        rgb(0.1, 0.2, 0.3)
+    );
+    assert_eq!(
+        ThemeColor::named("panel").resolve(&merged.palette),
+        ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.3).resolve(&merged.palette)
+    );
+    assert!(!merged.palette.named.contains_key("strip"));
+    // Untouched entries survive — the ramp was not restated.
+    assert!(merged.palette.named.contains_key("tick"));
+    // A removed name falls back to ink at resolve time.
+    assert_eq!(
+        ThemeColor::named("strip").resolve(&merged.palette),
+        merged.palette.ink
+    );
+}
+
+#[test]
+fn margin_part_cascades_per_side() {
+    let child = MarginPart {
+        bottom: Some(Length::Abs(5.0)),
+        ..MarginPart::default()
+    };
+    let parent = MarginPart::new(
+        Length::Abs(1.0),
+        Length::Abs(2.0),
+        Length::Abs(3.0),
+        Length::Abs(4.0),
+    );
+    // The child's set side wins; unset sides keep the parent's.
+    assert_eq!(
+        child.cascade(&parent).collapse(Margin::ZERO),
+        Margin::new(
+            Length::Abs(1.0),
+            Length::Abs(2.0),
+            Length::Abs(5.0),
+            Length::Abs(4.0),
+        )
+    );
+
+    // TextElement cascade merges margins per side, not wholesale.
+    let parent_el = TextElement {
+        margin: Some(parent),
+        ..TextElement::default()
+    };
+    let child_el = TextElement {
+        margin: Some(child),
+        ..TextElement::default()
+    };
+    assert_eq!(
+        child_el.cascade(&parent_el).margin,
+        Some(child.cascade(&parent))
+    );
+}
+
+#[test]
+fn theme_part_margin_merges_per_side_over_the_root() {
+    let base = Theme {
+        margin: Margin::all(Length::Abs(10.0)),
+        ..Theme::default()
+    };
+    let part = ThemePart {
+        margin: Some(MarginPart {
+            top: Some(Length::Abs(2.0)),
+            ..MarginPart::default()
+        }),
+        ..ThemePart::default()
+    };
+    let merged = base.merge(&part);
+    assert_eq!(
+        merged.margin,
+        Margin::new(
+            Length::Abs(2.0),
+            Length::Abs(10.0),
+            Length::Abs(10.0),
+            Length::Abs(10.0),
+        )
+    );
+}
+
+#[test]
+fn table_theme_part_padding_merges_per_side() {
+    let base = Theme::default();
+    let base_padding = base.table.cell_padding;
+    let part = ThemePart {
+        table: Some(crate::plot::theme::TableThemePart {
+            cell_padding: Some(MarginPart {
+                left: Some(Length::Abs(9.0)),
+                ..MarginPart::default()
+            }),
+            ..crate::plot::theme::TableThemePart::default()
+        }),
+        ..ThemePart::default()
+    };
+    let merged = base.merge(&part);
+    assert_eq!(merged.table.cell_padding.left, Length::Abs(9.0));
+    assert_eq!(merged.table.cell_padding.top, base_padding.top);
+    assert_eq!(merged.table.cell_padding.right, base_padding.right);
+    assert_eq!(merged.table.cell_padding.bottom, base_padding.bottom);
+}
+
+#[test]
 fn theme_part_merge_replaces_set_fields() {
     let base = Theme::default();
     let part = ThemePart {

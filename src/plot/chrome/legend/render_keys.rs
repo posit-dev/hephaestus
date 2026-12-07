@@ -294,14 +294,19 @@ fn point_paints(
 ) -> (bool, bool) {
     let mut fill = resolved.fill.is_some() || geom.point.fill.is_some();
     let mut stroke = resolved.stroke.is_some() || geom.point.stroke.is_some();
+    // A stroke-only shape has no fill subpaths, so a fill — from the
+    // aesthetic or from a theme default — draws nothing on it; paint
+    // its outline instead, or the key goes blank.
+    if let Some(ShapeKind::Paths {
+        style: ShapeStyle::Stroke,
+        ..
+    }) = shape.map(|s| s.kind())
+    {
+        stroke = true;
+        fill = false;
+    }
     if !fill && !stroke {
-        match shape.map(|s| s.kind()) {
-            Some(ShapeKind::Paths {
-                style: ShapeStyle::Stroke,
-                ..
-            }) => stroke = true,
-            _ => fill = true,
-        }
+        fill = true;
     }
     (fill, stroke)
 }
@@ -1021,7 +1026,11 @@ mod tests {
 
     #[test]
     fn line_and_rect_cells_grow_with_the_linewidth() {
-        let theme = Theme::default();
+        // No fill default: the stroke-only swatch is the case where
+        // the cell has to grow to the linewidth rather than fill the
+        // key cell.
+        let mut theme = Theme::default();
+        theme.plot.geom.rect.fill = None;
         let shapes = ShapeRegistry::with_builtins();
         let key = ResolvedKey {
             linewidth_pt: Some(20.0),

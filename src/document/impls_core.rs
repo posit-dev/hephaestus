@@ -32,7 +32,9 @@ use crate::path::{Path, PathEl};
 use crate::scales::geometry::{Geometry, Polygon};
 use crate::scales::value::{DataColumn, Value};
 use crate::stroke::{Cap, Join, Stroke};
-use crate::style_vocab::{HAlign, Length, LinetypeStep, Margin, Palette, ThemeColor, VAlign};
+use crate::style_vocab::{
+    HAlign, Length, LinetypeStep, Margin, MarginPart, Palette, PalettePart, ThemeColor, VAlign,
+};
 
 // ─── Colour ──────────────────────────────────────────────────────────────────
 
@@ -61,6 +63,7 @@ impl_codec! {
     }
 
     record Palette { paper, ink, accent, named }
+    record PalettePart { paper, ink, accent, named }
 
     enum ThemeColor {
         0 => Fixed(color),
@@ -184,6 +187,7 @@ impl_codec! {
     }
 
     struct Margin { top, right, bottom, left }
+    struct MarginPart { top, right, bottom, left }
 
     enum LinetypeStep {
         0 => Dash(pt),

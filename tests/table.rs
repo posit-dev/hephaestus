@@ -684,7 +684,7 @@ fn a_role_layers_padding_resizes_its_rows() {
     view.update_theme(|theme| {
         // Pad the column labels 12pt vertically: the label row grows
         // by (12 − 3.75)pt top and bottom = 22px at 96dpi.
-        theme.table.heading.column_label.padding = Some(hephaestus::plot::theme::Margin::new(
+        theme.table.heading.column_label.padding = Some(hephaestus::plot::theme::MarginPart::new(
             hephaestus::plot::theme::Length::Abs(12.0),
             hephaestus::plot::theme::Length::Abs(12.0),
             hephaestus::plot::theme::Length::Abs(12.0),
@@ -3516,7 +3516,7 @@ fn anatomy_chrome_round_trips_through_a_document() {
                 cell(Caption, 3, 0, "Source").span(1, 2),
             ])
             .anatomy_chrome(true)
-            .align_to(hephaestus::plot::theme::AlignTo::Plot);
+            .align_to(hephaestus::plot::theme::AlignTo::Edge);
         let plot = scatter(&comp(), "p")
             .title("Plot title")
             .caption("plot caption");
@@ -3533,7 +3533,7 @@ fn anatomy_chrome_round_trips_through_a_document() {
     assert!(table.has_anatomy_chrome(), "the flag travels");
     assert_eq!(
         table.aligned_to(),
-        Some(hephaestus::plot::theme::AlignTo::Plot),
+        Some(hephaestus::plot::theme::AlignTo::Edge),
         "the alignment travels"
     );
     let want = draw_calls(&mut original, 800, 500);
@@ -3618,7 +3618,7 @@ fn a_table_aligns_to_the_panel_column_or_the_plot_interior() {
     };
     let panel_center = center(&draw_calls(&mut build_with(None, AlignTo::Panel), 600, 700));
     let plot_center = center(&draw_calls(
-        &mut build_with(Some(AlignTo::Plot), AlignTo::Panel),
+        &mut build_with(Some(AlignTo::Edge), AlignTo::Panel),
         600,
         700,
     ));
@@ -3627,7 +3627,7 @@ fn a_table_aligns_to_the_panel_column_or_the_plot_interior() {
         "aligning to the plot interior shifts the centered table left over the gutter: {panel_center} vs {plot_center}"
     );
     // Unset, the table follows the theme's `text_align_to`.
-    let theme_plot_center = center(&draw_calls(&mut build_with(None, AlignTo::Plot), 600, 700));
+    let theme_plot_center = center(&draw_calls(&mut build_with(None, AlignTo::Edge), 600, 700));
     assert!(
         (theme_plot_center - plot_center).abs() < 1e-6,
         "the theme carries the table: {theme_plot_center} vs {plot_center}"

@@ -4,4 +4,4 @@
 //! palette colours without depending on the plot layer; this module
 //! re-exports them under their theme-facing path.
 
-pub use crate::style_vocab::{Palette, ThemeColor};
+pub use crate::style_vocab::{Palette, PalettePart, ThemeColor};

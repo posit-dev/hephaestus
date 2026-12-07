@@ -21,7 +21,7 @@ use crate::scales::value::LinetypeStep;
 use crate::stroke::{Cap, Join};
 
 use super::font::FontSpec;
-use super::length::{Length, Margin};
+use super::length::{Length, MarginPart};
 use super::palette::ThemeColor;
 
 /// A single theme slot. `Inherit` walks up the inheritance chain to
@@ -94,7 +94,7 @@ pub enum AlignTo {
     /// `margin` + `padding`, including axis chrome and
     /// legends). A centered title sits over the whole figure.
     /// Mirrors ggplot2's `plot.title.position = "plot"`.
-    Plot,
+    Edge,
 }
 
 /// Text rotation — either an absolute angle or a semantic
@@ -197,8 +197,10 @@ pub struct TextElement {
     /// Strike through the text. Position and thickness are taken from
     /// the font's reported metrics.
     pub strikethrough: Option<bool>,
-    /// Margin around the text block, each side independent.
-    pub margin: Option<Margin>,
+    /// Margin around the text block. Sparse per side: a `Some` side
+    /// overrides, a `None` side inherits the parent's side, so
+    /// changing the bottom margin never restates the other three.
+    pub margin: Option<MarginPart>,
     /// Per-glyph outline color. `None` renders no outline — the one
     /// field [`text_concrete_defaults`] leaves unset, since a concrete
     /// value here would halo every string in the figure. A child layer
@@ -252,7 +254,11 @@ impl TextElement {
             tracking: self.tracking.or(parent.tracking),
             underline: self.underline.or(parent.underline),
             strikethrough: self.strikethrough.or(parent.strikethrough),
-            margin: self.margin.or(parent.margin),
+            margin: match (&self.margin, &parent.margin) {
+                (Some(s), Some(p)) => Some(s.cascade(p)),
+                (Some(s), None) => Some(*s),
+                (None, p) => *p,
+            },
             text_stroke: self
                 .text_stroke
                 .clone()
@@ -293,7 +299,7 @@ fn build_text_concrete_defaults() -> TextElement {
         tracking: Some(Length::Abs(0.0)),
         underline: Some(false),
         strikethrough: Some(false),
-        margin: Some(Margin::ZERO),
+        margin: Some(MarginPart::ZERO),
         text_stroke: None,
         text_linewidth_pt: Some(Length::Abs(DEFAULT_LINEWIDTH_PT)),
         markdown: Some(false),

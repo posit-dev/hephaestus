@@ -1173,12 +1173,24 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.ribbon_bspline.fill = None;
+        theme.plot.geom.ribbon_bspline.stroke = None;
         let g = RibbonBSplineGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
             .set("y2", Raw(0.2_f64))
             .build();
-        let scene = draw_and_record(g);
+        let mut g = g;
+        g.rebuild_diff_against_previous();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 200.0), &shapes, &scales).with_theme(&theme),
+        );
         assert!(scene.ops.is_empty());
     }
 

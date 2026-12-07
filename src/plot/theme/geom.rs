@@ -10,13 +10,14 @@
 //! sweep) stay as constants in each geom — they describe meaning,
 //! not appearance.
 //!
-//! Colour fields are `Option<ThemeColor>`. `None` preserves the
-//! pre-theme "channel-or-nothing" semantic (no channel bound and no
-//! theme default = nothing rendered for that aesthetic). `Some(...)`
-//! sets a default rendered colour the geom uses when the channel is
-//! unbound. Built-in themes (`Theme::default()` etc.) leave these at
-//! `None`; the ggplot2-style defaults task populates them with
-//! palette-anchored values.
+//! Colour fields are `Option<ThemeColor>`. `None` gives the
+//! "channel-or-nothing" semantic (no channel bound and no theme
+//! default = nothing rendered for that aesthetic). `Some(...)` sets
+//! a default rendered colour the geom uses when the channel is
+//! unbound. Built-in themes populate them with palette-anchored
+//! values (ink for fills and strokes), so a geom draws from its
+//! positional channels alone; `None` remains available to themes
+//! that want an aesthetic to require a channel.
 
 use std::sync::Arc;
 
@@ -107,14 +108,14 @@ pub struct PointDefaults {
 }
 
 impl Default for PointDefaults {
-    /// 5pt circle marker with a 1pt outline. Colours default to
-    /// `None` so the pre-theme "fill / stroke channel or nothing"
-    /// semantic is preserved; a populated theme can override.
+    /// 5pt ink-filled circle marker, no outline. `fill` is populated
+    /// so a point layer draws from x / y alone; a theme can still set
+    /// it to `None` to require a fill channel.
     fn default() -> Self {
         Self {
             size_pt: 5.0,
             shape: Arc::from("circle"),
-            fill: None,
+            fill: Some(ThemeColor::Ink),
             stroke: None,
             stroke_width_pt: 1.0,
         }
@@ -136,11 +137,12 @@ pub struct LineDefaults {
 }
 
 impl Default for LineDefaults {
-    /// 1pt solid butt-cap miter-join. `stroke = None` preserves the
-    /// pre-theme "stroke-channel-or-nothing" semantic.
+    /// 1pt solid ink, butt cap, miter join. `stroke` is populated so
+    /// a line layer draws from x / y alone; a theme can set it to
+    /// `None` to require a stroke channel.
     fn default() -> Self {
         Self {
-            stroke: None,
+            stroke: Some(ThemeColor::Ink),
             linewidth_pt: 1.0,
             cap: Cap::Butt,
             join: Join::Miter,
@@ -168,11 +170,12 @@ pub struct ShapeDefaults {
 }
 
 impl Default for ShapeDefaults {
-    /// 1pt solid butt-cap miter-join stroke; fill and stroke
-    /// colours `None`.
+    /// Ink fill, no stroke, 1pt butt-cap miter-join. `fill` is
+    /// populated so a shape layer draws from its position channels
+    /// alone; a theme can set it to `None` to require a fill channel.
     fn default() -> Self {
         Self {
-            fill: None,
+            fill: Some(ThemeColor::Ink),
             stroke: None,
             linewidth_pt: 1.0,
             cap: Cap::Butt,

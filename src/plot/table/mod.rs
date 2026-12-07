@@ -629,7 +629,7 @@ impl Table {
         let align_to = self.align_to.unwrap_or(theme.text_align_to);
         let (body_col, body_col_span) = match align_to {
             crate::plot::theme::AlignTo::Panel => (PANEL_COL, 1),
-            crate::plot::theme::AlignTo::Plot => (PLOT_LEFT, PLOT_RIGHT - PLOT_LEFT + 1),
+            crate::plot::theme::AlignTo::Edge => (PLOT_LEFT, PLOT_RIGHT - PLOT_LEFT + 1),
         };
         if !self.anatomy_chrome {
             let measure = TableMeasure {
@@ -2535,7 +2535,9 @@ impl TableCell {
             Some(o) => resolved.with_override(o),
             None => resolved,
         };
-        let margin = padding.unwrap_or(table_theme.cell_padding);
+        let margin = padding
+            .map(|p| p.collapse(table_theme.cell_padding))
+            .unwrap_or(table_theme.cell_padding);
         let (t, r, b, l) = margin.resolve(root_pt);
         let padding_px = (t * pt_to_px, r * pt_to_px, b * pt_to_px, l * pt_to_px);
         let Some(el) = text_el else {

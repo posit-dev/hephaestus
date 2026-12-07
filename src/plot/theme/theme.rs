@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use super::element::{AlignTo, Element, LineElement, RectElement, TextElement};
-use super::length::Margin;
-use super::palette::Palette;
+use super::length::{Margin, MarginPart};
+use super::palette::{Palette, PalettePart};
 use super::plot::PlotTheme;
 use super::table::TableTheme;
 use crate::scales::Locale;
@@ -49,7 +49,7 @@ pub struct Theme {
     /// - [`AlignTo::Panel`] — title / subtitle / caption span the
     ///   panel column only, so a centered title sits over the
     ///   plotting area regardless of left-axis chrome width.
-    /// - [`AlignTo::Plot`] — they span the full plot interior
+    /// - [`AlignTo::Edge`] — they span the full plot interior
     ///   (everything inside `margin` + `padding`,
     ///   including axis chrome and legends), so a centered title
     ///   sits over the whole figure.
@@ -156,7 +156,7 @@ impl Default for Theme {
                 },
                 align: Some(HAlign::Start),
                 valign: Some(VAlign::Top),
-                margin: Some(Margin::new(
+                margin: Some(MarginPart::new(
                     Length::Abs(0.0),
                     Length::Abs(0.0),
                     Length::Abs(HALF_LINE_PT),
@@ -167,7 +167,7 @@ impl Default for Theme {
             subtitle: Element::Set(TextElement {
                 align: Some(HAlign::Start),
                 valign: Some(VAlign::Top),
-                margin: Some(Margin::new(
+                margin: Some(MarginPart::new(
                     Length::Abs(0.0),
                     Length::Abs(0.0),
                     Length::Abs(HALF_LINE_PT),
@@ -179,7 +179,7 @@ impl Default for Theme {
                 size_pt: Some(Length::Rel(0.8)),
                 align: Some(HAlign::End),
                 valign: Some(VAlign::Top),
-                margin: Some(Margin::new(
+                margin: Some(MarginPart::new(
                     Length::Abs(HALF_LINE_PT),
                     Length::Abs(0.0),
                     Length::Abs(0.0),
@@ -277,8 +277,11 @@ impl Theme {
 /// top of the composition's theme at render time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThemePart {
-    /// Optional palette override (replaces wholesale).
-    pub palette: Option<Palette>,
+    /// Optional palette override. Additive: each anchor overrides
+    /// individually and named entries merge per entry over the
+    /// theme's palette (a `None` definition removes the entry), so
+    /// a part can add one named color without restating the ramp.
+    pub palette: Option<PalettePart>,
     /// Optional root-text override.
     pub text: Option<TextElement>,
     /// Optional root-line override.
@@ -297,10 +300,12 @@ pub struct ThemePart {
 
     /// Optional background override.
     pub background: Option<Element<RectElement>>,
-    /// Optional patch-margin override.
-    pub margin: Option<Margin>,
-    /// Optional patch-padding override.
-    pub padding: Option<Margin>,
+    /// Optional patch-margin override — merged per side over the
+    /// theme's margin.
+    pub margin: Option<MarginPart>,
+    /// Optional patch-padding override — merged per side over the
+    /// theme's padding.
+    pub padding: Option<MarginPart>,
 
     /// Optional plot-chrome override — applied field-by-field, so
     /// only the slots set on the part change.
@@ -329,7 +334,9 @@ impl ThemePart {
                 }
             };
         }
-        set_field!(palette);
+        if let Some(ref palette_part) = self.palette {
+            palette_part.apply(&mut theme.palette);
+        }
         set_field!(text);
         set_field!(line);
         set_field!(rect);
@@ -338,8 +345,12 @@ impl ThemePart {
         set_field!(caption);
         set_field!(text_align_to);
         set_field!(background);
-        set_field!(margin);
-        set_field!(padding);
+        if let Some(ref margin) = self.margin {
+            theme.margin = margin.collapse(theme.margin);
+        }
+        if let Some(ref padding) = self.padding {
+            theme.padding = padding.collapse(theme.padding);
+        }
         set_field!(locale);
         set_field!(rich_text);
         if let Some(ref plot_part) = self.plot {

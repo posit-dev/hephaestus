@@ -172,6 +172,101 @@ impl Default for Margin {
     }
 }
 
+/// Sparse per-side override for a [`Margin`]: a `Some` side overrides,
+/// a `None` side inherits the base margin's side. Sparse theme layers
+/// (`TextElement::margin`, `ThemePart::margin`, table padding
+/// overrides) carry this type so overriding one side never restates
+/// the other three — the same per-side granularity
+/// `RectElement::border_widths_pt` gives borders.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct MarginPart {
+    /// Top edge override.
+    pub top: Option<Length>,
+    /// Right edge override.
+    pub right: Option<Length>,
+    /// Bottom edge override.
+    pub bottom: Option<Length>,
+    /// Left edge override.
+    pub left: Option<Length>,
+}
+
+impl MarginPart {
+    /// Construct with all four sides overridden to `v`.
+    #[inline]
+    pub const fn all(v: Length) -> Self {
+        Self {
+            top: Some(v),
+            right: Some(v),
+            bottom: Some(v),
+            left: Some(v),
+        }
+    }
+
+    /// Construct with explicit per-side overrides.
+    #[inline]
+    pub const fn new(top: Length, right: Length, bottom: Length, left: Length) -> Self {
+        Self {
+            top: Some(top),
+            right: Some(right),
+            bottom: Some(bottom),
+            left: Some(left),
+        }
+    }
+
+    /// Merge `self` over `parent`: a set side wins, an unset side
+    /// keeps the parent's override.
+    pub fn cascade(&self, parent: &Self) -> Self {
+        Self {
+            top: self.top.or(parent.top),
+            right: self.right.or(parent.right),
+            bottom: self.bottom.or(parent.bottom),
+            left: self.left.or(parent.left),
+        }
+    }
+
+    /// Fill every unset side from `base`, producing a concrete margin.
+    pub fn collapse(&self, base: Margin) -> Margin {
+        Margin {
+            top: self.top.unwrap_or(base.top),
+            right: self.right.unwrap_or(base.right),
+            bottom: self.bottom.unwrap_or(base.bottom),
+            left: self.left.unwrap_or(base.left),
+        }
+    }
+
+    /// Resolve every side against `parent_pt`, returning a fully
+    /// concretized `(top, right, bottom, left)` tuple in pt. An unset
+    /// side resolves to zero — a fully cascaded part has every side
+    /// pinned by the concrete defaults, so zero is a defensive
+    /// fallback for hand-built parts only.
+    #[inline]
+    pub fn resolve(&self, parent_pt: f64) -> (f64, f64, f64, f64) {
+        let side = |s: Option<Length>| s.unwrap_or(Length::Abs(0.0)).resolve(parent_pt);
+        (
+            side(self.top),
+            side(self.right),
+            side(self.bottom),
+            side(self.left),
+        )
+    }
+
+    /// `true` when no side is overridden.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.top.is_none() && self.right.is_none() && self.bottom.is_none() && self.left.is_none()
+    }
+
+    /// Every side overridden to zero.
+    pub const ZERO: MarginPart = MarginPart::all(Length::Abs(0.0));
+}
+
+impl From<Margin> for MarginPart {
+    /// A part overriding all four sides to the margin's values.
+    fn from(m: Margin) -> Self {
+        Self::new(m.top, m.right, m.bottom, m.left)
+    }
+}
+
 // ─── Palette ────────────────────────────────────────────────────────────────
 
 /// Three semantic color anchors that every theme element references,
@@ -269,6 +364,75 @@ impl Default for Palette {
             rgb(0.0, 0.0, 0.0),
             rgb(0.20, 0.45, 0.85),
         )
+    }
+}
+
+/// Sparse palette override — the palette analogue of a theme part.
+/// Each anchor overrides individually, and `named` merges per entry
+/// over the base palette's map, so a part can add one named color
+/// without restating the ramp it sits beside.
+///
+/// A named definition is stored as written and resolves against the
+/// *merged* map at draw time: one that references the very name it
+/// redefines forms a resolution cycle and falls back to `ink`, the
+/// same as any other cycle. To redefine a level in terms of its base
+/// definition, substitute the base's [`ThemeColor`] before building
+/// the part.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PalettePart {
+    /// Background-anchor override.
+    pub paper: Option<Color>,
+    /// Foreground-anchor override.
+    pub ink: Option<Color>,
+    /// Highlight-anchor override.
+    pub accent: Option<Color>,
+    /// Per-entry merge over the base palette's named map: a `Some`
+    /// definition inserts or replaces the entry, a `None` removes it.
+    pub named: std::collections::BTreeMap<String, Option<ThemeColor>>,
+}
+
+impl PalettePart {
+    /// `true` when the part carries no override.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.paper.is_none() && self.ink.is_none() && self.accent.is_none() && self.named.is_empty()
+    }
+
+    /// Apply onto `palette`: set anchors win; named entries merge —
+    /// `Some` inserts or replaces, `None` removes.
+    pub fn apply(&self, palette: &mut Palette) {
+        if let Some(c) = self.paper {
+            palette.paper = c;
+        }
+        if let Some(c) = self.ink {
+            palette.ink = c;
+        }
+        if let Some(c) = self.accent {
+            palette.accent = c;
+        }
+        for (name, def) in &self.named {
+            match def {
+                Some(color) => {
+                    palette.named.insert(name.clone(), color.clone());
+                }
+                None => {
+                    palette.named.remove(name);
+                }
+            }
+        }
+    }
+}
+
+impl From<Palette> for PalettePart {
+    /// A part that reproduces the palette exactly — every anchor set,
+    /// every named entry carried as a `Some` definition.
+    fn from(p: Palette) -> Self {
+        Self {
+            paper: Some(p.paper),
+            ink: Some(p.ink),
+            accent: Some(p.accent),
+            named: p.named.into_iter().map(|(k, v)| (k, Some(v))).collect(),
+        }
     }
 }
 

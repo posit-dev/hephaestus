@@ -1234,6 +1234,10 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
+        theme.plot.geom.polygon.stroke = None;
         let mut g = PolygonGeom::builder()
             .set("x", vec![0.1_f64, 0.9, 0.5])
             .set("y", vec![0.1_f64, 0.1, 0.9])
@@ -1244,13 +1248,16 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme),
         );
         assert!(scene.ops.is_empty());
     }
 
     #[test]
     fn stroke_only_traces_outline() {
+        // Fill default cleared so the stroke-only case is exercised.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
         let mut g = PolygonGeom::builder()
             .set("x", vec![0.1_f64, 0.9, 0.5])
             .set("y", vec![0.1_f64, 0.1, 0.9])
@@ -1263,7 +1270,7 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme),
         );
         let (fills, strokes) = scene.ops.iter().fold((0, 0), |(f, s), op| match op {
             Op::Fill { .. } => (f + 1, s),
@@ -1858,6 +1865,9 @@ mod tests {
 
     #[test]
     fn vertex_marker_stamps_at_ring_vertices() {
+        // Fill default cleared so the count is marker stamps only.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
         let mut g = PolygonGeom::builder()
             .set("x", vec![0.0_f64, 1.0, 1.0, 0.0])
             .set("y", vec![0.0_f64, 0.0, 1.0, 1.0])
@@ -1870,7 +1880,7 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &r, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &r, &scales).with_theme(&theme),
         );
         let fills = scene
             .ops
@@ -1941,7 +1951,10 @@ mod tests {
         // Three rings; the middle one is entirely NaN and drops out of
         // the projected rings. The last ring's stamps must resolve
         // against its own rows — not the dropped ring's, which name no
-        // marker at all.
+        // marker at all. Fill default cleared so the count is marker
+        // stamps only.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
         let mut g = PolygonGeom::builder()
             .set(
                 "x",
@@ -1994,7 +2007,7 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &r, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &r, &scales).with_theme(&theme),
         );
         let fills = scene
             .ops

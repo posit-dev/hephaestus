@@ -811,6 +811,10 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.rect.fill = None;
+        theme.plot.geom.rect.stroke = None;
         let g = RectGeom::builder()
             .set("x", vec![0.1_f64])
             .set("y", vec![0.1_f64])
@@ -822,7 +826,7 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme),
         );
         assert!(scene.ops.is_empty());
     }

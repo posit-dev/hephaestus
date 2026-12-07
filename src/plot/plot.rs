@@ -1455,8 +1455,8 @@ impl Plot {
         }
 
         // Title row + variants — styles come from the theme.
-        // `theme.text_align_to` picks the column span: `Plot`
-        // (default) uses the full `Slot::Title` anatomical span
+        // `theme.text_align_to` picks the column span: `Edge`
+        // uses the full `Slot::Title` anatomical span
         // (rows 3 / 4 / 14, cols PLOT_LEFT..=PLOT_RIGHT) so chrome
         // text spans the whole plot interior; `Panel` narrows the
         // span to just the panel column (`PANEL_COL`) so the title
@@ -2426,7 +2426,7 @@ impl Plot {
 
 /// Pick the `(row, col, row_span, col_span)` placement for a plot-
 /// level text slot (Title / Subtitle / Caption) based on the
-/// theme's [`crate::plot::theme::AlignTo`] setting. `Plot` uses the
+/// theme's [`crate::plot::theme::AlignTo`] setting. `Edge` uses the
 /// canonical anatomical span (PLOT_LEFT..=PLOT_RIGHT); `Panel`
 /// narrows the column span to just the panel column so chrome text
 /// aligns against the panel rather than the full plot interior.
@@ -2436,7 +2436,7 @@ pub(crate) fn title_band_placement(
 ) -> (u16, u16, u16, u16) {
     let (row, col, rs, cs) = slot.placement();
     match align_to {
-        crate::plot::theme::AlignTo::Plot => (row, col, rs, cs),
+        crate::plot::theme::AlignTo::Edge => (row, col, rs, cs),
         crate::plot::theme::AlignTo::Panel => (row, crate::composition::PANEL_COL, rs, 1),
     }
 }

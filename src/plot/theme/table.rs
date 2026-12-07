@@ -23,7 +23,7 @@ use super::element::{
     line_concrete_defaults, text_concrete_defaults, Element, LineElement, RectElement, TextElement,
 };
 use super::font::{FontSpec, FontWeight};
-use super::length::{Length, Margin};
+use super::length::{Length, Margin, MarginPart};
 use super::palette::ThemeColor;
 use crate::plot::table::TableCellKind;
 
@@ -44,8 +44,9 @@ pub struct TableCellTheme {
     /// `labels` region (spanners, column labels, stub head) over any
     /// other cell, then the top/left cell over the bottom/right one.
     pub background: Element<RectElement>,
-    /// Cell padding. `None` resolves to [`TableTheme::cell_padding`].
-    pub padding: Option<Margin>,
+    /// Cell padding. Sparse per side: an unset side — and a `None`
+    /// field — resolves to [`TableTheme::cell_padding`]'s side.
+    pub padding: Option<MarginPart>,
 }
 
 /// The heading block cascade — `all` styles every heading cell, the
@@ -324,9 +325,9 @@ pub struct ResolvedTableCells {
     /// Cascaded background. `None` when any layer said `Blank` or no
     /// layer set a fill — nothing is drawn.
     pub background: Option<RectElement>,
-    /// Cascaded padding. `None` resolves to
+    /// Cascaded padding. Sparse per side; unset sides resolve to
     /// [`TableTheme::cell_padding`].
-    pub padding: Option<Margin>,
+    pub padding: Option<MarginPart>,
 }
 
 impl ResolvedTableCells {
@@ -359,7 +360,11 @@ impl ResolvedTableCells {
         ResolvedTableCells {
             text,
             background,
-            padding: o.padding.or(self.padding),
+            padding: match (&o.padding, &self.padding) {
+                (Some(s), Some(p)) => Some(s.cascade(p)),
+                (Some(s), None) => Some(*s),
+                (None, p) => *p,
+            },
         }
     }
 }
@@ -479,16 +484,16 @@ pub struct TableThemePart {
     pub grand_summary: Option<TableCellTheme>,
     /// Optional rules override (replaces the whole `TableRules`).
     pub rules: Option<TableRules>,
-    /// Optional default cell-padding override.
-    pub cell_padding: Option<Margin>,
-    /// Optional title-cell padding override.
-    pub title_padding: Option<Margin>,
-    /// Optional subtitle-cell padding override.
-    pub subtitle_padding: Option<Margin>,
-    /// Optional caption-cell padding override.
-    pub caption_padding: Option<Margin>,
-    /// Optional footnote-cell padding override.
-    pub footnote_padding: Option<Margin>,
+    /// Optional default cell-padding override — merged per side.
+    pub cell_padding: Option<MarginPart>,
+    /// Optional title-cell padding override — merged per side.
+    pub title_padding: Option<MarginPart>,
+    /// Optional subtitle-cell padding override — merged per side.
+    pub subtitle_padding: Option<MarginPart>,
+    /// Optional caption-cell padding override — merged per side.
+    pub caption_padding: Option<MarginPart>,
+    /// Optional footnote-cell padding override — merged per side.
+    pub footnote_padding: Option<MarginPart>,
     /// Optional whole-table horizontal anchoring override.
     pub halign: Option<super::element::HAlign>,
     /// Optional whole-table vertical anchoring override.
@@ -520,11 +525,18 @@ impl TableThemePart {
         set_field!(summary);
         set_field!(grand_summary);
         set_field!(rules);
-        set_field!(cell_padding);
-        set_field!(title_padding);
-        set_field!(subtitle_padding);
-        set_field!(caption_padding);
-        set_field!(footnote_padding);
+        macro_rules! merge_padding {
+            ($name:ident) => {
+                if let Some(ref part) = self.$name {
+                    table.$name = part.collapse(table.$name);
+                }
+            };
+        }
+        merge_padding!(cell_padding);
+        merge_padding!(title_padding);
+        merge_padding!(subtitle_padding);
+        merge_padding!(caption_padding);
+        merge_padding!(footnote_padding);
         set_field!(halign);
         set_field!(valign);
         set_field!(spanner_gap);
@@ -623,62 +635,62 @@ impl TableTheme {
                     weight: Some(FontWeight::REGULAR),
                     ..FontSpec::default()
                 },
-                margin: Some(Margin::ZERO),
+                margin: Some(MarginPart::ZERO),
                 ..TextElement::default()
             })),
             subtitle: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.85)),
                 align: Some(super::element::HAlign::Center),
-                margin: Some(Margin::ZERO),
+                margin: Some(MarginPart::ZERO),
                 ..TextElement::default()
             })),
             caption: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Center),
-                margin: Some(Margin::ZERO),
+                margin: Some(MarginPart::ZERO),
                 ..TextElement::default()
             })),
             footnote: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Start),
-                margin: Some(Margin::ZERO),
+                margin: Some(MarginPart::ZERO),
                 ..TextElement::default()
             })),
             heading: TableHeading {
                 all: TableCellTheme {
                     text: Element::Set(ink_text(TextElement::default())),
                     background: Element::Inherit,
-                    padding: Some(block_padding()),
+                    padding: Some(block_padding().into()),
                 },
                 // gt bottom-aligns the heading block: a spanner sits
                 // on its separator rule, a column label on the header
-                // rule.
+                // rule. Colour cascades from `heading.all`.
                 spanner: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     background: bottom_border(light(), 1.5),
                     padding: None,
                 },
                 // gt's column labels are neither bold nor shrunk,
                 // and pad 5px on every side.
                 column_label: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     background: Element::Inherit,
-                    padding: Some(label_padding()),
+                    padding: Some(label_padding().into()),
                 },
                 // gt's stub head is the stub's own column label —
                 // normal weight like every column label,
                 // bottom-aligned with its row.
                 stub_head: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     background: Element::Inherit,
                     padding: None,
                 },
@@ -937,7 +949,7 @@ impl Default for TableTheme {
             footnote: Element::Set(ink_text(TextElement {
                 size_pt: Some(Length::Rel(0.9)),
                 align: Some(super::element::HAlign::Start),
-                margin: Some(Margin::ZERO),
+                margin: Some(MarginPart::ZERO),
                 ..TextElement::default()
             })),
             heading: TableHeading {
@@ -946,13 +958,14 @@ impl Default for TableTheme {
                 all: TableCellTheme {
                     text: Element::Set(ink_text(TextElement::default())),
                     background: Element::Inherit,
-                    padding: Some(block_padding()),
+                    padding: Some(block_padding().into()),
                 },
                 spanner: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    // Colour cascades from `heading.all`.
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     // A spanner sits on a rule in the strip's grey.
                     background: Element::Set(RectElement {
                         color: Some(strip()),
@@ -963,18 +976,18 @@ impl Default for TableTheme {
                     padding: None,
                 },
                 column_label: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     background: Element::Inherit,
-                    padding: Some(label_padding()),
+                    padding: Some(label_padding().into()),
                 },
                 stub_head: TableCellTheme {
-                    text: Element::Set(ink_text(TextElement {
+                    text: Element::Set(TextElement {
                         valign: Some(super::element::VAlign::Bottom),
                         ..TextElement::default()
-                    })),
+                    }),
                     background: Element::Inherit,
                     padding: None,
                 },
@@ -1239,7 +1252,11 @@ impl TableCellTheme {
         TableCellTheme {
             text: layer(&self.text, &parent.text),
             background: layer(&self.background, &parent.background),
-            padding: self.padding.or(parent.padding),
+            padding: match (&self.padding, &parent.padding) {
+                (Some(s), Some(p)) => Some(s.cascade(p)),
+                (Some(s), None) => Some(*s),
+                (None, p) => *p,
+            },
         }
     }
 }
@@ -1276,7 +1293,7 @@ impl TableTheme {
                          padding: Margin| ResolvedTableCells {
             text: Self::resolved_text_slot(slot, shared, theme),
             background: None,
-            padding: Some(padding),
+            padding: Some(padding.into()),
         };
         let layer = match kind {
             TableCellKind::Title => {

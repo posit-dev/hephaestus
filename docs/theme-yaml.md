@@ -32,6 +32,12 @@ concrete `Theme` by merging the part over a base:
 - `extends: <path>` → merged over another theme file (relative to the
   extending file), resolved recursively. Cycles are a load error.
 
+Multi-file themes are a local-development convenience. Sharing a theme
+means shipping its **flattened** form: the export's *full* shape (see
+"Export" under Notes) resolves the `extends` chain and emits one
+self-contained file, which is also what a `theme bundle` CLI step
+would produce.
+
 ### Three states for every element slot
 
 Every slot holding an `Element<T>` has exactly three spellings:
@@ -50,6 +56,36 @@ an explicit word instead: `fill: none`. `none` is the
 cascade hole. This mirrors the `Some(None)` vs `None` distinction the
 Rust cascade relies on, without exposing YAML readers to it.
 
+### Blanking whole subtrees
+
+Any subtree that *contains* element slots — a container like `axis` or
+`strip`, or a struct like `legend` — may itself be set to `blank`,
+which the loader expands to `blank` on every element slot inside it,
+recursively:
+
+```yaml
+plot:
+  axis: blank                  # every axis, both channels, both sides
+```
+
+Non-element fields (lengths, locations) are untouched — they are
+inert once nothing draws. Exemptions fall out of the cascade for
+free: resolution walks most-specific-first and stops at the first
+non-`Inherit` layer, so a `Set` deeper down wins over the blank above
+it —
+
+```yaml
+plot:
+  axis:
+    blank: true                        # every axis…
+    x:
+      bottom: { title: { size: 1x } }  # …except the bottom title
+```
+
+Inside a container map, `blank: true` is the same subtree-blank
+sugar in a form that allows sibling keys; the ordinary keys beside it
+are the exemptions.
+
 ### Palette merging is additive
 
 The one place the internal `ThemePart` merge is wholesale — `palette`
@@ -65,6 +101,12 @@ ramp:
   `panel: mix(paper, ink, 0.15)` reads the child's merged anchors, and
   entries referencing `panel` (e.g. the default summary fill) pick up
   the new level — the same semantics as `Palette::set_named`.
+- A **self-reference reads the base definition**: `panel: mix(panel,
+  ink, 0.15)` darkens the *inherited* `panel`; the loader substitutes
+  the base's definition for the self-reference before inserting the
+  override. One level only — mutual references between two entries are
+  cycles and are load **errors** (the format fails fast where the
+  runtime would fall back to `ink`).
 - `named: { panel: none }` removes an entry the base defined
   (reserved; only meaningful under `extends`).
 
@@ -90,9 +132,17 @@ field is mechanical and unambiguous:
 | `plot.panel.grid.major` / `.minor` | `PlotTheme::panel_grid_major` / `panel_grid_minor` |
 | `plot.strip.background` / `.text` / `.padding` | `PlotTheme::strip_background` / `strip_text` / `strip_padding` |
 | `plot.legend.spacing` / `.gap` | `PlotTheme::legend_spacing` / `legend_gap` |
+| `plot.legend.text` | `LegendTheme::axis.text` (sugar — see note) |
 
 Grouping is applied only where the prefix is a real noun and the
 mapping is one-to-one; everything else keeps the flat field name.
+
+`legend.text` deserves a word: internally the legend's key labels are
+the `text` slot of the `AxisTheme` the legend reuses, because "thicker
+tick marks everywhere" should reach legend bar ticks too. That reuse
+is an implementation detail and shouldn't spill into authoring, so the
+format spells it `legend.text`; `legend.axis` remains available for
+the rest of the shared axis surface (tick lengths, tick gap).
 
 Unknown keys are hard errors, with a suggestion ("did you mean
 `panel.border`?"). Unknown palette names are errors at load, not the
@@ -116,29 +166,52 @@ by hand.
 Bare numbers are pt, not multipliers — pt is the safer misreading, and
 relatives must say so. `x` reads as "times the parent."
 
+Simple arithmetic is allowed and constant-folds at parse time:
+`0.5 * 11pt`, `2 * 5.5pt`, `(4pt + 1pt) / 2`. The grammar is literals,
+`+ - * /` and parentheses over one optional unit suffix, always
+reducing to a single `Abs` or `Rel`. This exists for hand editing
+("half of what it was") without head-math; it is not a variable
+system. (Additive *relative* sizes like "+5pt over the parent" have
+no internal representation — `Length` is exactly `Abs | Rel` — and
+are out of scope.)
+
 ### Color
 
 One string grammar covering every `ThemeColor` variant:
 
 | YAML | internal |
 |---|---|
-| `#rgb`, `#rrggbb`, `#rrggbbaa` | `Fixed(Color)` |
+| `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa` | `Fixed(Color)` |
 | `paper`, `ink`, `accent` | the anchor variants |
-| `named(panel)` | `Named("panel")` |
+| any other bare identifier | `Named(name)` — see the lookup order below |
+| `named(panel)` | `Named("panel")`, explicit escape hatch |
 | `mix(a, b, 0.4)` | `Mix(a, b, t, Srgb)` — args are any color expression |
-| `mix(oklab, a, b, 0.4)` | `Mix` in the named `ColorSpace` |
+| `mix(a, b, 0.4, oklab)` | `Mix` in the named `ColorSpace` (trailing, optional) |
 | `alpha(ink, 0.5)` | `Alpha(inner, 0.5)` |
 | `none` | "no color" (only on `Option<ThemeColor>` fields) |
 
-The anchor words are reserved only at the top of a color expression;
-inside `palette.named` they are usable definition terms.
+A bare identifier in color position resolves in this order: palette
+anchor (`paper` / `ink` / `accent`) → entry of the effective palette's
+`named` map → CSS color keyword (`dodgerblue`, `forestgreen`, …; the
+`css_color` list the rich-text module already ships) → load error.
+`named(x)` survives as the explicit form for a palette entry whose
+name collides with a CSS keyword — palette entries win the collision,
+so the escape is only for readability. One caveat: a *typo'd* palette
+name that happens to be a CSS keyword resolves to that keyword rather
+than erroring; genuinely unknown names are hard errors at load.
+
+Function arguments are themselves color expressions, so names work
+bare everywhere uniformly: `mix(panel, ink, 0.15)`.
 
 ### Margin
 
 CSS shorthand over `Length` entries: `5pt` (all sides),
 `[v, h]`, `[top, h, bottom]`, `[top, right, bottom, left]`, or a map
-`{ top: 5pt, left: 0 }` where omitted sides inherit. Entries may be
-relative: `[0, 0, 0.5x, 0]`.
+`{ top: 5pt, left: 0 }` where omitted sides inherit. The word
+`inherit` is allowed per side (`[0, 0, inherit, 0]`) to say so
+explicitly, and the map form accepts an `any` key as the default for
+sides not named: `{ any: 5pt, bottom: 11pt }` → `[5, 5, 11, 5]`.
+Entries may be relative: `[0, 0, 0.5x, 0]`.
 
 ### Font
 
@@ -166,20 +239,33 @@ Each field cascades independently, as in `FontSpec::cascade`;
 `[{ dash: 4pt }, { dot: 1pt }]` mapping to `LinetypeStep` entries.
 
 `RectElement` adds `fill` and `corner_radius`, plus per-side border
-overrides for its four `[top, right, bottom, left]` arrays:
+overrides for its four `[top, right, bottom, left]` arrays, under a
+`sides` key (named to stay out of the way of the `border` element
+slots, as in `panel.border`):
 
 ```yaml
 panel:
   border:
     color: ink
     width: 1pt
-    borders:                  # per-side overrides; array form
-      bottom:                 # [top, right, bottom, left] also allowed
+    sides:
+      bottom:
         width: 2pt
         style: double
 ```
 
-A side that is absent from `borders` falls back to the scalar fields,
+Each of `width`, `color`, `linetype` and `style` inside `sides` may
+also take a margin-style shorthand list instead of a per-side map,
+expanded in `[top, right, bottom, left]` order:
+
+```yaml
+panel:
+  border:
+    sides:
+      width: [0, 1pt]         # top/bottom 0, left/right 1pt
+```
+
+A side that is absent from `sides` falls back to the scalar fields,
 exactly like a `None` slot in the internal arrays — including the
 re-anchoring rule (a layer that sets a scalar width re-anchors its
 unset sides).
@@ -190,10 +276,17 @@ Lowercase strings: `align: start | center | end`,
 `valign: top | middle | bottom`, `angle: along | across | 45`
 (degrees, bare number), `style: single | double`,
 `cap: butt | round | square`, `join: miter | round | bevel`,
-`text_align_to: panel | plot`,
+`text_align_to: panel | edge`,
 `title_location` / `label_location: outside | inside`,
 `direction: auto | horizontal | vertical`,
 `fit: stretch | cover | contain`, `sampling: nearest | bilinear`.
+
+`text_align_to` maps `panel` → `AlignTo::Panel` (align to the panel
+column) and `edge` → `AlignTo::Edge` (align to the figure edge, i.e.
+the full plot interior). `angle: along | across` needs no context from
+the author: the chrome renderer supplies the surface's baseline
+direction at draw time (0° / 90° on straight axis sides, the arc
+tangent on polar baselines).
 
 ## Cascade containers
 
@@ -228,13 +321,39 @@ plot:
 `AxisTheme` fields: `title`, `text`, `line`, `ticks`, `ticks_minor`
 (element slots) plus `tick_length`, `tick_length_minor`, `tick_gap`,
 `title_gap` (Lengths; negative tick lengths point inward) and
-`title_location`, `label_location`.
+`title_location`, `label_location`. The two gaps are ggplot2's axis
+text and axis title *margins*, promoted to explicit slots: `tick_gap`
+is the space between a tick mark's end and its label, `title_gap`
+between the label rail and the title. (Text elements in this theme
+carry no padding — spacing that would be padding lives in named gaps
+like these.)
 
 **`Alternating<T>`** (table rows / columns): `{ all, odd, even }`,
 each a sparse layer merging per field.
 
 **`legend_variants`**: a name → `LegendTheme` map; entries merge over
 `plot.legend` per field, so a variant only states its differences.
+
+### Table rules
+
+`table.rules` is the least obvious part of the theme, so one
+paragraph. Each region carries a `RegionRules` with three slots:
+`horizontal` and `vertical` are `LineElement`s drawn at **interior**
+edges between two cells of the same region (their `width` is the rule
+thickness); `frame` is a `RectElement` whose per-side borders claim
+the region's outer boundary. Regions inherit through a fixed cascade
+— `stub` → `body`, `summary` → `body`, `grand_summary` → `summary`,
+everything → `all` — so a width set on `body.horizontal` would appear
+between summary rows too, unless the summary region pins its own; that
+is why the default theme carries explicit `horizontal: { width: 0 }`
+on the summary regions: an explicit `Set`, not an omission, so the
+body's hairline can't cascade through.
+
+One `stub_head` covers both plain row labels and group stubs (row
+groups are styled through the separate `row_group` cell theme and rule
+region); splitting the two was considered and rejected — a consumer
+that needs the distinction has the cell's structural role at render
+time.
 
 ## Worked example
 
@@ -273,7 +392,7 @@ table:
   rules:
     body:
       frame:
-        borders:
+        sides:
           bottom: { width: 1.5pt, color: ink }
 ```
 
@@ -363,14 +482,14 @@ padding: 5.5pt                 # half_line, all sides
 plot:
   panel:
     background:
-      fill: named(panel)
+      fill: panel
       width: 0
     border: blank
     grid:
       major:
-        all: { color: named(grid), width: 0.5pt }
+        all: { color: grid, width: 0.5pt }
       minor:
-        all: { color: named(grid), width: 0.25pt }
+        all: { color: grid, width: 0.25pt }
 
   axis:
     all:
@@ -380,10 +499,10 @@ plot:
         color: ink
       text:
         size: 0.8x
-        color: named(tick_text)
+        color: tick_text
       line: blank              # theme_gray has no axis baseline
-      ticks: { color: named(tick), width: 1pt }
-      ticks_minor: { color: named(tick), width: 1pt }
+      ticks: { color: tick, width: 1pt }
+      ticks_minor: { color: tick, width: 1pt }
       tick_length: 2.75pt
       tick_length_minor: 1.375pt
       tick_gap: 2.2pt
@@ -401,7 +520,7 @@ plot:
       ticks: blank
       ticks_minor: blank
     key:
-      frame: { fill: named(panel), width: 0 }
+      frame: { fill: panel, width: 0 }
       width: 15.84pt           # 1.2 lines at 11pt × 1.2 lineheight
       height: 15.84pt
       spacing: 4pt
@@ -415,30 +534,34 @@ plot:
 
   strip:
     background:
-      all: { fill: named(strip), width: 0 }
+      all: { fill: strip, width: 0 }
     text:
       all:
         size: 0.8x
-        color: named(strip_text)
+        color: strip_text
         angle: along           # follows the panel edge
     padding: 5.5pt
 
+  # Populated with palette-anchored ink, so a geom draws from its
+  # positional channels alone — a point layer from just x and y.
+  # `none` remains available to themes that want an aesthetic to
+  # require a channel (the "channel-or-nothing" semantic).
   geom:
     point:
       size: 5pt
       shape: circle
-      fill: none               # channel-or-nothing: no channel, no mark
+      fill: ink
       stroke: none
       stroke_width: 1pt
-    line:    { stroke: none, width: 1pt, cap: butt, join: miter }
-    segment: { stroke: none, width: 1pt, cap: butt, join: miter }
-    bspline: { stroke: none, width: 1pt, cap: butt, join: miter }
-    polygon: { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
-    rect:    { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
-    ellipse: { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
-    wedge:   { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon:  { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon_bspline: { fill: none, stroke: none, width: 1pt, cap: butt, join: miter }
+    line:    { stroke: ink, width: 1pt, cap: butt, join: miter }
+    segment: { stroke: ink, width: 1pt, cap: butt, join: miter }
+    bspline: { stroke: ink, width: 1pt, cap: butt, join: miter }
+    polygon: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    rect:    { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    ellipse: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    wedge:   { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    ribbon:  { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    ribbon_bspline: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
     text:
       size: 12pt
       weight: 400
@@ -503,23 +626,23 @@ table:
 
   heading:
     all:
-      text: { color: ink }
+      text: { color: ink }       # children inherit the colour
       padding: [3pt, 3.75pt]
     spanner:
-      text: { color: ink, valign: bottom }
+      text: { valign: bottom }
       background:
-        borders:
-          bottom: { width: 1.5pt, color: named(strip) }
+        sides:
+          bottom: { width: 1.5pt, color: strip }
     column_label:
-      text: { color: ink, valign: bottom }
+      text: { valign: bottom }
       padding: 3.75pt
     stub_head:
-      text: { color: ink, valign: bottom }
+      text: { valign: bottom }
 
   body:
     all:
       text: { color: ink, size: 0.8x, align: start }
-      background: { fill: named(panel) }
+      background: { fill: panel }
     # odd / even omitted — no striping by default
   columns: {}                  # no per-column parity layers
 
@@ -527,12 +650,12 @@ table:
     text: { align: end }
 
   row_group:
-    text: { size: 0.8x, color: named(strip_text), align: start }
-    background: { fill: named(strip) }
+    text: { size: 0.8x, color: strip_text, align: start }
+    background: { fill: strip }
 
   summary:
     text: { color: ink, align: start, font: { style: italic } }
-    background: { fill: mix(named(panel), paper, 0.5) }   # grey96
+    background: { fill: mix(panel, paper, 0.5) }   # grey96
 
   grand_summary: {}            # reads as a summary; boxed by its rule
 
@@ -544,32 +667,32 @@ table:
     header:  { frame: { width: 0 } }
     labels:  { frame: { width: 0 } }
     stub:
-      vertical: { color: named(grid), width: 1.5pt }
+      vertical: { color: grid, width: 1.5pt }
       frame:
-        borders:
+        sides:
           top:    { width: 0 }
-          right:  { width: 1.5pt, color: named(grid) }
+          right:  { width: 1.5pt, color: grid }
           left:   { width: 0 }
     body:
-      horizontal: { color: named(grid), width: 0.75pt }
+      horizontal: { color: grid, width: 0.75pt }
       vertical: { width: 0 }   # pinned off — an explicit Set
       frame: { width: 0 }      # no box around the body
     summary:
       horizontal: { width: 0 } # nothing between summary rows
       frame:
-        borders:
-          top:    { width: 1.5pt, color: named(grid) }
-          bottom: { width: 1.5pt, color: named(grid) }
+        sides:
+          top:    { width: 1.5pt, color: grid }
+          bottom: { width: 1.5pt, color: grid }
     grand_summary:
       horizontal: { width: 0 }
       frame:
-        borders:
-          top:    { width: 1.5pt, color: named(strip) }
-          bottom: { width: 1.5pt, color: named(strip) }
+        sides:
+          top:    { width: 1.5pt, color: strip }
+          bottom: { width: 1.5pt, color: strip }
     footer:
       frame: blank             # nothing may claim those edges
     row_group:
-      horizontal: { color: named(grid), width: 1.5pt }
+      horizontal: { color: grid, width: 1.5pt }
 
   cell_padding: [6pt, 3.75pt]
   title_padding: [3pt, 3.75pt]
@@ -594,7 +717,7 @@ rich_text:
   selectors:
     strong: { weight: 800 }
     code:
-      background: named(panel)
+      background: panel
     .warning:                  # `{.warning …}` spans and `:::warning` divs
       color: "#b91c1c"
       background: mix(paper, "#b91c1c", 0.06)
@@ -661,7 +784,8 @@ The `x` suffix means `Relative` here (not `Length::Rel`) — the same
 "times the parent" reading, a different type underneath. Margins and
 per-side fields (`border_width`) take the same CSS shorthand as theme
 margins, over these units. `lineheight` is a bare multiplier (`1.2`)
-or `Npt`.
+or `Npt`. The constant-folding arithmetic from the theme length
+grammar (`0.5 * 11pt`) applies here too, over all four units.
 
 ### The default sheet, serialized
 
@@ -788,3 +912,34 @@ loader sees only the expanded maps.
   deserializer layer for the micro-grammars (color / length / margin /
   linetype strings), and a loader that resolves `extends` chains and
   the additive palette merge before producing a `ThemePart`.
+
+## Considered and deferred (or rejected)
+
+- **One-knob scaling (`base_size`).** Partially exists already: every
+  built-in text size is `Rel`-chained to the root `text` element, and
+  every linewidth to the root `line`, so setting `text.size` (and
+  `line.width`) ripples through the whole theme. What does *not*
+  follow are the absolute spacings (tick lengths, legend key sizes,
+  margins) — those hang off `DEFAULT_*_PT` constants, not theme
+  fields. A per-theme root length is an internal feature request
+  first; the format would spell it `base_size: 11pt` with no other
+  change. Deferred until then.
+- **Additive relative sizes** (`+5pt` over the parent) — no internal
+  representation (`Length` is `Abs | Rel`); `0.5x` covers the common
+  case. Rejected for now.
+- **CSS-declaration strings** (`labels: "family: X; color: blue"`) —
+  a second parser inside the first, invisible to schema validation
+  and GUI editors; YAML flow maps are already nearly as terse.
+  Rejected.
+- **Geom-default inheritance** (`ellipse` ← `polygon`, `bspline` ←
+  `line`) — no such cascade exists in `GeomTheme`; fabricating it in
+  the loader would make export unable to reproduce a file. Use YAML
+  anchors for the repetition. Deferred to an internal change, if ever.
+- **Miter limit** — `kurbo::Stroke` has one; `LineElement` doesn't
+  carry it. Internal gap, not a format question; slots in as a field
+  when added.
+- **Left / right title placement for vertical scripts** — placement
+  is anatomy-level (which slot the title occupies), not theme level.
+  Out of scope until vertical-script layout exists.
+- **`text_align_to` naming** — `edge` chosen over ggplot2's `plot`;
+  the map to `AlignTo::Edge` is recorded above.

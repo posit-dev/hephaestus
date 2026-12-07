@@ -508,7 +508,7 @@ pub(crate) fn strip_slot(side: AxisSide) -> crate::composition::Slot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plot::theme::{pt, Margin, Sided};
+    use crate::plot::theme::{pt, Margin, MarginPart, Sided};
     use crate::scene::recording::{Op, RecordingScene};
 
     const DPI: f64 = 96.0;
@@ -762,7 +762,7 @@ mod tests {
         let with_margin = Theme {
             plot: crate::plot::theme::PlotTheme {
                 strip_text: Sided::new(TextElement {
-                    margin: Some(Margin::all(pt(4.0))),
+                    margin: Some(MarginPart::all(pt(4.0))),
                     ..plain
                         .plot
                         .strip_text

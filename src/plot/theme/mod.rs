@@ -59,8 +59,8 @@ pub use geom::{
     TextFitDefaults,
 };
 pub use legend::{BarTheme, Direction, KeyTheme, LegendTheme, ResolvedDirection};
-pub use length::{pt, rel, Length, Margin};
-pub use palette::{Palette, ThemeColor};
+pub use length::{pt, rel, Length, Margin, MarginPart};
+pub use palette::{Palette, PalettePart, ThemeColor};
 pub use plot::{PlotTheme, PlotThemePart, DEFAULT_LEGEND_GAP_PT, DEFAULT_LEGEND_SPACING_PT};
 pub use table::{
     FrameSide, InteriorOrientation, RegionRules, ResolvedRule, ResolvedTableCells, RulePosition,
