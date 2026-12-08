@@ -301,6 +301,12 @@ required-features = ["vello", "png"]
 name = "svg_export"
 required-features = ["svg", "vello", "png"]
 
+# A built-in theme as YAML — the exporter's canonical layout, for
+# review against the fixture.
+[[example]]
+name = "theme_export"
+required-features = ["theme-yaml"]
+
 # A table beside a plot, as both SVG and PNG — `svg` for the vector half.
 [[example]]
 name = "table"

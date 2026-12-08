@@ -4,6 +4,8 @@
 # must reproduce `Theme::default()`. Mirrors the serialization in
 # docs/theme-yaml.md.
 
+api_version: hep/v1
+
 palette:
   paper: "#ffffff"
   ink: "#000000"

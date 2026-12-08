@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_yaml::Value;
 
 use super::error::{Result, ThemeYamlError};
-use super::value::{as_bool, as_f64, as_str, Map};
+use super::value::{as_bool, as_f64, as_str, Map, Taken};
 use crate::plot::theme::{
     Direction, FontFamily, FontSpec, FontStyle, FontWeight, FontWidth, HAlign, Length, LineStyle,
     MarginPart, Palette, Rotation, ThemeColor, TitleLocation, VAlign,
@@ -883,47 +883,36 @@ fn tag4(name: &str, path: &str) -> Result<[u8; 4]> {
     Ok([b[0], b[1], b[2], b[3]])
 }
 
-/// A theme `FontSpec` from a YAML map.
-pub(crate) fn parse_font_spec(map: &mut Map, path: &str) -> Result<FontSpec> {
+/// A theme `FontSpec` from a YAML map, plus the sub-fields `null`
+/// cleared (applied after the spec cascades over the parent's).
+/// `features` / `variations` are per-tag-merging lists, so they take
+/// no reset spelling.
+pub(crate) fn parse_font_spec(map: &mut Map, path: &str) -> Result<(FontSpec, Vec<&'static str>)> {
     let mut spec = FontSpec::default();
-    if let Some(v) = map.take("family")? {
-        spec.family = Some(parse_family(v, &format!("{path}.family"))?);
+    let mut resets = Vec::new();
+    match map.take_resettable("family")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("family"),
+        Taken::Value(v) => spec.family = Some(parse_family(v, &format!("{path}.family"))?),
     }
-    if let Some(v) = map.take("weight")? {
-        spec.weight = Some(FontWeight(parse_weight(v, &format!("{path}.weight"))?));
+    match map.take_resettable("weight")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("weight"),
+        Taken::Value(v) => {
+            spec.weight = Some(FontWeight(parse_weight(v, &format!("{path}.weight"))?))
+        }
     }
-    if let Some(v) = map.take("width")? {
-        spec.width = Some(parse_font_width(v, &format!("{path}.width"))?);
+    match map.take_resettable("width")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("width"),
+        Taken::Value(v) => spec.width = Some(parse_font_width(v, &format!("{path}.width"))?),
     }
-    if let Some(v) = map.take("style")? {
-        let p = format!("{path}.style");
-        spec.style = Some(match v {
-            Value::String(s) => match s.as_str() {
-                "normal" => FontStyle::Normal,
-                "italic" => FontStyle::Italic,
-                "oblique" => FontStyle::Oblique(14.0),
-                _ => return Err(ThemeYamlError::at(&p, format!("unknown style `{s}`"))),
-            },
-            Value::Mapping(_) => {
-                let mut m = Map::track(&p, v)?;
-                let angle = m
-                    .take("oblique")?
-                    .ok_or_else(|| ThemeYamlError::at(&p, "expected an `oblique` key"))?;
-                let deg = match angle {
-                    Value::Number(_) => as_f64(angle, &p)?,
-                    Value::String(s) => s
-                        .strip_suffix("deg")
-                        .and_then(|n| n.trim().parse().ok())
-                        .ok_or_else(|| {
-                        ThemeYamlError::at(&p, "expected an angle like `10deg`")
-                    })?,
-                    _ => return Err(ThemeYamlError::at(&p, "expected an angle like `10deg`")),
-                };
-                m.finish()?;
-                FontStyle::Oblique(deg as f32)
-            }
-            _ => return Err(ThemeYamlError::at(&p, "expected a font style")),
-        });
+    match map.take_resettable("style")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("style"),
+        Taken::Value(v) => {
+            spec.style = Some(parse_font_style(v, &format!("{path}.style"))?);
+        }
     }
     if let Some(v) = map.take("features")? {
         let p = format!("{path}.features");
@@ -968,7 +957,29 @@ pub(crate) fn parse_font_spec(map: &mut Map, path: &str) -> Result<FontSpec> {
         spec.variations = variations;
     }
     map.finish()?;
-    Ok(spec)
+    Ok((spec, resets))
+}
+
+/// A `FontStyle`: a name, or `{ oblique: <degrees> }`.
+fn parse_font_style(value: &Value, path: &str) -> Result<FontStyle> {
+    match value {
+        Value::String(s) => match s.as_str() {
+            "normal" => Ok(FontStyle::Normal),
+            "italic" => Ok(FontStyle::Italic),
+            "oblique" => Ok(FontStyle::Oblique(14.0)),
+            _ => Err(ThemeYamlError::at(path, format!("unknown style `{s}`"))),
+        },
+        Value::Mapping(_) => {
+            let mut m = Map::track(path, value)?;
+            let angle = m
+                .take("oblique")?
+                .ok_or_else(|| ThemeYamlError::at(path, "expected an `oblique` key"))?;
+            let deg = parse_angle_degrees(angle, path)?;
+            m.finish()?;
+            Ok(FontStyle::Oblique(deg as f32))
+        }
+        _ => Err(ThemeYamlError::at(path, "expected a font style")),
+    }
 }
 
 // ─── Linetype ──────────────────────────────────────────────────────
@@ -1082,15 +1093,39 @@ pub(crate) fn parse_valign(value: &Value, path: &str) -> Result<VAlign> {
     )
 }
 
-/// `along | across` or a bare number of degrees.
+/// An angle in degrees: a bare number (degrees), or a string with a
+/// `deg`, `rad` or `pi` suffix — `45deg`, `0.5rad`, `1.5pi` (= 270°).
+pub(crate) fn parse_angle_degrees(value: &Value, path: &str) -> Result<f64> {
+    let expected = "expected an angle like `10deg`, `0.5rad` or `1.5pi`";
+    match value {
+        Value::Number(_) => as_f64(value, path),
+        Value::String(s) => {
+            let s = s.trim();
+            for (suffix, scale) in [
+                ("deg", 1.0),
+                ("rad", 180.0 / std::f64::consts::PI),
+                ("pi", 180.0),
+            ] {
+                if let Some(n) = s.strip_suffix(suffix) {
+                    let v: f64 = n
+                        .trim()
+                        .parse()
+                        .map_err(|_| ThemeYamlError::at(path, expected))?;
+                    return Ok(v * scale);
+                }
+            }
+            Err(ThemeYamlError::at(path, expected))
+        }
+        _ => Err(ThemeYamlError::at(path, expected)),
+    }
+}
+
+/// `along | across` or an angle (see [`parse_angle_degrees`]).
 pub(crate) fn parse_rotation(value: &Value, path: &str) -> Result<Rotation> {
     match value {
-        Value::Number(_) => Ok(Rotation::Degrees(as_f64(value, path)? as f32)),
-        _ => one_of(
-            value,
-            path,
-            &[("along", Rotation::Along), ("across", Rotation::Across)],
-        ),
+        Value::String(s) if s == "along" => Ok(Rotation::Along),
+        Value::String(s) if s == "across" => Ok(Rotation::Across),
+        _ => Ok(Rotation::Degrees(parse_angle_degrees(value, path)? as f32)),
     }
 }
 

@@ -2,11 +2,12 @@
 //! [`Theme`], per `docs/theme-yaml.md`.
 //!
 //! A file deserializes as a sparse overlay: omission means "no
-//! opinion", `blank` hides a slot (or a whole subtree), and `none` is
-//! the explicit no-color on fields that accept one. Loading merges the
-//! file over a base — `Theme::default()` when the file has no
-//! `extends` key, a built-in variant or another file when it does —
-//! baking the cascade in as it goes, since the base is right there.
+//! opinion", `blank` hides a slot (or a whole subtree), `field: null`
+//! clears a field the base sets (`none` is the color spelling of the
+//! same reset). Loading merges the file over a base —
+//! `Theme::default()` when the file has no `extends` key, a built-in
+//! variant or another file when it does — baking the cascade in as it
+//! goes, since the base is right there.
 //!
 //! The YAML parsing is `serde_yaml`'s; the color / length / margin /
 //! linetype micro-grammars are hand-written in [`scalar`].
@@ -14,6 +15,7 @@
 mod element;
 mod error;
 mod export;
+mod registry;
 mod rich;
 mod scalar;
 mod table;
@@ -25,8 +27,9 @@ use serde_yaml::Value;
 
 pub use error::ThemeYamlError;
 pub use export::{export_theme, export_theme_diff};
+pub use registry::ThemeRegistry;
 
-use element::{merge_slot, Cascade};
+use element::{merge_slot, Resettable};
 use error::Result;
 use value::Map;
 
@@ -35,29 +38,172 @@ use super::{
     PerChannel, PlotTheme, Sided, Theme, ThemeColor,
 };
 
+/// The `api_version` value this build reads. Optional in a document —
+/// the loader enforces it when present and errors on anything else,
+/// so a format change fails with a clear message rather than a later
+/// unknown-key error. The exporter always emits it.
+pub const API_VERSION: &str = "hep/v1";
+
+/// Metadata a theme document may carry about itself (`name`,
+/// `description`, `version`). Inert: parsed and handed back to the
+/// caller, never consulted during loading — nothing in the document
+/// or the theme resolves against it. A GUI theme editor reads it for
+/// display names; the exporter does not emit it, since a `Theme`
+/// does not carry it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ThemeYamlMeta {
+    /// The document's display name, if it carries one.
+    pub name: Option<String>,
+    /// A free-text description.
+    pub description: Option<String>,
+    /// A version tag — string or number in the file, held as a string.
+    pub version: Option<String>,
+}
+
+/// The source of a theme an `extends: "@name"` reference resolved
+/// to: the document text plus the directory its own path-relative
+/// `extends` resolve against (`None` inherits the extending
+/// document's directory, the right default for sources with no
+/// filesystem home).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeSource {
+    /// The referenced document's text.
+    pub source: String,
+    /// The directory its own path-relative `extends` resolve against.
+    pub dir: Option<PathBuf>,
+}
+
+impl ThemeSource {
+    /// A source with an explicit base directory.
+    pub fn new(source: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
+        Self {
+            source: source.into(),
+            dir: Some(dir.into()),
+        }
+    }
+}
+
+impl From<String> for ThemeSource {
+    /// A source with no base directory of its own.
+    fn from(source: String) -> Self {
+        Self { source, dir: None }
+    }
+}
+
+impl From<&str> for ThemeSource {
+    /// A source with no base directory of its own.
+    fn from(source: &str) -> Self {
+        Self {
+            source: source.to_string(),
+            dir: None,
+        }
+    }
+}
+
+/// A host registry resolver: maps the name of an `extends: "@name"`
+/// reference to that theme's [`ThemeSource`], or `None` when the
+/// registry doesn't hold it.
+type Resolver<'a> = &'a dyn Fn(&str) -> Option<ThemeSource>;
+
 /// Parse a theme YAML document into a [`Theme`]. `extends:` file
 /// paths resolve relative to the current working directory — use
 /// [`load_theme_file`] when the source lives on disk.
 pub fn load_theme(source: &str) -> std::result::Result<Theme, ThemeYamlError> {
+    load_source(source, None).map(|(theme, _)| theme)
+}
+
+/// [`load_theme`], also returning the document's [`ThemeYamlMeta`].
+pub fn load_theme_with_meta(
+    source: &str,
+) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
+    load_source(source, None)
+}
+
+/// [`load_theme`] with a host registry: `extends: "@name"` resolves
+/// through `resolver`, which returns the named theme's
+/// [`ThemeSource`]. A registry theme may itself extend built-ins,
+/// paths (resolved against the source's own base directory) or
+/// further `@name`s; a cycle through names is a load error.
+pub fn load_theme_with_resolver(
+    source: &str,
+    resolver: impl Fn(&str) -> Option<ThemeSource>,
+) -> std::result::Result<Theme, ThemeYamlError> {
+    load_source(source, Some(&resolver)).map(|(theme, _)| theme)
+}
+
+/// Parse a document, collecting the outermost document's metadata.
+fn load_source(
+    source: &str,
+    resolver: Option<Resolver>,
+) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
     let root: Value =
         serde_yaml::from_str(source).map_err(|e| ThemeYamlError::at("", e.to_string()))?;
     let mut stack = Vec::new();
-    load_value(&root, Path::new("."), &mut stack)
+    let mut names = Vec::new();
+    let mut meta = ThemeYamlMeta::default();
+    let theme = load_value(
+        &root,
+        Path::new("."),
+        &mut stack,
+        &mut names,
+        resolver,
+        Some(&mut meta),
+    )?;
+    Ok((theme, meta))
 }
 
 /// Read and parse a theme YAML file. `extends:` paths resolve
 /// relative to the file's own directory, recursively; a cycle is a
 /// load error.
 pub fn load_theme_file(path: impl AsRef<Path>) -> std::result::Result<Theme, ThemeYamlError> {
-    let path = path.as_ref();
+    load_file_full(path.as_ref(), None).map(|(theme, _)| theme)
+}
+
+/// [`load_theme_file`], also returning the document's
+/// [`ThemeYamlMeta`].
+pub fn load_theme_file_with_meta(
+    path: impl AsRef<Path>,
+) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
+    load_file_full(path.as_ref(), None)
+}
+
+/// [`load_theme_file`] with a host registry for `extends: "@name"`,
+/// exactly as [`load_theme_with_resolver`].
+pub fn load_theme_file_with_resolver(
+    path: impl AsRef<Path>,
+    resolver: impl Fn(&str) -> Option<ThemeSource>,
+) -> std::result::Result<Theme, ThemeYamlError> {
+    load_file_full(path.as_ref(), Some(&resolver)).map(|(theme, _)| theme)
+}
+
+/// Read, canonicalize and load one file, collecting its metadata.
+fn load_file_full(
+    path: &Path,
+    resolver: Option<Resolver>,
+) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|e| ThemeYamlError::at("", format!("cannot read {}: {e}", path.display())))?;
     let mut stack = Vec::new();
-    load_file(&canonical, &mut stack)
+    let mut names = Vec::new();
+    let mut meta = ThemeYamlMeta::default();
+    let theme = load_file(
+        &canonical,
+        &mut stack,
+        &mut names,
+        resolver,
+        Some(&mut meta),
+    )?;
+    Ok((theme, meta))
 }
 
 /// Load one canonical file, guarding against `extends` cycles.
-fn load_file(path: &Path, stack: &mut Vec<PathBuf>) -> Result<Theme> {
+fn load_file(
+    path: &Path,
+    stack: &mut Vec<PathBuf>,
+    names: &mut Vec<String>,
+    resolver: Option<Resolver>,
+    meta: Option<&mut ThemeYamlMeta>,
+) -> Result<Theme> {
     if stack.iter().any(|p| p == path) {
         let mut chain: Vec<String> = stack.iter().map(|p| p.display().to_string()).collect();
         chain.push(path.display().to_string());
@@ -72,30 +218,92 @@ fn load_file(path: &Path, stack: &mut Vec<PathBuf>) -> Result<Theme> {
         serde_yaml::from_str(&source).map_err(|e| ThemeYamlError::at("", e.to_string()))?;
     stack.push(path.to_path_buf());
     let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-    let result = load_value(&root, &dir, stack);
+    let result = load_value(&root, &dir, stack, names, resolver, meta);
     stack.pop();
     result
 }
 
-/// Parse one document: resolve the base theme, then apply every
-/// section the file sets.
-fn load_value(root: &Value, dir: &Path, stack: &mut Vec<PathBuf>) -> Result<Theme> {
+/// One metadata value as a string: `name` and `description` are
+/// strings; `version` also accepts a number.
+fn meta_string(v: &Value, key: &str) -> Result<String> {
+    match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) if key == "version" => Ok(n.to_string()),
+        _ if key == "version" => Err(ThemeYamlError::at(key, "expected a string or number")),
+        _ => Err(ThemeYamlError::at(key, "expected a string")),
+    }
+}
+
+/// The inert metadata keys of a parsed document, for the registry
+/// scan — reads the keys without validating the rest of the document.
+pub(crate) fn read_meta(root: &Value) -> Result<ThemeYamlMeta> {
+    let mut meta = ThemeYamlMeta::default();
+    let Value::Mapping(map) = root else {
+        return Ok(meta);
+    };
+    for key in ["name", "description", "version"] {
+        if let Some(v) = map.get(Value::String(key.into())) {
+            let s = meta_string(v, key)?;
+            match key {
+                "name" => meta.name = Some(s),
+                "description" => meta.description = Some(s),
+                _ => meta.version = Some(s),
+            }
+        }
+    }
+    Ok(meta)
+}
+
+/// Parse one document: resolve the base theme, collect the inert
+/// metadata keys (kept only for the outermost document), then apply
+/// every section the file sets.
+fn load_value(
+    root: &Value,
+    dir: &Path,
+    stack: &mut Vec<PathBuf>,
+    names: &mut Vec<String>,
+    resolver: Option<Resolver>,
+    mut meta: Option<&mut ThemeYamlMeta>,
+) -> Result<Theme> {
     let mut map = Map::track("", root)?;
-    let mut theme = resolve_base(&mut map, dir, stack)?;
+    // The format header is validated before anything else: a file
+    // from a newer format may give `extends` different semantics too.
+    if let Some(v) = map.take("api_version")? {
+        let s = value::as_str(v, "api_version")?;
+        if s != API_VERSION {
+            return Err(ThemeYamlError::at(
+                "api_version",
+                format!("unsupported api_version `{s}` — this build reads `{API_VERSION}`"),
+            ));
+        }
+    }
+    let mut theme = resolve_base(&mut map, dir, stack, names, resolver)?;
+    for key in ["name", "description", "version"] {
+        if let Some(v) = map.take(key)? {
+            let s = meta_string(v, key)?;
+            if let Some(meta) = &mut meta {
+                match key {
+                    "name" => meta.name = Some(s),
+                    "description" => meta.description = Some(s),
+                    _ => meta.version = Some(s),
+                }
+            }
+        }
+    }
     apply_palette(&mut theme, &mut map)?;
     let palette = theme.palette.clone();
 
     if let Some(v) = map.take("text")? {
-        theme.text = parse_required_map(v, &palette, "text", element::parse_text_element)?
-            .cascade(&theme.text);
+        let sparse = parse_required_map(v, &palette, "text", element::parse_text_element)?;
+        theme.text = element::apply_sparse(sparse, &theme.text);
     }
     if let Some(v) = map.take("line")? {
-        theme.line = parse_required_map(v, &palette, "line", element::parse_line_element)?
-            .cascade(&theme.line);
+        let sparse = parse_required_map(v, &palette, "line", element::parse_line_element)?;
+        theme.line = element::apply_sparse(sparse, &theme.line);
     }
     if let Some(v) = map.take("rect")? {
-        theme.rect = parse_required_map(v, &palette, "rect", element::parse_rect_element)?
-            .cascade(&theme.rect);
+        let sparse = parse_required_map(v, &palette, "rect", element::parse_rect_element)?;
+        theme.rect = element::apply_sparse(sparse, &theme.rect);
     }
     if let Some(v) = map.take("title")? {
         merge_slot(
@@ -160,20 +368,26 @@ fn load_value(root: &Value, dir: &Path, stack: &mut Vec<PathBuf>) -> Result<Them
 
 /// Parse a value that must be a map (the root elements are not
 /// element slots, so `blank` is not meaningful on them).
-fn parse_required_map<T: Cascade>(
+fn parse_required_map<T: element::Resettable>(
     value: &Value,
     palette: &Palette,
     path: &str,
-    parse: impl Fn(&mut Map, &Palette, &str) -> Result<T>,
-) -> Result<T> {
+    parse: impl Fn(&mut Map, &Palette, &str) -> Result<element::Sparse<T>>,
+) -> Result<element::Sparse<T>> {
     let mut map = Map::track(path, value)?;
     parse(&mut map, palette, path)
 }
 
 /// The base theme a file merges over: `Theme::default()` with no
-/// `extends` key, a built-in variant by name, or another file by
-/// path.
-fn resolve_base(map: &mut Map, dir: &Path, stack: &mut Vec<PathBuf>) -> Result<Theme> {
+/// `extends` key, a built-in variant by name, a host-registry theme
+/// by `@name`, or another file by path.
+fn resolve_base(
+    map: &mut Map,
+    dir: &Path,
+    stack: &mut Vec<PathBuf>,
+    names: &mut Vec<String>,
+    resolver: Option<Resolver>,
+) -> Result<Theme> {
     let Some(extends) = map.take("extends")? else {
         return Ok(Theme::default());
     };
@@ -190,11 +404,59 @@ fn resolve_base(map: &mut Map, dir: &Path, stack: &mut Vec<PathBuf>) -> Result<T
     if let Some(build) = builtin {
         return Ok(build());
     }
+    if let Some(at) = name.strip_prefix('@') {
+        return load_resolved(at, dir, stack, names, resolver)
+            .map_err(|e| e.prefixed(&format!("extends @{at}")));
+    }
     let path = dir.join(name);
     let canonical = std::fs::canonicalize(&path).map_err(|e| {
         ThemeYamlError::at("extends", format!("cannot read {}: {e}", path.display()))
     })?;
-    load_file(&canonical, stack).map_err(|e| e.prefixed(&format!("extends {name}")))
+    load_file(&canonical, stack, names, resolver, None)
+        .map_err(|e| e.prefixed(&format!("extends {name}")))
+}
+
+/// Resolve an `extends: "@name"` through the host registry, guarding
+/// against name cycles. The resolved document's own path-relative
+/// `extends` resolve against the extending document's directory.
+fn load_resolved(
+    at: &str,
+    dir: &Path,
+    stack: &mut Vec<PathBuf>,
+    names: &mut Vec<String>,
+    resolver: Option<Resolver>,
+) -> Result<Theme> {
+    let Some(resolver) = resolver else {
+        return Err(ThemeYamlError::at(
+            "extends",
+            format!(
+                "`@{at}` names a host-registry theme, but no resolver was given — \
+                 use load_theme_with_resolver"
+            ),
+        ));
+    };
+    let Some(theme_source) = resolver(at) else {
+        return Err(ThemeYamlError::at(
+            "extends",
+            format!("unknown theme `@{at}` — the registry returned nothing for it"),
+        ));
+    };
+    let dir = theme_source.dir.unwrap_or_else(|| dir.to_path_buf());
+    let source = theme_source.source;
+    if names.iter().any(|n| n == at) {
+        let mut chain: Vec<String> = names.iter().map(|n| format!("@{n}")).collect();
+        chain.push(format!("@{at}"));
+        return Err(ThemeYamlError::at(
+            "extends",
+            format!("extends cycle: {}", chain.join(" → ")),
+        ));
+    }
+    let root: Value =
+        serde_yaml::from_str(&source).map_err(|e| ThemeYamlError::at("", e.to_string()))?;
+    names.push(at.to_string());
+    let result = load_value(&root, &dir, stack, names, Some(resolver), None);
+    names.pop();
+    result
 }
 
 /// Parse the `palette` block and apply it to the theme's palette:
@@ -580,12 +842,12 @@ fn parse_per_channel(
 /// A `Sided` container — `{ all, x: { top, bottom }, y: { left,
 /// right } }` with `theta` / `radius` aliases and side keys accepted
 /// at the top level for the "every bottom strip" case.
-fn parse_sided<T: Cascade>(
+fn parse_sided<T: Resettable>(
     sided: &mut Sided<T>,
     value: &Value,
     palette: &Palette,
     path: &str,
-    parse: impl Fn(&mut Map, &Palette, &str) -> Result<T> + Copy,
+    parse: impl Fn(&mut Map, &Palette, &str) -> Result<element::Sparse<T>> + Copy,
 ) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_sided(sided);
@@ -801,21 +1063,25 @@ fn parse_axis_theme_map_scoped(
         ("tick_gap", &mut axis.tick_gap),
         ("title_gap", &mut axis.title_gap),
     ] {
-        if let Some(v) = map.take(key)? {
-            *slot = Some(scalar::parse_length(v, &format!("{path}.{key}"))?);
+        match map.take_resettable(key)? {
+            value::Taken::Absent => {}
+            value::Taken::Reset => *slot = None,
+            value::Taken::Value(v) => {
+                *slot = Some(scalar::parse_length(v, &format!("{path}.{key}"))?)
+            }
         }
     }
-    if let Some(v) = map.take("title_location")? {
-        axis.title_location = Some(scalar::parse_title_location(
-            v,
-            &format!("{path}.title_location"),
-        )?);
-    }
-    if let Some(v) = map.take("label_location")? {
-        axis.label_location = Some(scalar::parse_title_location(
-            v,
-            &format!("{path}.label_location"),
-        )?);
+    for (key, slot) in [
+        ("title_location", &mut axis.title_location),
+        ("label_location", &mut axis.label_location),
+    ] {
+        match map.take_resettable(key)? {
+            value::Taken::Absent => {}
+            value::Taken::Reset => *slot = None,
+            value::Taken::Value(v) => {
+                *slot = Some(scalar::parse_title_location(v, &format!("{path}.{key}"))?)
+            }
+        }
     }
     Ok(())
 }
@@ -983,16 +1249,21 @@ fn parse_strip(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result
 }
 
 /// A tri-state `Option<ThemeColor>` field on a geom default: key
-/// absent leaves the base, `none` sets `None`, a color sets `Some`.
+/// absent leaves the base, `none` or `null` sets `None`, a color sets
+/// `Some`.
 fn take_geom_color(
     map: &mut Map,
     key: &str,
     palette: &Palette,
     path: &str,
 ) -> Result<Option<Option<ThemeColor>>> {
-    map.take(key)?
-        .map(|v| scalar::parse_color_or_none(v, palette, &format!("{path}.{key}")))
-        .transpose()
+    match map.take_resettable(key)? {
+        value::Taken::Absent => Ok(None),
+        value::Taken::Reset => Ok(Some(None)),
+        value::Taken::Value(v) => {
+            scalar::parse_color_or_none(v, palette, &format!("{path}.{key}")).map(Some)
+        }
+    }
 }
 
 /// Stroke-only geom defaults (`line`, `segment`, `bspline`).

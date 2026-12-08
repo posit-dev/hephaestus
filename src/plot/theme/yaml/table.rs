@@ -6,7 +6,7 @@ use serde_yaml::Value;
 use super::element::{merge_slot, parse_line_element, parse_rect_element, parse_text_element};
 use super::error::Result;
 use super::scalar;
-use super::value::Map;
+use super::value::{self, Map};
 use crate::plot::theme::{
     Alternating, Element, Palette, RegionRules, TableCellTheme, TableHeading, TableRules,
     TableTheme,
@@ -175,12 +175,16 @@ fn parse_cell_theme(
             parse_rect_element,
         )?;
     }
-    if let Some(v) = map.take("padding")? {
-        let part = scalar::parse_margin_part(v, &format!("{path}.padding"))?;
-        cell.padding = Some(match cell.padding {
-            Some(existing) => part.cascade(&existing),
-            None => part,
-        });
+    match map.take_resettable("padding")? {
+        value::Taken::Absent => {}
+        value::Taken::Reset => cell.padding = None,
+        value::Taken::Value(v) => {
+            let part = scalar::parse_margin_part(v, &format!("{path}.padding"))?;
+            cell.padding = Some(match cell.padding {
+                Some(existing) => part.cascade(&existing),
+                None => part,
+            });
+        }
     }
     map.finish()?;
     Ok(())

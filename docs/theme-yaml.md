@@ -32,8 +32,136 @@ concrete `Theme` by merging the part over a base:
 - No `extends` key → merged over `Theme::default()`.
 - `extends: <name>` → merged over that built-in variant (`default`,
   `dark`, `minimal`, `classic`, `bw`, `void`).
+- `extends: "@name"` → merged over a theme from the **host
+  registry**: `load_theme_with_resolver` takes a resolver mapping the
+  name to source text. The `@` sigil keeps the host namespace apart
+  from built-ins and paths, so a document reads standalone. A
+  registry theme may itself extend a built-in, a path (resolved
+  against the extending document's directory) or another `@name`;
+  cycles through names are a load error. This is how an application
+  (a GUI theme editor, a brand theme suite) gives its themes stable
+  names without the format owning a search path.
 - `extends: <path>` → merged over another theme file (relative to the
   extending file), resolved recursively. Cycles are a load error.
+
+### Format version
+
+A document may declare the format it is written against with one
+top-level key:
+
+```yaml
+api_version: hep/v1
+```
+
+The key is **optional to write, enforced when present**: the loader
+validates it before anything else (a newer format may give even
+`extends` different semantics) and rejects any other value with
+`unsupported api_version "…" — this build reads "hep/v1"`. That
+enforcement is the point of having the key at all — because unknown
+*keys* are load errors in this format, any additive change later is
+breaking for older loaders, and the header is what turns that
+breakage into a clear, actionable message instead of a confusing
+one. The exporter always emits it; `plot::theme::API_VERSION` holds
+the value the build reads. (`hep/v1` is the *format's* version —
+unrelated to the crate version, and to the inert `version:` metadata
+key, which is the theme's own.)
+
+### Versioning policy
+
+The version string is `hep/vMAJOR` or `hep/vMAJOR.MINOR`. The two
+components make different promises:
+
+- **Major** (`hep/v1` → `hep/v2`) — a change that alters what an
+  existing document *means*: removing or renaming a key, narrowing a
+  value grammar, changing cascade or merge semantics, changing what
+  `blank` / `inherit` / `none` do, or changing resolution such that a
+  v1 file loads to a different `Theme`. A loader rejects any major it
+  does not know, full stop.
+- **Minor** (`hep/v1` → `hep/v1.1`) — a purely additive change: a new
+  optional key, a new enum word, a new color-grammar function, a new
+  section, a new metadata key. Also a *relaxation*: accepting input
+  the format previously rejected (as when `slot: inherit` was added).
+  Every document valid at 1.x is valid with identical meaning at
+  1.(x+1). (The `slot: inherit` spelling and `field: null` resets were
+  both such relaxations — input earlier builds rejected.)
+
+The loader contract follows:
+
+- **New loader, old file — guaranteed.** A loader that knows 1.y
+  reads every `hep/v1.x` file with x ≤ y identically to a 1.x loader.
+  Within a major version, old files never need migrating; a major
+  bump is the only thing that can invalidate one.
+- **Old loader, new file — not guaranteed, but explicit.** This
+  format errors on unknown keys by design (that is what catches
+  typos), so a 1.0 loader cannot promise to read a 1.1 file that uses
+  1.1's additions. What it *must* do is reject an `api_version` newer
+  than it knows up front, with the unsupported-version message —
+  never a cascade of unknown-key errors that hide the real cause.
+  Permissive reading of newer-minor files is deliberately *not* the
+  contract: silently dropping a user's keys is worse than refusing
+  the file.
+- **Comparison.** A loader parses `hep/vMAJOR[.MINOR]` and rejects a
+  document whose major differs from its own, or whose minor exceeds
+  its own. The current build knows exactly `hep/v1`, so it rejects
+  `hep/v1.1` (newer minor), `hep/v2` (newer major) and anything not
+  of this shape.
+- **The crate's release cycle is independent.** `api_version` changes
+  only when the format changes — a hephaestus release may add
+  features without touching it, and a `hep/v2` need not coincide with
+  a crate major version.
+- **The exporter** always emits the newest version it knows how to
+  write (today: `hep/v1`). If a future format version coexists with
+  readers that only know an older one, the exporter is where a
+  `--format-version` downgrade would live.
+
+One corner worth stating: a `ThemeRegistry` folder may mix format
+versions — registration indexes metadata only, and each theme is
+validated against `api_version` when a document actually loads it,
+so a too-new file in the folder breaks only the themes that extend
+it, with the same up-front error.
+
+### Document metadata
+
+A document may name itself with three **inert** keys at the top
+level — parsed and returned to the caller (`load_theme_with_meta` /
+`load_theme_file_with_meta` yield them beside the `Theme`), never
+consulted during loading:
+
+```yaml
+name: Corporate dark
+description: Brand theme for slide decks
+version: 1.2
+```
+
+Nothing resolves against them (`extends` looks at names a host
+registers, not at what a file calls itself), and the exporter does
+not emit them, since a `Theme` does not carry them. They exist so a
+theme picker can show a display name without reading the filename.
+
+### The folder registry
+
+The standard host registry is `ThemeRegistry`: a directory of drop-in
+theme files, indexed by the `name:` each file gives itself — the
+filename is freeform. `ThemeRegistry::load_dir` scans one level of
+`*.yaml` / `*.yml` and builds the name → theme index; a file without
+a `name:` is not registered (it stays extendable by path).
+Registration rejects names that would be unreachable — a duplicate, a
+built-in variant's name, a leading `@` — naming the offending files.
+
+```rust
+let registry = ThemeRegistry::load_dir("~/.config/myapp/themes")?;
+registry.entries()                 // (name, metadata) pairs, sorted — a theme picker
+registry.load("corporate dark")    // apply a theme by name
+registry.resolver()                // plug into load_theme_with_resolver,
+                                   // so user documents can extends: "@name"
+```
+
+A registry theme's own `extends` resolves against the registry folder
+for paths and against the registry for `@name`s, so chained themes
+live side by side. The registry is a snapshot; rescan to pick up
+files dropped in later. It is a native-only API (`std::fs`) — a wasm
+host builds the same index from fetched sources through
+`load_theme_with_resolver` directly.
 
 Multi-file themes are a local-development convenience. Sharing a theme
 means shipping its **flattened** form: the export's *full* shape (see
@@ -58,13 +186,42 @@ slot. A theme that wants `Inherit` where its base has `Set` or
 `Blank` must say so — this is also the spelling the exporter emits
 for exactly that state.
 
-YAML `null` is an **error** everywhere. It reads as "unset," which
-omission already says, and the one place a meaningful "no value" is
-needed — `Option<ThemeColor>` *fields* like `RectElement::fill` — gets
-an explicit word instead: `fill: none`. `none` is the
-"transparent / not rendered" terminal value; an omitted `fill` is a
-cascade hole. This mirrors the `Some(None)` vs `None` distinction the
-Rust cascade relies on, without exposing YAML readers to it.
+### Clearing a field the base sets: `field: null`
+
+Omission, `blank` and `inherit` cover the slot level. One level down,
+inside a `Set` map, every field the base may set has the analogous
+tri-state:
+
+| YAML | effect |
+|---|---|
+| key absent | no opinion — the base's field cascades through |
+| `field: null` | **reset** — clear the field to `None`, dropping the base's value |
+| `field: <value>` | set — override the base's field |
+
+A reset field resolves onward at draw time exactly as an unset one
+does — through the parent elements to the concrete defaults — so
+`title: { size: null }` reads "the title has no size opinion of its
+own," which is a different struct from the base's pinned size, not a
+hidden title. On color fields the reset has a dedicated word:
+`fill: none` (the "transparent / not rendered" terminal value);
+`null` is accepted as a synonym so the rule "null clears" is uniform.
+This mirrors the `Some(None)` vs `None` distinction the Rust cascade
+relies on, without exposing YAML readers to it — and it is what lets
+built-ins like `classic()` (unpinned table text colors) and `void()`
+(cleared axis fields) round-trip through an export exactly.
+
+Resets apply everywhere a sparse `Option` field parses: the element
+fields (`size`, `color`, `font.weight`, …), the typed axis fields
+(`tick_length`, `title_location`, …), table cell `padding`, and the
+geom-default colors. Three spots merge rather than replace on load
+and so take no reset: a `RectElement`'s per-side border arrays (a set
+array replaces wholesale and round-trips; clearing the whole array has
+no spelling), a `FontSpec`'s `features` / `variations` lists (per-tag
+merge; removing a base's tag has no spelling), and rich-text selector
+fields (the exporter falls back to `base: empty` when a diff is
+inexpressible there). Elsewhere `null` remains an **error** — on
+slots, margins, and plain scalars it reads as "unset," which omission
+already says.
 
 ### Blanking whole subtrees
 
@@ -198,7 +355,7 @@ One string grammar covering every `ThemeColor` variant:
 | `mix(a, b, 0.4)` | `Mix(a, b, t, Srgb)` — args are any color expression |
 | `mix(a, b, 0.4, oklab)` | `Mix` in the named `ColorSpace` (trailing, optional) |
 | `alpha(ink, 0.5)` | `Alpha(inner, 0.5)` |
-| `none` | "no color" (only on `Option<ThemeColor>` fields) |
+| `none` | "no color" — the reset spelling on `Option<ThemeColor>` fields (`null` is a synonym) |
 
 A bare identifier in color position resolves in this order: palette
 anchor (`paper` / `ink` / `accent`) → entry of the effective palette's
@@ -232,7 +389,8 @@ font:
   family: "Inter"            # or a comma-separated string, split on commas
   weight: 600                # 100..=900, or names: thin … regular, bold, black
   width: 87.5                # percentage, or names: condensed, expanded, …
-  style: italic              # normal | italic | oblique, or { oblique: 10deg }
+  style: italic              # normal | italic | oblique, or { oblique: 10deg } —
+                             # the angle takes the same suffixes as `angle` (below)
   features: { tnum: true, smcp: false }    # OpenType feature tags
   variations: { opsz: 14 }                 # variable-font axes
 ```
@@ -275,6 +433,22 @@ panel:
       width: [0, 1pt]         # top/bottom 0, left/right 1pt
 ```
 
+A side set to `blank` draws no border there — sugar for `width: 0`:
+
+```yaml
+panel:
+  border:
+    sides:
+      bottom: blank           # every side but the bottom
+```
+
+The shorthand list also works one level up, directly on the element's
+`color`, `width` and `style` — `border: { color: [blue, red] }` is
+`sides: { color: [blue, red] }` spelled shorter. `linetype` is the
+exception at that level: a sequence there is already an inline dash
+pattern (`linetype: [4pt, 2pt]`), so per-side linetype lists live
+under `sides:` only.
+
 A side that is absent from `sides` falls back to the scalar fields,
 exactly like a `None` slot in the internal arrays — including the
 re-anchoring rule (a layer that sets a scalar width re-anchors its
@@ -283,8 +457,7 @@ unset sides).
 ### Enums
 
 Lowercase strings: `align: start | center | end`,
-`valign: top | middle | bottom`, `angle: along | across | 45`
-(degrees, bare number), `style: single | double`,
+`valign: top | middle | bottom`, `style: single | double`,
 `cap: butt | round | square`, `join: miter | round | bevel`,
 `text_align_to: panel | edge`,
 `title_location` / `label_location: outside | inside`,
@@ -296,7 +469,10 @@ column) and `edge` → `AlignTo::Edge` (align to the figure edge, i.e.
 the full plot interior). `angle: along | across` needs no context from
 the author: the chrome renderer supplies the surface's baseline
 direction at draw time (0° / 90° on straight axis sides, the arc
-tangent on polar baselines).
+tangent on polar baselines). A fixed angle is a bare number of degrees
+or a string with a `deg`, `rad` or `pi` suffix — `45`, `45deg`,
+`0.5rad`, `1.5pi` (= 270°); the font style's `{ oblique: … }` takes
+the same spellings.
 
 ## Cascade containers
 
@@ -417,6 +593,8 @@ would replace them.
 
 ```yaml
 # Theme::default() — mirrors ggplot2's theme_gray().
+
+api_version: hep/v1
 
 palette:
   paper: "#ffffff"
@@ -933,12 +1111,13 @@ loader sees only the expanded maps.
   `extends` — what a GUI writes when the user started from `bw` and
   moved two sliders). Emission is canonical key order with the
   default-theme serialization above as the layout reference; comments
-  are not preserved. Three losses are inherent to the format:
-  concrete colors emit as 8-bit hex and quantize on re-load; clearing
-  a *field* the base sets has no spelling (an `Inherit` slot has one
-  — `slot: inherit` — but a `None` field inside a `Set` does not, so
-  e.g. `classic()`'s unpinned table colors round-trip to the base's
-  values, which resolve identically at draw time); and
+  are not preserved. Cleared fields spell `null` (`none` on colors),
+  so every built-in variant — `classic()`'s unpinned table colors and
+  `void()`'s cleared axis fields included — round-trips exactly. The
+  remaining losses are inherent to the format: concrete colors emit as
+  8-bit hex and quantize on re-load; the three merge-not-replace spots
+  listed under "Clearing a field the base sets" (border arrays,
+  feature / variation lists, rich-text selector fields); and
   `Sided::by_channel` has no spelling, since the loader only writes
   `all` and the per-(channel, side) leaves.
 - **Implementation surface** — the `theme-yaml` cargo feature:

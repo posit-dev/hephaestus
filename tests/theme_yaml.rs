@@ -2,7 +2,8 @@
 #![cfg(feature = "theme-yaml")]
 
 use hephaestus::plot::theme::{
-    load_theme, load_theme_file, Element, HAlign, Length, Theme, ThemeColor,
+    load_theme, load_theme_file, load_theme_with_resolver, Element, HAlign, Length, Theme,
+    ThemeColor, ThemeRegistry, ThemeSource,
 };
 
 /// The serialized `Theme::default()` from `docs/theme-yaml.md` must
@@ -380,28 +381,23 @@ fn quantize_anchors(theme: &mut Theme) {
 }
 
 /// A full export of every built-in variant loads back to the same
-/// theme (anchors modulo 8-bit quantization) — except `classic()`
-/// and `void()`, which clear fields the default theme sets (a `None`
-/// field where the base holds a `Some` has no spelling; the field
-/// still resolves to the same value at draw time). For those the
-/// test asserts the fixed point instead: one canonicalization, then
-/// stable.
+/// theme (anchors modulo 8-bit quantization) — including `classic()`
+/// and `void()`, whose cleared fields spell `null` / `none`.
 #[test]
 fn full_export_round_trips_builtins() {
-    for build in [Theme::default, Theme::dark, Theme::minimal, Theme::bw] {
+    for build in [
+        Theme::default,
+        Theme::dark,
+        Theme::minimal,
+        Theme::bw,
+        Theme::classic,
+        Theme::void,
+    ] {
         let mut expected = build();
         quantize_anchors(&mut expected);
         let yaml = hephaestus::plot::theme::export_theme(&expected);
         let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
         assert_eq!(loaded, expected, "\n\nexported:\n{yaml}");
-    }
-    for build in [Theme::classic, Theme::void] {
-        let mut theme = build();
-        quantize_anchors(&mut theme);
-        let export = hephaestus::plot::theme::export_theme;
-        let once = load_theme(&export(&theme)).unwrap();
-        let twice = load_theme(&export(&once)).unwrap();
-        assert_eq!(once, twice, "\n\nexported:\n{}", export(&once));
     }
 }
 
@@ -411,6 +407,178 @@ fn full_export_round_trips_builtins() {
 fn inherit_spelling_resets_slot() {
     let theme = load_theme("table: { footnote: inherit }\n").unwrap();
     assert!(theme.table.footnote.is_inherit());
+}
+
+// ─── Field resets (null / none) ────────────────────────────────────
+
+/// `field: null` clears a field the base sets — on the root elements,
+/// inside a slot, and on a font sub-field.
+#[test]
+fn null_resets_a_field_the_base_sets() {
+    let default = Theme::default();
+    // The root text is fully populated — every reset below starts
+    // from a `Some`.
+    assert!(default.text.size_pt.is_some() && default.text.color.is_some());
+    let theme = load_theme("text: { size: null }\n").unwrap();
+    assert_eq!(theme.text.size_pt, None);
+    let theme = load_theme("text: { color: null }\n").unwrap();
+    assert_eq!(theme.text.color, None);
+
+    // Inside an element slot the same applies, post-cascade.
+    let default_title = default.title.as_set().unwrap();
+    assert!(default_title.size_pt.is_some() && default_title.font.weight.is_some());
+    let theme = load_theme("title: { size: null }\n").unwrap();
+    assert_eq!(theme.title.as_set().unwrap().size_pt, None);
+    let theme = load_theme("title: { font: { weight: null } }\n").unwrap();
+    assert_eq!(theme.title.as_set().unwrap().font.weight, None);
+}
+
+/// `none` is the color spelling of the reset; `null` is accepted too.
+#[test]
+fn none_resets_a_color_the_base_sets() {
+    let default = Theme::default();
+    let axis_text = default.plot.axis.all.text.as_set().unwrap();
+    assert!(axis_text.color.is_some());
+    for spelling in ["none", "null"] {
+        let theme = load_theme(&format!(
+            "plot: {{ axis: {{ all: {{ text: {{ color: {spelling} }} }} }} }}\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            theme.plot.axis.all.text.as_set().unwrap().color,
+            None,
+            "{spelling}"
+        );
+    }
+    // And on the terminal no-color field, an outline a parent set.
+    let theme = load_theme("text: { text_stroke: red }\ntitle: { text_stroke: none }\n").unwrap();
+    assert_eq!(theme.title.as_set().unwrap().text_stroke, None);
+    assert!(theme.text.text_stroke.is_some());
+}
+
+/// The typed axis fields take `null` too.
+#[test]
+fn null_resets_axis_typed_fields() {
+    let default = Theme::default();
+    assert!(default.plot.axis.all.tick_length.is_some());
+    let theme = load_theme("plot: { axis: { all: { tick_length: null } } }\n").unwrap();
+    assert_eq!(theme.plot.axis.all.tick_length, None);
+}
+
+/// A table cell's sparse padding resets with `null`.
+#[test]
+fn null_resets_table_cell_padding() {
+    let default = Theme::default();
+    assert!(default.table.heading.all.padding.is_some());
+    let theme = load_theme("table: { heading: { all: { padding: null } } }\n").unwrap();
+    assert_eq!(theme.table.heading.all.padding, None);
+}
+
+/// A geom color accepts `null` alongside `none` — both pin the
+/// channel-or-nothing state.
+#[test]
+fn null_resets_geom_color() {
+    assert!(Theme::default().plot.geom.point.fill.is_some());
+    for spelling in ["none", "null"] {
+        let theme = load_theme(&format!(
+            "plot: {{ geom: {{ point: {{ fill: {spelling} }} }} }}\n"
+        ))
+        .unwrap();
+        assert_eq!(theme.plot.geom.point.fill, None, "{spelling}");
+    }
+}
+
+/// A diff export spells a cleared field `null` and loads back to the
+/// modified theme.
+#[test]
+fn diff_export_spells_cleared_fields() {
+    let mut theme = Theme::bw();
+    let mut title = theme.title.as_set().cloned().unwrap_or_default();
+    title.size_pt = None;
+    theme.title = Element::Set(title);
+    let mut grid = theme
+        .plot
+        .panel_grid_major
+        .all
+        .as_set()
+        .cloned()
+        .unwrap_or_default();
+    grid.color = None;
+    theme.plot.panel_grid_major.all = Element::Set(grid);
+    let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &Theme::bw(), "bw");
+    assert!(yaml.contains("size: null"), "{yaml}");
+    assert!(yaml.contains("color: none"), "{yaml}");
+    let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
+}
+
+// ─── Angles and border shorthands ──────────────────────────────────
+
+/// `angle` takes a `deg`, `rad` or `pi` suffix alongside a bare
+/// number of degrees; the font style's `oblique` shares the grammar.
+#[test]
+fn angle_accepts_unit_suffixes() {
+    use hephaestus::plot::theme::{FontStyle, Rotation};
+    for (spelling, deg) in [
+        ("45", 45.0),
+        ("45deg", 45.0),
+        ("0.5rad", 28.647_89),
+        ("1.5pi", 270.0),
+    ] {
+        let theme = load_theme(&format!("title: {{ angle: {spelling} }}\n")).unwrap();
+        let Rotation::Degrees(d) = theme.title.as_set().unwrap().angle.unwrap() else {
+            panic!("{spelling} did not parse as degrees");
+        };
+        assert!((d - deg).abs() < 1e-4, "{spelling}: {d} vs {deg}");
+    }
+    let theme = load_theme("title: { font: { style: { oblique: 0.25pi } } }\n").unwrap();
+    let FontStyle::Oblique(d) = theme.title.as_set().unwrap().font.style.unwrap() else {
+        panic!("oblique did not parse");
+    };
+    assert!((d - 45.0).abs() < 1e-4);
+}
+
+/// A 1–4 entry list on a rect element's `color` / `width` / `style`
+/// expands into the per-side border arrays, exactly like under
+/// `sides:`.
+#[test]
+fn rect_border_fields_take_side_shorthand_lists() {
+    use hephaestus::plot::theme::LineStyle;
+    let theme = load_theme(
+        "plot: { panel: { border: { color: [blue, red], width: [0, 1pt], style: [double, single] } } }\n",
+    )
+    .unwrap();
+    let border = theme.plot.panel_border.as_set().unwrap();
+    let colors = border.border_colors.as_ref().unwrap();
+    assert_eq!(colors[0], colors[2]);
+    assert_eq!(colors[1], colors[3]);
+    assert_ne!(colors[0], colors[1]);
+    assert_eq!(
+        border.border_widths_pt.unwrap(),
+        [
+            Some(Length::Abs(0.0)),
+            Some(Length::Abs(1.0)),
+            Some(Length::Abs(0.0)),
+            Some(Length::Abs(1.0))
+        ]
+    );
+    let styles = border.border_styles.unwrap();
+    assert_eq!(styles[0], Some(LineStyle::Double));
+    assert_eq!(styles[1], Some(LineStyle::Single));
+}
+
+/// `blank` on a border side suppresses that side only; the other
+/// sides keep falling back to the scalar fields.
+#[test]
+fn blank_on_a_border_side() {
+    let theme = load_theme(
+        "plot: { panel: { border: { color: ink, width: 1pt, sides: { bottom: blank } } } }\n",
+    )
+    .unwrap();
+    let border = theme.plot.panel_border.as_set().unwrap();
+    let widths = border.border_widths_pt.unwrap();
+    assert_eq!(widths[2], Some(Length::Abs(0.0)));
+    assert_eq!(widths[0], None);
 }
 
 /// A diff export carries only the changed fields, and loading it
@@ -434,7 +602,10 @@ fn diff_export_round_trips() {
     theme.title = Element::Set(title);
     let base = Theme::bw();
     let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &base, "bw");
-    assert!(yaml.starts_with("extends: bw\n"), "{yaml}");
+    assert!(
+        yaml.starts_with("api_version: hep/v1\nextends: bw\n"),
+        "{yaml}"
+    );
     // Two tweaks plus the title's inherited-fields — a handful of
     // lines, nowhere near a full serialization.
     assert!(yaml.lines().count() < 20, "{yaml}");
@@ -450,4 +621,228 @@ fn default_export_matches_fixture() {
     let fixture = load_theme_file("tests/fixtures/theme_default.yaml").unwrap();
     let exported = load_theme(&hephaestus::plot::theme::export_theme(&Theme::default())).unwrap();
     assert_eq!(exported, fixture);
+}
+
+// ─── Host registry (@name) and document metadata ───────────────────
+
+/// `extends: "@name"` resolves through the host's resolver, and the
+/// resolved theme may itself extend a built-in or another `@name`.
+#[test]
+fn at_name_resolves_through_registry() {
+    let registry = |name: &str| match name {
+        "corp" => Some(ThemeSource::from(
+            r##"
+extends: minimal
+palette: { accent: "#ff0000" }
+text: { size: 20pt }
+"##,
+        )),
+        "dept" => Some(ThemeSource::from(
+            r#"extends: "@corp"
+title: { align: center }
+"#,
+        )),
+        _ => None,
+    };
+    let theme = load_theme_with_resolver(r##"extends: "@corp""##, registry).unwrap();
+    assert_eq!(
+        theme.palette.accent,
+        hephaestus::color::Color::from_rgba8(0xff, 0, 0, 255)
+    );
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(20.0)));
+    // A registry theme with no fill override is the minimal base's.
+    assert!(theme.plot.panel_background.is_blank());
+    // Names nest: the document extends a theme that extends another.
+    let theme = load_theme_with_resolver(r#"extends: "@dept""#, registry).unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(20.0)));
+    assert_eq!(theme.title.as_set().unwrap().align, Some(HAlign::Center));
+}
+
+/// A `@name` the registry doesn't hold — and any `@name` at all
+/// without a resolver — is a load error, not a path lookup.
+#[test]
+fn unknown_at_name_errors() {
+    let err = load_theme(r#"extends: "@corp""#).unwrap_err();
+    assert!(
+        err.to_string().contains("no resolver"),
+        "unexpected error: {err}"
+    );
+    let err = load_theme_with_resolver(r#"extends: "@corp""#, |_| None).unwrap_err();
+    assert!(
+        err.to_string().contains("unknown theme `@corp`"),
+        "unexpected error: {err}"
+    );
+}
+
+/// A cycle through registry names is a load error naming the chain.
+#[test]
+fn at_name_cycle_errors() {
+    let registry = |name: &str| match name {
+        "a" => Some(ThemeSource::from(r#"extends: "@b""#)),
+        "b" => Some(ThemeSource::from(r#"extends: "@a""#)),
+        _ => None,
+    };
+    let err = load_theme_with_resolver(r#"extends: "@a""#, registry).unwrap_err();
+    assert!(
+        err.to_string().contains("extends cycle: @a → @b → @a"),
+        "unexpected error: {err}"
+    );
+}
+
+/// `name` / `description` / `version` parse as inert metadata:
+/// accepted by every entry point, returned by the `_with_meta`
+/// variants, never consulted during loading.
+#[test]
+fn document_metadata_parses() {
+    let source = r#"
+name: Corporate dark
+description: Brand theme for slide decks
+version: 1.2
+text: { size: 13pt }
+"#;
+    let (theme, meta) = hephaestus::plot::theme::load_theme_with_meta(source).unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(13.0)));
+    assert_eq!(meta.name.as_deref(), Some("Corporate dark"));
+    assert_eq!(
+        meta.description.as_deref(),
+        Some("Brand theme for slide decks")
+    );
+    assert_eq!(meta.version.as_deref(), Some("1.2"));
+    // The plain entry points accept the keys and discard them.
+    let theme = load_theme(source).unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(13.0)));
+}
+
+// ─── Folder registry ───────────────────────────────────────────────
+
+/// Write `(file_stem, contents)` pairs as `.yaml` files into a fresh
+/// temp directory and return its path.
+fn registry_dir(tag: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("heph-theme-registry-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for (stem, contents) in files {
+        std::fs::write(dir.join(format!("{stem}.yaml")), contents).unwrap();
+    }
+    dir
+}
+
+/// The registry indexes by the `name:` key — not the filename — and
+/// `entries()` is the picker listing; `load()` applies the theme.
+#[test]
+fn registry_indexes_by_embedded_name() {
+    let dir = registry_dir(
+        "basic",
+        &[
+            (
+                "whatever-file-name",
+                "name: Corporate\ndescription: Brand look\nversion: 2\ntext: { size: 17pt }\n",
+            ),
+            ("unnamed", "text: { size: 30pt }\n"),
+        ],
+    );
+    let registry = ThemeRegistry::load_dir(&dir).unwrap();
+    let listed: Vec<_> = registry.entries().collect();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].0, "Corporate");
+    assert!(listed[0].2.ends_with("whatever-file-name.yaml"));
+    assert_eq!(listed[0].1.description.as_deref(), Some("Brand look"));
+    assert_eq!(listed[0].1.version.as_deref(), Some("2"));
+
+    let theme = registry.load("Corporate").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(17.0)));
+    let err = registry.load("unnamed").unwrap_err();
+    assert!(err.to_string().contains("unknown theme"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Duplicate names, built-in collisions and `@`-prefixed names are
+/// registration errors naming the offending files.
+#[test]
+fn registry_rejects_unreachable_names() {
+    let dir = registry_dir("dup", &[("a", "name: Same\n"), ("b", "name: Same\n")]);
+    let err = ThemeRegistry::load_dir(&dir).unwrap_err();
+    assert!(
+        err.to_string().contains("duplicate theme name `Same`"),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+
+    let dir = registry_dir("builtin", &[("x", "name: bw\n")]);
+    let err = ThemeRegistry::load_dir(&dir).unwrap_err();
+    assert!(err.to_string().contains("built-in"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+
+    let dir = registry_dir("atsign", &[("x", "name: \"@foo\"\n")]);
+    let err = ThemeRegistry::load_dir(&dir).unwrap_err();
+    assert!(err.to_string().contains("starts with `@`"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A registry theme's path-relative `extends` resolves against the
+/// registry folder, and its `@name` extends against the registry —
+/// from both `load()` and a document loaded with `resolver()`.
+#[test]
+fn registry_base_dirs_and_chains() {
+    let dir = registry_dir(
+        "chains",
+        &[
+            ("base", "text: { size: 13pt }\n"),
+            (
+                "mid",
+                "name: mid\nextends: base.yaml\ntitle: { align: end }\n",
+            ),
+            (
+                "top",
+                "name: top\nextends: \"@mid\"\ncaption: { align: end }\n",
+            ),
+        ],
+    );
+    let registry = ThemeRegistry::load_dir(&dir).unwrap();
+
+    let theme = registry.load("top").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(13.0)));
+    assert_eq!(theme.title.as_set().unwrap().align, Some(HAlign::End));
+    assert_eq!(theme.caption.as_set().unwrap().align, Some(HAlign::End));
+
+    // A document from elsewhere referencing the registry by name.
+    let theme = load_theme_with_resolver(r#"extends: "@top""#, registry.resolver()).unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(13.0)));
+
+    // Self-extension through the registry is a cycle, not recursion.
+    let dir2 = registry_dir("selfref", &[("x", "name: loopy\nextends: \"@loopy\"\n")]);
+    let registry = ThemeRegistry::load_dir(&dir2).unwrap();
+    let err = registry.load("loopy").unwrap_err();
+    assert!(err.to_string().contains("cycle"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+// ─── Format header ─────────────────────────────────────────────────
+
+/// `api_version: hep/v1` is accepted; anything else is a load error
+/// naming the supported version. Exports always carry the header.
+#[test]
+fn api_version_validated() {
+    let theme = load_theme("api_version: hep/v1\ntext: { size: 14pt }\n").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(14.0)));
+
+    let err = load_theme("api_version: hep/v2\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported api_version `hep/v2` — this build reads `hep/v1`"),
+        "{err}"
+    );
+    let err = load_theme("api_version: 3\n").unwrap_err();
+    assert!(err.to_string().contains("expected a string"), "{err}");
+
+    let yaml = hephaestus::plot::theme::export_theme(&Theme::default());
+    assert!(yaml.starts_with("api_version: hep/v1\n"), "{yaml}");
+    let loaded = load_theme(&yaml).unwrap();
+    let mut expected = Theme::default();
+    quantize_anchors(&mut expected);
+    assert_eq!(loaded, expected);
 }

@@ -54,6 +54,20 @@ impl<'a> Map<'a> {
         }
     }
 
+    /// Take `key`'s value as a tri-state: absent, a present `null`
+    /// (clear the field), or a value. For fields where `null` is a
+    /// meaningful reset; everything else uses [`Self::take`].
+    pub(crate) fn take_resettable(&mut self, key: &str) -> Result<Taken<'a>> {
+        if !self.taken.iter().any(|k| k == key) {
+            self.taken.push(key.to_string());
+        }
+        match self.inner.get(Value::from(key)) {
+            None => Ok(Taken::Absent),
+            Some(Value::Null) => Ok(Taken::Reset),
+            Some(v) => Ok(Taken::Value(v)),
+        }
+    }
+
     /// Take `key` as a boolean.
     pub(crate) fn take_bool(&mut self, key: &str) -> Result<Option<bool>> {
         match self.take(key)? {
@@ -93,6 +107,16 @@ impl<'a> Map<'a> {
         }
         Ok(())
     }
+}
+
+/// The tri-state of a resettable field read by [`Map::take_resettable`].
+pub(crate) enum Taken<'a> {
+    /// The key is absent — no opinion.
+    Absent,
+    /// `key: null` — clear the field, even where the base sets it.
+    Reset,
+    /// `key: <value>`.
+    Value(&'a Value),
 }
 
 /// `value` as a string.

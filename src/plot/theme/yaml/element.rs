@@ -6,10 +6,10 @@ use serde_yaml::Value;
 
 use super::error::{Result, ThemeYamlError};
 use super::scalar;
-use super::value::Map;
+use super::value::{Map, Taken};
 use crate::plot::theme::{
-    Element, Length, LineElement, LineStyle, MarginPart, Palette, RectElement, TextElement,
-    ThemeColor,
+    Element, FontSpec, Length, LineElement, LineStyle, MarginPart, Palette, RectElement,
+    TextElement, ThemeColor,
 };
 use crate::style_vocab::LinetypeStep;
 use std::sync::Arc;
@@ -39,6 +39,154 @@ impl Cascade for RectElement {
     }
 }
 
+/// A parsed sparse element plus the fields a `null` (or `none`, on a
+/// color) cleared. The resets apply *after* the per-field cascade,
+/// which reads `None` as "no opinion" and would otherwise fall
+/// through to the base's value.
+pub(crate) struct Sparse<T> {
+    /// The sparse element: only keys with a value are `Some`.
+    pub(crate) value: T,
+    /// Fields `null` cleared, by YAML key.
+    resets: Vec<&'static str>,
+    /// `font` sub-fields `null` cleared, by YAML key.
+    font_resets: Vec<&'static str>,
+}
+
+impl<T: Cascade> Sparse<T> {
+    /// Wrap a parsed element with its reset lists.
+    fn new(value: T, resets: Vec<&'static str>, font_resets: Vec<&'static str>) -> Self {
+        Self {
+            value,
+            resets,
+            font_resets,
+        }
+    }
+}
+
+/// Field-level reset application — the `field: null` spelling.
+pub(crate) trait Resettable: Cascade {
+    /// Clear `field` (a YAML key) back to `None`, dropping whatever
+    /// the cascade supplied.
+    fn reset(&mut self, field: &'static str);
+    /// Clear a `font` sub-field; only `TextElement` carries a font.
+    fn reset_font(&mut self, _field: &'static str) {}
+}
+
+impl Resettable for TextElement {
+    fn reset(&mut self, field: &'static str) {
+        match field {
+            "font" => self.font = FontSpec::default(),
+            "color" => self.color = None,
+            "size" => self.size_pt = None,
+            "align" => self.align = None,
+            "valign" => self.valign = None,
+            "angle" => self.angle = None,
+            "lineheight" => self.lineheight = None,
+            "tracking" => self.tracking = None,
+            "underline" => self.underline = None,
+            "strikethrough" => self.strikethrough = None,
+            "margin" => self.margin = None,
+            "text_stroke" => self.text_stroke = None,
+            "text_linewidth" => self.text_linewidth_pt = None,
+            "markdown" => self.markdown = None,
+            _ => unreachable!("the parser records only these keys"),
+        }
+    }
+
+    fn reset_font(&mut self, field: &'static str) {
+        match field {
+            "family" => self.font.family = None,
+            "weight" => self.font.weight = None,
+            "width" => self.font.width = None,
+            "style" => self.font.style = None,
+            _ => unreachable!("the parser records only these keys"),
+        }
+    }
+}
+
+impl Resettable for LineElement {
+    fn reset(&mut self, field: &'static str) {
+        match field {
+            "color" => self.color = None,
+            "width" => self.linewidth_pt = None,
+            "linetype" => self.linetype = None,
+            "style" => self.style = None,
+            "cap" => self.cap = None,
+            "join" => self.join = None,
+            _ => unreachable!("the parser records only these keys"),
+        }
+    }
+}
+
+impl Resettable for RectElement {
+    fn reset(&mut self, field: &'static str) {
+        match field {
+            "fill" => self.fill = None,
+            "color" => self.color = None,
+            "width" => self.linewidth_pt = None,
+            "linetype" => self.linetype = None,
+            "style" => self.style = None,
+            "corner_radius" => self.corner_radius = None,
+            _ => unreachable!("the parser records only these keys"),
+        }
+    }
+}
+
+/// Cascade a parsed sparse element over `parent`, then apply its
+/// resets.
+pub(crate) fn apply_sparse<T: Resettable>(sparse: Sparse<T>, parent: &T) -> T {
+    let mut merged = sparse.value.cascade(parent);
+    for field in sparse.resets {
+        merged.reset(field);
+    }
+    for field in sparse.font_resets {
+        merged.reset_font(field);
+    }
+    merged
+}
+
+/// Read one resettable field: `null` records a reset, a value parses.
+/// Returns the parsed value; a reset records into `resets` and reads
+/// as `None`, indistinguishable from absence at this stage — the
+/// difference lands when the resets apply post-cascade.
+fn take<T>(
+    map: &mut Map,
+    resets: &mut Vec<&'static str>,
+    path: &str,
+    key: &'static str,
+    parse: impl FnOnce(&Value, &str) -> Result<T>,
+) -> Result<Option<T>> {
+    match map.take_resettable(key)? {
+        Taken::Absent => Ok(None),
+        Taken::Reset => {
+            resets.push(key);
+            Ok(None)
+        }
+        Taken::Value(v) => Ok(Some(parse(v, &format!("{path}.{key}"))?)),
+    }
+}
+
+/// A color field: `none` and `null` both reset (the explicit
+/// no-color); anything else parses as a color.
+fn take_color(
+    map: &mut Map,
+    resets: &mut Vec<&'static str>,
+    path: &str,
+    key: &'static str,
+    palette: &Palette,
+) -> Result<Option<ThemeColor>> {
+    match take(map, resets, path, key, |v, p| {
+        scalar::parse_color_or_none(v, palette, p)
+    })? {
+        Some(Some(c)) => Ok(Some(c)),
+        Some(None) => {
+            resets.push(key);
+            Ok(None)
+        }
+        None => Ok(None),
+    }
+}
+
 /// Merge a YAML value into an element slot: `blank` hides the slot;
 /// `inherit` resets it to `Element::Inherit` (a no-op against a base
 /// that already leaves it `Inherit` — the spelling exists so an
@@ -46,13 +194,13 @@ impl Cascade for RectElement {
 /// element and cascades per-field over the slot's current content (an
 /// unset or blank slot cascades over the type's empty default, so
 /// fields still `None` fall through to the concrete defaults at draw
-/// time).
-pub(crate) fn merge_slot<T: Cascade>(
+/// time). A `field: null` entry clears the field the base sets.
+pub(crate) fn merge_slot<T: Resettable>(
     slot: &mut Element<T>,
     value: &Value,
     palette: &Palette,
     path: &str,
-    parse: impl Fn(&mut Map, &Palette, &str) -> Result<T>,
+    parse: impl Fn(&mut Map, &Palette, &str) -> Result<Sparse<T>>,
 ) -> Result<()> {
     match value {
         Value::String(s) if s == "blank" => {
@@ -71,7 +219,7 @@ pub(crate) fn merge_slot<T: Cascade>(
             let mut map = Map::track(path, value)?;
             let parsed = parse(&mut map, palette, path)?;
             let parent = slot.as_set().cloned().unwrap_or_default();
-            *slot = Element::Set(parsed.cascade(&parent));
+            *slot = Element::Set(apply_sparse(parsed, &parent));
             Ok(())
         }
         _ => Err(ThemeYamlError::at(
@@ -86,53 +234,68 @@ pub(crate) fn parse_text_element(
     map: &mut Map,
     palette: &Palette,
     path: &str,
-) -> Result<TextElement> {
+) -> Result<Sparse<TextElement>> {
     let mut text = TextElement::default();
-    if let Some(v) = map.take("font")? {
-        let mut font_map = Map::track(&format!("{path}.font"), v)?;
-        text.font = scalar::parse_font_spec(&mut font_map, &format!("{path}.font"))?;
+    let mut resets = Vec::new();
+    let mut font_resets = Vec::new();
+    match map.take_resettable("font")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("font"),
+        Taken::Value(v) => {
+            let font_path = format!("{path}.font");
+            let mut font_map = Map::track(&font_path, v)?;
+            let (spec, fr) = scalar::parse_font_spec(&mut font_map, &font_path)?;
+            text.font = spec;
+            font_resets = fr;
+        }
     }
-    if let Some(v) = map.take("color")? {
-        text.color = scalar::parse_color_or_none(v, palette, &format!("{path}.color"))?;
+    if let Some(c) = take_color(map, &mut resets, path, "color", palette)? {
+        text.color = Some(c);
     }
-    if let Some(v) = map.take("size")? {
-        text.size_pt = Some(scalar::parse_length(v, &format!("{path}.size"))?);
+    if let Some(x) = take(map, &mut resets, path, "size", scalar::parse_length)? {
+        text.size_pt = Some(x);
     }
-    if let Some(v) = map.take("align")? {
-        text.align = Some(scalar::parse_halign(v, &format!("{path}.align"))?);
+    if let Some(x) = take(map, &mut resets, path, "align", scalar::parse_halign)? {
+        text.align = Some(x);
     }
-    if let Some(v) = map.take("valign")? {
-        text.valign = Some(scalar::parse_valign(v, &format!("{path}.valign"))?);
+    if let Some(x) = take(map, &mut resets, path, "valign", scalar::parse_valign)? {
+        text.valign = Some(x);
     }
-    if let Some(v) = map.take("angle")? {
-        text.angle = Some(scalar::parse_rotation(v, &format!("{path}.angle"))?);
+    if let Some(x) = take(map, &mut resets, path, "angle", scalar::parse_rotation)? {
+        text.angle = Some(x);
     }
-    if let Some(v) = map.take("lineheight")? {
-        text.lineheight = Some(scalar::parse_length(v, &format!("{path}.lineheight"))?);
+    if let Some(x) = take(map, &mut resets, path, "lineheight", scalar::parse_length)? {
+        text.lineheight = Some(x);
     }
-    if let Some(v) = map.take("tracking")? {
-        text.tracking = Some(scalar::parse_length(v, &format!("{path}.tracking"))?);
+    if let Some(x) = take(map, &mut resets, path, "tracking", scalar::parse_length)? {
+        text.tracking = Some(x);
     }
-    if let Some(v) = map.take("underline")? {
-        text.underline = Some(scalar::parse_bool(v, &format!("{path}.underline"))?);
+    if let Some(x) = take(map, &mut resets, path, "underline", scalar::parse_bool)? {
+        text.underline = Some(x);
     }
-    if let Some(v) = map.take("strikethrough")? {
-        text.strikethrough = Some(scalar::parse_bool(v, &format!("{path}.strikethrough"))?);
+    if let Some(x) = take(map, &mut resets, path, "strikethrough", scalar::parse_bool)? {
+        text.strikethrough = Some(x);
     }
-    if let Some(v) = map.take("margin")? {
-        text.margin = Some(scalar::parse_margin_part(v, &format!("{path}.margin"))?);
+    if let Some(x) = take(map, &mut resets, path, "margin", scalar::parse_margin_part)? {
+        text.margin = Some(x);
     }
-    if let Some(v) = map.take("text_stroke")? {
-        text.text_stroke = scalar::parse_color_or_none(v, palette, &format!("{path}.text_stroke"))?;
+    if let Some(c) = take_color(map, &mut resets, path, "text_stroke", palette)? {
+        text.text_stroke = Some(c);
     }
-    if let Some(v) = map.take("text_linewidth")? {
-        text.text_linewidth_pt = Some(scalar::parse_length(v, &format!("{path}.text_linewidth"))?);
+    if let Some(x) = take(
+        map,
+        &mut resets,
+        path,
+        "text_linewidth",
+        scalar::parse_length,
+    )? {
+        text.text_linewidth_pt = Some(x);
     }
-    if let Some(v) = map.take("markdown")? {
-        text.markdown = Some(scalar::parse_bool(v, &format!("{path}.markdown"))?);
+    if let Some(x) = take(map, &mut resets, path, "markdown", scalar::parse_bool)? {
+        text.markdown = Some(x);
     }
     map.finish()?;
-    Ok(text)
+    Ok(Sparse::new(text, resets, font_resets))
 }
 
 /// A sparse `LineElement` from a YAML map.
@@ -140,28 +303,29 @@ pub(crate) fn parse_line_element(
     map: &mut Map,
     palette: &Palette,
     path: &str,
-) -> Result<LineElement> {
+) -> Result<Sparse<LineElement>> {
     let mut line = LineElement::default();
-    if let Some(v) = map.take("color")? {
-        line.color = scalar::parse_color_or_none(v, palette, &format!("{path}.color"))?;
+    let mut resets = Vec::new();
+    if let Some(c) = take_color(map, &mut resets, path, "color", palette)? {
+        line.color = Some(c);
     }
-    if let Some(v) = map.take("width")? {
-        line.linewidth_pt = Some(scalar::parse_length(v, &format!("{path}.width"))?);
+    if let Some(x) = take(map, &mut resets, path, "width", scalar::parse_length)? {
+        line.linewidth_pt = Some(x);
     }
-    if let Some(v) = map.take("linetype")? {
-        line.linetype = Some(scalar::parse_linetype(v, &format!("{path}.linetype"))?);
+    if let Some(x) = take(map, &mut resets, path, "linetype", scalar::parse_linetype)? {
+        line.linetype = Some(x);
     }
-    if let Some(v) = map.take("style")? {
-        line.style = Some(scalar::parse_line_style(v, &format!("{path}.style"))?);
+    if let Some(x) = take(map, &mut resets, path, "style", scalar::parse_line_style)? {
+        line.style = Some(x);
     }
-    if let Some(v) = map.take("cap")? {
-        line.cap = Some(scalar::parse_cap(v, &format!("{path}.cap"))?);
+    if let Some(x) = take(map, &mut resets, path, "cap", scalar::parse_cap)? {
+        line.cap = Some(x);
     }
-    if let Some(v) = map.take("join")? {
-        line.join = Some(scalar::parse_join(v, &format!("{path}.join"))?);
+    if let Some(x) = take(map, &mut resets, path, "join", scalar::parse_join)? {
+        line.join = Some(x);
     }
     map.finish()?;
-    Ok(line)
+    Ok(Sparse::new(line, resets, Vec::new()))
 }
 
 /// Per-side border overrides collected from a `sides` block. Each
@@ -257,48 +421,98 @@ pub(crate) fn parse_rect_element(
     map: &mut Map,
     palette: &Palette,
     path: &str,
-) -> Result<RectElement> {
+) -> Result<Sparse<RectElement>> {
     let mut rect = RectElement::default();
-    if let Some(v) = map.take("fill")? {
-        rect.fill = scalar::parse_color_or_none(v, palette, &format!("{path}.fill"))?;
+    let mut resets = Vec::new();
+    let mut sides = Sides::default();
+    let side_color = |v: &Value, p: &str| -> Result<ThemeColor> {
+        scalar::parse_color_or_none(v, palette, p)?.ok_or_else(|| {
+            ThemeYamlError::at(
+                p,
+                "`none` is not meaningful on a border side — omit `color` to keep the element's border color",
+            )
+        })
+    };
+    if let Some(c) = take_color(map, &mut resets, path, "fill", palette)? {
+        rect.fill = Some(c);
     }
-    if let Some(v) = map.take("color")? {
-        rect.color = scalar::parse_color_or_none(v, palette, &format!("{path}.color"))?;
+    // `color` / `width` / `style` take a 1–4 entry list as the per-side
+    // shorthand, exactly like under `sides:`. `linetype` does not: a
+    // sequence there is an inline dash pattern.
+    match map.take_resettable("color")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("color"),
+        Taken::Value(v @ Value::Sequence(_)) => {
+            sides_shorthand(v, &format!("{path}.color"), side_color, |i, c| {
+                sides.set_color(i, c)
+            })?
+        }
+        Taken::Value(v) => {
+            if let Some(c) = scalar::parse_color_or_none(v, palette, &format!("{path}.color"))? {
+                rect.color = Some(c);
+            } else {
+                resets.push("color");
+            }
+        }
     }
-    if let Some(v) = map.take("width")? {
-        rect.linewidth_pt = Some(scalar::parse_length(v, &format!("{path}.width"))?);
+    match map.take_resettable("width")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("width"),
+        Taken::Value(v @ Value::Sequence(_)) => {
+            sides_shorthand(v, &format!("{path}.width"), scalar::parse_length, |i, x| {
+                sides.set_width(i, x)
+            })?
+        }
+        Taken::Value(v) => {
+            rect.linewidth_pt = Some(scalar::parse_length(v, &format!("{path}.width"))?)
+        }
     }
-    if let Some(v) = map.take("linetype")? {
-        rect.linetype = Some(scalar::parse_linetype(v, &format!("{path}.linetype"))?);
+    if let Some(x) = take(map, &mut resets, path, "linetype", scalar::parse_linetype)? {
+        rect.linetype = Some(x);
     }
-    if let Some(v) = map.take("style")? {
-        rect.style = Some(scalar::parse_line_style(v, &format!("{path}.style"))?);
+    match map.take_resettable("style")? {
+        Taken::Absent => {}
+        Taken::Reset => resets.push("style"),
+        Taken::Value(v @ Value::Sequence(_)) => sides_shorthand(
+            v,
+            &format!("{path}.style"),
+            scalar::parse_line_style,
+            |i, x| sides.set_style(i, x),
+        )?,
+        Taken::Value(v) => {
+            rect.style = Some(scalar::parse_line_style(v, &format!("{path}.style"))?)
+        }
     }
-    if let Some(v) = map.take("corner_radius")? {
-        rect.corner_radius = Some(scalar::parse_length(v, &format!("{path}.corner_radius"))?);
+    if let Some(x) = take(
+        map,
+        &mut resets,
+        path,
+        "corner_radius",
+        scalar::parse_length,
+    )? {
+        rect.corner_radius = Some(x);
     }
     if let Some(v) = map.take("sides")? {
         let p = format!("{path}.sides");
         let mut sides_map = Map::track(&p, v)?;
-        let mut sides = Sides::default();
         for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
             if let Some(side_value) = sides_map.take(side)? {
                 let sp = format!("{p}.{side}");
+                // `blank` on a side suppresses that border: an explicit
+                // zero width.
+                if let Value::String(s) = side_value {
+                    if s == "blank" {
+                        sides.set_width(i, Length::Abs(0.0));
+                        continue;
+                    }
+                }
                 let mut side_map = Map::track(&sp, side_value)?;
                 if let Some(w) = side_map.take("width")? {
                     sides.set_width(i, scalar::parse_length(w, &format!("{sp}.width"))?);
                 }
                 if let Some(c) = side_map.take("color")? {
-                    if let Some(c) =
-                        scalar::parse_color_or_none(c, palette, &format!("{sp}.color"))?
-                    {
-                        sides.set_color(i, c);
-                    } else {
-                        return Err(ThemeYamlError::at(
-                            format!("{sp}.color"),
-                            "`none` is not meaningful on a border side — use `inherit`",
-                        ));
-                    }
+                    let c = side_color(c, &format!("{sp}.color"))?;
+                    sides.set_color(i, c);
                 }
                 if let Some(l) = side_map.take("linetype")? {
                     sides.set_linetype(i, scalar::parse_linetype(l, &format!("{sp}.linetype"))?);
@@ -316,16 +530,9 @@ pub(crate) fn parse_rect_element(
             })?;
         }
         if let Some(c) = sides_map.take("color")? {
-            sides_shorthand(
-                c,
-                &format!("{p}.color"),
-                |v, p| {
-                    scalar::parse_color_or_none(v, palette, p)?.ok_or_else(|| {
-                        ThemeYamlError::at(p, "`none` is not meaningful on a border side")
-                    })
-                },
-                |i, v| sides.set_color(i, v),
-            )?;
+            sides_shorthand(c, &format!("{p}.color"), side_color, |i, v| {
+                sides.set_color(i, v)
+            })?;
         }
         if let Some(l) = sides_map.take("linetype")? {
             sides_shorthand(
@@ -344,10 +551,10 @@ pub(crate) fn parse_rect_element(
             )?;
         }
         sides_map.finish()?;
-        sides.apply(&mut rect);
     }
+    sides.apply(&mut rect);
     map.finish()?;
-    Ok(rect)
+    Ok(Sparse::new(rect, resets, Vec::new()))
 }
 
 /// Parse a margin override and collapse it onto a concrete base — for

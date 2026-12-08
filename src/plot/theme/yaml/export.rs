@@ -12,13 +12,13 @@
 //! - Concrete colors emit as 8-bit hex; a `Color` that isn't exactly
 //!   8-bit representable quantizes on re-load (the default palette's
 //!   `accent` is the one such color in the built-ins).
-//! - Clearing a field the base sets has no spelling: a `None` field
-//!   where the base holds a `Some` (a length, bool or margin — colors
-//!   excepted, `none` resets them) loads back as the base's value. An
-//!   `Inherit` slot spells explicitly as `slot: inherit`, so only
-//!   field-level clearing inside `Set` slots is affected, and that
-//!   only changes the struct, not the render: the cleared field
-//!   resolves through the cascade to the same value the base sets.
+//! - A cleared *field* spells `null` (`none` on a color) and loads
+//!   back to `None` — with two boundaries, both fields that merge
+//!   rather than replace on load: a `RectElement`'s per-side border
+//!   arrays (a set array replaces wholesale and round-trips; clearing
+//!   the whole array has no spelling) and a `FontSpec`'s feature /
+//!   variation lists (per-tag merge, so removing a tag the base sets
+//!   has no spelling).
 //! - Comments are not preserved: an export regenerates the file from
 //!   the resolved values.
 
@@ -48,6 +48,7 @@ use crate::text::rich::{Direction as RichDirection, RichTextStyleSheet, StyleDel
 /// `Theme::default()`, so the file is complete on its own.
 pub fn export_theme(theme: &Theme) -> String {
     let mut w = Writer::new();
+    w.scalar("api_version", super::API_VERSION);
     let base = Theme::default();
     emit_theme(&mut w, theme, &base, true);
     w.out
@@ -61,6 +62,7 @@ pub fn export_theme(theme: &Theme) -> String {
 /// two sliders writes a two-slider file.
 pub fn export_theme_diff(theme: &Theme, base: &Theme, extends: &str) -> String {
     let mut w = Writer::new();
+    w.scalar("api_version", super::API_VERSION);
     w.scalar("extends", &yaml_str(extends));
     emit_theme(&mut w, theme, base, false);
     w.out
@@ -493,11 +495,66 @@ fn weight_str(w: u16) -> String {
 // ─── Element emission ──────────────────────────────────────────────
 
 /// Should `curr` appear in the output? A field emits when it is set
-/// and — in diff mode (`full == false`) — differs from the base's. A
-/// cleared (`None`) field where the base sets one has no spelling, so
-/// it never emits (see the module docs).
+/// and — in diff mode (`full == false`) — differs from the base's.
+/// Rich-text style deltas use this bool form: their fields have no
+/// reset spelling (an inexpressible diff falls back to `base: empty`
+/// upstream, see [`emit_rich_text`]).
 fn field<T: PartialEq>(curr: &Option<T>, base: &Option<T>, full: bool) -> bool {
     curr.is_some() && (full || base != curr)
+}
+
+/// Whether a resettable field emits, and how: its value, a reset when
+/// cleared against a base that sets it, or nothing.
+enum Emit {
+    Set,
+    Reset,
+    Skip,
+}
+
+/// The tri-state [`field`] plus the reset case: `None` where the base
+/// holds a `Some` spells a reset, in either mode.
+fn emit_field<T: PartialEq>(curr: &Option<T>, base: &Option<T>, full: bool) -> Emit {
+    match (curr, base) {
+        (Some(_), _) if full || curr != base => Emit::Set,
+        (None, Some(_)) => Emit::Reset,
+        _ => Emit::Skip,
+    }
+}
+
+impl Writer {
+    /// A resettable field: its value when set (a diff emits it only
+    /// when it differs from the base's), `null` when cleared against
+    /// a base that sets it.
+    fn opt_field<T: PartialEq>(
+        &mut self,
+        key: &str,
+        curr: &Option<T>,
+        base: &Option<T>,
+        full: bool,
+        fmt: impl FnOnce(&T) -> String,
+    ) {
+        match emit_field(curr, base, full) {
+            Emit::Set => self.scalar(key, &fmt(curr.as_ref().unwrap())),
+            Emit::Reset => self.scalar(key, "null"),
+            Emit::Skip => {}
+        }
+    }
+
+    /// A resettable color field — `none`, the explicit no-color, is
+    /// the color spelling of a reset.
+    fn color_field(
+        &mut self,
+        key: &str,
+        curr: &Option<ThemeColor>,
+        base: &Option<ThemeColor>,
+        full: bool,
+    ) {
+        match emit_field(curr, base, full) {
+            Emit::Set => self.scalar(key, &color_str(curr.as_ref().unwrap())),
+            Emit::Reset => self.scalar(key, "none"),
+            Emit::Skip => {}
+        }
+    }
 }
 
 /// The sides of `curr` differing from `base`'s, as a `MarginPart` —
@@ -516,11 +573,16 @@ fn margin_part_diff(curr: &MarginPart, base: &MarginPart, full: bool) -> Option<
     (!part.is_empty()).then_some(part)
 }
 
-/// A `FontSpec` map's entries.
+/// A `FontSpec` map's entries. The feature / variation lists merge
+/// per tag on load, so they emit only their contents — an emptied
+/// list against a non-empty base has no spelling.
 fn emit_font_spec(w: &mut Writer, spec: &FontSpec, base: &FontSpec, full: bool) {
-    if field(&spec.family, &base.family, full) {
-        let family = spec.family.as_ref().unwrap();
-        let value = match family {
+    w.opt_field(
+        "family",
+        &spec.family,
+        &base.family,
+        full,
+        |family| match family {
             FontFamily::Named(names) => {
                 let parts: Vec<String> = names.iter().map(|n| yaml_str(n)).collect();
                 format!("[{}]", parts.join(", "))
@@ -531,24 +593,25 @@ fn emit_font_spec(w: &mut Writer, spec: &FontSpec, base: &FontSpec, full: bool) 
             FontFamily::Cursive => "cursive".to_string(),
             FontFamily::Fantasy => "fantasy".to_string(),
             FontFamily::SystemUi => "system-ui".to_string(),
-        };
-        w.scalar("family", &value);
-    }
-    if field(&spec.weight, &base.weight, full) {
-        w.scalar("weight", &weight_str(spec.weight.unwrap().0));
-    }
-    if field(&spec.width, &base.width, full) {
-        w.scalar("width", font_width_name(spec.width.unwrap()));
-    }
-    if field(&spec.style, &base.style, full) {
-        match spec.style.unwrap() {
-            FontStyle::Normal => w.scalar("style", "normal"),
-            FontStyle::Italic => w.scalar("style", "italic"),
-            FontStyle::Oblique(deg) => {
-                w.scalar("style", &format!("{{ oblique: {} }}", fmt_num32(deg)))
-            }
-        }
-    }
+        },
+    );
+    w.opt_field("weight", &spec.weight, &base.weight, full, |weight| {
+        weight_str(weight.0)
+    });
+    w.opt_field("width", &spec.width, &base.width, full, |width| {
+        font_width_name(*width).to_string()
+    });
+    w.opt_field(
+        "style",
+        &spec.style,
+        &base.style,
+        full,
+        |style| match style {
+            FontStyle::Normal => "normal".to_string(),
+            FontStyle::Italic => "italic".to_string(),
+            FontStyle::Oblique(deg) => format!("{{ oblique: {} }}", fmt_num32(*deg)),
+        },
+    );
     if (full || spec.features != base.features) && !spec.features.is_empty() {
         let parts: Vec<String> = spec
             .features
@@ -580,104 +643,119 @@ fn emit_font_spec(w: &mut Writer, spec: &FontSpec, base: &FontSpec, full: bool) 
 
 /// A `TextElement` map's entries.
 fn emit_text_element(w: &mut Writer, el: &TextElement, base: &TextElement, full: bool) {
-    // An empty font spec emits nothing — `font: {}` is noise.
-    if el.font != FontSpec::default() && (full || el.font != base.font) {
+    // An empty font spec emits nothing — `font: {}` is noise — unless
+    // the base's holds fields the empty spec resets.
+    let font_needed = if full {
+        el.font != FontSpec::default() || base.font != FontSpec::default()
+    } else {
+        el.font != base.font
+    };
+    if font_needed {
         let opened = w.open_map("font");
         emit_font_spec(w, &el.font, &base.font, full);
         w.close_map("font", opened, Empty::Omit);
     }
-    if field(&el.color, &base.color, full) {
-        w.scalar("color", &color_str(el.color.as_ref().unwrap()));
-    }
-    if field(&el.size_pt, &base.size_pt, full) {
-        w.scalar("size", &fmt_length(el.size_pt.unwrap()));
-    }
-    if field(&el.align, &base.align, full) {
-        w.scalar("align", halign_name(el.align.unwrap()));
-    }
-    if field(&el.valign, &base.valign, full) {
-        w.scalar("valign", valign_name(el.valign.unwrap()));
-    }
-    if field(&el.angle, &base.angle, full) {
-        match el.angle.unwrap() {
-            Rotation::Degrees(d) => w.scalar("angle", &fmt_num32(d)),
-            Rotation::Along => w.scalar("angle", "along"),
-            Rotation::Across => w.scalar("angle", "across"),
+    w.color_field("color", &el.color, &base.color, full);
+    w.opt_field("size", &el.size_pt, &base.size_pt, full, |l| fmt_length(*l));
+    w.opt_field("align", &el.align, &base.align, full, |a| {
+        halign_name(*a).to_string()
+    });
+    w.opt_field("valign", &el.valign, &base.valign, full, |v| {
+        valign_name(*v).to_string()
+    });
+    w.opt_field("angle", &el.angle, &base.angle, full, |a| match a {
+        Rotation::Degrees(d) => fmt_num32(*d),
+        Rotation::Along => "along".to_string(),
+        Rotation::Across => "across".to_string(),
+    });
+    w.opt_field("lineheight", &el.lineheight, &base.lineheight, full, |l| {
+        fmt_length(*l)
+    });
+    w.opt_field("tracking", &el.tracking, &base.tracking, full, |l| {
+        fmt_length(*l)
+    });
+    w.opt_field("underline", &el.underline, &base.underline, full, |b| {
+        b.to_string()
+    });
+    w.opt_field(
+        "strikethrough",
+        &el.strikethrough,
+        &base.strikethrough,
+        full,
+        |b| b.to_string(),
+    );
+    match emit_field(&el.margin, &base.margin, full) {
+        Emit::Set => {
+            let part = el.margin.as_ref().unwrap();
+            let empty = MarginPart::default();
+            let base_part = base.margin.as_ref().unwrap_or(&empty);
+            if let Some(diff) = margin_part_diff(part, base_part, full) {
+                w.scalar("margin", &fmt_margin_part(diff));
+            }
         }
+        Emit::Reset => w.scalar("margin", "null"),
+        Emit::Skip => {}
     }
-    if field(&el.lineheight, &base.lineheight, full) {
-        w.scalar("lineheight", &fmt_length(el.lineheight.unwrap()));
-    }
-    if field(&el.tracking, &base.tracking, full) {
-        w.scalar("tracking", &fmt_length(el.tracking.unwrap()));
-    }
-    if field(&el.underline, &base.underline, full) {
-        w.scalar("underline", &el.underline.unwrap().to_string());
-    }
-    if field(&el.strikethrough, &base.strikethrough, full) {
-        w.scalar("strikethrough", &el.strikethrough.unwrap().to_string());
-    }
-    if let Some(part) = &el.margin {
-        let empty = MarginPart::default();
-        let base_part = base.margin.as_ref().unwrap_or(&empty);
-        if let Some(diff) = margin_part_diff(part, base_part, full) {
-            w.scalar("margin", &fmt_margin_part(diff));
-        }
-    }
-    if field(&el.text_stroke, &base.text_stroke, full) {
-        w.scalar("text_stroke", &color_str(el.text_stroke.as_ref().unwrap()));
-    }
-    if field(&el.text_linewidth_pt, &base.text_linewidth_pt, full) {
-        w.scalar("text_linewidth", &fmt_length(el.text_linewidth_pt.unwrap()));
-    }
-    if field(&el.markdown, &base.markdown, full) {
-        w.scalar("markdown", &el.markdown.unwrap().to_string());
-    }
+    w.color_field("text_stroke", &el.text_stroke, &base.text_stroke, full);
+    w.opt_field(
+        "text_linewidth",
+        &el.text_linewidth_pt,
+        &base.text_linewidth_pt,
+        full,
+        |l| fmt_length(*l),
+    );
+    w.opt_field("markdown", &el.markdown, &base.markdown, full, |b| {
+        b.to_string()
+    });
 }
 
 /// A `LineElement` map's entries.
 fn emit_line_element(w: &mut Writer, el: &LineElement, base: &LineElement, full: bool) {
-    if field(&el.color, &base.color, full) {
-        w.scalar("color", &color_str(el.color.as_ref().unwrap()));
+    w.color_field("color", &el.color, &base.color, full);
+    w.opt_field("width", &el.linewidth_pt, &base.linewidth_pt, full, |l| {
+        fmt_length(*l)
+    });
+    match emit_field(&el.linetype, &base.linetype, full) {
+        Emit::Set => emit_linetype(w, "linetype", el.linetype.as_ref().unwrap()),
+        Emit::Reset => w.scalar("linetype", "null"),
+        Emit::Skip => {}
     }
-    if field(&el.linewidth_pt, &base.linewidth_pt, full) {
-        w.scalar("width", &fmt_length(el.linewidth_pt.unwrap()));
-    }
-    if field(&el.linetype, &base.linetype, full) {
-        emit_linetype(w, "linetype", el.linetype.as_ref().unwrap());
-    }
-    if field(&el.style, &base.style, full) {
-        w.scalar("style", line_style_name(el.style.unwrap()));
-    }
-    if field(&el.cap, &base.cap, full) {
-        w.scalar("cap", cap_name(el.cap.unwrap()));
-    }
-    if field(&el.join, &base.join, full) {
-        w.scalar("join", join_name(el.join.unwrap()));
-    }
+    w.opt_field("style", &el.style, &base.style, full, |s| {
+        line_style_name(*s).to_string()
+    });
+    w.opt_field("cap", &el.cap, &base.cap, full, |c| {
+        cap_name(*c).to_string()
+    });
+    w.opt_field("join", &el.join, &base.join, full, |j| {
+        join_name(*j).to_string()
+    });
 }
 
 /// A `RectElement` map's entries, including the per-side `sides`
-/// block when any border array is set.
+/// block when any border array is set. The border arrays replace
+/// wholesale on load, so a *set* array round-trips exactly and needs
+/// no per-side reset; clearing the whole array has no spelling.
 fn emit_rect_element(w: &mut Writer, el: &RectElement, base: &RectElement, full: bool) {
-    if field(&el.fill, &base.fill, full) {
-        w.scalar("fill", &color_str(el.fill.as_ref().unwrap()));
+    w.color_field("fill", &el.fill, &base.fill, full);
+    w.color_field("color", &el.color, &base.color, full);
+    w.opt_field("width", &el.linewidth_pt, &base.linewidth_pt, full, |l| {
+        fmt_length(*l)
+    });
+    match emit_field(&el.linetype, &base.linetype, full) {
+        Emit::Set => emit_linetype(w, "linetype", el.linetype.as_ref().unwrap()),
+        Emit::Reset => w.scalar("linetype", "null"),
+        Emit::Skip => {}
     }
-    if field(&el.color, &base.color, full) {
-        w.scalar("color", &color_str(el.color.as_ref().unwrap()));
-    }
-    if field(&el.linewidth_pt, &base.linewidth_pt, full) {
-        w.scalar("width", &fmt_length(el.linewidth_pt.unwrap()));
-    }
-    if field(&el.linetype, &base.linetype, full) {
-        emit_linetype(w, "linetype", el.linetype.as_ref().unwrap());
-    }
-    if field(&el.style, &base.style, full) {
-        w.scalar("style", line_style_name(el.style.unwrap()));
-    }
-    if field(&el.corner_radius, &base.corner_radius, full) {
-        w.scalar("corner_radius", &fmt_length(el.corner_radius.unwrap()));
-    }
+    w.opt_field("style", &el.style, &base.style, full, |s| {
+        line_style_name(*s).to_string()
+    });
+    w.opt_field(
+        "corner_radius",
+        &el.corner_radius,
+        &base.corner_radius,
+        full,
+        |l| fmt_length(*l),
+    );
     let sides_differ = full
         || el.border_widths_pt != base.border_widths_pt
         || el.border_colors != base.border_colors
@@ -794,9 +872,12 @@ fn emit_sides_block(w: &mut Writer, el: &RectElement) {
 /// - `Inherit` spells `inherit` when the base slot is anything else;
 ///   against an `Inherit` base it is omission, as always.
 /// - `Blank` spells `blank`.
-/// - `Set` spells a map (`{}` when every field is unset); a diff
-///   emits only the fields differing from the base's `Set` content.
-fn emit_slot<T: PartialEq>(
+/// - `Set` spells a map (`{}` when every field is unset). The map
+///   diffs against the base slot's content — or the type's empty
+///   default when the base slot carries none, which is what the
+///   loader cascades over in that case — so a cleared field spells
+///   its reset in either mode.
+fn emit_slot<T: PartialEq + Default>(
     w: &mut Writer,
     key: &str,
     slot: &Element<T>,
@@ -816,10 +897,15 @@ fn emit_slot<T: PartialEq>(
         Element::Blank => w.scalar(key, "blank"),
         Element::Set(v) => {
             let opened = w.open_map(key);
-            match (full, base.as_set()) {
-                (true, _) | (false, None) => emit(w, v, v, true),
-                (false, Some(b)) => emit(w, v, b, false),
-            }
+            let empty;
+            let b = match base.as_set() {
+                Some(b) => b,
+                None => {
+                    empty = T::default();
+                    &empty
+                }
+            };
+            emit(w, v, b, full || base.as_set().is_none());
             w.close_map(key, opened, Empty::Emit);
         }
     }
@@ -864,22 +950,22 @@ fn emit_axis_theme(w: &mut Writer, axis: &AxisTheme, base: &AxisTheme, full: boo
         ("tick_gap", &axis.tick_gap, &base.tick_gap),
         ("title_gap", &axis.title_gap, &base.title_gap),
     ] {
-        if field(curr, b, full) {
-            w.scalar(key, &fmt_length(curr.unwrap()));
-        }
+        w.opt_field(key, curr, b, full, |l| fmt_length(*l));
     }
-    if field(&axis.title_location, &base.title_location, full) {
-        w.scalar(
-            "title_location",
-            title_location_name(axis.title_location.unwrap()),
-        );
-    }
-    if field(&axis.label_location, &base.label_location, full) {
-        w.scalar(
-            "label_location",
-            title_location_name(axis.label_location.unwrap()),
-        );
-    }
+    w.opt_field(
+        "title_location",
+        &axis.title_location,
+        &base.title_location,
+        full,
+        |l| title_location_name(*l).to_string(),
+    );
+    w.opt_field(
+        "label_location",
+        &axis.label_location,
+        &base.label_location,
+        full,
+        |l| title_location_name(*l).to_string(),
+    );
 }
 
 /// Whether an `AxisTheme` carries anything — every slot `Inherit`,
@@ -956,7 +1042,7 @@ fn emit_per_channel(
 /// maps carrying the side keys. `Sided::by_channel` has no spelling
 /// in the format — the loader only ever writes `all` and the
 /// per-(channel, side) leaves — so only those emit.
-fn emit_sided<T: PartialEq>(
+fn emit_sided<T: PartialEq + Default>(
     w: &mut Writer,
     key: &str,
     sided: &Sided<T>,
@@ -1351,12 +1437,17 @@ fn emit_cell_theme(w: &mut Writer, cell: &TableCellTheme, base: &TableCellTheme,
         full,
         emit_rect_element,
     );
-    if let Some(part) = &cell.padding {
-        let empty = MarginPart::default();
-        let base_part = base.padding.as_ref().unwrap_or(&empty);
-        if let Some(diff) = margin_part_diff(part, base_part, full) {
-            w.scalar("padding", &fmt_margin_part(diff));
+    match emit_field(&cell.padding, &base.padding, full) {
+        Emit::Set => {
+            let part = cell.padding.as_ref().unwrap();
+            let empty = MarginPart::default();
+            let base_part = base.padding.as_ref().unwrap_or(&empty);
+            if let Some(diff) = margin_part_diff(part, base_part, full) {
+                w.scalar("padding", &fmt_margin_part(diff));
+            }
         }
+        Emit::Reset => w.scalar("padding", "null"),
+        Emit::Skip => {}
     }
 }
 
@@ -1784,7 +1875,9 @@ fn emit_palette(w: &mut Writer, palette: &Palette, base: &Palette, full: bool) {
 /// document over (`Theme::default()` for a full export); `full`
 /// selects spelling everything out over emitting only the diff.
 fn emit_theme(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
-    let mut first = !full;
+    // A diff's `extends` line is already out, so its first section
+    // separates from it; a full export starts at the top of the file.
+    let mut first = full;
     w.section(&mut first, |w| {
         emit_palette(w, &theme.palette, &base.palette, full)
     });
