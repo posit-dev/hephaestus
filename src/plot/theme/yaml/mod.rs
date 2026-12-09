@@ -1,17 +1,29 @@
-//! YAML theme loader — parses a hand-authorable theme file into a
-//! [`Theme`], per `docs/theme-yaml.md`.
+//! YAML theme loader — parses a hand-authorable theme file per
+//! `docs/theme-yaml.md`.
 //!
-//! A file deserializes as a sparse overlay: omission means "no
-//! opinion", `blank` hides a slot (or a whole subtree), `field: null`
-//! clears a field the base sets (`none` is the color spelling of the
-//! same reset). Loading merges the file over a base —
-//! `Theme::default()` when the file has no `extends` key, a built-in
-//! variant or another file when it does — baking the cascade in as it
-//! goes, since the base is right there. A file declaring
-//! `complete: true` merges over [`Theme::null`] instead: nothing is
-//! inherited from a built-in variant, and anything the file leaves
-//! unset resolves against the format's documented constants at draw
-//! time.
+//! Every document parses to a sparse [`ThemePart`] first — omission
+//! means "no opinion", `blank` hides a slot (or a whole subtree),
+//! `field: null` clears a field. What the loader returns depends on
+//! the document's `complete` key and what its `extends` points at:
+//!
+//! - `complete: true` — a [`Theme`]: the part merged over
+//!   [`Theme::null`] (no `extends`), or over the extended theme.
+//! - `extends` a built-in variant or a complete file — a [`Theme`]:
+//!   the part merged over it.
+//! - otherwise — a [`ThemePart`]. `extends` may still name another
+//!   *part* file, which composes underneath (part over part).
+//!
+//! A part applies onto any theme with [`Theme::merge`] — per plot
+//! through `Plot::theme_override`, per composition through
+//! `PlotComposition::set_theme_override_at`. [`load_theme`] and
+//! [`load_theme_part`] project the result one way each and error on
+//! the other kind, pointing at the right loader.
+//!
+//! Colors referencing named palette entries the file doesn't define
+//! pass through at parse time — a part may legitimately name a color
+//! only the application target defines. Documents that load as themes
+//! are validated after the merge: an unknown name or a reference
+//! cycle is a load error there.
 //!
 //! The YAML parsing is `serde_yaml`'s; the color / length / margin /
 //! linetype micro-grammars are hand-written in [`scalar`].
@@ -30,16 +42,19 @@ use std::path::{Path, PathBuf};
 use serde_yaml::Value;
 
 pub use error::ThemeYamlError;
-pub use export::{export_theme, export_theme_diff};
+pub use export::{export_theme, export_theme_diff, export_theme_part};
 pub use registry::ThemeRegistry;
 
-use element::{merge_slot, Resettable};
+use element::Sparse;
 use error::Result;
 use value::Map;
 
+use super::element::LineElementPart;
+use super::plot::PlotThemePart;
+use super::table::TableThemePart;
 use super::{
-    AxisTheme, Element, GeomTheme, LegendTheme, Length, LineElement, Palette, PalettePart, PerAxis,
-    PerChannel, PlotTheme, Sided, Theme, ThemeColor,
+    AxisThemePart, Element, GeomThemePart, LegendThemePart, Length, Palette, PalettePart,
+    PerAxisPart, PerChannel, Sided, Theme, ThemeColor, ThemePart,
 };
 
 /// The `api_version` value this build reads. Optional in a document —
@@ -62,6 +77,42 @@ pub struct ThemeYamlMeta {
     pub description: Option<String>,
     /// A version tag — string or number in the file, held as a string.
     pub version: Option<String>,
+}
+
+/// What a theme document loads as: a complete theme, or a sparse
+/// override part. See the module docs for the kind rules.
+/// `Theme` is large (the whole tree), so the enum is large — the
+/// loader's recursion moves the boxed `Inner` instead; this shape
+/// materializes once at the boundary.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoadedTheme {
+    /// A complete theme — the document's part merged over its base.
+    Theme(Theme),
+    /// A sparse override part, ready for `Theme::merge` /
+    /// `Plot::theme_override`.
+    Part(ThemePart),
+}
+
+/// The boxed shape the recursive loader moves: a `LoadedTheme` is
+/// tens of KB, and by-value frames that size multiply through an
+/// `extends` chain's recursion. Everything internal moves boxed; the
+/// public enum materializes once at the boundary.
+enum Inner {
+    /// A complete theme, boxed.
+    Theme(Box<Theme>),
+    /// A sparse override part, boxed.
+    Part(Box<ThemePart>),
+}
+
+impl Inner {
+    /// Materialize the public loaded form.
+    fn into_loaded(self) -> LoadedTheme {
+        match self {
+            Inner::Theme(theme) => LoadedTheme::Theme(*theme),
+            Inner::Part(part) => LoadedTheme::Part(*part),
+        }
+    }
 }
 
 /// The source of a theme an `extends: "@name"` reference resolved
@@ -109,58 +160,42 @@ impl From<&str> for ThemeSource {
 /// registry doesn't hold it.
 type Resolver<'a> = &'a dyn Fn(&str) -> Option<ThemeSource>;
 
-/// Parse a theme YAML document into a [`Theme`]. `extends:` file
-/// paths resolve relative to the current working directory — use
+// ─── Entry points ────────────────────────────────────────────────────────────
+
+/// Parse a theme YAML document into a [`Theme`]. The document must be
+/// theme-kind — `complete: true`, or `extends` naming a built-in
+/// variant or another theme; a theme *part* document is a load error
+/// here (use [`load_theme_part`]). `extends:` file paths resolve
+/// relative to the current working directory — use
 /// [`load_theme_file`] when the source lives on disk.
 pub fn load_theme(source: &str) -> std::result::Result<Theme, ThemeYamlError> {
-    load_source(source, None).map(|(theme, _)| theme)
+    load_source(source, None).and_then(|(loaded, _)| expect_theme(loaded))
 }
 
 /// [`load_theme`], also returning the document's [`ThemeYamlMeta`].
 pub fn load_theme_with_meta(
     source: &str,
 ) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
-    load_source(source, None)
+    load_source(source, None).and_then(|(loaded, meta)| expect_theme(loaded).map(|t| (t, meta)))
 }
 
 /// [`load_theme`] with a host registry: `extends: "@name"` resolves
-/// through `resolver`, which returns the named theme's
-/// [`ThemeSource`]. A registry theme may itself extend built-ins,
+/// through `resolver`, which returns the named document's
+/// [`ThemeSource`]. A registry document may itself extend built-ins,
 /// paths (resolved against the source's own base directory) or
 /// further `@name`s; a cycle through names is a load error.
 pub fn load_theme_with_resolver(
     source: &str,
     resolver: impl Fn(&str) -> Option<ThemeSource>,
 ) -> std::result::Result<Theme, ThemeYamlError> {
-    load_source(source, Some(&resolver)).map(|(theme, _)| theme)
+    load_source(source, Some(&resolver)).and_then(|(loaded, _)| expect_theme(loaded))
 }
 
-/// Parse a document, collecting the outermost document's metadata.
-fn load_source(
-    source: &str,
-    resolver: Option<Resolver>,
-) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
-    let root: Value =
-        serde_yaml::from_str(source).map_err(|e| ThemeYamlError::at("", e.to_string()))?;
-    let mut stack = Vec::new();
-    let mut names = Vec::new();
-    let mut meta = ThemeYamlMeta::default();
-    let theme = load_value(
-        &root,
-        Path::new("."),
-        &mut stack,
-        &mut names,
-        resolver,
-        Some(&mut meta),
-    )?;
-    Ok((theme, meta))
-}
-
-/// Read and parse a theme YAML file. `extends:` paths resolve
-/// relative to the file's own directory, recursively; a cycle is a
-/// load error.
+/// Read and parse a theme YAML file into a [`Theme`], exactly as
+/// [`load_theme`]. `extends:` paths resolve relative to the file's
+/// own directory, recursively; a cycle is a load error.
 pub fn load_theme_file(path: impl AsRef<Path>) -> std::result::Result<Theme, ThemeYamlError> {
-    load_file_full(path.as_ref(), None).map(|(theme, _)| theme)
+    load_file_full(path.as_ref(), None).and_then(|(loaded, _)| expect_theme(loaded))
 }
 
 /// [`load_theme_file`], also returning the document's
@@ -169,6 +204,7 @@ pub fn load_theme_file_with_meta(
     path: impl AsRef<Path>,
 ) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
     load_file_full(path.as_ref(), None)
+        .and_then(|(loaded, meta)| expect_theme(loaded).map(|t| (t, meta)))
 }
 
 /// [`load_theme_file`] with a host registry for `extends: "@name"`,
@@ -177,27 +213,129 @@ pub fn load_theme_file_with_resolver(
     path: impl AsRef<Path>,
     resolver: impl Fn(&str) -> Option<ThemeSource>,
 ) -> std::result::Result<Theme, ThemeYamlError> {
-    load_file_full(path.as_ref(), Some(&resolver)).map(|(theme, _)| theme)
+    load_file_full(path.as_ref(), Some(&resolver)).and_then(|(loaded, _)| expect_theme(loaded))
+}
+
+/// Parse a theme YAML document into a sparse [`ThemePart`] override,
+/// ready for `Theme::merge` or `Plot::theme_override`. The document
+/// must be part-kind — no `complete: true`, and `extends` (if any)
+/// naming another part; a theme document is a load error here (use
+/// [`load_theme`]).
+pub fn load_theme_part(source: &str) -> std::result::Result<ThemePart, ThemeYamlError> {
+    load_source(source, None).and_then(|(loaded, _)| expect_part(loaded))
+}
+
+/// [`load_theme_part`], also returning the document's
+/// [`ThemeYamlMeta`].
+pub fn load_theme_part_with_meta(
+    source: &str,
+) -> std::result::Result<(ThemePart, ThemeYamlMeta), ThemeYamlError> {
+    load_source(source, None).and_then(|(loaded, meta)| expect_part(loaded).map(|p| (p, meta)))
+}
+
+/// [`load_theme_part`] with a host registry, exactly as
+/// [`load_theme_with_resolver`]. The registry's part documents are
+/// valid `extends` targets here.
+pub fn load_theme_part_with_resolver(
+    source: &str,
+    resolver: impl Fn(&str) -> Option<ThemeSource>,
+) -> std::result::Result<ThemePart, ThemeYamlError> {
+    load_source(source, Some(&resolver)).and_then(|(loaded, _)| expect_part(loaded))
+}
+
+/// Read and parse a theme part YAML file, exactly as
+/// [`load_theme_part`]. `extends:` paths resolve relative to the
+/// file's own directory.
+pub fn load_theme_part_file(
+    path: impl AsRef<Path>,
+) -> std::result::Result<ThemePart, ThemeYamlError> {
+    load_file_full(path.as_ref(), None).and_then(|(loaded, _)| expect_part(loaded))
+}
+
+/// [`load_theme_part_file`], also returning the document's
+/// [`ThemeYamlMeta`].
+pub fn load_theme_part_file_with_meta(
+    path: impl AsRef<Path>,
+) -> std::result::Result<(ThemePart, ThemeYamlMeta), ThemeYamlError> {
+    load_file_full(path.as_ref(), None)
+        .and_then(|(loaded, meta)| expect_part(loaded).map(|p| (p, meta)))
+}
+
+/// [`load_theme_part_file`] with a host registry for
+/// `extends: "@name"`, exactly as [`load_theme_part_with_resolver`].
+pub fn load_theme_part_file_with_resolver(
+    path: impl AsRef<Path>,
+    resolver: impl Fn(&str) -> Option<ThemeSource>,
+) -> std::result::Result<ThemePart, ThemeYamlError> {
+    load_file_full(path.as_ref(), Some(&resolver)).and_then(|(loaded, _)| expect_part(loaded))
+}
+
+/// Project a loaded document to a theme, or explain the mismatch.
+fn expect_theme(loaded: LoadedTheme) -> std::result::Result<Theme, ThemeYamlError> {
+    match loaded {
+        LoadedTheme::Theme(theme) => Ok(theme),
+        LoadedTheme::Part(_) => Err(ThemeYamlError::at(
+            "",
+            "this document is a theme part (no `complete: true`, and no theme behind \
+             `extends`) — load it with load_theme_part and apply it with Theme::merge \
+             or Plot::theme_override",
+        )),
+    }
+}
+
+/// Project a loaded document to a part, or explain the mismatch.
+fn expect_part(loaded: LoadedTheme) -> std::result::Result<ThemePart, ThemeYamlError> {
+    match loaded {
+        LoadedTheme::Part(part) => Ok(part),
+        LoadedTheme::Theme(_) => Err(ThemeYamlError::at(
+            "",
+            "this document is a complete theme (`complete: true`, or a theme behind \
+             `extends`) — load it with load_theme",
+        )),
+    }
+}
+
+/// Parse a document, collecting the outermost document's metadata.
+fn load_source(
+    source: &str,
+    resolver: Option<Resolver>,
+) -> std::result::Result<(LoadedTheme, ThemeYamlMeta), ThemeYamlError> {
+    let root: Value =
+        serde_yaml::from_str(source).map_err(|e| ThemeYamlError::at("", e.to_string()))?;
+    let mut stack = Vec::new();
+    let mut names = Vec::new();
+    let mut meta = ThemeYamlMeta::default();
+    let loaded = load_value(
+        &root,
+        Path::new("."),
+        &mut stack,
+        &mut names,
+        resolver,
+        Some(&mut meta),
+    )?
+    .into_loaded();
+    Ok((loaded, meta))
 }
 
 /// Read, canonicalize and load one file, collecting its metadata.
 fn load_file_full(
     path: &Path,
     resolver: Option<Resolver>,
-) -> std::result::Result<(Theme, ThemeYamlMeta), ThemeYamlError> {
+) -> std::result::Result<(LoadedTheme, ThemeYamlMeta), ThemeYamlError> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|e| ThemeYamlError::at("", format!("cannot read {}: {e}", path.display())))?;
     let mut stack = Vec::new();
     let mut names = Vec::new();
     let mut meta = ThemeYamlMeta::default();
-    let theme = load_file(
+    let loaded = load_file(
         &canonical,
         &mut stack,
         &mut names,
         resolver,
         Some(&mut meta),
-    )?;
-    Ok((theme, meta))
+    )?
+    .into_loaded();
+    Ok((loaded, meta))
 }
 
 /// Load one canonical file, guarding against `extends` cycles.
@@ -207,7 +345,7 @@ fn load_file(
     names: &mut Vec<String>,
     resolver: Option<Resolver>,
     meta: Option<&mut ThemeYamlMeta>,
-) -> Result<Theme> {
+) -> Result<Inner> {
     if stack.iter().any(|p| p == path) {
         let mut chain: Vec<String> = stack.iter().map(|p| p.display().to_string()).collect();
         chain.push(path.display().to_string());
@@ -258,9 +396,10 @@ pub(crate) fn read_meta(root: &Value) -> Result<ThemeYamlMeta> {
     Ok(meta)
 }
 
-/// Parse one document: resolve the base theme, collect the inert
-/// metadata keys (kept only for the outermost document), then apply
-/// every section the file sets.
+/// Parse one document: validate the format header, collect the inert
+/// metadata keys (kept only for the outermost document), resolve
+/// `extends`, and parse the document's sections into a sparse part —
+/// the kind rule then decides what the document loads as.
 fn load_value(
     root: &Value,
     dir: &Path,
@@ -268,7 +407,7 @@ fn load_value(
     names: &mut Vec<String>,
     resolver: Option<Resolver>,
     mut meta: Option<&mut ThemeYamlMeta>,
-) -> Result<Theme> {
+) -> Result<Inner> {
     let mut map = Map::track("", root)?;
     // The format header is validated before anything else: a file
     // from a newer format may give `extends` different semantics too.
@@ -281,8 +420,7 @@ fn load_value(
             ));
         }
     }
-    let complete = map.take_bool("complete")?.unwrap_or(false);
-    let mut theme = resolve_base(&mut map, dir, stack, names, resolver, complete)?;
+    let complete = map.take_bool("complete")?;
     for key in ["name", "description", "version"] {
         if let Some(v) = map.take(key)? {
             let s = meta_string(v, key)?;
@@ -295,128 +433,82 @@ fn load_value(
             }
         }
     }
-    apply_sections(&mut theme, &mut map)?;
-    Ok(theme)
+    let target = resolve_extends(&mut map, dir, stack, names, resolver)?;
+    let mut part = Box::new(ThemePart::default());
+    apply_sections(&mut part, &mut map)?;
+    finish_document(complete, target, part)
 }
 
-/// Apply every theme section the file sets.
-fn apply_sections(theme: &mut Theme, map: &mut Map) -> Result<()> {
-    apply_palette(theme, map)?;
-    let palette = theme.palette.clone();
-
-    if let Some(v) = map.take("text")? {
-        let sparse = parse_required_map(v, &palette, "text", element::parse_text_element)?;
-        theme.text = element::apply_sparse(sparse, &theme.text);
+/// The kind rule: what a document loads as, given its `complete`
+/// key, what its `extends` resolved to, and its parsed part.
+fn finish_document(
+    complete: Option<bool>,
+    target: Option<Inner>,
+    part: Box<ThemePart>,
+) -> Result<Inner> {
+    match (complete, target) {
+        (Some(true), None) => theme_result(Box::new(Theme::null().merge(&part))),
+        (Some(true), Some(Inner::Theme(base))) => theme_result(Box::new(base.merge(&part))),
+        (Some(true), Some(Inner::Part(_))) => Err(ThemeYamlError::at(
+            "complete",
+            "`complete: true` needs a theme base, but the `extends` target is a theme part",
+        )),
+        (Some(false), Some(Inner::Theme(_))) => Err(ThemeYamlError::at(
+            "complete",
+            "a document extending a theme is complete by construction — drop \
+             `complete: false`, or extend a theme part",
+        )),
+        (None, Some(Inner::Theme(base))) => theme_result(Box::new(base.merge(&part))),
+        (_, Some(Inner::Part(base))) => Ok(Inner::Part(Box::new(part.merged_over(&base)))),
+        (_, None) => Ok(Inner::Part(part)),
     }
-    if let Some(v) = map.take("line")? {
-        let sparse = parse_required_map(v, &palette, "line", element::parse_line_element)?;
-        theme.line = element::apply_sparse(sparse, &theme.line);
-    }
-    if let Some(v) = map.take("rect")? {
-        let sparse = parse_required_map(v, &palette, "rect", element::parse_rect_element)?;
-        theme.rect = element::apply_sparse(sparse, &theme.rect);
-    }
-    if let Some(v) = map.take("title")? {
-        merge_slot(
-            &mut theme.title,
-            v,
-            &palette,
-            "title",
-            element::parse_text_element,
-        )?;
-    }
-    if let Some(v) = map.take("subtitle")? {
-        merge_slot(
-            &mut theme.subtitle,
-            v,
-            &palette,
-            "subtitle",
-            element::parse_text_element,
-        )?;
-    }
-    if let Some(v) = map.take("caption")? {
-        merge_slot(
-            &mut theme.caption,
-            v,
-            &palette,
-            "caption",
-            element::parse_text_element,
-        )?;
-    }
-    if let Some(v) = map.take("text_align_to")? {
-        theme.text_align_to = scalar::parse_align_to(v, "text_align_to")?;
-    }
-    if let Some(v) = map.take("background")? {
-        merge_slot(
-            &mut theme.background,
-            v,
-            &palette,
-            "background",
-            element::parse_rect_element,
-        )?;
-    }
-    if let Some(v) = map.take("margin")? {
-        theme.margin = scalar::parse_margin_part(v, "margin")?.collapse(theme.margin);
-    }
-    if let Some(v) = map.take("padding")? {
-        theme.padding = scalar::parse_margin_part(v, "padding")?.collapse(theme.padding);
-    }
-    if let Some(s) = map.take_str("locale")? {
-        theme.locale = crate::scales::Locale::from(s.to_string());
-    }
-    if let Some(v) = map.take("rich_text")? {
-        rich::parse_rich_text(theme, v, &palette)?;
-    }
-    if let Some(v) = map.take("plot")? {
-        parse_plot(&mut theme.plot, v, &palette)?;
-    }
-    if let Some(v) = map.take("table")? {
-        table::parse_table(&mut theme.table, v, &palette)?;
-    }
-    map.finish()?;
-    Ok(())
 }
 
-/// Parse a value that must be a map (the root elements are not
-/// element slots, so `blank` is not meaningful on them).
-fn parse_required_map<T: element::Resettable>(
-    value: &Value,
-    palette: &Palette,
-    path: &str,
-    parse: impl Fn(&mut Map, &Palette, &str) -> Result<element::Sparse<T>>,
-) -> Result<element::Sparse<T>> {
-    let mut map = Map::track(path, value)?;
-    parse(&mut map, palette, path)
+/// A theme-producing load is validated whole: named color references
+/// resolve, and the merged palette holds no reference cycle. A part
+/// load skips this — names it doesn't define resolve where it lands.
+fn theme_result(theme: Box<Theme>) -> Result<Inner> {
+    validate_theme_colors(&theme)?;
+    // A direct self-loop means a self-reference found no inherited
+    // definition to read — name it before the generic cycle check.
+    for (name, def) in &theme.palette.named {
+        let mut refs = Vec::new();
+        fn refs_of(color: &ThemeColor, out: &mut Vec<String>) {
+            match color {
+                ThemeColor::Named(n) => out.push(n.clone()),
+                ThemeColor::Mix(a, b, _, _) => {
+                    refs_of(a, out);
+                    refs_of(b, out);
+                }
+                ThemeColor::Alpha(inner, _) => refs_of(inner, out),
+                _ => {}
+            }
+        }
+        refs_of(def, &mut refs);
+        if refs.iter().any(|r| r == name) {
+            return Err(ThemeYamlError::at(
+                format!("palette.named.{name}"),
+                format!("`{name}` references itself but has no inherited definition"),
+            ));
+        }
+    }
+    check_reference_cycles(&theme.palette.named, false)?;
+    Ok(Inner::Theme(theme))
 }
 
-/// The base theme a file merges over: with no `extends` key,
-/// `Theme::default()` — or `Theme::null()` when the file declares
-/// `complete: true` — a built-in variant by name, a host-registry
-/// theme by `@name`, or another file by path.
-fn resolve_base(
+/// The base an `extends` resolves to: a built-in variant by name, a
+/// host-registry document by `@name`, or another file by path.
+/// `None` when the document has no `extends` key.
+fn resolve_extends(
     map: &mut Map,
     dir: &Path,
     stack: &mut Vec<PathBuf>,
     names: &mut Vec<String>,
     resolver: Option<Resolver>,
-    complete: bool,
-) -> Result<Theme> {
+) -> Result<Option<Inner>> {
     let Some(extends) = map.take("extends")? else {
-        // A complete theme merges over the null theme: nothing is
-        // inherited from a built-in variant, and unset fields resolve
-        // against the format's documented constants at draw time.
-        return Ok(if complete {
-            Theme::null()
-        } else {
-            Theme::default()
-        });
+        return Ok(None);
     };
-    if complete {
-        return Err(ThemeYamlError::at(
-            "complete",
-            "`complete: true` forbids `extends` — a complete theme consults no base",
-        ));
-    }
     let name = value::as_str(extends, "extends")?;
     let builtin: Option<fn() -> Theme> = match name {
         "default" => Some(Theme::default),
@@ -428,10 +520,11 @@ fn resolve_base(
         _ => None,
     };
     if let Some(build) = builtin {
-        return Ok(build());
+        return Ok(Some(Inner::Theme(Box::new(build()))));
     }
     if let Some(at) = name.strip_prefix('@') {
         return load_resolved(at, dir, stack, names, resolver)
+            .map(Some)
             .map_err(|e| e.prefixed(&format!("extends @{at}")));
     }
     let path = dir.join(name);
@@ -439,6 +532,7 @@ fn resolve_base(
         ThemeYamlError::at("extends", format!("cannot read {}: {e}", path.display()))
     })?;
     load_file(&canonical, stack, names, resolver, None)
+        .map(Some)
         .map_err(|e| e.prefixed(&format!("extends {name}")))
 }
 
@@ -451,7 +545,7 @@ fn load_resolved(
     stack: &mut Vec<PathBuf>,
     names: &mut Vec<String>,
     resolver: Option<Resolver>,
-) -> Result<Theme> {
+) -> Result<Inner> {
     let Some(resolver) = resolver else {
         return Err(ThemeYamlError::at(
             "extends",
@@ -485,126 +579,207 @@ fn load_resolved(
     result
 }
 
-/// Parse the `palette` block and apply it to the theme's palette:
-/// anchors individually, `named` per entry with self-reference
-/// substitution and cycle detection.
-fn apply_palette(theme: &mut Theme, map: &mut Map) -> Result<()> {
+// ─── Sections ────────────────────────────────────────────────────────────────
+
+/// The palette element colors parse against: symbolic anchors and
+/// `Named` references need nothing concrete, and a name the file
+/// doesn't define passes through to resolution at application time.
+const EMPTY_PALETTE: Palette = Palette {
+    paper: crate::color::Color::BLACK,
+    ink: crate::color::Color::BLACK,
+    accent: crate::color::Color::BLACK,
+    named: std::collections::BTreeMap::new(),
+};
+
+/// Parse a value that must be a map (the root elements are not
+/// element slots, so `blank` is not meaningful on them).
+fn parse_required_map<T: element::IntoPart>(
+    value: &Value,
+    palette: &Palette,
+    path: &str,
+    parse: impl Fn(&mut Map, &Palette, &str) -> Result<Sparse<T>>,
+) -> Result<T::Part> {
+    let mut map = Map::track(path, value)?;
+    parse(&mut map, palette, path).map(Sparse::into_part)
+}
+
+/// Apply every theme section the file sets onto the part.
+fn apply_sections(part: &mut ThemePart, map: &mut Map) -> Result<()> {
+    let mut parse_palette = EMPTY_PALETTE.clone();
+    apply_palette(part, map, &mut parse_palette)?;
+    let palette = &parse_palette;
+
+    if let Some(v) = map.take("text")? {
+        part.text = Some(parse_required_map(
+            v,
+            palette,
+            "text",
+            element::parse_text_element,
+        )?);
+    }
+    if let Some(v) = map.take("line")? {
+        part.line = Some(parse_required_map(
+            v,
+            palette,
+            "line",
+            element::parse_line_element,
+        )?);
+    }
+    if let Some(v) = map.take("rect")? {
+        part.rect = Some(parse_required_map(
+            v,
+            palette,
+            "rect",
+            element::parse_rect_element,
+        )?);
+    }
+    if let Some(v) = map.take("title")? {
+        part.title = Some(element::parse_slot(
+            v,
+            palette,
+            "title",
+            element::parse_text_element,
+        )?);
+    }
+    if let Some(v) = map.take("subtitle")? {
+        part.subtitle = Some(element::parse_slot(
+            v,
+            palette,
+            "subtitle",
+            element::parse_text_element,
+        )?);
+    }
+    if let Some(v) = map.take("caption")? {
+        part.caption = Some(element::parse_slot(
+            v,
+            palette,
+            "caption",
+            element::parse_text_element,
+        )?);
+    }
+    if let Some(v) = map.take("text_align_to")? {
+        part.text_align_to = Some(scalar::parse_align_to(v, "text_align_to")?);
+    }
+    if let Some(v) = map.take("background")? {
+        part.background = Some(element::parse_slot(
+            v,
+            palette,
+            "background",
+            element::parse_rect_element,
+        )?);
+    }
+    if let Some(v) = map.take("margin")? {
+        part.margin = Some(scalar::parse_margin_part(v, "margin")?);
+    }
+    if let Some(v) = map.take("padding")? {
+        part.padding = Some(scalar::parse_margin_part(v, "padding")?);
+    }
+    if let Some(s) = map.take_str("locale")? {
+        part.locale = Some(crate::scales::Locale::from(s.to_string()));
+    }
+    if let Some(v) = map.take("rich_text")? {
+        rich::parse_rich_text(part, v, palette)?;
+    }
+    if let Some(v) = map.take("plot")? {
+        let mut plot = PlotThemePart::default();
+        parse_plot(&mut plot, v, palette)?;
+        part.plot = Some(plot);
+    }
+    if let Some(v) = map.take("table")? {
+        let mut table_part = TableThemePart::default();
+        table::parse_table(&mut table_part, v, palette)?;
+        part.table = Some(table_part);
+    }
+    map.finish()?;
+    Ok(())
+}
+
+/// Parse the `palette` block into a [`PalettePart`]: anchors
+/// individually, `named` per entry (`none` removes one where the part
+/// lands). A definition naming the entry it replaces is a deferred
+/// self-reference — resolved against the palette in place when the
+/// part is applied. Returns the palette subsequent sections parse
+/// colors against: the file's own named entries, so a name the file
+/// defines takes precedence over a CSS keyword.
+fn apply_palette(part: &mut ThemePart, map: &mut Map, parse_palette: &mut Palette) -> Result<()> {
     let Some(v) = map.take("palette")? else {
         return Ok(());
     };
     let mut pmap = Map::track("palette", v)?;
-    let base = theme.palette.clone();
-    let mut part = PalettePart::default();
+    let mut palette_part = PalettePart::default();
     if let Some(c) = pmap.take("paper")? {
-        part.paper = Some(scalar::parse_concrete_color(c, "palette.paper")?);
+        palette_part.paper = Some(scalar::parse_concrete_color(c, "palette.paper")?);
     }
     if let Some(c) = pmap.take("ink")? {
-        part.ink = Some(scalar::parse_concrete_color(c, "palette.ink")?);
+        palette_part.ink = Some(scalar::parse_concrete_color(c, "palette.ink")?);
     }
     if let Some(c) = pmap.take("accent")? {
-        part.accent = Some(scalar::parse_concrete_color(c, "palette.accent")?);
+        palette_part.accent = Some(scalar::parse_concrete_color(c, "palette.accent")?);
     }
-
-    // Collect the named definitions as raw values first, so they can
-    // be validated against the *merged* map rather than the base.
     if let Some(named) = pmap.take("named")? {
         let Value::Mapping(entries) = named else {
             return Err(ThemeYamlError::at("palette.named", "expected a map"));
         };
-        // The effective named map after this block: base entries,
-        // overridden and removed per the file, plus its additions.
-        // Definitions are validated against this map, so an entry may
-        // reference a sibling defined in the same file.
-        let mut effective = base.named.clone();
-        let mut raw: Vec<(String, Option<&Value>)> = Vec::with_capacity(entries.len());
+        // Register the names up front, so a definition may reference
+        // a sibling defined later in the same map (and outrank a CSS
+        // keyword). Definitions themselves still parse symbolically.
+        for k in entries.keys() {
+            let name = k
+                .as_str()
+                .ok_or_else(|| ThemeYamlError::at("palette.named", "non-string color name"))?;
+            parse_palette
+                .named
+                .insert(name.to_string(), ThemeColor::Ink);
+        }
         for (k, def) in entries {
             let name = k
                 .as_str()
                 .ok_or_else(|| ThemeYamlError::at("palette.named", "non-string color name"))?;
+            let path = format!("palette.named.{name}");
             if matches!(def, Value::Null) {
                 return Err(ThemeYamlError::at(
-                    format!("palette.named.{name}"),
-                    "null is not meaningful here — use `none` to remove an inherited entry",
+                    path,
+                    "null is not meaningful here — use `none` to remove an entry where \
+                     the part lands",
                 ));
             }
-            let remove = matches!(def, Value::String(s) if s == "none");
-            if remove {
-                effective.remove(name);
-                raw.push((name.to_string(), None));
-            } else {
-                // A placeholder so sibling references validate; the
-                // definition itself is substituted below.
-                effective.insert(name.to_string(), ThemeColor::Ink);
-                raw.push((name.to_string(), Some(def)));
-            }
-        }
-        let validation_palette = Palette {
-            named: effective.clone(),
-            ..base.clone()
-        };
-        for (name, def) in raw {
-            let path = format!("palette.named.{name}");
-            let Some(def) = def else {
-                part.named.insert(name.clone(), None);
+            if matches!(def, Value::String(s) if s == "none") {
+                palette_part.named.insert(name.to_string(), None);
                 continue;
-            };
-            let mut color = scalar::parse_color(def, &validation_palette, &path)?;
-            // A self-reference reads the inherited definition, one
-            // level deep: substitute it before the entry replaces it.
-            if references_name(&color, &name) {
-                let Some(base_def) = base.named.get(&name) else {
-                    return Err(ThemeYamlError::at(
-                        path,
-                        format!("`{name}` references itself but has no inherited definition"),
-                    ));
-                };
-                substitute_self_reference(&mut color, &name, base_def);
             }
-            effective.insert(name.clone(), color.clone());
-            part.named.insert(name.clone(), Some(color));
+            let color = scalar::parse_color(def, parse_palette, &path)?;
+            palette_part.named.insert(name.to_string(), Some(color));
         }
-        check_reference_cycles(&effective)?;
     }
     // `named`'s own keys are color names — open-ended — but the
     // palette map itself is closed.
     pmap.finish()?;
-    part.apply(&mut theme.palette);
+    // A reference cycle *within the file* is a load error regardless
+    // of where the part lands. Self-edges are exempt: a self-reference
+    // reads the definition in place where the part is applied.
+    let local: std::collections::BTreeMap<String, ThemeColor> = palette_part
+        .named
+        .iter()
+        .filter_map(|(k, v)| v.clone().map(|c| (k.clone(), c)))
+        .collect();
+    check_reference_cycles(&local, true)?;
+    part.palette = Some(palette_part);
     Ok(())
 }
 
-/// True when `color` references `name`, directly or through a mix /
-/// alpha.
-fn references_name(color: &ThemeColor, name: &str) -> bool {
-    match color {
-        ThemeColor::Named(n) => n == name,
-        ThemeColor::Mix(a, b, _, _) => references_name(a, name) || references_name(b, name),
-        ThemeColor::Alpha(inner, _) => references_name(inner, name),
-        _ => false,
-    }
-}
-
-/// Replace every `Named(name)` in `color` with `base_def` — the
-/// self-reference rule: an override naming the entry it replaces
-/// reads the inherited definition.
-fn substitute_self_reference(color: &mut ThemeColor, name: &str, base_def: &ThemeColor) {
-    match color {
-        ThemeColor::Named(n) if n == name => *color = base_def.clone(),
-        ThemeColor::Mix(a, b, _, _) => {
-            substitute_self_reference(a, name, base_def);
-            substitute_self_reference(b, name, base_def);
-        }
-        ThemeColor::Alpha(inner, _) => substitute_self_reference(inner, name, base_def),
-        _ => {}
-    }
-}
-
-/// Error on a reference cycle through the merged named map — the
-/// runtime would silently fall back to `ink`, where a hand-authored
-/// file should fail fast.
-fn check_reference_cycles(named: &std::collections::BTreeMap<String, ThemeColor>) -> Result<()> {
+/// Error on a reference cycle through a named map. `allow_self`
+/// exempts direct self-edges (a deferred self-reference, resolved at
+/// application time); the post-merge check of a produced theme passes
+/// `false`, since a self-loop there means the reference had no
+/// inherited definition to read.
+fn check_reference_cycles(
+    named: &std::collections::BTreeMap<String, ThemeColor>,
+    allow_self: bool,
+) -> Result<()> {
     fn visit(
         name: &str,
         named: &std::collections::BTreeMap<String, ThemeColor>,
+        allow_self: bool,
         stack: &mut Vec<String>,
     ) -> Result<()> {
         if let Some(pos) = stack.iter().position(|n| n == name) {
@@ -633,46 +808,83 @@ fn check_reference_cycles(named: &std::collections::BTreeMap<String, ThemeColor>
         let mut referenced = Vec::new();
         refs(def, &mut referenced);
         for r in referenced {
-            visit(&r, named, stack)?;
+            if allow_self && r == name {
+                continue;
+            }
+            visit(&r, named, allow_self, stack)?;
         }
         stack.pop();
         Ok(())
     }
     for name in named.keys() {
-        visit(name, named, &mut Vec::new())?;
+        visit(name, named, allow_self, &mut Vec::new())?;
+    }
+    Ok(())
+}
+
+/// Every `Named` reference a produced theme makes must name an entry
+/// its palette holds — the post-merge counterpart of parse-time
+/// validation, now that parsing is base-less.
+fn validate_theme_colors(theme: &Theme) -> Result<()> {
+    let mut missing: Vec<String> = Vec::new();
+    super::walk::for_each_theme_color(theme, &mut |color| {
+        let mut stack = vec![color];
+        while let Some(c) = stack.pop() {
+            match c {
+                ThemeColor::Named(n) => {
+                    if !theme.palette.named.contains_key(n) {
+                        missing.push(n.clone());
+                    }
+                }
+                ThemeColor::Mix(a, b, _, _) => {
+                    stack.push(a);
+                    stack.push(b);
+                }
+                ThemeColor::Alpha(inner, _) => stack.push(inner),
+                _ => {}
+            }
+        }
+    });
+    missing.sort();
+    missing.dedup();
+    if let Some(first) = missing.first() {
+        return Err(ThemeYamlError::at(
+            "palette.named",
+            format!("unknown palette color `{first}` — not defined by the theme's palette"),
+        ));
     }
     Ok(())
 }
 
 // ─── Plot section ──────────────────────────────────────────────────
 
-/// Blank every element slot of an axis theme — non-element fields
+/// Blank every element slot of an axis part — non-element fields
 /// (lengths, locations) are inert once nothing draws.
-fn blank_axis_slots(axis: &mut AxisTheme) {
-    axis.title = Element::Blank;
-    axis.text = Element::Blank;
-    axis.line = Element::Blank;
-    axis.ticks = Element::Blank;
-    axis.ticks_minor = Element::Blank;
+fn blank_axis_slots(axis: &mut AxisThemePart) {
+    axis.title = Some(Element::Blank);
+    axis.text = Some(Element::Blank);
+    axis.line = Some(Element::Blank);
+    axis.ticks = Some(Element::Blank);
+    axis.ticks_minor = Some(Element::Blank);
 }
 
-/// Blank every element slot a legend carries.
-fn blank_legend(legend: &mut LegendTheme) {
-    legend.background = Element::Blank;
-    legend.title = Element::Blank;
-    blank_axis_slots(&mut legend.axis);
-    legend.key.frame = Element::Blank;
-    legend.bar.frame = Element::Blank;
+/// Blank every element slot a legend part carries.
+fn blank_legend(legend: &mut LegendThemePart) {
+    legend.background = Some(Element::Blank);
+    legend.title = Some(Element::Blank);
+    blank_axis_slots(legend.axis.get_or_insert_with(Default::default));
+    legend.key.get_or_insert_with(Default::default).frame = Some(Element::Blank);
+    legend.bar.get_or_insert_with(Default::default).frame = Some(Element::Blank);
 }
 
-/// Blank a `PerAxis`. Only the leaf layers are blanked: the internal
-/// per-field cascade lets a `Blank` anywhere in the chain veto the
-/// whole slot, so blanking the parent layers would silence a deeper
-/// `Set` written as an exemption — `axis: { blank: true, x: { bottom:
-/// { title: … } } }` must leave the bottom title drawable. With every
-/// leaf blank, resolution stops there and the parent layers never
-/// read.
-fn blank_per_axis(axis: &mut PerAxis) {
+/// Blank a `PerAxisPart`. Only the leaf layers are blanked: the
+/// internal per-field cascade lets a `Blank` anywhere in the chain
+/// veto the whole slot, so blanking the parent layers would silence a
+/// deeper `Set` written as an exemption — `axis: { blank: true, x:
+/// { bottom: { title: … } } }` must leave the bottom title drawable.
+/// With every leaf blank, resolution stops there and the parent
+/// layers never read.
+fn blank_per_axis(axis: &mut PerAxisPart) {
     for row in &mut axis.by_channel_side {
         for cell in row {
             blank_axis_slots(cell);
@@ -680,36 +892,36 @@ fn blank_per_axis(axis: &mut PerAxis) {
     }
 }
 
-/// Blank a `PerChannel` — the leaf (`by_channel`) level only, for
-/// the same reason as [`blank_per_axis`].
-fn blank_per_channel<T>(channel: &mut PerChannel<T>) {
+/// Blank a `PerChannel` part — the leaf (`by_channel`) level only,
+/// for the same reason as [`blank_per_axis`].
+fn blank_per_channel<P>(channel: &mut PerChannel<P>) {
     channel.by_channel = [Element::Blank, Element::Blank];
 }
 
-/// Blank a `Sided` — the leaf (`by_channel_side`) level only, for
-/// the same reason as [`blank_per_axis`].
-fn blank_sided<T>(sided: &mut Sided<T>) {
+/// Blank a `Sided` part — the leaf (`by_channel_side`) level only,
+/// for the same reason as [`blank_per_axis`].
+fn blank_sided<P>(sided: &mut Sided<P>) {
     sided.by_channel_side = [
         [Element::Blank, Element::Blank],
         [Element::Blank, Element::Blank],
     ];
 }
 
-/// Blank every element slot in the plot sub-theme.
-fn blank_plot(plot: &mut PlotTheme) {
-    plot.panel_background = Element::Blank;
-    plot.panel_border = Element::Blank;
-    blank_per_channel(&mut plot.panel_grid_major);
-    blank_per_channel(&mut plot.panel_grid_minor);
-    blank_per_axis(&mut plot.axis);
-    blank_legend(&mut plot.legend);
-    blank_sided(&mut plot.strip_background);
-    blank_sided(&mut plot.strip_text);
+/// Blank every element slot in the plot sub-theme part.
+fn blank_plot(plot: &mut PlotThemePart) {
+    plot.panel_background = Some(Element::Blank);
+    plot.panel_border = Some(Element::Blank);
+    blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
+    blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
+    blank_per_axis(plot.axis.get_or_insert_with(Default::default));
+    blank_legend(plot.legend.get_or_insert_with(Default::default));
+    blank_sided(plot.strip_background.get_or_insert_with(Default::default));
+    blank_sided(plot.strip_text.get_or_insert_with(Default::default));
 }
 
 /// The `plot` section: panel chrome, axes, legends, strips and geom
 /// defaults.
-fn parse_plot(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<()> {
+fn parse_plot(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_plot(plot);
         return Ok(());
@@ -722,7 +934,12 @@ fn parse_plot(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<
         parse_panel(plot, v, palette)?;
     }
     if let Some(v) = map.take("axis")? {
-        parse_per_axis(&mut plot.axis, v, palette, "plot.axis")?;
+        parse_per_axis(
+            plot.axis.get_or_insert_with(Default::default),
+            v,
+            palette,
+            "plot.axis",
+        )?;
     }
     if let Some(v) = map.take("legend")? {
         parse_legend(plot, v, palette, "plot.legend")?;
@@ -736,9 +953,10 @@ fn parse_plot(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<
                 .as_str()
                 .ok_or_else(|| ThemeYamlError::at("plot.legend_variants", "non-string key"))?;
             let path = format!("plot.legend_variants.{name}");
-            // A variant merges over the theme's own legend, so it
-            // only states its differences.
-            let mut legend = plot.legend.clone();
+            // A variant only states its differences — where the part
+            // lands it merges over the variant of the same name, or
+            // over the base legend.
+            let mut legend = LegendThemePart::default();
             if matches!(variant, Value::String(s) if s == "blank") {
                 blank_legend(&mut legend);
             } else {
@@ -754,7 +972,11 @@ fn parse_plot(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<
     }
     if let Some(v) = map.take("geom")? {
         let mut geom_map = Map::track("plot.geom", v)?;
-        parse_geom(&mut plot.geom, &mut geom_map, palette)?;
+        parse_geom(
+            plot.geom.get_or_insert_with(Default::default),
+            &mut geom_map,
+            palette,
+        )?;
     }
     map.finish()?;
     Ok(())
@@ -762,48 +984,46 @@ fn parse_plot(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<
 
 /// The `plot.panel` group: background, border and the two grid
 /// levels.
-fn parse_panel(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<()> {
+fn parse_panel(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
-        plot.panel_background = Element::Blank;
-        plot.panel_border = Element::Blank;
-        blank_per_channel(&mut plot.panel_grid_major);
-        blank_per_channel(&mut plot.panel_grid_minor);
+        plot.panel_background = Some(Element::Blank);
+        plot.panel_border = Some(Element::Blank);
+        blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
+        blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
         return Ok(());
     }
     let mut map = Map::track("plot.panel", value)?;
     if map.take_bool("blank")? == Some(true) {
-        plot.panel_background = Element::Blank;
-        plot.panel_border = Element::Blank;
-        blank_per_channel(&mut plot.panel_grid_major);
-        blank_per_channel(&mut plot.panel_grid_minor);
+        plot.panel_background = Some(Element::Blank);
+        plot.panel_border = Some(Element::Blank);
+        blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
+        blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
     }
     if let Some(v) = map.take("background")? {
-        merge_slot(
-            &mut plot.panel_background,
+        plot.panel_background = Some(element::parse_slot(
             v,
             palette,
             "plot.panel.background",
             element::parse_rect_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("border")? {
-        merge_slot(
-            &mut plot.panel_border,
+        plot.panel_border = Some(element::parse_slot(
             v,
             palette,
             "plot.panel.border",
             element::parse_rect_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("grid")? {
         if matches!(v, Value::String(s) if s == "blank") {
-            blank_per_channel(&mut plot.panel_grid_major);
-            blank_per_channel(&mut plot.panel_grid_minor);
+            blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
+            blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
         } else {
             let mut grid = Map::track("plot.panel.grid", v)?;
             if let Some(major) = grid.take("major")? {
                 parse_per_channel(
-                    &mut plot.panel_grid_major,
+                    plot.panel_grid_major.get_or_insert_with(Default::default),
                     major,
                     palette,
                     "plot.panel.grid.major",
@@ -811,7 +1031,7 @@ fn parse_panel(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result
             }
             if let Some(minor) = grid.take("minor")? {
                 parse_per_channel(
-                    &mut plot.panel_grid_minor,
+                    plot.panel_grid_minor.get_or_insert_with(Default::default),
                     minor,
                     palette,
                     "plot.panel.grid.minor",
@@ -827,7 +1047,7 @@ fn parse_panel(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result
 /// A `PerChannel` container — `{ all, x, y }` with `theta` / `radius`
 /// aliases — over line-element slots.
 fn parse_per_channel(
-    channel: &mut PerChannel<LineElement>,
+    channel: &mut PerChannel<LineElementPart>,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -841,8 +1061,7 @@ fn parse_per_channel(
         blank_per_channel(channel);
     }
     if let Some(v) = map.take("all")? {
-        merge_slot(
-            &mut channel.all,
+        channel.all = element::parse_slot(
             v,
             palette,
             &format!("{path}.all"),
@@ -851,8 +1070,7 @@ fn parse_per_channel(
     }
     for (key, ch) in [("x", 0usize), ("y", 1), ("theta", 0), ("radius", 1)] {
         if let Some(v) = map.take(key)? {
-            merge_slot(
-                &mut channel.by_channel[ch],
+            channel.by_channel[ch] = element::parse_slot(
                 v,
                 palette,
                 &format!("{path}.{key}"),
@@ -867,12 +1085,12 @@ fn parse_per_channel(
 /// A `Sided` container — `{ all, x: { top, bottom }, y: { left,
 /// right } }` with `theta` / `radius` aliases and side keys accepted
 /// at the top level for the "every bottom strip" case.
-fn parse_sided<T: Resettable>(
-    sided: &mut Sided<T>,
+fn parse_sided<T: element::IntoPart>(
+    sided: &mut Sided<T::Part>,
     value: &Value,
     palette: &Palette,
     path: &str,
-    parse: impl Fn(&mut Map, &Palette, &str) -> Result<element::Sparse<T>> + Copy,
+    parse: impl Fn(&mut Map, &Palette, &str) -> Result<Sparse<T>> + Copy,
 ) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_sided(sided);
@@ -883,13 +1101,7 @@ fn parse_sided<T: Resettable>(
         blank_sided(sided);
     }
     if let Some(v) = map.take("all")? {
-        merge_slot(
-            sided_slot_all(sided),
-            v,
-            palette,
-            &format!("{path}.all"),
-            parse,
-        )?;
+        sided.all = element::parse_slot(v, palette, &format!("{path}.all"), parse)?;
     }
     // Channel groups: `x` takes top / bottom, `y` takes left / right.
     for (key, ch, sides) in [
@@ -903,13 +1115,8 @@ fn parse_sided<T: Resettable>(
             let mut channel_map = Map::track(&cpath, v)?;
             for (side_idx, side_name) in sides.iter().enumerate() {
                 if let Some(sv) = channel_map.take(side_name)? {
-                    merge_slot(
-                        &mut sided.by_channel_side[ch][side_idx],
-                        sv,
-                        palette,
-                        &format!("{cpath}.{side_name}"),
-                        parse,
-                    )?;
+                    sided.by_channel_side[ch][side_idx] =
+                        element::parse_slot(sv, palette, &format!("{cpath}.{side_name}"), parse)?;
                 }
             }
             channel_map.finish()?;
@@ -925,29 +1132,19 @@ fn parse_sided<T: Resettable>(
         ("right", 1, 1),
     ] {
         if let Some(v) = map.take(key)? {
-            merge_slot(
-                &mut sided.by_channel_side[ch][side_idx],
-                v,
-                palette,
-                &format!("{path}.{key}"),
-                parse,
-            )?;
+            sided.by_channel_side[ch][side_idx] =
+                element::parse_slot(v, palette, &format!("{path}.{key}"), parse)?;
         }
     }
     map.finish()?;
     Ok(())
 }
 
-/// Borrow a `Sided`'s `all` slot.
-fn sided_slot_all<T>(sided: &mut Sided<T>) -> &mut Element<T> {
-    &mut sided.all
-}
-
 /// A `PerAxis` cascade — `all`, `x` / `y` (with `theta` / `radius`
 /// aliases) and per-side nesting under them, with `blank` /
 /// `blank: true` blanking the whole axis subtree.
 fn parse_per_axis(
-    per_axis: &mut PerAxis,
+    per_axis: &mut PerAxisPart,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -1011,10 +1208,10 @@ fn parse_per_axis(
     Ok(())
 }
 
-/// An axis theme value: `blank` hides its element slots, a map merges
+/// An axis theme value: `blank` hides its element slots, a map parses
 /// per field.
 fn parse_axis_value(
-    axis: &mut AxisTheme,
+    axis: &mut AxisThemePart,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -1032,55 +1229,50 @@ fn parse_axis_value(
 /// The `AxisTheme` field keys, minus the `blank` handling of the
 /// container above (a channel map shares them with its side keys).
 fn parse_axis_theme_map_scoped(
-    axis: &mut AxisTheme,
+    axis: &mut AxisThemePart,
     map: &mut Map,
     palette: &Palette,
     path: &str,
 ) -> Result<()> {
     if let Some(v) = map.take("title")? {
-        merge_slot(
-            &mut axis.title,
+        axis.title = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.title"),
             element::parse_text_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("text")? {
-        merge_slot(
-            &mut axis.text,
+        axis.text = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.text"),
             element::parse_text_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("line")? {
-        merge_slot(
-            &mut axis.line,
+        axis.line = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.line"),
             element::parse_line_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("ticks")? {
-        merge_slot(
-            &mut axis.ticks,
+        axis.ticks = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.ticks"),
             element::parse_line_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("ticks_minor")? {
-        merge_slot(
-            &mut axis.ticks_minor,
+        axis.ticks_minor = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.ticks_minor"),
             element::parse_line_element,
-        )?;
+        )?);
     }
     for (key, slot) in [
         ("tick_length", &mut axis.tick_length),
@@ -1090,9 +1282,9 @@ fn parse_axis_theme_map_scoped(
     ] {
         match map.take_resettable(key)? {
             value::Taken::Absent => {}
-            value::Taken::Reset => *slot = None,
+            value::Taken::Reset => *slot = Some(None),
             value::Taken::Value(v) => {
-                *slot = Some(scalar::parse_length(v, &format!("{path}.{key}"))?)
+                *slot = Some(Some(scalar::parse_length(v, &format!("{path}.{key}"))?))
             }
         }
     }
@@ -1102,9 +1294,12 @@ fn parse_axis_theme_map_scoped(
     ] {
         match map.take_resettable(key)? {
             value::Taken::Absent => {}
-            value::Taken::Reset => *slot = None,
+            value::Taken::Reset => *slot = Some(None),
             value::Taken::Value(v) => {
-                *slot = Some(scalar::parse_title_location(v, &format!("{path}.{key}"))?)
+                *slot = Some(Some(scalar::parse_title_location(
+                    v,
+                    &format!("{path}.{key}"),
+                )?))
             }
         }
     }
@@ -1112,98 +1307,118 @@ fn parse_axis_theme_map_scoped(
 }
 
 /// The `plot.legend` map on the theme's own legend — `spacing` and
-/// `gap` land on the `PlotTheme`, everything else on `LegendTheme`.
-fn parse_legend(plot: &mut PlotTheme, value: &Value, palette: &Palette, path: &str) -> Result<()> {
+/// `gap` land on the plot part, everything else on the legend part.
+fn parse_legend(
+    plot: &mut PlotThemePart,
+    value: &Value,
+    palette: &Palette,
+    path: &str,
+) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
-        blank_legend(&mut plot.legend);
+        blank_legend(plot.legend.get_or_insert_with(Default::default));
         return Ok(());
     }
     let mut map = Map::track(path, value)?;
     if map.take_bool("blank")? == Some(true) {
-        blank_legend(&mut plot.legend);
+        blank_legend(plot.legend.get_or_insert_with(Default::default));
     }
     if let Some(v) = map.take("spacing")? {
-        plot.legend_spacing = scalar::parse_length(v, &format!("{path}.spacing"))?;
+        plot.legend_spacing = Some(scalar::parse_length(v, &format!("{path}.spacing"))?);
     }
     if let Some(v) = map.take("gap")? {
-        plot.legend_gap = scalar::parse_length(v, &format!("{path}.gap"))?;
+        plot.legend_gap = Some(scalar::parse_length(v, &format!("{path}.gap"))?);
     }
-    parse_legend_fields(&mut plot.legend, &mut map, palette, path)?;
+    parse_legend_fields(
+        plot.legend.get_or_insert_with(Default::default),
+        &mut map,
+        palette,
+        path,
+    )?;
     map.finish()?;
     Ok(())
 }
 
 /// The `LegendTheme` field keys of a legend map.
 fn parse_legend_fields(
-    legend: &mut LegendTheme,
+    legend: &mut LegendThemePart,
     map: &mut Map,
     palette: &Palette,
     path: &str,
 ) -> Result<()> {
     if let Some(v) = map.take("background")? {
-        merge_slot(
-            &mut legend.background,
+        legend.background = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.background"),
             element::parse_rect_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("title")? {
-        merge_slot(
-            &mut legend.title,
+        legend.title = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.title"),
             element::parse_text_element,
-        )?;
+        )?);
     }
     // `text` is sugar for the key labels — the shared axis theme's
     // `text` slot.
     if let Some(v) = map.take("text")? {
-        merge_slot(
-            &mut legend.axis.text,
+        legend.axis.get_or_insert_with(Default::default).text = Some(element::parse_slot(
             v,
             palette,
             &format!("{path}.text"),
             element::parse_text_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("margin")? {
-        legend.margin = element::parse_margin_over(legend.margin, v, &format!("{path}.margin"))?;
+        let parsed = scalar::parse_margin_part(v, &format!("{path}.margin"))?;
+        legend.margin = Some(match legend.margin {
+            Some(ref existing) => parsed.cascade(existing),
+            None => parsed,
+        });
     }
     if let Some(v) = map.take("padding")? {
-        legend.padding = element::parse_margin_over(legend.padding, v, &format!("{path}.padding"))?;
+        let parsed = scalar::parse_margin_part(v, &format!("{path}.padding"))?;
+        legend.padding = Some(match legend.padding {
+            Some(ref existing) => parsed.cascade(existing),
+            None => parsed,
+        });
     }
     if let Some(v) = map.take("direction")? {
-        legend.direction = scalar::parse_direction(v, &format!("{path}.direction"))?;
+        legend.direction = Some(scalar::parse_direction(v, &format!("{path}.direction"))?);
     }
     if let Some(v) = map.take("axis")? {
-        parse_axis_value(&mut legend.axis, v, palette, &format!("{path}.axis"))?;
+        parse_axis_value(
+            legend.axis.get_or_insert_with(Default::default),
+            v,
+            palette,
+            &format!("{path}.axis"),
+        )?;
     }
     if let Some(v) = map.take("key")? {
         let kpath = format!("{path}.key");
         if matches!(v, Value::String(s) if s == "blank") {
-            legend.key.frame = Element::Blank;
+            legend.key.get_or_insert_with(Default::default).frame = Some(Element::Blank);
         } else {
             let mut key = Map::track(&kpath, v)?;
+            let key_part = legend.key.get_or_insert_with(Default::default);
             if let Some(f) = key.take("frame")? {
-                merge_slot(
-                    &mut legend.key.frame,
+                key_part.frame = Some(element::parse_slot(
                     f,
                     palette,
                     &format!("{kpath}.frame"),
                     element::parse_rect_element,
-                )?;
+                )?);
             }
             if let Some(w) = take_opt_length(&mut key, "width", &kpath)? {
-                legend.key.width = w;
+                key_part.width = Some(w);
             }
             if let Some(h) = take_opt_length(&mut key, "height", &kpath)? {
-                legend.key.height = h;
+                key_part.height = Some(h);
             }
             if let Some(s) = key.take("spacing")? {
-                legend.key.spacing = scalar::parse_length(s, &format!("{kpath}.spacing"))?;
+                key_part.spacing = Some(scalar::parse_length(s, &format!("{kpath}.spacing"))?);
             }
             key.finish()?;
         }
@@ -1211,23 +1426,23 @@ fn parse_legend_fields(
     if let Some(v) = map.take("bar")? {
         let bpath = format!("{path}.bar");
         if matches!(v, Value::String(s) if s == "blank") {
-            legend.bar.frame = Element::Blank;
+            legend.bar.get_or_insert_with(Default::default).frame = Some(Element::Blank);
         } else {
             let mut bar = Map::track(&bpath, v)?;
+            let bar_part = legend.bar.get_or_insert_with(Default::default);
             if let Some(l) = take_opt_length(&mut bar, "length", &bpath)? {
-                legend.bar.length = l;
+                bar_part.length = Some(l);
             }
             if let Some(w) = take_opt_length(&mut bar, "width", &bpath)? {
-                legend.bar.width = w;
+                bar_part.width = Some(w);
             }
             if let Some(f) = bar.take("frame")? {
-                merge_slot(
-                    &mut legend.bar.frame,
+                bar_part.frame = Some(element::parse_slot(
                     f,
                     palette,
                     &format!("{bpath}.frame"),
                     element::parse_rect_element,
-                )?;
+                )?);
             }
             bar.finish()?;
         }
@@ -1236,20 +1451,20 @@ fn parse_legend_fields(
 }
 
 /// The `plot.strip` group: background, text and padding.
-fn parse_strip(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result<()> {
+fn parse_strip(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
-        blank_sided(&mut plot.strip_background);
-        blank_sided(&mut plot.strip_text);
+        blank_sided(plot.strip_background.get_or_insert_with(Default::default));
+        blank_sided(plot.strip_text.get_or_insert_with(Default::default));
         return Ok(());
     }
     let mut map = Map::track("plot.strip", value)?;
     if map.take_bool("blank")? == Some(true) {
-        blank_sided(&mut plot.strip_background);
-        blank_sided(&mut plot.strip_text);
+        blank_sided(plot.strip_background.get_or_insert_with(Default::default));
+        blank_sided(plot.strip_text.get_or_insert_with(Default::default));
     }
     if let Some(v) = map.take("background")? {
         parse_sided(
-            &mut plot.strip_background,
+            plot.strip_background.get_or_insert_with(Default::default),
             v,
             palette,
             "plot.strip.background",
@@ -1258,7 +1473,7 @@ fn parse_strip(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result
     }
     if let Some(v) = map.take("text")? {
         parse_sided(
-            &mut plot.strip_text,
+            plot.strip_text.get_or_insert_with(Default::default),
             v,
             palette,
             "plot.strip.text",
@@ -1266,8 +1481,11 @@ fn parse_strip(plot: &mut PlotTheme, value: &Value, palette: &Palette) -> Result
         )?;
     }
     if let Some(v) = map.take("padding")? {
-        plot.strip_padding =
-            element::parse_margin_over(plot.strip_padding, v, "plot.strip.padding")?;
+        let parsed = scalar::parse_margin_part(v, "plot.strip.padding")?;
+        plot.strip_padding = Some(match plot.strip_padding {
+            Some(ref existing) => parsed.cascade(existing),
+            None => parsed,
+        });
     }
     map.finish()?;
     Ok(())
@@ -1339,22 +1557,22 @@ fn take_opt_weight(map: &mut Map, key: &str, path: &str) -> Result<Option<Option
 
 /// Stroke-only geom defaults (`line`, `segment`, `bspline`).
 fn parse_line_defaults(
-    defaults: &mut super::LineDefaults,
+    defaults: &mut super::LineDefaultsPart,
     map: &mut Map,
     palette: &Palette,
     path: &str,
 ) -> Result<()> {
     if let Some(c) = take_geom_color(map, "stroke", palette, path)? {
-        defaults.stroke = c;
+        defaults.stroke = Some(c);
     }
     if let Some(w) = take_opt_pt(map, "width", path)? {
-        defaults.linewidth_pt = w;
+        defaults.linewidth_pt = Some(w);
     }
     if let Some(v) = map.take("cap")? {
-        defaults.cap = scalar::parse_cap(v, &format!("{path}.cap"))?;
+        defaults.cap = Some(scalar::parse_cap(v, &format!("{path}.cap"))?);
     }
     if let Some(v) = map.take("join")? {
-        defaults.join = scalar::parse_join(v, &format!("{path}.join"))?;
+        defaults.join = Some(scalar::parse_join(v, &format!("{path}.join"))?);
     }
     map.finish()?;
     Ok(())
@@ -1363,31 +1581,31 @@ fn parse_line_defaults(
 /// Fill + stroke geom defaults (`polygon`, `rect`, `ellipse`,
 /// `wedge`, `ribbon`, `ribbon_bspline`).
 fn parse_shape_defaults(
-    defaults: &mut super::ShapeDefaults,
+    defaults: &mut super::ShapeDefaultsPart,
     map: &mut Map,
     palette: &Palette,
     path: &str,
 ) -> Result<()> {
     if let Some(c) = take_geom_color(map, "fill", palette, path)? {
-        defaults.fill = c;
+        defaults.fill = Some(c);
     }
     if let Some(c) = take_geom_color(map, "stroke", palette, path)? {
-        defaults.stroke = c;
+        defaults.stroke = Some(c);
     }
     if let Some(w) = take_opt_pt(map, "width", path)? {
-        defaults.linewidth_pt = w;
+        defaults.linewidth_pt = Some(w);
     }
     if let Some(v) = map.take("cap")? {
-        defaults.cap = scalar::parse_cap(v, &format!("{path}.cap"))?;
+        defaults.cap = Some(scalar::parse_cap(v, &format!("{path}.cap"))?);
     }
     if let Some(v) = map.take("join")? {
-        defaults.join = scalar::parse_join(v, &format!("{path}.join"))?;
+        defaults.join = Some(scalar::parse_join(v, &format!("{path}.join"))?);
     }
     map.finish()?;
     Ok(())
 }
 
-/// The fields `TextDefaults` and `TextFitDefaults` share.
+/// The fields `TextDefaultsPart` and `TextFitDefaultsPart` share.
 fn parse_text_geom_fields(
     map: &mut Map,
     palette: &Palette,
@@ -1395,123 +1613,137 @@ fn parse_text_geom_fields(
     fields: &mut TextGeomFields,
 ) -> Result<()> {
     if let Some(w) = take_opt_weight(map, "weight", path)? {
-        *fields.weight = w;
+        *fields.weight = Some(w);
     }
     if let Some(c) = take_geom_color(map, "fill", palette, path)? {
-        *fields.fill = c;
+        *fields.fill = Some(c);
     }
     if let Some(c) = take_geom_color(map, "bg_fill", palette, path)? {
-        *fields.bg_fill = c;
+        *fields.bg_fill = Some(c);
     }
     if let Some(c) = take_geom_color(map, "bg_stroke", palette, path)? {
-        *fields.bg_stroke = c;
+        *fields.bg_stroke = Some(c);
     }
     if let Some(w) = take_opt_pt(map, "bg_linewidth", path)? {
-        *fields.bg_linewidth_pt = w;
+        *fields.bg_linewidth_pt = Some(w);
     }
     if let Some(v) = map.take("tracking")? {
-        *fields.tracking = value::as_f64(v, &format!("{path}.tracking"))?;
+        *fields.tracking = Some(value::as_f64(v, &format!("{path}.tracking"))?);
     }
     if let Some(v) = map.take("underline")? {
-        *fields.underline = scalar::parse_bool(v, &format!("{path}.underline"))?;
+        *fields.underline = Some(scalar::parse_bool(v, &format!("{path}.underline"))?);
     }
     if let Some(v) = map.take("strikethrough")? {
-        *fields.strikethrough = scalar::parse_bool(v, &format!("{path}.strikethrough"))?;
+        *fields.strikethrough = Some(scalar::parse_bool(v, &format!("{path}.strikethrough"))?);
     }
     if let Some(c) = take_geom_color(map, "text_stroke", palette, path)? {
-        *fields.text_stroke = c;
+        *fields.text_stroke = Some(c);
     }
     if let Some(w) = take_opt_pt(map, "text_linewidth", path)? {
-        *fields.text_linewidth_pt = w;
+        *fields.text_linewidth_pt = Some(w);
     }
     if let Some(v) = map.take("markdown")? {
-        *fields.markdown = scalar::parse_bool(v, &format!("{path}.markdown"))?;
+        *fields.markdown = Some(scalar::parse_bool(v, &format!("{path}.markdown"))?);
     }
     Ok(())
 }
 
-/// Mutable views onto the fields `TextDefaults` and `TextFitDefaults`
-/// share, so one parser covers both.
+/// Mutable views onto the fields `TextDefaultsPart` and
+/// `TextFitDefaultsPart` share, so one parser covers both.
 struct TextGeomFields<'a> {
-    weight: &'a mut Option<u16>,
-    fill: &'a mut Option<ThemeColor>,
-    bg_fill: &'a mut Option<ThemeColor>,
-    bg_stroke: &'a mut Option<ThemeColor>,
-    bg_linewidth_pt: &'a mut Option<f64>,
-    tracking: &'a mut f64,
-    underline: &'a mut bool,
-    strikethrough: &'a mut bool,
-    text_stroke: &'a mut Option<ThemeColor>,
-    text_linewidth_pt: &'a mut Option<f64>,
-    markdown: &'a mut bool,
+    weight: &'a mut Option<Option<u16>>,
+    fill: &'a mut Option<Option<ThemeColor>>,
+    bg_fill: &'a mut Option<Option<ThemeColor>>,
+    bg_stroke: &'a mut Option<Option<ThemeColor>>,
+    bg_linewidth_pt: &'a mut Option<Option<f64>>,
+    tracking: &'a mut Option<f64>,
+    underline: &'a mut Option<bool>,
+    strikethrough: &'a mut Option<bool>,
+    text_stroke: &'a mut Option<Option<ThemeColor>>,
+    text_linewidth_pt: &'a mut Option<Option<f64>>,
+    markdown: &'a mut Option<bool>,
 }
 
 /// The `plot.geom` map: per-geom default styles.
-fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<()> {
+fn parse_geom(geom: &mut GeomThemePart, map: &mut Map, palette: &Palette) -> Result<()> {
     if let Some(v) = map.take("point")? {
         let path = "plot.geom.point";
         let mut m = Map::track(path, v)?;
+        let point = geom.point.get_or_insert_with(Default::default);
         if let Some(s) = take_opt_pt(&mut m, "size", path)? {
-            geom.point.size_pt = s;
+            point.size_pt = Some(s);
         }
         match m.take_resettable("shape")? {
             value::Taken::Absent => {}
-            value::Taken::Reset => geom.point.shape = None,
+            value::Taken::Reset => point.shape = Some(None),
             value::Taken::Value(s) => {
-                geom.point.shape = Some(std::sync::Arc::from(value::as_str(
+                point.shape = Some(Some(std::sync::Arc::from(value::as_str(
                     s,
                     "plot.geom.point.shape",
-                )?));
+                )?)));
             }
         }
         if let Some(c) = take_geom_color(&mut m, "fill", palette, path)? {
-            geom.point.fill = c;
+            point.fill = Some(c);
         }
         if let Some(c) = take_geom_color(&mut m, "stroke", palette, path)? {
-            geom.point.stroke = c;
+            point.stroke = Some(c);
         }
         if let Some(s) = take_opt_pt(&mut m, "stroke_width", path)? {
-            geom.point.stroke_width_pt = s;
+            point.stroke_width_pt = Some(s);
         }
         m.finish()?;
     }
-    for (key, defaults) in [
-        ("line", &mut geom.line),
-        ("segment", &mut geom.segment),
-        ("bspline", &mut geom.bspline),
-    ] {
+    for key in ["line", "segment", "bspline"] {
         if let Some(v) = map.take(key)? {
             let path = format!("plot.geom.{key}");
             let mut m = Map::track(&path, v)?;
+            let defaults = match key {
+                "line" => geom.line.get_or_insert_with(Default::default),
+                "segment" => geom.segment.get_or_insert_with(Default::default),
+                _ => geom.bspline.get_or_insert_with(Default::default),
+            };
             parse_line_defaults(defaults, &mut m, palette, &path)?;
         }
     }
-    for (key, defaults) in [
-        ("polygon", &mut geom.polygon),
-        ("rect", &mut geom.rect),
-        ("ellipse", &mut geom.ellipse),
-        ("wedge", &mut geom.wedge),
-        ("ribbon", &mut geom.ribbon),
-        ("ribbon_bspline", &mut geom.ribbon_bspline),
+    for key in [
+        "polygon",
+        "rect",
+        "ellipse",
+        "wedge",
+        "ribbon",
+        "ribbon_bspline",
     ] {
         if let Some(v) = map.take(key)? {
             let path = format!("plot.geom.{key}");
             let mut m = Map::track(&path, v)?;
+            let defaults = match key {
+                "polygon" => geom.polygon.get_or_insert_with(Default::default),
+                "rect" => geom.rect.get_or_insert_with(Default::default),
+                "ellipse" => geom.ellipse.get_or_insert_with(Default::default),
+                "wedge" => geom.wedge.get_or_insert_with(Default::default),
+                "ribbon" => geom.ribbon.get_or_insert_with(Default::default),
+                _ => geom.ribbon_bspline.get_or_insert_with(Default::default),
+            };
             parse_shape_defaults(defaults, &mut m, palette, &path)?;
         }
     }
-    for (key, defaults) in [("text", &mut geom.text), ("text_path", &mut geom.text_path)] {
+    for key in ["text", "text_path"] {
         if let Some(v) = map.take(key)? {
             let path = format!("plot.geom.{key}");
             let mut m = Map::track(&path, v)?;
+            let defaults = match key {
+                "text" => geom.text.get_or_insert_with(Default::default),
+                _ => geom.text_path.get_or_insert_with(Default::default),
+            };
             if let Some(s) = take_opt_pt(&mut m, "size", &path)? {
-                defaults.size_pt = s;
+                defaults.size_pt = Some(s);
             }
             if let Some(x) = take_opt_num(&mut m, "anchor_x", &path)? {
-                defaults.anchor_x = x;
+                defaults.anchor_x = Some(x);
             }
             if let Some(y) = take_opt_num(&mut m, "anchor_y", &path)? {
-                defaults.anchor_y = y;
+                defaults.anchor_y = Some(y);
             }
             let mut fields = TextGeomFields {
                 weight: &mut defaults.weight,
@@ -1533,12 +1765,12 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
     if let Some(v) = map.take("text_fit")? {
         let path = "plot.geom.text_fit";
         let mut m = Map::track(path, v)?;
-        let defaults = &mut geom.text_fit;
+        let defaults = geom.text_fit.get_or_insert_with(Default::default);
         if let Some(s) = take_opt_pt(&mut m, "min_font", path)? {
-            defaults.min_font_pt = s;
+            defaults.min_font_pt = Some(s);
         }
         if let Some(s) = take_opt_pt(&mut m, "max_font", path)? {
-            defaults.max_font_pt = s;
+            defaults.max_font_pt = Some(s);
         }
         let mut fields = TextGeomFields {
             weight: &mut defaults.weight,
@@ -1559,26 +1791,26 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
     if let Some(v) = map.take("image")? {
         let path = "plot.geom.image";
         let mut m = Map::track(path, v)?;
-        let defaults = &mut geom.image;
+        let defaults = geom.image.get_or_insert_with(Default::default);
         if let Some(x) = take_opt_num(&mut m, "anchor_x", path)? {
-            defaults.anchor_x = x;
+            defaults.anchor_x = Some(x);
         }
         if let Some(y) = take_opt_num(&mut m, "anchor_y", path)? {
-            defaults.anchor_y = y;
+            defaults.anchor_y = Some(y);
         }
         if let Some(v) = m.take("fit")? {
-            defaults.fit = scalar::parse_fit(v, "plot.geom.image.fit")?;
+            defaults.fit = Some(scalar::parse_fit(v, "plot.geom.image.fit")?);
         }
         if let Some(v) = m.take("sampling")? {
-            defaults.sampling = scalar::parse_sampling(v, "plot.geom.image.sampling")?;
+            defaults.sampling = Some(scalar::parse_sampling(v, "plot.geom.image.sampling")?);
         }
         if let Some(o) = take_opt_num(&mut m, "opacity", path)? {
-            defaults.opacity = o;
+            defaults.opacity = Some(o);
         }
         m.finish()?;
     }
     if let Some(o) = take_opt_pt(map, "marker_outline", "plot.geom")? {
-        geom.marker_outline_pt = o;
+        geom.marker_outline_pt = Some(o);
     }
     map.finish()?;
     Ok(())

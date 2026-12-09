@@ -165,3 +165,71 @@ impl<T: Default> Default for Sided<T> {
         }
     }
 }
+
+// ─── Part-carrying containers ───────────────────────────────────────────────
+//
+// The same containers holding element *parts* rather than elements —
+// the shape a `ThemePart` carries. Application merges slot by slot
+// (`Inherit` keeps the base slot: a part container's layers always
+// materialize, so `Inherit` must read as no-opinion), and composition
+// layers one part container over another.
+
+use super::element::{compose_slot, merge_slot_keep, ElementPartOf};
+
+impl<P: ElementPartOf> PerChannel<P> {
+    /// Merge this part container over `base`, slot by slot.
+    pub fn apply_slots_to(&self, base: &mut PerChannel<P::Base>) {
+        merge_slot_keep(&mut base.all, &self.all);
+        for ch in 0..2 {
+            merge_slot_keep(&mut base.by_channel[ch], &self.by_channel[ch]);
+        }
+    }
+
+    /// The part container that means "`self` layered over `base`".
+    pub fn merged_slots_over(&self, base: &Self) -> Self {
+        Self {
+            all: compose_slot(&self.all, &base.all),
+            by_channel: [
+                compose_slot(&self.by_channel[0], &base.by_channel[0]),
+                compose_slot(&self.by_channel[1], &base.by_channel[1]),
+            ],
+        }
+    }
+}
+
+impl<P: ElementPartOf> Sided<P> {
+    /// Merge this part container over `base`, slot by slot.
+    pub fn apply_slots_to(&self, base: &mut Sided<P::Base>) {
+        merge_slot_keep(&mut base.all, &self.all);
+        for ch in 0..2 {
+            merge_slot_keep(&mut base.by_channel[ch], &self.by_channel[ch]);
+            for side in 0..2 {
+                merge_slot_keep(
+                    &mut base.by_channel_side[ch][side],
+                    &self.by_channel_side[ch][side],
+                );
+            }
+        }
+    }
+
+    /// The part container that means "`self` layered over `base`".
+    pub fn merged_slots_over(&self, base: &Self) -> Self {
+        Self {
+            all: compose_slot(&self.all, &base.all),
+            by_channel: [
+                compose_slot(&self.by_channel[0], &base.by_channel[0]),
+                compose_slot(&self.by_channel[1], &base.by_channel[1]),
+            ],
+            by_channel_side: [
+                [
+                    compose_slot(&self.by_channel_side[0][0], &base.by_channel_side[0][0]),
+                    compose_slot(&self.by_channel_side[0][1], &base.by_channel_side[0][1]),
+                ],
+                [
+                    compose_slot(&self.by_channel_side[1][0], &base.by_channel_side[1][0]),
+                    compose_slot(&self.by_channel_side[1][1], &base.by_channel_side[1][1]),
+                ],
+            ],
+        }
+    }
+}

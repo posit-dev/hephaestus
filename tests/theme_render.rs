@@ -14,7 +14,8 @@ use hephaestus::composition::{beside, Composition, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::theme::{
-    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, Theme, ThemeColor, ThemePart,
+    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, RectElementPart, Theme,
+    ThemeColor, ThemePart,
 };
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -240,11 +241,14 @@ fn theme_override_replaces_panel_background_fill() {
         .bind("y", "y")
         .theme_override(ThemePart {
             plot: Some(PlotThemePart {
-                panel_background: Some(Element::Set(RectElement {
-                    fill: Some(ThemeColor::Fixed(red)),
-                    color: None,
-                    linewidth_pt: Some(Length::Abs(0.0)),
-                    ..RectElement::default()
+                panel_background: Some(Element::Set(RectElementPart {
+                    value: RectElement {
+                        fill: Some(ThemeColor::Fixed(red)),
+                        color: None,
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..RectElement::default()
+                    },
+                    clears: Vec::new(),
                 })),
                 ..PlotThemePart::default()
             }),

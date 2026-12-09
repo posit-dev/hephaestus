@@ -1,41 +1,48 @@
-//! The `rich_text` section: a base sheet plus a selector →
-//! `StyleDelta` map, overlaid per field like the palette merge.
-
-use std::sync::Arc;
+//! The `rich_text` section: a base choice plus a selector →
+//! `StyleDelta` map, parsed into a sparse [`RichTextSheetPart`] —
+//! entries overlay the sheet in place where the part lands, per
+//! field. A selector margin / padding / border-width shorthand is
+//! wholesale per entry: omitted sides read as zero, since the base
+//! entry they would fill from isn't known at parse time.
 
 use serde_yaml::Value;
 
 use super::error::{Result, ThemeYamlError};
 use super::scalar;
 use super::value::{as_f64, as_str, Map};
-use crate::plot::theme::{Palette, Theme};
+use crate::plot::theme::{Palette, ThemePart};
 use crate::text::rich::length::{FieldSet, LengthSpec, RichMargin, StyleField};
-use crate::text::rich::{Direction, RichTextStyleSheet, StyleDelta};
+use crate::text::rich::{Direction, RichTextSheetBase, RichTextSheetPart, StyleDelta};
 use crate::text::FontFeatureSetting;
 
-/// The `rich_text` block: `base: default | empty` and a `selectors`
-/// map whose entries overlay the base per field (`none` removes one).
-pub(crate) fn parse_rich_text(theme: &mut Theme, value: &Value, palette: &Palette) -> Result<()> {
+/// The `rich_text` block: `base: inherit | default | empty` and a
+/// `selectors` map whose entries overlay the base per field (`none`
+/// removes one where the part lands). Selector margins, paddings and
+/// border widths are wholesale per entry: a partial shorthand fills
+/// its omitted sides with zero, since the base entry it would read
+/// them from isn't known until the part is applied.
+pub(crate) fn parse_rich_text(
+    part: &mut ThemePart,
+    value: &Value,
+    palette: &Palette,
+) -> Result<()> {
     let mut map = Map::track("rich_text", value)?;
-    // `base: default` starts from the theme's current sheet — the
-    // marquee-parity sheet, or an `extends` parent's edited one.
-    let base_sheet = match map.take("base")? {
-        None => (*theme.rich_text).clone(),
+    let base = match map.take("base")? {
+        None => RichTextSheetBase::Inherit,
         Some(v) => match as_str(v, "rich_text.base")? {
-            "default" => (*theme.rich_text).clone(),
-            "empty" => RichTextStyleSheet::empty(),
+            "inherit" => RichTextSheetBase::Inherit,
+            "default" => RichTextSheetBase::Default,
+            "empty" => RichTextSheetBase::Empty,
             other => {
                 return Err(ThemeYamlError::at(
                     "rich_text.base",
-                    format!("unknown base `{other}` (expected default or empty)"),
+                    format!("unknown base `{other}` (expected inherit, default or empty)"),
                 ))
             }
         },
     };
-    let mut entries: std::collections::HashMap<String, StyleDelta> = base_sheet
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.clone()))
-        .collect();
+    let mut entries: std::collections::HashMap<String, Option<StyleDelta>> =
+        std::collections::HashMap::new();
 
     if let Some(selectors) = map.take("selectors")? {
         let Value::Mapping(selector_map) = selectors else {
@@ -47,28 +54,23 @@ pub(crate) fn parse_rich_text(theme: &mut Theme, value: &Value, palette: &Palett
                 .ok_or_else(|| ThemeYamlError::at("rich_text.selectors", "non-string selector"))?;
             let path = format!("rich_text.selectors.{name}");
             if matches!(delta, Value::String(s) if s == "none") {
-                entries.remove(name);
+                entries.insert(name.to_string(), None);
                 continue;
             }
             if matches!(delta, Value::Null) {
                 return Err(ThemeYamlError::at(
                     path,
-                    "null is not meaningful here — use `none` to remove a base selector",
+                    "null is not meaningful here — use `none` to remove a selector where                      the part lands",
                 ));
             }
             let mut delta_map = Map::track(&path, delta)?;
-            let existing = entries.get(name).cloned().unwrap_or_default();
-            let parsed = parse_style_delta(&mut delta_map, palette, &path, &existing)?;
-            entries.insert(name.to_string(), existing.overlay(&parsed));
+            let parsed = parse_style_delta(&mut delta_map, palette, &path, &StyleDelta::empty())?;
+            entries.insert(name.to_string(), Some(parsed));
         }
     }
     map.finish()?;
 
-    let mut sheet = RichTextStyleSheet::empty();
-    for (name, delta) in entries {
-        sheet.set(name, delta);
-    }
-    theme.rich_text = Arc::new(sheet);
+    part.rich_text = Some(RichTextSheetPart { base, entries });
     Ok(())
 }
 

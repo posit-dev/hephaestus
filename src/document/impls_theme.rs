@@ -36,9 +36,17 @@ use crate::plot::theme::{
     TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
     TextElement, TextFitDefaults, Theme, ThemePart, TitleLocation,
 };
+use crate::plot::theme::{
+    AxisThemePart, BarThemePart, GeomThemePart, ImageDefaultsPart, KeyThemePart, LegendThemePart,
+    LineDefaultsPart, LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart,
+    RectElementClear, RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart,
+    TableHeadingPart, TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
+    TextFitDefaultsPart,
+};
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
-    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextStyleSheet, StyleDelta, StyleField,
+    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextSheetBase, RichTextSheetPart,
+    RichTextStyleSheet, StyleDelta, StyleField,
 };
 use crate::text::{
     FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting, GenericFamilyKind,
@@ -524,6 +532,135 @@ impl_codec! {
         strip_padding,
         geom,
     }
+
+    // ── Theme parts: the sparse mirrors a `ThemePart` carries ──
+
+    enum TextElementClear {
+        0 => Font,
+        1 => FontFamily,
+        2 => FontWeight,
+        3 => FontWidth,
+        4 => FontStyle,
+        5 => Color,
+        6 => Size,
+        7 => Align,
+        8 => Valign,
+        9 => Angle,
+        10 => Lineheight,
+        11 => Tracking,
+        12 => Underline,
+        13 => Strikethrough,
+        14 => Margin,
+        15 => TextStroke,
+        16 => TextLinewidth,
+        17 => Markdown,
+    }
+
+    enum LineElementClear {
+        0 => Color,
+        1 => Width,
+        2 => Linetype,
+        3 => Style,
+        4 => Cap,
+        5 => Join,
+    }
+
+    enum RectElementClear {
+        0 => Fill,
+        1 => Color,
+        2 => Width,
+        3 => Linetype,
+        4 => Style,
+        5 => CornerRadius,
+    }
+
+    record TextElementPart { value, clears }
+    record LineElementPart { value, clears }
+    record RectElementPart { value, clears }
+
+    record AxisThemePart {
+        title,
+        text,
+        line,
+        ticks,
+        ticks_minor,
+        tick_length,
+        tick_length_minor,
+        tick_gap,
+        title_gap,
+        title_location,
+        label_location,
+    }
+    record PerAxisPart { all, by_channel, by_channel_side }
+
+    record KeyThemePart { frame, width, height, spacing }
+    record BarThemePart { length, width, frame }
+    record LegendThemePart { background, title, margin, padding, direction, axis, key, bar }
+
+    record PointDefaultsPart { size_pt, shape, fill, stroke, stroke_width_pt }
+    record LineDefaultsPart { stroke, linewidth_pt, cap, join }
+    record ShapeDefaultsPart { fill, stroke, linewidth_pt, cap, join }
+    record TextDefaultsPart {
+        size_pt,
+        weight,
+        fill,
+        anchor_x,
+        anchor_y,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
+    record TextFitDefaultsPart {
+        min_font_pt,
+        max_font_pt,
+        weight,
+        fill,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
+    record ImageDefaultsPart { anchor_x, anchor_y, fit, sampling, opacity }
+    record GeomThemePart {
+        point,
+        line,
+        segment,
+        polygon,
+        rect,
+        ellipse,
+        wedge,
+        bspline,
+        ribbon,
+        ribbon_bspline,
+        text,
+        text_fit,
+        text_path,
+        image,
+        marker_outline_pt,
+    }
+
+    record TableCellThemePart { text, background, padding }
+    record TableHeadingPart { all, spanner, column_label, stub_head }
+    record RegionRulesPart { horizontal, vertical, frame }
+    record TableRulesPart { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
+
+    enum RichTextSheetBase {
+        0 => Inherit,
+        1 => Default,
+        2 => Empty,
+    }
+    record RichTextSheetPart { base, entries }
 
     record PlotThemePart {
         panel_background,

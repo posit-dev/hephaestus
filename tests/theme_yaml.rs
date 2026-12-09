@@ -102,13 +102,13 @@ table:
 /// Length arithmetic constant-folds, and bare numbers read as pt.
 #[test]
 fn length_arithmetic_folds() {
-    let theme = load_theme("text: { size: 0.5 * 11pt }").unwrap();
+    let theme = load_theme("extends: default\ntext: { size: 0.5 * 11pt }").unwrap();
     assert_eq!(theme.text.size_pt, Some(Length::Abs(5.5)));
 
-    let theme = load_theme("text: { size: (4pt + 1pt) / 2 }").unwrap();
+    let theme = load_theme("extends: default\ntext: { size: (4pt + 1pt) / 2 }").unwrap();
     assert_eq!(theme.text.size_pt, Some(Length::Abs(2.5)));
 
-    let theme = load_theme("title: { size: 1.2x }").unwrap();
+    let theme = load_theme("extends: default\ntitle: { size: 1.2x }").unwrap();
     let Element::Set(title) = theme.title else {
         panic!("title should be Set");
     };
@@ -119,16 +119,16 @@ fn length_arithmetic_folds() {
 /// `any` map key.
 #[test]
 fn margin_shorthands() {
-    let theme = load_theme("padding: [0, 0, inherit, 0]").unwrap();
+    let theme = load_theme("extends: default\npadding: [0, 0, inherit, 0]").unwrap();
     // Base padding is 5.5pt on every side; the inherit keeps bottom.
     let d = hephaestus::plot::theme::LengthAnchors::DEFAULT;
     assert_eq!(theme.padding.resolve(0.0, d), (0.0, 0.0, 5.5, 0.0));
 
-    let theme = load_theme("padding: { any: 5pt, bottom: 11pt }").unwrap();
+    let theme = load_theme("extends: default\npadding: { any: 5pt, bottom: 11pt }").unwrap();
     assert_eq!(theme.padding.resolve(0.0, d), (5.0, 5.0, 11.0, 5.0));
 
     // A single scalar sets all four sides.
-    let theme = load_theme("padding: 2pt").unwrap();
+    let theme = load_theme("extends: default\npadding: 2pt").unwrap();
     assert_eq!(theme.padding.resolve(0.0, d), (2.0, 2.0, 2.0, 2.0));
 }
 
@@ -136,7 +136,9 @@ fn margin_shorthands() {
 /// inherited definition, one level deep.
 #[test]
 fn palette_self_reference_reads_the_base() {
-    let theme = load_theme("palette: { named: { panel: \"mix(panel, ink, 0.5)\" } }").unwrap();
+    let theme =
+        load_theme("extends: default\npalette: { named: { panel: \"mix(panel, ink, 0.5)\" } }")
+            .unwrap();
     // Base `panel` is mix(Paper, Ink, 0.08); the override darkens it.
     let expected = ThemeColor::mix(
         ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08),
@@ -146,15 +148,26 @@ fn palette_self_reference_reads_the_base() {
     assert_eq!(theme.palette.named.get("panel"), Some(&expected));
 }
 
-/// `named: { panel: none }` removes an inherited entry; references
-/// to it fall back to ink at resolve time.
+/// `named: { panel: none }` removes an inherited entry where the
+/// part lands; references to it fall back to ink at resolve time.
+/// Spelling the removal in a *theme* document is a load error — the
+/// produced theme would hold dangling references.
 #[test]
 fn palette_named_none_removes() {
-    let theme = load_theme("palette: { named: { panel: none } }").unwrap();
+    let part =
+        hephaestus::plot::theme::load_theme_part("palette: { named: { panel: none } }").unwrap();
+    let theme = Theme::default().merge(&part);
     assert!(!theme.palette.named.contains_key("panel"));
     // A removed name resolves to ink rather than erroring at draw.
     let resolved = ThemeColor::named("panel").resolve(&theme.palette);
     assert_eq!(resolved, theme.palette.ink);
+
+    let err = load_theme("extends: default\npalette: { named: { panel: none } }").unwrap_err();
+    assert!(
+        err.message.contains("unknown palette color `panel`"),
+        "{}",
+        err.message
+    );
 }
 
 /// Mutual references between two named entries are load errors, not
@@ -168,7 +181,9 @@ fn palette_reference_cycle_is_an_error() {
 /// A self-reference with no inherited definition is a load error.
 #[test]
 fn palette_self_reference_without_base_is_an_error() {
-    let err = load_theme("palette: { named: { brand: \"mix(brand, ink, 0.5)\" } }").unwrap_err();
+    let err =
+        load_theme("complete: true\npalette: { named: { brand: \"mix(brand, ink, 0.5)\" } }\n")
+            .unwrap_err();
     assert!(
         err.message.contains("no inherited definition"),
         "{}",
@@ -205,18 +220,26 @@ fn null_is_an_error() {
 /// CSS keyword — fails at load rather than falling back to ink.
 #[test]
 fn unknown_color_name_is_an_error() {
-    let err = load_theme("text: { color: brnad }").unwrap_err();
+    // In a theme document the name is checked after the merge; a
+    // theme part may legitimately reference names only its target
+    // defines, so there it parses.
+    let err = load_theme("extends: default\ntext: { color: brnad }").unwrap_err();
     assert!(
-        err.message.contains("unknown color `brnad`"),
+        err.message.contains("unknown palette color `brnad`"),
         "{}",
         err.message
+    );
+    let part = hephaestus::plot::theme::load_theme_part("text: { color: brnad }").unwrap();
+    assert_eq!(
+        part.text.unwrap().value.color,
+        Some(ThemeColor::named("brnad"))
     );
 }
 
 /// A CSS keyword resolves to a fixed color.
 #[test]
 fn css_keyword_colors() {
-    let theme = load_theme("text: { color: dodgerblue }").unwrap();
+    let theme = load_theme("extends: default\ntext: { color: dodgerblue }").unwrap();
     assert_eq!(
         theme.text.color,
         Some(ThemeColor::Fixed(hephaestus::color::Color::from_rgba8(
@@ -232,6 +255,7 @@ fn css_keyword_colors() {
 fn subtree_blank_with_exemption() {
     let theme = load_theme(
         r#"
+extends: default
 plot:
   axis:
     blank: true
@@ -254,7 +278,7 @@ plot:
 /// parent, and a cycle is a load error.
 #[test]
 fn extends_files_and_cycles() {
-    let dir = std::env::temp_dir().join(format!("heph-theme-yaml-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("heph-theme-yaml-extends-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
 
     let base = dir.join("base.yaml");
@@ -264,7 +288,7 @@ fn extends_files_and_cycles() {
 
     std::fs::write(
         &base,
-        "text: { size: 13pt }\npalette: { accent: \"#ff0000\" }\n",
+        "complete: true\ntext: { size: 13pt }\npalette: { accent: \"#ff0000\" }\n",
     )
     .unwrap();
     std::fs::write(&child, "extends: base.yaml\ntitle: { align: end }\n").unwrap();
@@ -305,6 +329,7 @@ fn extends_builtin_variant() {
 fn rich_text_overlay_and_removal() {
     let theme = load_theme(
         r##"
+extends: default
 rich_text:
   selectors:
     strong: { weight: 800 }
@@ -332,8 +357,10 @@ rich_text:
 /// `base: empty` starts from a blank sheet.
 #[test]
 fn rich_text_base_empty() {
-    let theme =
-        load_theme("rich_text: { base: empty, selectors: { em: { italic: true } } }").unwrap();
+    let theme = load_theme(
+        "extends: default\nrich_text: { base: empty, selectors: { em: { italic: true } } }",
+    )
+    .unwrap();
     assert_eq!(theme.rich_text.len(), 1);
     assert_eq!(theme.rich_text.get("em").unwrap().italic, Some(true));
 }
@@ -344,6 +371,7 @@ fn rich_text_base_empty() {
 fn rich_text_lengths_and_partial_margins() {
     let theme = load_theme(
         r##"
+extends: default
 rich_text:
   selectors:
     paragraph:
@@ -406,7 +434,7 @@ fn full_export_round_trips_builtins() {
 /// — the spelling a full export uses for exactly that state.
 #[test]
 fn inherit_spelling_resets_slot() {
-    let theme = load_theme("table: { footnote: inherit }\n").unwrap();
+    let theme = load_theme("extends: default\ntable: { footnote: inherit }\n").unwrap();
     assert!(theme.table.footnote.is_inherit());
 }
 
@@ -420,17 +448,17 @@ fn null_resets_a_field_the_base_sets() {
     // The root text is fully populated — every reset below starts
     // from a `Some`.
     assert!(default.text.size_pt.is_some() && default.text.color.is_some());
-    let theme = load_theme("text: { size: null }\n").unwrap();
+    let theme = load_theme("extends: default\ntext: { size: null }\n").unwrap();
     assert_eq!(theme.text.size_pt, None);
-    let theme = load_theme("text: { color: null }\n").unwrap();
+    let theme = load_theme("extends: default\ntext: { color: null }\n").unwrap();
     assert_eq!(theme.text.color, None);
 
     // Inside an element slot the same applies, post-cascade.
     let default_title = default.title.as_set().unwrap();
     assert!(default_title.size_pt.is_some() && default_title.font.weight.is_some());
-    let theme = load_theme("title: { size: null }\n").unwrap();
+    let theme = load_theme("extends: default\ntitle: { size: null }\n").unwrap();
     assert_eq!(theme.title.as_set().unwrap().size_pt, None);
-    let theme = load_theme("title: { font: { weight: null } }\n").unwrap();
+    let theme = load_theme("extends: default\ntitle: { font: { weight: null } }\n").unwrap();
     assert_eq!(theme.title.as_set().unwrap().font.weight, None);
 }
 
@@ -442,7 +470,7 @@ fn none_resets_a_color_the_base_sets() {
     assert!(axis_text.color.is_some());
     for spelling in ["none", "null"] {
         let theme = load_theme(&format!(
-            "plot: {{ axis: {{ all: {{ text: {{ color: {spelling} }} }} }} }}\n"
+            "extends: default\nplot: {{ axis: {{ all: {{ text: {{ color: {spelling} }} }} }} }}\n"
         ))
         .unwrap();
         assert_eq!(
@@ -452,7 +480,9 @@ fn none_resets_a_color_the_base_sets() {
         );
     }
     // And on the terminal no-color field, an outline a parent set.
-    let theme = load_theme("text: { text_stroke: red }\ntitle: { text_stroke: none }\n").unwrap();
+    let theme =
+        load_theme("extends: default\ntext: { text_stroke: red }\ntitle: { text_stroke: none }\n")
+            .unwrap();
     assert_eq!(theme.title.as_set().unwrap().text_stroke, None);
     assert!(theme.text.text_stroke.is_some());
 }
@@ -462,7 +492,8 @@ fn none_resets_a_color_the_base_sets() {
 fn null_resets_axis_typed_fields() {
     let default = Theme::default();
     assert!(default.plot.axis.all.tick_length.is_some());
-    let theme = load_theme("plot: { axis: { all: { tick_length: null } } }\n").unwrap();
+    let theme =
+        load_theme("extends: default\nplot: { axis: { all: { tick_length: null } } }\n").unwrap();
     assert_eq!(theme.plot.axis.all.tick_length, None);
 }
 
@@ -471,7 +502,8 @@ fn null_resets_axis_typed_fields() {
 fn null_resets_table_cell_padding() {
     let default = Theme::default();
     assert!(default.table.heading.all.padding.is_some());
-    let theme = load_theme("table: { heading: { all: { padding: null } } }\n").unwrap();
+    let theme =
+        load_theme("extends: default\ntable: { heading: { all: { padding: null } } }\n").unwrap();
     assert_eq!(theme.table.heading.all.padding, None);
 }
 
@@ -482,7 +514,7 @@ fn null_resets_geom_color() {
     assert!(Theme::default().plot.geom.point.fill.is_some());
     for spelling in ["none", "null"] {
         let theme = load_theme(&format!(
-            "plot: {{ geom: {{ point: {{ fill: {spelling} }} }} }}\n"
+            "extends: default\nplot: {{ geom: {{ point: {{ fill: {spelling} }} }} }}\n"
         ))
         .unwrap();
         assert_eq!(theme.plot.geom.point.fill, None, "{spelling}");
@@ -526,13 +558,17 @@ fn angle_accepts_unit_suffixes() {
         ("0.5rad", 28.647_89),
         ("1.5pi", 270.0),
     ] {
-        let theme = load_theme(&format!("title: {{ angle: {spelling} }}\n")).unwrap();
+        let theme = load_theme(&format!(
+            "extends: default\ntitle: {{ angle: {spelling} }}\n"
+        ))
+        .unwrap();
         let Rotation::Degrees(d) = theme.title.as_set().unwrap().angle.unwrap() else {
             panic!("{spelling} did not parse as degrees");
         };
         assert!((d - deg).abs() < 1e-4, "{spelling}: {d} vs {deg}");
     }
-    let theme = load_theme("title: { font: { style: { oblique: 0.25pi } } }\n").unwrap();
+    let theme =
+        load_theme("extends: default\ntitle: { font: { style: { oblique: 0.25pi } } }\n").unwrap();
     let FontStyle::Oblique(d) = theme.title.as_set().unwrap().font.style.unwrap() else {
         panic!("oblique did not parse");
     };
@@ -546,7 +582,7 @@ fn angle_accepts_unit_suffixes() {
 fn rect_border_fields_take_side_shorthand_lists() {
     use hephaestus::plot::theme::LineStyle;
     let theme = load_theme(
-        "plot: { panel: { border: { color: [blue, red], width: [0, 1pt], style: [double, single] } } }\n",
+        "extends: default\nplot: { panel: { border: { color: [blue, red], width: [0, 1pt], style: [double, single] } } }\n",
     )
     .unwrap();
     let border = theme.plot.panel_border.as_set().unwrap();
@@ -573,7 +609,7 @@ fn rect_border_fields_take_side_shorthand_lists() {
 #[test]
 fn blank_on_a_border_side() {
     let theme = load_theme(
-        "plot: { panel: { border: { color: ink, width: 1pt, sides: { bottom: blank } } } }\n",
+        "extends: default\nplot: { panel: { border: { color: ink, width: 1pt, sides: { bottom: blank } } } }\n",
     )
     .unwrap();
     let border = theme.plot.panel_border.as_set().unwrap();
@@ -590,7 +626,7 @@ fn blank_on_a_border_side() {
 fn root_anchor_atoms_parse() {
     use hephaestus::plot::theme::LengthAnchor;
     let theme = load_theme(
-        "title: { margin: [0, 0, 0.5 * text.size, 0] }\nplot: { axis: { all: { tick_length: 2 * line.width, tick_gap: text.lineheight / 4 } } }\n",
+        "extends: default\ntitle: { margin: [0, 0, 0.5 * text.size, 0] }\nplot: { axis: { all: { tick_length: 2 * line.width, tick_gap: text.lineheight / 4 } } }\n",
     )
     .unwrap();
     let margin = theme.title.as_set().unwrap().margin.unwrap();
@@ -661,7 +697,7 @@ fn root_anchors_follow_the_effective_root() {
 /// the concrete defaults, so an anchor never depends on itself.
 #[test]
 fn root_anchor_in_own_element_reads_the_default() {
-    let theme = load_theme("text: { size: 2 * text.size }\n").unwrap();
+    let theme = load_theme("extends: default\ntext: { size: 2 * text.size }\n").unwrap();
     let anchors = hephaestus::plot::theme::LengthAnchors::from_theme(&theme);
     assert_eq!(anchors.text_size_pt, 22.0);
 }
@@ -803,6 +839,7 @@ fn document_metadata_parses() {
 name: Corporate dark
 description: Brand theme for slide decks
 version: 1.2
+extends: default
 text: { size: 13pt }
 "#;
     let (theme, meta) = hephaestus::plot::theme::load_theme_with_meta(source).unwrap();
@@ -842,7 +879,7 @@ fn registry_indexes_by_embedded_name() {
         &[
             (
                 "whatever-file-name",
-                "name: Corporate\ndescription: Brand look\nversion: 2\ntext: { size: 17pt }\n",
+                "name: Corporate\ndescription: Brand look\nversion: 2\ncomplete: true\ntext: { size: 17pt }\n",
             ),
             ("unnamed", "text: { size: 30pt }\n"),
         ],
@@ -855,7 +892,7 @@ fn registry_indexes_by_embedded_name() {
     assert_eq!(listed[0].1.description.as_deref(), Some("Brand look"));
     assert_eq!(listed[0].1.version.as_deref(), Some("2"));
 
-    let theme = registry.load("Corporate").unwrap();
+    let theme = registry.load_theme("Corporate").unwrap();
     assert_eq!(theme.text.size_pt, Some(Length::Abs(17.0)));
     let err = registry.load("unnamed").unwrap_err();
     assert!(err.to_string().contains("unknown theme"), "{err}");
@@ -894,7 +931,7 @@ fn registry_base_dirs_and_chains() {
     let dir = registry_dir(
         "chains",
         &[
-            ("base", "text: { size: 13pt }\n"),
+            ("base", "complete: true\ntext: { size: 13pt }\n"),
             (
                 "mid",
                 "name: mid\nextends: base.yaml\ntitle: { align: end }\n",
@@ -907,7 +944,7 @@ fn registry_base_dirs_and_chains() {
     );
     let registry = ThemeRegistry::load_dir(&dir).unwrap();
 
-    let theme = registry.load("top").unwrap();
+    let theme = registry.load_theme("top").unwrap();
     assert_eq!(theme.text.size_pt, Some(Length::Abs(13.0)));
     assert_eq!(theme.title.as_set().unwrap().align, Some(HAlign::End));
     assert_eq!(theme.caption.as_set().unwrap().align, Some(HAlign::End));
@@ -932,7 +969,8 @@ fn registry_base_dirs_and_chains() {
 /// naming the supported version. Exports always carry the header.
 #[test]
 fn api_version_validated() {
-    let theme = load_theme("api_version: hep/v1\ntext: { size: 14pt }\n").unwrap();
+    let theme =
+        load_theme("api_version: hep/v1\nextends: default\ntext: { size: 14pt }\n").unwrap();
     assert_eq!(theme.text.size_pt, Some(Length::Abs(14.0)));
 
     let err = load_theme("api_version: hep/v2\n").unwrap_err();
@@ -979,15 +1017,26 @@ fn complete_merges_over_null_theme() {
     );
 }
 
-/// `complete` consults no base, so it cannot extend one.
+/// `complete` may extend a *theme* — the part merges over it — but
+/// extending a theme part leaves it no base, which is a load error.
 #[test]
-fn complete_rejects_extends() {
-    let err = load_theme("complete: true\nextends: dark\n").unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("`complete: true` forbids `extends`"),
-        "{err}"
-    );
+fn complete_extends_a_theme_but_not_a_part() {
+    let theme = load_theme("complete: true\nextends: dark\ntext: { size: 9pt }\n").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(9.0)));
+    // The extended theme fills everything the file doesn't state.
+    assert_eq!(theme.margin, Theme::dark().margin);
+
+    let dir = std::env::temp_dir().join(format!("heph-theme-yaml-complete-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let part_file = dir.join("part.yaml");
+    std::fs::write(&part_file, "text: { size: 8pt }\n").unwrap();
+    let err = load_theme(&format!(
+        "complete: true\nextends: {}\n",
+        part_file.display()
+    ))
+    .unwrap_err();
+    assert!(err.to_string().contains("needs a theme base"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// The full export of the default theme spells every field
@@ -995,22 +1044,229 @@ fn complete_rejects_extends() {
 /// with `complete: true` reproduces the theme exactly.
 #[test]
 fn complete_exported_default_round_trips() {
-    let yaml = format!(
-        "complete: true\n{}",
-        hephaestus::plot::theme::export_theme(&Theme::default())
-    );
+    let yaml = hephaestus::plot::theme::export_theme(&Theme::default());
+    assert!(yaml.contains("complete: true"), "{yaml}");
     let loaded = load_theme(&yaml).unwrap();
     let mut expected = Theme::default();
     quantize_anchors(&mut expected);
     assert_eq!(loaded, expected);
 }
 
-/// `complete: false` keeps the merge over `Theme::default()`.
+/// `complete: false` is the explicit spelling of a theme *part*:
+/// the document loads as a sparse override, and `load_theme`
+/// refuses it.
 #[test]
-fn complete_false_is_a_no_op() {
-    let theme = load_theme("complete: false\ntext: { size: 12pt }\n").unwrap();
-    assert_eq!(theme.text.size_pt, Some(Length::Abs(12.0)));
-    // Default-theme values still fill the gaps.
-    assert!(matches!(theme.title, Element::Set(_)));
-    assert!(!theme.palette.named.is_empty());
+fn complete_false_loads_as_a_part() {
+    let part = hephaestus::plot::theme::load_theme_part("complete: false\ntext: { size: 12pt }\n")
+        .unwrap();
+    assert_eq!(part.text.unwrap().value.size_pt, Some(Length::Abs(12.0)));
+    let err = load_theme("complete: false\ntext: { size: 12pt }\n").unwrap_err();
+    assert!(err.to_string().contains("theme part"), "{err}");
+}
+
+// ─── Theme parts ───────────────────────────────────────────────────
+
+/// A bare document loads as a sparse part: what the file states is
+/// set, everything else has no opinion.
+#[test]
+fn part_loads_sparse() {
+    let part = hephaestus::plot::theme::load_theme_part("text: { size: 14pt }\n").unwrap();
+    let text = part.text.as_ref().unwrap();
+    assert_eq!(text.value.size_pt, Some(Length::Abs(14.0)));
+    assert!(text.value.color.is_none());
+    assert!(part.title.is_none() && part.plot.is_none() && part.palette.is_none());
+
+    // Applied over a theme, only the stated field changes.
+    let merged = Theme::default().merge(&part);
+    assert_eq!(merged.text.size_pt, Some(Length::Abs(14.0)));
+    assert_eq!(merged.text.color, Theme::default().text.color);
+}
+
+/// The motivating case: a part that removes vertical grid lines
+/// leaves the horizontal ones (and the shared `all` slot) alone.
+#[test]
+fn part_blanks_one_grid_channel_only() {
+    let part = hephaestus::plot::theme::load_theme_part(
+        "plot: { panel: { grid: { major: { y: blank } } } }\n",
+    )
+    .unwrap();
+    let merged = Theme::default().merge(&part);
+    let grid = &merged.plot.panel_grid_major;
+    assert!(grid.by_channel[1].is_blank(), "y grid blanked");
+    assert!(grid.by_channel[0].is_inherit(), "x grid keeps its slot");
+    assert!(grid.all.as_set().is_some(), "the shared hairline stays");
+}
+
+/// A geom tweak merges field-by-field: sibling defaults survive.
+#[test]
+fn part_geom_tweak_keeps_sibling_defaults() {
+    let part =
+        hephaestus::plot::theme::load_theme_part("plot: { geom: { point: { size: 8pt } } }\n")
+            .unwrap();
+    let merged = Theme::default().merge(&part);
+    assert_eq!(merged.plot.geom.point.size_pt, Some(8.0));
+    assert_eq!(
+        merged.plot.geom.point.fill,
+        Theme::default().plot.geom.point.fill
+    );
+    assert_eq!(merged.plot.geom.line, Theme::default().plot.geom.line);
+}
+
+/// A part's self-referencing named color substitutes against the
+/// palette where it lands — different targets, different results.
+#[test]
+fn part_palette_self_reference_is_target_relative() {
+    let part = hephaestus::plot::theme::load_theme_part(
+        "palette: { named: { panel: \"mix(panel, ink, 0.5)\" } }\n",
+    )
+    .unwrap();
+    for base in [Theme::default(), Theme::bw()] {
+        let expected = ThemeColor::mix(base.palette.named["panel"].clone(), ThemeColor::Ink, 0.5);
+        let merged = base.merge(&part);
+        assert_eq!(merged.palette.named.get("panel"), Some(&expected));
+    }
+}
+
+/// A part extending another part composes: the child layers over the
+/// parent, and `complete: true` against a part base is a load error.
+#[test]
+fn part_extends_part_composes() {
+    let dir = std::env::temp_dir().join(format!("heph-theme-yaml-parts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("base.yaml"), "text: { size: 13pt, color: ink }\n").unwrap();
+    std::fs::write(
+        dir.join("child.yaml"),
+        "extends: base.yaml\ntext: { size: 15pt }\ntitle: { align: end }\n",
+    )
+    .unwrap();
+
+    let part = hephaestus::plot::theme::load_theme_part_file(dir.join("child.yaml")).unwrap();
+    let text = part.text.as_ref().unwrap();
+    assert_eq!(text.value.size_pt, Some(Length::Abs(15.0)), "child wins");
+    assert_eq!(text.value.color, Some(ThemeColor::Ink), "parent survives");
+    assert!(part.title.is_some());
+
+    let err = hephaestus::plot::theme::load_theme_file(dir.join("child.yaml")).unwrap_err();
+    assert!(err.to_string().contains("theme part"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `complete: false` naming a theme is a contradiction; kind
+/// mismatches point at the right loader in both directions.
+#[test]
+fn kind_mismatch_errors_guide_to_the_right_loader() {
+    let err = load_theme("complete: false\nextends: dark\n").unwrap_err();
+    assert!(
+        err.to_string().contains("complete by construction"),
+        "{err}"
+    );
+
+    let err = load_theme("text: { size: 9pt }\n").unwrap_err();
+    assert!(err.to_string().contains("load_theme_part"), "{err}");
+
+    let err = hephaestus::plot::theme::load_theme_part("complete: true\ntext: { size: 9pt }\n")
+        .unwrap_err();
+    assert!(err.to_string().contains("load_theme"), "{err}");
+}
+
+/// A document extending a theme with no `complete` key is a theme —
+/// the kind follows the extends target.
+#[test]
+fn extends_a_theme_infers_theme_kind() {
+    let theme = load_theme("extends: dark\ntext: { size: 9pt }\n").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(9.0)));
+    assert_eq!(theme.margin, Theme::dark().margin);
+}
+
+/// The registry loads each document as its own kind, and the typed
+/// loaders refuse the wrong one.
+#[test]
+fn registry_loads_parts_and_themes_by_kind() {
+    let dir = registry_dir(
+        "kinds",
+        &[
+            ("part", "name: tweak\ntext: { size: 16pt }\n"),
+            (
+                "theme",
+                "name: full\ncomplete: true\ntext: { size: 10pt }\n",
+            ),
+        ],
+    );
+    let registry = ThemeRegistry::load_dir(&dir).unwrap();
+
+    use hephaestus::plot::theme::LoadedTheme;
+    assert!(matches!(
+        registry.load("tweak").unwrap(),
+        LoadedTheme::Part(_)
+    ));
+    assert!(matches!(
+        registry.load("full").unwrap(),
+        LoadedTheme::Theme(_)
+    ));
+
+    let part = registry.load_part("tweak").unwrap();
+    assert_eq!(part.text.unwrap().value.size_pt, Some(Length::Abs(16.0)));
+    let theme = registry.load_theme("full").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(10.0)));
+
+    let err = registry.load_theme("tweak").unwrap_err();
+    assert!(err.to_string().contains("theme part"), "{err}");
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An exported part re-loads to an equivalent part: what it states —
+/// including a palette removal — survives the round trip.
+#[test]
+fn exported_part_round_trips() {
+    let part = hephaestus::plot::theme::load_theme_part(
+        r##"
+palette: { named: { brand: "#336699", panel: none } }
+margin: [0, 2pt, 0, 0]
+text: { size: 14pt }
+plot:
+  panel: { grid: { major: { y: blank } } }
+  geom: { point: { size: 8pt } }
+"##,
+    )
+    .unwrap();
+    let yaml = hephaestus::plot::theme::export_theme_part(&part);
+    let reloaded =
+        hephaestus::plot::theme::load_theme_part(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    // Equivalent where it lands, not necessarily field-for-field:
+    // compare the merged themes.
+    assert_eq!(
+        Theme::default().merge(&reloaded),
+        Theme::default().merge(&part),
+        "\n\nexported:\n{yaml}"
+    );
+}
+
+/// A parent's selector removal composes with a child's redefinition:
+/// the child wins; an untouched removal composes through.
+#[test]
+fn part_rich_removal_then_redefinition_composes() {
+    let dir = std::env::temp_dir().join(format!("heph-theme-yaml-rich-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("base.yaml"),
+        "rich_text: { selectors: { h1: none, h2: none } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("child.yaml"),
+        "extends: base.yaml\nrich_text: { selectors: { h1: { size: 2em } } }\n",
+    )
+    .unwrap();
+
+    let part = hephaestus::plot::theme::load_theme_part_file(dir.join("child.yaml")).unwrap();
+    let sheet = part.rich_text.unwrap();
+    assert!(
+        sheet.entries.get("h1").unwrap().is_some(),
+        "child redefines"
+    );
+    assert!(sheet.entries.get("h2").unwrap().is_none(), "removal stands");
+
+    std::fs::remove_dir_all(&dir).ok();
 }

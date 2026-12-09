@@ -472,8 +472,8 @@ impl Default for Palette {
 /// *merged* map at draw time: one that references the very name it
 /// redefines forms a resolution cycle and falls back to `ink`, the
 /// same as any other cycle. To redefine a level in terms of its base
-/// definition, substitute the base's [`ThemeColor`] before building
-/// the part.
+/// definition reads the palette's current definition — substituted at
+/// apply time, so the same part re-levels whatever palette it lands on.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct PalettePart {
     /// Background-anchor override.
@@ -495,7 +495,10 @@ impl PalettePart {
     }
 
     /// Apply onto `palette`: set anchors win; named entries merge —
-    /// `Some` inserts or replaces, `None` removes.
+    /// `Some` inserts or replaces, `None` removes. A definition that
+    /// references the name it replaces reads the palette's current
+    /// definition: the self-reference is substituted before the entry
+    /// is inserted, one level deep.
     pub fn apply(&self, palette: &mut Palette) {
         if let Some(c) = self.paper {
             palette.paper = c;
@@ -509,13 +512,49 @@ impl PalettePart {
         for (name, def) in &self.named {
             match def {
                 Some(color) => {
-                    palette.named.insert(name.clone(), color.clone());
+                    let mut color = color.clone();
+                    if let Some(base_def) = palette.named.get(name) {
+                        substitute_named_self_reference(&mut color, name, base_def);
+                    }
+                    palette.named.insert(name.clone(), color);
                 }
                 None => {
                     palette.named.remove(name);
                 }
             }
         }
+    }
+
+    /// The part that means "`self` layered over `base`": set anchors
+    /// win, and named entries compose per entry — a removal in
+    /// `self` wins over a definition in `base`, a definition over a
+    /// removal redefines the entry.
+    pub fn merged_over(&self, base: &Self) -> Self {
+        let mut named = base.named.clone();
+        for (name, def) in &self.named {
+            named.insert(name.clone(), def.clone());
+        }
+        Self {
+            paper: self.paper.or(base.paper),
+            ink: self.ink.or(base.ink),
+            accent: self.accent.or(base.accent),
+            named,
+        }
+    }
+}
+
+/// Replace every `Named(name)` in `color` with `base_def` — the
+/// self-reference rule: an entry naming the entry it replaces reads
+/// the definition currently in place.
+fn substitute_named_self_reference(color: &mut ThemeColor, name: &str, base_def: &ThemeColor) {
+    match color {
+        ThemeColor::Named(n) if n == name => *color = base_def.clone(),
+        ThemeColor::Mix(a, b, _, _) => {
+            substitute_named_self_reference(a, name, base_def);
+            substitute_named_self_reference(b, name, base_def);
+        }
+        ThemeColor::Alpha(inner, _) => substitute_named_self_reference(inner, name, base_def),
+        _ => {}
     }
 }
 

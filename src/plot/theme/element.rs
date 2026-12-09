@@ -650,3 +650,432 @@ static RECT_CONCRETE_DEFAULTS: std::sync::LazyLock<RectElement> =
 pub fn rect_concrete_defaults() -> RectElement {
     RECT_CONCRETE_DEFAULTS.clone()
 }
+
+// ─── Element parts — the sparse mirrors a `ThemePart` carries ───────────────
+//
+// A part sets fields (`value`, merged per field over the base) and
+// clears fields (`clears`, applied after the merge), so anything a
+// hand-authored override or a YAML document can say about an element
+// is representable: set, keep, or clear-to-no-opinion. Parts compose
+// with [`merged_over`](TextElementPart::merged_over), which is what
+// layering one override over another (an `extends` chain of YAML
+// parts) means.
+
+/// A field of [`TextElement`] a [`TextElementPart`] clears back to
+/// no-opinion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextElementClear {
+    /// The whole font spec.
+    Font,
+    /// `font.family`.
+    FontFamily,
+    /// `font.weight`.
+    FontWeight,
+    /// `font.width`.
+    FontWidth,
+    /// `font.style`.
+    FontStyle,
+    /// `color`.
+    Color,
+    /// `size_pt`.
+    Size,
+    /// `align`.
+    Align,
+    /// `valign`.
+    Valign,
+    /// `angle`.
+    Angle,
+    /// `lineheight`.
+    Lineheight,
+    /// `tracking`.
+    Tracking,
+    /// `underline`.
+    Underline,
+    /// `strikethrough`.
+    Strikethrough,
+    /// `margin`.
+    Margin,
+    /// `text_stroke`.
+    TextStroke,
+    /// `text_linewidth_pt`.
+    TextLinewidth,
+    /// `markdown`.
+    Markdown,
+}
+
+/// A field of [`LineElement`] a [`LineElementPart`] clears back to
+/// no-opinion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LineElementClear {
+    /// `color`.
+    Color,
+    /// `linewidth_pt`.
+    Width,
+    /// `linetype`.
+    Linetype,
+    /// `style`.
+    Style,
+    /// `cap`.
+    Cap,
+    /// `join`.
+    Join,
+}
+
+/// A field of [`RectElement`] a [`RectElementPart`] clears back to
+/// no-opinion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RectElementClear {
+    /// `fill`.
+    Fill,
+    /// `color`.
+    Color,
+    /// `linewidth_pt`.
+    Width,
+    /// `linetype`.
+    Linetype,
+    /// `style`.
+    Style,
+    /// `corner_radius`.
+    CornerRadius,
+}
+
+impl TextElement {
+    /// Clear `field` back to `None`, dropping whatever the cascade
+    /// supplied.
+    pub fn clear(&mut self, field: TextElementClear) {
+        match field {
+            TextElementClear::Font => self.font = FontSpec::default(),
+            TextElementClear::FontFamily => self.font.family = None,
+            TextElementClear::FontWeight => self.font.weight = None,
+            TextElementClear::FontWidth => self.font.width = None,
+            TextElementClear::FontStyle => self.font.style = None,
+            TextElementClear::Color => self.color = None,
+            TextElementClear::Size => self.size_pt = None,
+            TextElementClear::Align => self.align = None,
+            TextElementClear::Valign => self.valign = None,
+            TextElementClear::Angle => self.angle = None,
+            TextElementClear::Lineheight => self.lineheight = None,
+            TextElementClear::Tracking => self.tracking = None,
+            TextElementClear::Underline => self.underline = None,
+            TextElementClear::Strikethrough => self.strikethrough = None,
+            TextElementClear::Margin => self.margin = None,
+            TextElementClear::TextStroke => self.text_stroke = None,
+            TextElementClear::TextLinewidth => self.text_linewidth_pt = None,
+            TextElementClear::Markdown => self.markdown = None,
+        }
+    }
+}
+
+impl LineElement {
+    /// Clear `field` back to `None`, dropping whatever the cascade
+    /// supplied.
+    pub fn clear(&mut self, field: LineElementClear) {
+        match field {
+            LineElementClear::Color => self.color = None,
+            LineElementClear::Width => self.linewidth_pt = None,
+            LineElementClear::Linetype => self.linetype = None,
+            LineElementClear::Style => self.style = None,
+            LineElementClear::Cap => self.cap = None,
+            LineElementClear::Join => self.join = None,
+        }
+    }
+}
+
+impl RectElement {
+    /// Clear `field` back to `None`, dropping whatever the cascade
+    /// supplied.
+    pub fn clear(&mut self, field: RectElementClear) {
+        match field {
+            RectElementClear::Fill => self.fill = None,
+            RectElementClear::Color => self.color = None,
+            RectElementClear::Width => self.linewidth_pt = None,
+            RectElementClear::Linetype => self.linetype = None,
+            RectElementClear::Style => self.style = None,
+            RectElementClear::CornerRadius => self.corner_radius = None,
+        }
+    }
+}
+
+/// The sparse-element behavior the slot merge helpers rely on: a part
+/// applies itself over a base element per field, and composes with a
+/// same-typed part underneath it.
+pub trait ElementPartOf: Clone {
+    /// The concrete element the part mirrors.
+    type Base: Default + Clone;
+    /// Merge `self` over `base` per field, then apply its clears.
+    fn apply_to(&self, base: &mut Self::Base);
+    /// The part that means "`self` layered over `base`": values
+    /// cascade, and a field `self` sets is no longer cleared by
+    /// `base`.
+    fn merged_over(&self, base: &Self) -> Self;
+}
+
+/// Merge a part slot over a theme slot per field: `Set` merges its
+/// content into the slot's content, `Blank` hides, `Inherit` clears
+/// the slot back to no-opinion.
+pub fn apply_slot<P: ElementPartOf>(slot: &mut Element<P::Base>, part: &Element<P>) {
+    match part {
+        Element::Inherit => *slot = Element::Inherit,
+        Element::Blank => *slot = Element::Blank,
+        Element::Set(p) => {
+            let mut base = slot.as_set().cloned().unwrap_or_default();
+            p.apply_to(&mut base);
+            *slot = Element::Set(base);
+        }
+    }
+}
+
+/// Merge a part slot over a theme slot inside a cascade container
+/// (`PerChannel` / `Sided`): `Inherit` keeps the base slot — the
+/// container's layers always materialize, so `Inherit` must read as
+/// no-opinion here — and the other variants behave as [`apply_slot`].
+pub fn merge_slot_keep<P: ElementPartOf>(slot: &mut Element<P::Base>, part: &Element<P>) {
+    match part {
+        Element::Inherit => {}
+        Element::Blank => *slot = Element::Blank,
+        Element::Set(p) => {
+            let mut base = slot.as_set().cloned().unwrap_or_default();
+            p.apply_to(&mut base);
+            *slot = Element::Set(base);
+        }
+    }
+}
+
+/// Compose two part slots, `own` layered over `base`: set-over-set
+/// merges content, anything `own` states outright wins, and an
+/// unstated `own` keeps `base`.
+pub fn compose_slot<P: ElementPartOf>(own: &Element<P>, base: &Element<P>) -> Element<P> {
+    match (own, base) {
+        (Element::Set(p), Element::Set(b)) => Element::Set(p.merged_over(b)),
+        (Element::Inherit, Element::Set(_)) | (Element::Inherit, Element::Blank) => base.clone(),
+        _ => own.clone(),
+    }
+}
+
+/// Compose two optional part slots, `own` layered over `base`: an
+/// unstated `own` keeps `base`, `Set`-over-`Set` merges content, and
+/// anything else `own` states wins outright.
+pub fn compose_opt_slot<P: ElementPartOf>(
+    own: &Option<Element<P>>,
+    base: &Option<Element<P>>,
+) -> Option<Element<P>> {
+    match (own, base) {
+        (None, _) => base.clone(),
+        (Some(Element::Set(p)), Some(Element::Set(b))) => Some(Element::Set(p.merged_over(b))),
+        (Some(o), _) => Some(o.clone()),
+    }
+}
+
+/// The per-field composition of two clear lists: a field `sets`
+/// reports as now-set is no longer cleared.
+fn compose_clears<C: Copy + Eq>(own: &[C], base: &[C], sets: impl Fn(C) -> bool) -> Vec<C> {
+    let mut out: Vec<C> = base.iter().copied().filter(|&c| !sets(c)).collect();
+    for &c in own {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Sparse mirror of [`TextElement`] carried by theme parts: fields to
+/// set, fields to clear, nothing else.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextElementPart {
+    /// Fields to set; `None` fields keep the base's value.
+    pub value: TextElement,
+    /// Fields to clear to no-opinion, applied after `value` merges.
+    pub clears: Vec<TextElementClear>,
+}
+
+impl TextElementPart {
+    /// True when the part neither sets nor clears anything.
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty() && self.value == TextElement::default()
+    }
+
+    /// The element `self` produces applied over `base`.
+    pub fn applied(&self, base: &TextElement) -> TextElement {
+        let mut merged = self.value.cascade(base);
+        for &field in &self.clears {
+            merged.clear(field);
+        }
+        merged
+    }
+}
+
+impl ElementPartOf for TextElementPart {
+    type Base = TextElement;
+    fn apply_to(&self, base: &mut TextElement) {
+        *base = self.applied(base);
+    }
+
+    fn merged_over(&self, base: &Self) -> Self {
+        let sets = |field: TextElementClear| match field {
+            TextElementClear::Font => false,
+            TextElementClear::FontFamily => self.value.font.family.is_some(),
+            TextElementClear::FontWeight => self.value.font.weight.is_some(),
+            TextElementClear::FontWidth => self.value.font.width.is_some(),
+            TextElementClear::FontStyle => self.value.font.style.is_some(),
+            TextElementClear::Color => self.value.color.is_some(),
+            TextElementClear::Size => self.value.size_pt.is_some(),
+            TextElementClear::Align => self.value.align.is_some(),
+            TextElementClear::Valign => self.value.valign.is_some(),
+            TextElementClear::Angle => self.value.angle.is_some(),
+            TextElementClear::Lineheight => self.value.lineheight.is_some(),
+            TextElementClear::Tracking => self.value.tracking.is_some(),
+            TextElementClear::Underline => self.value.underline.is_some(),
+            TextElementClear::Strikethrough => self.value.strikethrough.is_some(),
+            TextElementClear::Margin => self.value.margin.is_some(),
+            TextElementClear::TextStroke => self.value.text_stroke.is_some(),
+            TextElementClear::TextLinewidth => self.value.text_linewidth_pt.is_some(),
+            TextElementClear::Markdown => self.value.markdown.is_some(),
+        };
+        Self {
+            value: self.value.cascade(&base.value),
+            clears: compose_clears(&self.clears, &base.clears, sets),
+        }
+    }
+}
+
+/// Sparse mirror of [`LineElement`] carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LineElementPart {
+    /// Fields to set; `None` fields keep the base's value.
+    pub value: LineElement,
+    /// Fields to clear to no-opinion, applied after `value` merges.
+    pub clears: Vec<LineElementClear>,
+}
+
+impl LineElementPart {
+    /// True when the part neither sets nor clears anything.
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty() && self.value == LineElement::default()
+    }
+
+    /// The element `self` produces applied over `base`.
+    pub fn applied(&self, base: &LineElement) -> LineElement {
+        let mut merged = self.value.cascade(base);
+        for &field in &self.clears {
+            merged.clear(field);
+        }
+        merged
+    }
+}
+
+impl ElementPartOf for LineElementPart {
+    type Base = LineElement;
+    fn apply_to(&self, base: &mut LineElement) {
+        *base = self.applied(base);
+    }
+
+    fn merged_over(&self, base: &Self) -> Self {
+        let sets = |field: LineElementClear| match field {
+            LineElementClear::Color => self.value.color.is_some(),
+            LineElementClear::Width => self.value.linewidth_pt.is_some(),
+            LineElementClear::Linetype => self.value.linetype.is_some(),
+            LineElementClear::Style => self.value.style.is_some(),
+            LineElementClear::Cap => self.value.cap.is_some(),
+            LineElementClear::Join => self.value.join.is_some(),
+        };
+        Self {
+            value: self.value.cascade(&base.value),
+            clears: compose_clears(&self.clears, &base.clears, sets),
+        }
+    }
+}
+
+/// Sparse mirror of [`RectElement`] carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RectElementPart {
+    /// Fields to set; `None` fields keep the base's value.
+    pub value: RectElement,
+    /// Fields to clear to no-opinion, applied after `value` merges.
+    pub clears: Vec<RectElementClear>,
+}
+
+impl RectElementPart {
+    /// True when the part neither sets nor clears anything.
+    pub fn is_empty(&self) -> bool {
+        self.clears.is_empty() && self.value == RectElement::default()
+    }
+
+    /// The element `self` produces applied over `base`.
+    pub fn applied(&self, base: &RectElement) -> RectElement {
+        let mut merged = self.value.cascade(base);
+        for &field in &self.clears {
+            merged.clear(field);
+        }
+        merged
+    }
+}
+
+impl ElementPartOf for RectElementPart {
+    type Base = RectElement;
+    fn apply_to(&self, base: &mut RectElement) {
+        *base = self.applied(base);
+    }
+
+    fn merged_over(&self, base: &Self) -> Self {
+        let sets = |field: RectElementClear| match field {
+            RectElementClear::Fill => self.value.fill.is_some(),
+            RectElementClear::Color => self.value.color.is_some(),
+            RectElementClear::Width => self.value.linewidth_pt.is_some(),
+            RectElementClear::Linetype => self.value.linetype.is_some(),
+            RectElementClear::Style => self.value.style.is_some(),
+            RectElementClear::CornerRadius => self.value.corner_radius.is_some(),
+        };
+        Self {
+            value: self.value.cascade(&base.value),
+            clears: compose_clears(&self.clears, &base.clears, sets),
+        }
+    }
+}
+
+// ─── Shared part-composition machinery ──────────────────────────────────────
+
+/// The composition contract every sparse part type satisfies: how it
+/// layers over a same-typed part underneath it (an `extends` chain of
+/// YAML parts, or stacked overrides).
+pub trait SparsePart {
+    /// The part that means "`self` layered over `base`".
+    fn merged_over(&self, base: &Self) -> Self;
+}
+
+/// Compose two optional sparse parts, `own` over `base`: an unstated
+/// `own` keeps `base`; stated-over-stated merges.
+pub fn merge_part<P: Clone + SparsePart>(own: &Option<P>, base: &Option<P>) -> Option<P> {
+    match (own, base) {
+        (None, b) => b.clone(),
+        (Some(o), Some(b)) => Some(o.merged_over(b)),
+        (Some(o), None) => Some(o.clone()),
+    }
+}
+
+/// Compose two optional margin overrides, `own` over `base`, per side.
+pub fn merge_margin_part(
+    own: &Option<MarginPart>,
+    base: &Option<MarginPart>,
+) -> Option<MarginPart> {
+    match (own, base) {
+        (None, b) => *b,
+        (Some(o), Some(b)) => Some(o.cascade(b)),
+        (Some(o), None) => Some(*o),
+    }
+}
+
+impl SparsePart for TextElementPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        ElementPartOf::merged_over(self, base)
+    }
+}
+impl SparsePart for LineElementPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        ElementPartOf::merged_over(self, base)
+    }
+}
+impl SparsePart for RectElementPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        ElementPartOf::merged_over(self, base)
+    }
+}

@@ -1,6 +1,8 @@
 //! Parsers for the three element types and the `Element<T>` slot
 //! wrapper, including the `blank` spelling and `RectElement`'s
-//! per-side `sides` block.
+//! per-side `sides` block. Parsing produces the *part* types
+//! (`TextElementPart` and friends) — what the file states, nothing
+//! more; merging over a base theme happens when the part is applied.
 
 use serde_yaml::Value;
 
@@ -8,41 +10,26 @@ use super::error::{Result, ThemeYamlError};
 use super::scalar;
 use super::value::{Map, Taken};
 use crate::plot::theme::{
-    Element, FontSpec, Length, LineElement, LineStyle, MarginPart, Palette, RectElement,
-    TextElement, ThemeColor,
+    Element, Length, LineElement, LineElementClear, LineElementPart, LineStyle, Palette,
+    RectElement, RectElementClear, RectElementPart, TextElement, TextElementClear, TextElementPart,
+    ThemeColor,
 };
 use crate::style_vocab::LinetypeStep;
 use std::sync::Arc;
 
-/// The per-field cascade the element types share — `self` over
-/// `parent`, with `None` fields falling through.
-pub(crate) trait Cascade: Sized + Default + Clone {
-    /// Merge `self` over `parent`, per field.
-    fn cascade(&self, parent: &Self) -> Self;
-}
+/// The bound the slot parsers share: the element type is
+/// default-constructible and cloneable.
+pub(crate) trait Cascade: Sized + Default + Clone {}
 
-impl Cascade for TextElement {
-    fn cascade(&self, parent: &Self) -> Self {
-        TextElement::cascade(self, parent)
-    }
-}
-
-impl Cascade for LineElement {
-    fn cascade(&self, parent: &Self) -> Self {
-        LineElement::cascade(self, parent)
-    }
-}
-
-impl Cascade for RectElement {
-    fn cascade(&self, parent: &Self) -> Self {
-        RectElement::cascade(self, parent)
-    }
-}
+impl Cascade for TextElement {}
+impl Cascade for LineElement {}
+impl Cascade for RectElement {}
 
 /// A parsed sparse element plus the fields a `null` (or `none`, on a
-/// color) cleared. The resets apply *after* the per-field cascade,
-/// which reads `None` as "no opinion" and would otherwise fall
-/// through to the base's value.
+/// color) cleared. [`IntoPart::into_part`] turns the pair into the
+/// part type a [`ThemePart`](crate::plot::theme::ThemePart) carries:
+/// the clears apply after the per-field cascade, which reads `None`
+/// as "no opinion" and would otherwise keep the base's value.
 pub(crate) struct Sparse<T> {
     /// The sparse element: only keys with a value are `Some`.
     pub(crate) value: T,
@@ -52,103 +39,110 @@ pub(crate) struct Sparse<T> {
     font_resets: Vec<&'static str>,
 }
 
+/// The element types' conversion from a parsed [`Sparse`] to the part
+/// type theme parts carry.
+pub(crate) trait IntoPart: Cascade {
+    /// The part type — `TextElementPart` for `TextElement`, etc.
+    type Part: Default + Clone;
+    /// Wrap a parsed sparse element and its clear lists as a part.
+    fn into_part(value: Self, resets: &[&'static str], font_resets: &[&'static str]) -> Self::Part;
+}
+
+impl IntoPart for TextElement {
+    type Part = TextElementPart;
+    fn into_part(value: Self, resets: &[&'static str], font_resets: &[&'static str]) -> Self::Part {
+        let mut clears: Vec<TextElementClear> = resets
+            .iter()
+            .map(|key| match *key {
+                "font" => TextElementClear::Font,
+                "color" => TextElementClear::Color,
+                "size" => TextElementClear::Size,
+                "align" => TextElementClear::Align,
+                "valign" => TextElementClear::Valign,
+                "angle" => TextElementClear::Angle,
+                "lineheight" => TextElementClear::Lineheight,
+                "tracking" => TextElementClear::Tracking,
+                "underline" => TextElementClear::Underline,
+                "strikethrough" => TextElementClear::Strikethrough,
+                "margin" => TextElementClear::Margin,
+                "text_stroke" => TextElementClear::TextStroke,
+                "text_linewidth" => TextElementClear::TextLinewidth,
+                "markdown" => TextElementClear::Markdown,
+                _ => unreachable!("the parser records only these keys"),
+            })
+            .collect();
+        clears.extend(font_resets.iter().map(|key| match *key {
+            "family" => TextElementClear::FontFamily,
+            "weight" => TextElementClear::FontWeight,
+            "width" => TextElementClear::FontWidth,
+            "style" => TextElementClear::FontStyle,
+            _ => unreachable!("the parser records only these keys"),
+        }));
+        TextElementPart { value, clears }
+    }
+}
+
+impl IntoPart for LineElement {
+    type Part = LineElementPart;
+    fn into_part(value: Self, resets: &[&'static str], _: &[&'static str]) -> Self::Part {
+        let clears = resets
+            .iter()
+            .map(|key| match *key {
+                "color" => LineElementClear::Color,
+                "width" => LineElementClear::Width,
+                "linetype" => LineElementClear::Linetype,
+                "style" => LineElementClear::Style,
+                "cap" => LineElementClear::Cap,
+                "join" => LineElementClear::Join,
+                _ => unreachable!("the parser records only these keys"),
+            })
+            .collect();
+        LineElementPart { value, clears }
+    }
+}
+
+impl IntoPart for RectElement {
+    type Part = RectElementPart;
+    fn into_part(value: Self, resets: &[&'static str], _: &[&'static str]) -> Self::Part {
+        let clears = resets
+            .iter()
+            .map(|key| match *key {
+                "fill" => RectElementClear::Fill,
+                "color" => RectElementClear::Color,
+                "width" => RectElementClear::Width,
+                "linetype" => RectElementClear::Linetype,
+                "style" => RectElementClear::Style,
+                "corner_radius" => RectElementClear::CornerRadius,
+                _ => unreachable!("the parser records only these keys"),
+            })
+            .collect();
+        RectElementPart { value, clears }
+    }
+}
+
 impl<T: Cascade> Sparse<T> {
     /// Wrap a parsed element with its reset lists.
-    fn new(value: T, resets: Vec<&'static str>, font_resets: Vec<&'static str>) -> Self {
+    pub(crate) fn new(value: T, resets: Vec<&'static str>, font_resets: Vec<&'static str>) -> Self {
         Self {
             value,
             resets,
             font_resets,
         }
     }
-}
 
-/// Field-level reset application — the `field: null` spelling.
-pub(crate) trait Resettable: Cascade {
-    /// Clear `field` (a YAML key) back to `None`, dropping whatever
-    /// the cascade supplied.
-    fn reset(&mut self, field: &'static str);
-    /// Clear a `font` sub-field; only `TextElement` carries a font.
-    fn reset_font(&mut self, _field: &'static str) {}
-}
-
-impl Resettable for TextElement {
-    fn reset(&mut self, field: &'static str) {
-        match field {
-            "font" => self.font = FontSpec::default(),
-            "color" => self.color = None,
-            "size" => self.size_pt = None,
-            "align" => self.align = None,
-            "valign" => self.valign = None,
-            "angle" => self.angle = None,
-            "lineheight" => self.lineheight = None,
-            "tracking" => self.tracking = None,
-            "underline" => self.underline = None,
-            "strikethrough" => self.strikethrough = None,
-            "margin" => self.margin = None,
-            "text_stroke" => self.text_stroke = None,
-            "text_linewidth" => self.text_linewidth_pt = None,
-            "markdown" => self.markdown = None,
-            _ => unreachable!("the parser records only these keys"),
-        }
+    /// Convert into the part type, consuming the sparse element.
+    pub(crate) fn into_part(self) -> T::Part
+    where
+        T: IntoPart,
+    {
+        T::into_part(self.value, &self.resets, &self.font_resets)
     }
-
-    fn reset_font(&mut self, field: &'static str) {
-        match field {
-            "family" => self.font.family = None,
-            "weight" => self.font.weight = None,
-            "width" => self.font.width = None,
-            "style" => self.font.style = None,
-            _ => unreachable!("the parser records only these keys"),
-        }
-    }
-}
-
-impl Resettable for LineElement {
-    fn reset(&mut self, field: &'static str) {
-        match field {
-            "color" => self.color = None,
-            "width" => self.linewidth_pt = None,
-            "linetype" => self.linetype = None,
-            "style" => self.style = None,
-            "cap" => self.cap = None,
-            "join" => self.join = None,
-            _ => unreachable!("the parser records only these keys"),
-        }
-    }
-}
-
-impl Resettable for RectElement {
-    fn reset(&mut self, field: &'static str) {
-        match field {
-            "fill" => self.fill = None,
-            "color" => self.color = None,
-            "width" => self.linewidth_pt = None,
-            "linetype" => self.linetype = None,
-            "style" => self.style = None,
-            "corner_radius" => self.corner_radius = None,
-            _ => unreachable!("the parser records only these keys"),
-        }
-    }
-}
-
-/// Cascade a parsed sparse element over `parent`, then apply its
-/// resets.
-pub(crate) fn apply_sparse<T: Resettable>(sparse: Sparse<T>, parent: &T) -> T {
-    let mut merged = sparse.value.cascade(parent);
-    for field in sparse.resets {
-        merged.reset(field);
-    }
-    for field in sparse.font_resets {
-        merged.reset_font(field);
-    }
-    merged
 }
 
 /// Read one resettable field: `null` records a reset, a value parses.
 /// Returns the parsed value; a reset records into `resets` and reads
 /// as `None`, indistinguishable from absence at this stage — the
-/// difference lands when the resets apply post-cascade.
+/// difference lands when the part is applied and its clears run.
 fn take<T>(
     map: &mut Map,
     resets: &mut Vec<&'static str>,
@@ -187,30 +181,19 @@ fn take_color(
     }
 }
 
-/// Merge a YAML value into an element slot: `blank` hides the slot;
-/// `inherit` resets it to `Element::Inherit` (a no-op against a base
-/// that already leaves it `Inherit` — the spelling exists so an
-/// override can drop a slot the base sets); a map parses as a sparse
-/// element and cascades per-field over the slot's current content (an
-/// unset or blank slot cascades over the type's empty default, so
-/// fields still `None` fall through to the concrete defaults at draw
-/// time). A `field: null` entry clears the field the base sets.
-pub(crate) fn merge_slot<T: Resettable>(
-    slot: &mut Element<T>,
+/// Parse a YAML value addressed at an element slot: `blank` hides the
+/// slot, `inherit` clears it back to no-opinion, and a map parses as
+/// a sparse element part. What the file states, nothing more — the
+/// merge over a base theme happens when the part is applied.
+pub(crate) fn parse_slot<T: IntoPart>(
     value: &Value,
     palette: &Palette,
     path: &str,
     parse: impl Fn(&mut Map, &Palette, &str) -> Result<Sparse<T>>,
-) -> Result<()> {
+) -> Result<Element<T::Part>> {
     match value {
-        Value::String(s) if s == "blank" => {
-            *slot = Element::Blank;
-            Ok(())
-        }
-        Value::String(s) if s == "inherit" => {
-            *slot = Element::Inherit;
-            Ok(())
-        }
+        Value::String(s) if s == "blank" => Ok(Element::Blank),
+        Value::String(s) if s == "inherit" => Ok(Element::Inherit),
         Value::Null => Err(ThemeYamlError::at(
             path,
             "null is not meaningful here — omit the key instead",
@@ -218,9 +201,7 @@ pub(crate) fn merge_slot<T: Resettable>(
         Value::Mapping(_) => {
             let mut map = Map::track(path, value)?;
             let parsed = parse(&mut map, palette, path)?;
-            let parent = slot.as_set().cloned().unwrap_or_default();
-            *slot = Element::Set(apply_sparse(parsed, &parent));
-            Ok(())
+            Ok(Element::Set(parsed.into_part()))
         }
         _ => Err(ThemeYamlError::at(
             path,
@@ -555,15 +536,4 @@ pub(crate) fn parse_rect_element(
     sides.apply(&mut rect);
     map.finish()?;
     Ok(Sparse::new(rect, resets, Vec::new()))
-}
-
-/// Parse a margin override and collapse it onto a concrete base — for
-/// slots that carry a concrete `Margin` internally.
-pub(crate) fn parse_margin_over(
-    base: crate::plot::theme::Margin,
-    value: &Value,
-    path: &str,
-) -> Result<crate::plot::theme::Margin> {
-    let part: MarginPart = scalar::parse_margin_part(value, path)?;
-    Ok(part.collapse(base))
 }

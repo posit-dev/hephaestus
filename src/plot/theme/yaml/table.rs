@@ -1,77 +1,91 @@
 //! The `table` section: cell themes, the heading / body / stub
 //! cascades, region rules, and the padding / alignment fields.
+//! Parsing produces the sparse part types — what the file states,
+//! nothing more.
 
 use serde_yaml::Value;
 
-use super::element::{merge_slot, parse_line_element, parse_rect_element, parse_text_element};
+use super::element::{parse_line_element, parse_rect_element, parse_slot, parse_text_element};
 use super::error::Result;
 use super::scalar;
 use super::value::{self, Map};
-use crate::plot::theme::{
-    Alternating, Element, Palette, RegionRules, TableCellTheme, TableHeading, TableRules,
-    TableTheme,
+use crate::plot::theme::table::{
+    RegionRulesPart, TableCellThemePart, TableHeadingPart, TableRulesPart,
 };
+use crate::plot::theme::{Alternating, Element, Palette, TableThemePart};
 
-/// Blank a cell theme's element slots — padding is inert once nothing
-/// draws.
-fn blank_cell(cell: &mut TableCellTheme) {
-    cell.text = Element::Blank;
-    cell.background = Element::Blank;
+/// Blank a cell theme part's element slots — padding is inert once
+/// nothing draws.
+fn blank_cell(cell: &mut TableCellThemePart) {
+    cell.text = Some(Element::Blank);
+    cell.background = Some(Element::Blank);
 }
 
-/// Blank a heading cascade at every layer.
-fn blank_heading(heading: &mut TableHeading) {
-    blank_cell(&mut heading.all);
-    blank_cell(&mut heading.spanner);
-    blank_cell(&mut heading.column_label);
-    blank_cell(&mut heading.stub_head);
+/// Blank a heading cascade part at every layer.
+fn blank_heading(heading: &mut TableHeadingPart) {
+    for cell in [
+        &mut heading.all,
+        &mut heading.spanner,
+        &mut heading.column_label,
+        &mut heading.stub_head,
+    ] {
+        blank_cell(cell.get_or_insert_with(Default::default));
+    }
 }
 
-/// Blank an alternating cascade at every layer.
-fn blank_alternating(alternating: &mut Alternating<TableCellTheme>) {
+/// Blank an alternating cascade part at every layer.
+fn blank_alternating(alternating: &mut Alternating<TableCellThemePart>) {
     blank_cell(&mut alternating.all);
     blank_cell(&mut alternating.odd);
     blank_cell(&mut alternating.even);
 }
 
-/// Blank a region's three rule slots.
-fn blank_region_rules(rules: &mut RegionRules) {
-    rules.horizontal = Element::Blank;
-    rules.vertical = Element::Blank;
-    rules.frame = Element::Blank;
+/// Blank a region part's three rule slots.
+fn blank_region_rules(rules: &mut RegionRulesPart) {
+    rules.horizontal = Some(Element::Blank);
+    rules.vertical = Some(Element::Blank);
+    rules.frame = Some(Element::Blank);
 }
 
-/// Blank every region in a `TableRules`.
-fn blank_rules(rules: &mut TableRules) {
-    blank_region_rules(&mut rules.all);
-    blank_region_rules(&mut rules.header);
-    blank_region_rules(&mut rules.labels);
-    blank_region_rules(&mut rules.stub);
-    blank_region_rules(&mut rules.body);
-    blank_region_rules(&mut rules.summary);
-    blank_region_rules(&mut rules.grand_summary);
-    blank_region_rules(&mut rules.footer);
-    blank_region_rules(&mut rules.row_group);
+/// Blank every region in a `TableRulesPart`.
+fn blank_rules(rules: &mut TableRulesPart) {
+    for region in [
+        &mut rules.all,
+        &mut rules.header,
+        &mut rules.labels,
+        &mut rules.stub,
+        &mut rules.body,
+        &mut rules.summary,
+        &mut rules.grand_summary,
+        &mut rules.footer,
+        &mut rules.row_group,
+    ] {
+        blank_region_rules(region.get_or_insert_with(Default::default));
+    }
 }
 
-/// Blank every element slot in the table sub-theme.
-fn blank_table(table: &mut TableTheme) {
-    table.title = Element::Blank;
-    table.subtitle = Element::Blank;
-    table.caption = Element::Blank;
-    table.footnote = Element::Blank;
-    blank_heading(&mut table.heading);
-    blank_alternating(&mut table.body);
-    blank_alternating(&mut table.columns);
-    blank_cell(&mut table.stub);
-    blank_cell(&mut table.row_group);
-    blank_cell(&mut table.summary);
-    blank_cell(&mut table.grand_summary);
-    blank_rules(&mut table.rules);
+/// Blank every element slot in the table sub-theme part.
+fn blank_table(table: &mut TableThemePart) {
+    table.title = Some(Element::Blank);
+    table.subtitle = Some(Element::Blank);
+    table.caption = Some(Element::Blank);
+    table.footnote = Some(Element::Blank);
+    blank_heading(table.heading.get_or_insert_with(Default::default));
+    blank_alternating(table.body.get_or_insert_with(Default::default));
+    blank_alternating(table.columns.get_or_insert_with(Default::default));
+    blank_cell(table.stub.get_or_insert_with(Default::default));
+    blank_cell(table.row_group.get_or_insert_with(Default::default));
+    blank_cell(table.summary.get_or_insert_with(Default::default));
+    blank_cell(table.grand_summary.get_or_insert_with(Default::default));
+    blank_rules(table.rules.get_or_insert_with(Default::default));
 }
 
 /// The `table` section.
-pub(crate) fn parse_table(table: &mut TableTheme, value: &Value, palette: &Palette) -> Result<()> {
+pub(crate) fn parse_table(
+    table: &mut TableThemePart,
+    value: &Value,
+    palette: &Palette,
+) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_table(table);
         return Ok(());
@@ -87,21 +101,29 @@ pub(crate) fn parse_table(table: &mut TableTheme, value: &Value, palette: &Palet
         ("footnote", &mut table.footnote),
     ] {
         if let Some(v) = map.take(key)? {
-            merge_slot(
-                slot,
+            *slot = Some(parse_slot(
                 v,
                 palette,
                 &format!("table.{key}"),
                 parse_text_element,
-            )?;
+            )?);
         }
     }
     if let Some(v) = map.take("heading")? {
-        parse_heading(&mut table.heading, v, palette)?;
+        parse_heading(
+            table.heading.get_or_insert_with(Default::default),
+            v,
+            palette,
+        )?;
     }
     for (key, alternating) in [("body", &mut table.body), ("columns", &mut table.columns)] {
         if let Some(v) = map.take(key)? {
-            parse_alternating(alternating, v, palette, &format!("table.{key}"))?;
+            parse_alternating(
+                alternating.get_or_insert_with(Default::default),
+                v,
+                palette,
+                &format!("table.{key}"),
+            )?;
         }
     }
     for (key, cell) in [
@@ -111,11 +133,16 @@ pub(crate) fn parse_table(table: &mut TableTheme, value: &Value, palette: &Palet
         ("grand_summary", &mut table.grand_summary),
     ] {
         if let Some(v) = map.take(key)? {
-            parse_cell_theme(cell, v, palette, &format!("table.{key}"))?;
+            parse_cell_theme(
+                cell.get_or_insert_with(Default::default),
+                v,
+                palette,
+                &format!("table.{key}"),
+            )?;
         }
     }
     if let Some(v) = map.take("rules")? {
-        parse_rules(&mut table.rules, v, palette)?;
+        parse_rules(table.rules.get_or_insert_with(Default::default), v, palette)?;
     }
     for (key, slot) in [
         ("cell_padding", &mut table.cell_padding),
@@ -125,26 +152,30 @@ pub(crate) fn parse_table(table: &mut TableTheme, value: &Value, palette: &Palet
         ("footnote_padding", &mut table.footnote_padding),
     ] {
         if let Some(v) = map.take(key)? {
-            *slot = scalar::parse_margin_part(v, &format!("table.{key}"))?.collapse(*slot);
+            let parsed = scalar::parse_margin_part(v, &format!("table.{key}"))?;
+            *slot = Some(match slot {
+                Some(existing) => parsed.cascade(existing),
+                None => parsed,
+            });
         }
     }
     if let Some(v) = map.take("halign")? {
-        table.halign = scalar::parse_halign(v, "table.halign")?;
+        table.halign = Some(scalar::parse_halign(v, "table.halign")?);
     }
     if let Some(v) = map.take("valign")? {
-        table.valign = scalar::parse_valign(v, "table.valign")?;
+        table.valign = Some(scalar::parse_valign(v, "table.valign")?);
     }
     if let Some(v) = map.take("spanner_gap")? {
-        table.spanner_gap = scalar::parse_length(v, "table.spanner_gap")?;
+        table.spanner_gap = Some(scalar::parse_length(v, "table.spanner_gap")?);
     }
     map.finish()?;
     Ok(())
 }
 
-/// A `TableCellTheme`: `blank` hides text and background; a map
-/// merges `text` / `background` per field and `padding` per side.
+/// A `TableCellThemePart`: `blank` hides text and background; a map
+/// parses `text` / `background` per field and `padding` per side.
 fn parse_cell_theme(
-    cell: &mut TableCellTheme,
+    cell: &mut TableCellThemePart,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -158,32 +189,30 @@ fn parse_cell_theme(
         blank_cell(cell);
     }
     if let Some(v) = map.take("text")? {
-        merge_slot(
-            &mut cell.text,
+        cell.text = Some(parse_slot(
             v,
             palette,
             &format!("{path}.text"),
             parse_text_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("background")? {
-        merge_slot(
-            &mut cell.background,
+        cell.background = Some(parse_slot(
             v,
             palette,
             &format!("{path}.background"),
             parse_rect_element,
-        )?;
+        )?);
     }
     match map.take_resettable("padding")? {
         value::Taken::Absent => {}
-        value::Taken::Reset => cell.padding = None,
+        value::Taken::Reset => cell.padding = Some(None),
         value::Taken::Value(v) => {
-            let part = scalar::parse_margin_part(v, &format!("{path}.padding"))?;
-            cell.padding = Some(match cell.padding {
-                Some(existing) => part.cascade(&existing),
-                None => part,
-            });
+            let parsed = scalar::parse_margin_part(v, &format!("{path}.padding"))?;
+            cell.padding = Some(Some(match cell.padding {
+                Some(Some(existing)) => parsed.cascade(&existing),
+                _ => parsed,
+            }));
         }
     }
     map.finish()?;
@@ -192,7 +221,7 @@ fn parse_cell_theme(
 
 /// The heading-block cascade: `{ all, spanner, column_label,
 /// stub_head }`.
-fn parse_heading(heading: &mut TableHeading, value: &Value, palette: &Palette) -> Result<()> {
+fn parse_heading(heading: &mut TableHeadingPart, value: &Value, palette: &Palette) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_heading(heading);
         return Ok(());
@@ -208,16 +237,21 @@ fn parse_heading(heading: &mut TableHeading, value: &Value, palette: &Palette) -
         ("stub_head", &mut heading.stub_head),
     ] {
         if let Some(v) = map.take(key)? {
-            parse_cell_theme(cell, v, palette, &format!("table.heading.{key}"))?;
+            parse_cell_theme(
+                cell.get_or_insert_with(Default::default),
+                v,
+                palette,
+                &format!("table.heading.{key}"),
+            )?;
         }
     }
     map.finish()?;
     Ok(())
 }
 
-/// An `Alternating<TableCellTheme>`: `{ all, odd, even }`.
+/// An `Alternating<TableCellThemePart>`: `{ all, odd, even }`.
 fn parse_alternating(
-    alternating: &mut Alternating<TableCellTheme>,
+    alternating: &mut Alternating<TableCellThemePart>,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -246,7 +280,7 @@ fn parse_alternating(
 /// One region's rules: `horizontal` / `vertical` interiors and the
 /// per-side `frame`.
 fn parse_region_rules(
-    rules: &mut RegionRules,
+    rules: &mut RegionRulesPart,
     value: &Value,
     palette: &Palette,
     path: &str,
@@ -260,38 +294,35 @@ fn parse_region_rules(
         blank_region_rules(rules);
     }
     if let Some(v) = map.take("horizontal")? {
-        merge_slot(
-            &mut rules.horizontal,
+        rules.horizontal = Some(parse_slot(
             v,
             palette,
             &format!("{path}.horizontal"),
             parse_line_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("vertical")? {
-        merge_slot(
-            &mut rules.vertical,
+        rules.vertical = Some(parse_slot(
             v,
             palette,
             &format!("{path}.vertical"),
             parse_line_element,
-        )?;
+        )?);
     }
     if let Some(v) = map.take("frame")? {
-        merge_slot(
-            &mut rules.frame,
+        rules.frame = Some(parse_slot(
             v,
             palette,
             &format!("{path}.frame"),
             parse_rect_element,
-        )?;
+        )?);
     }
     map.finish()?;
     Ok(())
 }
 
-/// The `table.rules` map: one `RegionRules` per region.
-fn parse_rules(rules: &mut TableRules, value: &Value, palette: &Palette) -> Result<()> {
+/// The `table.rules` map: one `RegionRulesPart` per region.
+fn parse_rules(rules: &mut TableRulesPart, value: &Value, palette: &Palette) -> Result<()> {
     if matches!(value, Value::String(s) if s == "blank") {
         blank_rules(rules);
         return Ok(());
@@ -312,7 +343,12 @@ fn parse_rules(rules: &mut TableRules, value: &Value, palette: &Palette) -> Resu
         ("row_group", &mut rules.row_group),
     ] {
         if let Some(v) = map.take(key)? {
-            parse_region_rules(region, v, palette, &format!("table.rules.{key}"))?;
+            parse_region_rules(
+                region.get_or_insert_with(Default::default),
+                v,
+                palette,
+                &format!("table.rules.{key}"),
+            )?;
         }
     }
     map.finish()?;

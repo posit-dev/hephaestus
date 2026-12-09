@@ -36,22 +36,30 @@ pub mod table;
 #[allow(clippy::module_inception)]
 pub mod theme;
 #[cfg(feature = "theme-yaml")]
+pub(crate) mod walk;
+#[cfg(feature = "theme-yaml")]
 pub mod yaml;
 
 #[cfg(test)]
 mod tests;
 
 pub use crate::scales::Locale;
+pub use crate::text::rich::{RichTextSheetBase, RichTextSheetPart};
 pub use axis::{
     axis_concrete_defaults, AxisTheme, PerAxis, ResolvedAxis, TitleLocation,
     DEFAULT_AXIS_TITLE_SIZE_PT, DEFAULT_MINOR_TICK_LENGTH_PT, DEFAULT_TICK_GAP_PT,
     DEFAULT_TICK_LENGTH_PT, DEFAULT_TITLE_GAP_PT,
 };
+pub use axis::{AxisThemePart, PerAxisPart};
 pub use cascade::{Alternating, PerChannel, Sided};
 pub use element::{
     line_concrete_defaults, rect_concrete_defaults, text_concrete_defaults, AlignTo, Element,
     HAlign, LineElement, LineStyle, RectElement, Rotation, Substrokes, TextElement, VAlign,
     DEFAULT_LINEWIDTH_PT, DEFAULT_TEXT_LINEHEIGHT, DEFAULT_TEXT_SIZE_PT,
+};
+pub use element::{
+    LineElementClear, LineElementPart, RectElementClear, RectElementPart, TextElementClear,
+    TextElementPart,
 };
 pub use font::{
     FontFamily, FontFeature, FontSpec, FontStyle, FontVariation, FontWeight, FontWidth,
@@ -62,21 +70,30 @@ pub use geom::{
     DEFAULT_MARKER_OUTLINE_PT, DEFAULT_MAX_FONT_PT, DEFAULT_MIN_FONT_PT, DEFAULT_POINT_SHAPE,
     DEFAULT_POINT_SIZE_PT, DEFAULT_TEXT_GEOM_SIZE_PT,
 };
+pub use geom::{
+    GeomThemePart, ImageDefaultsPart, LineDefaultsPart, PointDefaultsPart, ShapeDefaultsPart,
+    TextDefaultsPart, TextFitDefaultsPart,
+};
 pub use legend::{
     BarTheme, Direction, KeyTheme, LegendTheme, ResolvedDirection, DEFAULT_BAR_LENGTH,
     DEFAULT_BAR_WIDTH, DEFAULT_KEY_SIZE,
 };
+pub use legend::{BarThemePart, KeyThemePart, LegendThemePart};
 pub use length::{pt, rel, Length, LengthAnchor, LengthAnchors, Margin, MarginPart};
 pub use palette::{Palette, PalettePart, ThemeColor};
 pub use plot::{PlotTheme, PlotThemePart, DEFAULT_LEGEND_GAP_PT, DEFAULT_LEGEND_SPACING_PT};
 pub use table::{
-    FrameSide, InteriorOrientation, RegionRules, ResolvedRule, ResolvedTableCells, RulePosition,
-    RuleRegion, TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart,
+    FrameSide, InteriorOrientation, RegionRules, RegionRulesPart, ResolvedRule, ResolvedTableCells,
+    RulePosition, RuleRegion, TableCellTheme, TableCellThemePart, TableHeading, TableHeadingPart,
+    TableRules, TableRulesPart, TableTheme, TableThemePart,
 };
 pub use theme::{SharedTheme, Theme, ThemePart};
 #[cfg(feature = "theme-yaml")]
 pub use yaml::{
-    export_theme, export_theme_diff, load_theme, load_theme_file, load_theme_file_with_meta,
-    load_theme_file_with_resolver, load_theme_with_meta, load_theme_with_resolver, ThemeRegistry,
-    ThemeSource, ThemeYamlError, ThemeYamlMeta, API_VERSION,
+    export_theme, export_theme_diff, export_theme_part, load_theme, load_theme_file,
+    load_theme_file_with_meta, load_theme_file_with_resolver, load_theme_part,
+    load_theme_part_file, load_theme_part_file_with_meta, load_theme_part_file_with_resolver,
+    load_theme_part_with_meta, load_theme_part_with_resolver, load_theme_with_meta,
+    load_theme_with_resolver, LoadedTheme, ThemeRegistry, ThemeSource, ThemeYamlError,
+    ThemeYamlMeta, API_VERSION,
 };

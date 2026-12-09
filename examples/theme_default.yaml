@@ -1,4 +1,5 @@
 api_version: hep/v1
+complete: true
 palette:
   paper: "#ffffff"
   ink: "#000000"

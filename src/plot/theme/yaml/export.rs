@@ -1,10 +1,12 @@
-//! Theme → YAML export: [`export_theme`] (full, self-contained) and
-//! [`export_theme_diff`] (a sparse overlay emitted with `extends`),
-//! per the "Export" note in `docs/theme-yaml.md`.
+//! Theme → YAML export: [`export_theme`] (full, self-contained,
+//! sealed `complete: true`), [`export_theme_diff`] (a sparse overlay
+//! emitted with `extends`) and [`export_theme_part`] (a sparse part
+//! document), per the "Export" note in `docs/theme-yaml.md`.
 //!
-//! Both shapes load back through [`super::load_theme`]; a full export
-//! of a theme built from a built-in variant round-trips to an equal
-//! `Theme`, and a diff round-trips the tweaks a GUI editor makes.
+//! All shapes load back through [`super::load_theme`] /
+//! [`super::load_theme_part`]; a full export of a theme built from a
+//! built-in variant round-trips to an equal `Theme`, and a diff
+//! round-trips the tweaks a GUI editor makes.
 //! Emission is in canonical key order with the default-theme
 //! serialization in the spec as the layout reference. Three losses
 //! are inherent to the format, not the exporter:
@@ -34,6 +36,7 @@ use super::super::{
     Palette, PerAxis, PerChannel, RectElement, Rotation, Sided, TextElement, Theme, ThemeColor,
     TitleLocation, VAlign,
 };
+use super::super::{PalettePart, ThemePart};
 use crate::brush::Sampling;
 use crate::color::{Color, ColorSpace};
 use crate::plot::geom::ImageFit;
@@ -43,15 +46,78 @@ use crate::text::rich::length::{LengthSpec, LineHeightSpec, RichMargin, StyleFie
 use crate::text::rich::{Direction as RichDirection, RichTextStyleSheet, StyleDelta};
 
 /// Serialize `theme` as a self-contained YAML theme document: every
-/// slot spelled out, no `extends`. This is the shape a GUI theme
-/// editor writes for round-tripping — loading the output merges over
-/// `Theme::default()`, so the file is complete on its own.
+/// slot spelled out, sealed with `complete: true` rather than an
+/// `extends`. This is the shape a GUI theme editor writes for
+/// round-tripping — loading the output merges over [`Theme::null`],
+/// which the full spelling reproduces exactly.
 pub fn export_theme(theme: &Theme) -> String {
     let mut w = Writer::new();
     w.scalar("api_version", super::API_VERSION);
+    w.scalar("complete", "true");
     let base = Theme::default();
     emit_theme(&mut w, theme, &base, true);
     w.out
+}
+
+/// Serialize a theme part as a sparse YAML document: what the part
+/// states, nothing more — no `extends`, no `complete`. Loading the
+/// output hands back an equivalent part.
+///
+/// Two target-relative states do not survive the round trip:
+/// `inherit` slot spellings and field clears (`null` / `none`), which
+/// say something about a base the part cannot see — over the null
+/// theme they are no-ops. Explicit zeroed margins inside sub-theme
+/// sections (`table` paddings, `legend` margins) share the
+/// limitation.
+pub fn export_theme_part(part: &ThemePart) -> String {
+    let mut w = Writer::new();
+    w.scalar("api_version", super::API_VERSION);
+    let mut first = true;
+    if let Some(palette) = &part.palette {
+        w.section(&mut first, |w| emit_palette_part(w, palette));
+    }
+    // The root margins come from the part itself, where explicitly
+    // zeroed sides survive.
+    if part.margin.is_some() || part.padding.is_some() {
+        w.section(&mut first, |w| {
+            if let Some(margin) = &part.margin {
+                w.scalar("margin", &fmt_margin_part(*margin));
+            }
+            if let Some(padding) = &part.padding {
+                w.scalar("padding", &fmt_margin_part(*padding));
+            }
+        });
+    }
+    // What remains materializes over the null theme and diffs against
+    // it: anything the part sets lands in the document.
+    let full = Theme::null().merge(part);
+    let null = Theme::null();
+    emit_theme_with(&mut w, &full, &null, false, false, false);
+    w.out
+}
+
+/// The palette block of a part: anchors the part sets, named entries
+/// as definitions, removals spelled `none`.
+fn emit_palette_part(w: &mut Writer, part: &PalettePart) {
+    let opened = w.open_map("palette");
+    if let Some(paper) = part.paper {
+        w.scalar("paper", &format!("\"{}\"", fmt_hex(&paper)));
+    }
+    if let Some(ink) = part.ink {
+        w.scalar("ink", &format!("\"{}\"", fmt_hex(&ink)));
+    }
+    if let Some(accent) = part.accent {
+        w.scalar("accent", &format!("\"{}\"", fmt_hex(&accent)));
+    }
+    let named_opened = w.open_map("named");
+    for (name, def) in &part.named {
+        match def {
+            Some(color) => w.scalar(&yaml_str(name), &color_str(color)),
+            None => w.scalar(&yaml_str(name), "none"),
+        }
+    }
+    w.close_map("named", named_opened, Empty::Omit);
+    w.close_map("palette", opened, Empty::Omit);
 }
 
 /// Serialize the difference between `theme` and `base` as a sparse
@@ -1917,12 +1983,28 @@ fn emit_palette(w: &mut Writer, palette: &Palette, base: &Palette, full: bool) {
 /// document over (`Theme::default()` for a full export); `full`
 /// selects spelling everything out over emitting only the diff.
 fn emit_theme(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
+    emit_theme_with(w, theme, base, full, true, true);
+}
+
+/// [`emit_theme`], with the palette and root margin / padding
+/// sections optional — a part export emits those from the part
+/// itself, where explicit removals and zeroed sides survive.
+fn emit_theme_with(
+    w: &mut Writer,
+    theme: &Theme,
+    base: &Theme,
+    full: bool,
+    with_palette: bool,
+    with_root_margins: bool,
+) {
     // A diff's `extends` line is already out, so its first section
     // separates from it; a full export starts at the top of the file.
     let mut first = full;
-    w.section(&mut first, |w| {
-        emit_palette(w, &theme.palette, &base.palette, full)
-    });
+    if with_palette {
+        w.section(&mut first, |w| {
+            emit_palette(w, &theme.palette, &base.palette, full)
+        });
+    }
     w.section(&mut first, |w| {
         if full || theme.text != base.text {
             let opened = w.open_map("text");
@@ -1979,6 +2061,8 @@ fn emit_theme(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
         if full {
             w.scalar("margin", &fmt_margin(theme.margin));
             w.scalar("padding", &fmt_margin(theme.padding));
+        } else if !with_root_margins {
+            // Emitted from the part itself.
         } else {
             let margin = MarginPart::from(theme.margin);
             let padding = MarginPart::from(theme.padding);

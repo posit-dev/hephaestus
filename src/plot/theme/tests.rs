@@ -373,7 +373,10 @@ fn theme_part_merge_replaces_table_fields() {
 fn theme_part_merges_legend_variants_additively() {
     let base = Theme::default().with_legend_variant("a", LegendTheme::default());
     let mut variants = std::collections::HashMap::new();
-    variants.insert("b".to_string(), LegendTheme::default());
+    variants.insert(
+        "b".to_string(),
+        crate::plot::theme::LegendThemePart::default(),
+    );
     let part = ThemePart {
         plot: Some(crate::plot::theme::PlotThemePart {
             legend_variants: variants,

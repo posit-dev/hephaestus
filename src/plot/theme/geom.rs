@@ -496,3 +496,375 @@ impl Default for ImageDefaults {
         }
     }
 }
+
+// ─── Geom parts ─────────────────────────────────────────────────────────────
+//
+// The sparse mirrors a theme part carries. Every geom field whose
+// `None` is itself meaningful (the channel-or-nothing colours, the
+// numerics that fall back to the format constants) is tri-state in
+// the part: `None` keeps the base, `Some(None)` sets the field's
+// `None` (channel-or-nothing, or the constant), `Some(Some(_))`
+// sets a value. Fields whose type is concrete (`cap`, `tracking`,
+// `markdown`, …) are plain `Option` overrides.
+
+/// Apply a tri-state part field: `None` keeps, `Some(v)` assigns.
+macro_rules! apply_tri {
+    ($dst:expr, $src:expr) => {
+        if let Some(v) = &$src {
+            $dst = v.clone();
+        }
+    };
+}
+
+/// Compose a tri-state part field, `own` over `base`.
+macro_rules! merge_tri {
+    ($own:expr, $base:expr) => {
+        $own.clone().or_else(|| $base.clone())
+    };
+}
+
+/// Compose a plain optional override, `own` over `base`.
+macro_rules! merge_opt {
+    ($own:expr, $base:expr) => {
+        $own.clone().or_else(|| $base.clone())
+    };
+}
+
+/// Sparse mirror of [`PointDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PointDefaultsPart {
+    /// Point size: `None` keeps the base, `Some(None)` clears to
+    /// [`DEFAULT_POINT_SIZE_PT`], `Some(Some(_))` sets.
+    pub size_pt: Option<Option<f64>>,
+    /// Marker shape name: `None` keeps, `Some(None)` clears to
+    /// [`DEFAULT_POINT_SHAPE`], `Some(Some(_))` sets.
+    pub shape: Option<Option<Arc<str>>>,
+    /// Fill: `None` keeps, `Some(None)` sets channel-or-nothing,
+    /// `Some(Some(_))` sets a default color.
+    pub fill: Option<Option<ThemeColor>>,
+    /// Stroke, same convention as `fill`.
+    pub stroke: Option<Option<ThemeColor>>,
+    /// Stroke width, same convention as `size_pt`.
+    pub stroke_width_pt: Option<Option<f64>>,
+}
+
+/// Sparse mirror of [`LineDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LineDefaultsPart {
+    /// Stroke, same convention as [`PointDefaultsPart::fill`].
+    pub stroke: Option<Option<ThemeColor>>,
+    /// Line width, same convention as [`PointDefaultsPart::size_pt`]
+    /// (fallback [`DEFAULT_LINEWIDTH_PT`]).
+    pub linewidth_pt: Option<Option<f64>>,
+    /// Optional line-cap override.
+    pub cap: Option<Cap>,
+    /// Optional line-join override.
+    pub join: Option<Join>,
+}
+
+/// Sparse mirror of [`ShapeDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ShapeDefaultsPart {
+    /// Fill, same convention as [`PointDefaultsPart::fill`].
+    pub fill: Option<Option<ThemeColor>>,
+    /// Stroke, same convention as [`PointDefaultsPart::fill`].
+    pub stroke: Option<Option<ThemeColor>>,
+    /// Line width, same convention as [`PointDefaultsPart::size_pt`].
+    pub linewidth_pt: Option<Option<f64>>,
+    /// Optional line-cap override.
+    pub cap: Option<Cap>,
+    /// Optional line-join override.
+    pub join: Option<Join>,
+}
+
+/// Sparse mirror of [`TextDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextDefaultsPart {
+    /// Text size, same convention as [`PointDefaultsPart::size_pt`]
+    /// (fallback [`DEFAULT_TEXT_GEOM_SIZE_PT`]).
+    pub size_pt: Option<Option<f64>>,
+    /// Font weight, same convention (fallback
+    /// [`DEFAULT_GEOM_FONT_WEIGHT`]).
+    pub weight: Option<Option<u16>>,
+    /// Text color, same convention as [`PointDefaultsPart::fill`].
+    pub fill: Option<Option<ThemeColor>>,
+    /// Horizontal anchor, same convention as
+    /// [`PointDefaultsPart::size_pt`] (fallback [`DEFAULT_GEOM_ANCHOR`]).
+    pub anchor_x: Option<Option<f64>>,
+    /// Vertical anchor, same convention as `anchor_x`.
+    pub anchor_y: Option<Option<f64>>,
+    /// Label background fill, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub bg_fill: Option<Option<ThemeColor>>,
+    /// Label background outline color, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub bg_stroke: Option<Option<ThemeColor>>,
+    /// Label background outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`].
+    pub bg_linewidth_pt: Option<Option<f64>>,
+    /// Optional tracking override.
+    pub tracking: Option<f64>,
+    /// Optional underline override.
+    pub underline: Option<bool>,
+    /// Optional strikethrough override.
+    pub strikethrough: Option<bool>,
+    /// Text outline color, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub text_stroke: Option<Option<ThemeColor>>,
+    /// Text outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`].
+    pub text_linewidth_pt: Option<Option<f64>>,
+    /// Optional markdown override.
+    pub markdown: Option<bool>,
+}
+
+/// Sparse mirror of [`TextFitDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextFitDefaultsPart {
+    /// Minimum font size, same convention as
+    /// [`PointDefaultsPart::size_pt`] (fallback [`DEFAULT_MIN_FONT_PT`]).
+    pub min_font_pt: Option<Option<f64>>,
+    /// Maximum font size, same convention (fallback
+    /// [`DEFAULT_MAX_FONT_PT`]).
+    pub max_font_pt: Option<Option<f64>>,
+    /// Font weight, same convention (fallback
+    /// [`DEFAULT_GEOM_FONT_WEIGHT`]).
+    pub weight: Option<Option<u16>>,
+    /// Text color, same convention as [`PointDefaultsPart::fill`].
+    pub fill: Option<Option<ThemeColor>>,
+    /// Label background fill, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub bg_fill: Option<Option<ThemeColor>>,
+    /// Label background outline color, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub bg_stroke: Option<Option<ThemeColor>>,
+    /// Label background outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`].
+    pub bg_linewidth_pt: Option<Option<f64>>,
+    /// Optional tracking override.
+    pub tracking: Option<f64>,
+    /// Optional underline override.
+    pub underline: Option<bool>,
+    /// Optional strikethrough override.
+    pub strikethrough: Option<bool>,
+    /// Text outline color, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub text_stroke: Option<Option<ThemeColor>>,
+    /// Text outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`].
+    pub text_linewidth_pt: Option<Option<f64>>,
+    /// Optional markdown override.
+    pub markdown: Option<bool>,
+}
+
+/// Sparse mirror of [`ImageDefaults`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ImageDefaultsPart {
+    /// Horizontal anchor, same convention as
+    /// [`PointDefaultsPart::size_pt`] (fallback [`DEFAULT_GEOM_ANCHOR`]).
+    pub anchor_x: Option<Option<f64>>,
+    /// Vertical anchor, same convention as `anchor_x`.
+    pub anchor_y: Option<Option<f64>>,
+    /// Optional fit override.
+    pub fit: Option<ImageFit>,
+    /// Optional sampling override.
+    pub sampling: Option<Sampling>,
+    /// Opacity, same convention as [`PointDefaultsPart::size_pt`]
+    /// (fallback [`DEFAULT_IMAGE_OPACITY`]).
+    pub opacity: Option<Option<f64>>,
+}
+
+/// Sparse mirror of [`GeomTheme`], carried by theme parts. Each
+/// sub-struct applies field-by-field, so a part that tweaks one
+/// geom's size leaves every other geom default alone.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GeomThemePart {
+    /// Optional point-defaults override.
+    pub point: Option<PointDefaultsPart>,
+    /// Optional line-defaults override.
+    pub line: Option<LineDefaultsPart>,
+    /// Optional segment-defaults override.
+    pub segment: Option<LineDefaultsPart>,
+    /// Optional polygon-defaults override.
+    pub polygon: Option<ShapeDefaultsPart>,
+    /// Optional rect-defaults override.
+    pub rect: Option<ShapeDefaultsPart>,
+    /// Optional ellipse-defaults override.
+    pub ellipse: Option<ShapeDefaultsPart>,
+    /// Optional wedge-defaults override.
+    pub wedge: Option<ShapeDefaultsPart>,
+    /// Optional bspline-defaults override.
+    pub bspline: Option<LineDefaultsPart>,
+    /// Optional ribbon-defaults override.
+    pub ribbon: Option<ShapeDefaultsPart>,
+    /// Optional ribbon-bspline-defaults override.
+    pub ribbon_bspline: Option<ShapeDefaultsPart>,
+    /// Optional text-defaults override.
+    pub text: Option<TextDefaultsPart>,
+    /// Optional text-fit-defaults override.
+    pub text_fit: Option<TextFitDefaultsPart>,
+    /// Optional text-path-defaults override.
+    pub text_path: Option<TextDefaultsPart>,
+    /// Optional image-defaults override.
+    pub image: Option<ImageDefaultsPart>,
+    /// Marker outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`] (fallback
+    /// [`DEFAULT_MARKER_OUTLINE_PT`]).
+    pub marker_outline_pt: Option<Option<f64>>,
+}
+
+macro_rules! geom_part_impl {
+    ($part:ident, $full:ident, tri = [$($tri:ident),*], opt = [$($opt:ident),*]) => {
+        impl $part {
+            /// True when the part states nothing.
+            pub fn is_empty(&self) -> bool {
+                self == &$part::default()
+            }
+
+            /// Apply this override in place onto `defaults`.
+            pub fn apply_to(&self, defaults: &mut $full) {
+                $(apply_tri!(defaults.$tri, self.$tri);)*
+                $(if let Some(v) = self.$opt {
+                    defaults.$opt = v;
+                })*
+            }
+
+            /// The part that means "`self` layered over `base`".
+            pub fn merged_over(&self, base: &Self) -> Self {
+                Self {
+                    $($tri: merge_tri!(self.$tri, base.$tri),)*
+                    $($opt: merge_opt!(self.$opt, base.$opt),)*
+                }
+            }
+        }
+    };
+}
+
+geom_part_impl!(
+    PointDefaultsPart,
+    PointDefaults,
+    tri = [size_pt, shape, fill, stroke, stroke_width_pt],
+    opt = []
+);
+geom_part_impl!(
+    LineDefaultsPart,
+    LineDefaults,
+    tri = [stroke, linewidth_pt],
+    opt = [cap, join]
+);
+geom_part_impl!(
+    ShapeDefaultsPart,
+    ShapeDefaults,
+    tri = [fill, stroke, linewidth_pt],
+    opt = [cap, join]
+);
+geom_part_impl!(
+    TextDefaultsPart,
+    TextDefaults,
+    tri = [
+        size_pt,
+        weight,
+        fill,
+        anchor_x,
+        anchor_y,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        text_stroke,
+        text_linewidth_pt
+    ],
+    opt = [tracking, underline, strikethrough, markdown]
+);
+geom_part_impl!(
+    TextFitDefaultsPart,
+    TextFitDefaults,
+    tri = [
+        min_font_pt,
+        max_font_pt,
+        weight,
+        fill,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        text_stroke,
+        text_linewidth_pt
+    ],
+    opt = [tracking, underline, strikethrough, markdown]
+);
+geom_part_impl!(
+    ImageDefaultsPart,
+    ImageDefaults,
+    tri = [anchor_x, anchor_y, opacity],
+    opt = [fit, sampling]
+);
+
+macro_rules! geom_sub_merge {
+    ($own:expr, $base:expr) => {
+        match (&$own, &$base) {
+            (None, b) => b.clone(),
+            (Some(o), Some(b)) => Some(o.merged_over(b)),
+            (Some(o), None) => Some(o.clone()),
+        }
+    };
+}
+
+impl GeomThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &GeomThemePart::default()
+    }
+
+    /// Apply this override in place onto `geom`, sub-struct by
+    /// sub-struct.
+    pub fn apply_to(&self, geom: &mut GeomTheme) {
+        macro_rules! sub {
+            ($name:ident) => {
+                if let Some(ref part) = self.$name {
+                    part.apply_to(&mut geom.$name);
+                }
+            };
+        }
+        sub!(point);
+        sub!(line);
+        sub!(segment);
+        sub!(polygon);
+        sub!(rect);
+        sub!(ellipse);
+        sub!(wedge);
+        sub!(bspline);
+        sub!(ribbon);
+        sub!(ribbon_bspline);
+        sub!(text);
+        sub!(text_fit);
+        sub!(text_path);
+        sub!(image);
+        apply_tri!(geom.marker_outline_pt, self.marker_outline_pt);
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            point: geom_sub_merge!(self.point, base.point),
+            line: geom_sub_merge!(self.line, base.line),
+            segment: geom_sub_merge!(self.segment, base.segment),
+            polygon: geom_sub_merge!(self.polygon, base.polygon),
+            rect: geom_sub_merge!(self.rect, base.rect),
+            ellipse: geom_sub_merge!(self.ellipse, base.ellipse),
+            wedge: geom_sub_merge!(self.wedge, base.wedge),
+            bspline: geom_sub_merge!(self.bspline, base.bspline),
+            ribbon: geom_sub_merge!(self.ribbon, base.ribbon),
+            ribbon_bspline: geom_sub_merge!(self.ribbon_bspline, base.ribbon_bspline),
+            text: geom_sub_merge!(self.text, base.text),
+            text_fit: geom_sub_merge!(self.text_fit, base.text_fit),
+            text_path: geom_sub_merge!(self.text_path, base.text_path),
+            image: geom_sub_merge!(self.image, base.image),
+            marker_outline_pt: merge_tri!(self.marker_outline_pt, base.marker_outline_pt),
+        }
+    }
+}
+
+impl super::element::SparsePart for GeomThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        GeomThemePart::merged_over(self, base)
+    }
+}

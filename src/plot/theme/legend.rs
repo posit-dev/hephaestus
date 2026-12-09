@@ -253,3 +253,180 @@ impl LegendTheme {
         }
     }
 }
+
+// ─── Legend parts ───────────────────────────────────────────────────────────
+//
+// The sparse mirrors a theme part carries. Typed fields are
+// tri-state where the theme field is itself an `Option` with a
+// draw-time fallback (`None` keeps the base, `Some(None)` clears to
+// the fallback, `Some(Some(_))` sets) and plain `Option` overrides
+// elsewhere.
+
+use super::axis::AxisThemePart;
+use super::element::{apply_slot, compose_opt_slot, RectElementPart, TextElementPart};
+use super::length::MarginPart;
+
+/// Sparse mirror of [`KeyTheme`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct KeyThemePart {
+    /// Optional key-swatch frame override.
+    pub frame: Option<Element<RectElementPart>>,
+    /// Key width: `None` keeps the base, `Some(None)` clears to
+    /// [`DEFAULT_KEY_SIZE`], `Some(Some(_))` sets.
+    pub width: Option<Option<Length>>,
+    /// Key height, same convention as `width`.
+    pub height: Option<Option<Length>>,
+    /// Optional key ↔ label spacing override.
+    pub spacing: Option<Length>,
+}
+
+/// Sparse mirror of [`BarTheme`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BarThemePart {
+    /// Bar length: `None` keeps the base, `Some(None)` clears to
+    /// [`DEFAULT_BAR_LENGTH`], `Some(Some(_))` sets.
+    pub length: Option<Option<Length>>,
+    /// Bar width, same convention as `length` (fallback
+    /// [`DEFAULT_BAR_WIDTH`]).
+    pub width: Option<Option<Length>>,
+    /// Optional bar frame override.
+    pub frame: Option<Element<RectElementPart>>,
+}
+
+/// Sparse mirror of [`LegendTheme`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LegendThemePart {
+    /// Optional legend-background override.
+    pub background: Option<Element<RectElementPart>>,
+    /// Optional legend-title override.
+    pub title: Option<Element<TextElementPart>>,
+    /// Optional margin override — merged per side.
+    pub margin: Option<MarginPart>,
+    /// Optional padding override — merged per side.
+    pub padding: Option<MarginPart>,
+    /// Optional direction override.
+    pub direction: Option<Direction>,
+    /// Optional tick-component override — applied field-by-field.
+    pub axis: Option<AxisThemePart>,
+    /// Optional key override — applied field-by-field.
+    pub key: Option<KeyThemePart>,
+    /// Optional bar override — applied field-by-field.
+    pub bar: Option<BarThemePart>,
+}
+
+impl LegendThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &LegendThemePart::default()
+    }
+
+    /// Apply this override in place onto `legend`.
+    pub fn apply_to(&self, legend: &mut LegendTheme) {
+        if let Some(ref part) = self.background {
+            apply_slot(&mut legend.background, part);
+        }
+        if let Some(ref part) = self.title {
+            apply_slot(&mut legend.title, part);
+        }
+        if let Some(ref margin) = self.margin {
+            legend.margin = margin.collapse(legend.margin);
+        }
+        if let Some(ref padding) = self.padding {
+            legend.padding = padding.collapse(legend.padding);
+        }
+        if let Some(direction) = self.direction {
+            legend.direction = direction;
+        }
+        if let Some(ref axis) = self.axis {
+            axis.apply_to(&mut legend.axis);
+        }
+        if let Some(ref key) = self.key {
+            if let Some(ref frame) = key.frame {
+                apply_slot(&mut legend.key.frame, frame);
+            }
+            if let Some(v) = key.width {
+                legend.key.width = v;
+            }
+            if let Some(v) = key.height {
+                legend.key.height = v;
+            }
+            if let Some(v) = key.spacing {
+                legend.key.spacing = v;
+            }
+        }
+        if let Some(ref bar) = self.bar {
+            if let Some(v) = bar.length {
+                legend.bar.length = v;
+            }
+            if let Some(v) = bar.width {
+                legend.bar.width = v;
+            }
+            if let Some(ref frame) = bar.frame {
+                apply_slot(&mut legend.bar.frame, frame);
+            }
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            background: compose_opt_slot(&self.background, &base.background),
+            title: compose_opt_slot(&self.title, &base.title),
+            margin: super::element::merge_margin_part(&self.margin, &base.margin),
+            padding: super::element::merge_margin_part(&self.padding, &base.padding),
+            direction: self.direction.or(base.direction),
+            axis: super::element::merge_part(&self.axis, &base.axis),
+            key: super::element::merge_part(&self.key, &base.key),
+            bar: super::element::merge_part(&self.bar, &base.bar),
+        }
+    }
+}
+
+impl KeyThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &KeyThemePart::default()
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            frame: compose_opt_slot(&self.frame, &base.frame),
+            width: self.width.or(base.width),
+            height: self.height.or(base.height),
+            spacing: self.spacing.or(base.spacing),
+        }
+    }
+}
+
+impl BarThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &BarThemePart::default()
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            length: self.length.or(base.length),
+            width: self.width.or(base.width),
+            frame: compose_opt_slot(&self.frame, &base.frame),
+        }
+    }
+}
+
+impl super::element::SparsePart for KeyThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        KeyThemePart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for BarThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        BarThemePart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for LegendThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        LegendThemePart::merged_over(self, base)
+    }
+}

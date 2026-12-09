@@ -122,7 +122,7 @@ pub(crate) fn referenced_families(comp: &PlotComposition) -> (Vec<String>, Vec<G
         if let Some(part) = table.theme_override_ref() {
             // The override's root text element cascades into every cell.
             if let Some(text) = &part.text {
-                collect_font_spec(&text.font.family, &mut named, &mut generic);
+                collect_font_spec(&text.value.font.family, &mut named, &mut generic);
             }
             if let Some(table_part) = &part.table {
                 collect_table_theme_part_families(table_part, &mut named, &mut generic);
@@ -137,7 +137,7 @@ pub(crate) fn referenced_families(comp: &PlotComposition) -> (Vec<String>, Vec<G
     for plot in comp.plots.values().flatten() {
         if let Some(part) = plot.theme_override_ref() {
             if let Some(text) = &part.text {
-                collect_font_spec(&text.font.family, &mut named, &mut generic);
+                collect_font_spec(&text.value.font.family, &mut named, &mut generic);
             }
         }
         // The `"family"` channel on the text geoms, whether constant or
@@ -239,21 +239,56 @@ fn collect_table_theme_part_families(
         spanner_gap: _,
     } = part;
     for el in [title, subtitle, caption, footnote].into_iter().flatten() {
-        collect_text_element_families(el, named, generic);
+        collect_text_element_part_families(el, named, generic);
     }
     if let Some(heading) = heading {
-        collect_heading_families(heading, named, generic);
+        for r in [
+            &heading.all,
+            &heading.spanner,
+            &heading.column_label,
+            &heading.stub_head,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            collect_cell_theme_part_families(r, named, generic);
+        }
     }
     for rows in [body, columns].into_iter().flatten() {
         for r in [&rows.all, &rows.odd, &rows.even] {
-            collect_cell_theme_families(r, named, generic);
+            collect_cell_theme_part_families(r, named, generic);
         }
     }
     for r in [stub, row_group, summary, grand_summary]
         .into_iter()
         .flatten()
     {
-        collect_cell_theme_families(r, named, generic);
+        collect_cell_theme_part_families(r, named, generic);
+    }
+}
+
+/// Collect the families named by one text-element part, when the slot
+/// is `Set`.
+#[cfg(feature = "document-write")]
+fn collect_text_element_part_families(
+    el: &crate::plot::theme::Element<crate::plot::theme::TextElementPart>,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    if let crate::plot::theme::Element::Set(part) = el {
+        collect_font_spec(&part.value.font.family, named, generic);
+    }
+}
+
+/// Collect the families a cell-theme part's text can draw with.
+#[cfg(feature = "document-write")]
+fn collect_cell_theme_part_families(
+    row: &crate::plot::theme::TableCellThemePart,
+    named: &mut BTreeSet<String>,
+    generic: &mut Vec<GenericFamilyKind>,
+) {
+    if let Some(text) = &row.text {
+        collect_text_element_part_families(text, named, generic);
     }
 }
 
@@ -493,7 +528,7 @@ mod tests {
     use crate::composition::{beside, Patch};
     use crate::plot::scale;
     use crate::plot::table::{TableCell, TableCellAesthetic, TableCellKind};
-    use crate::plot::theme::{FontSpec, TextElement, ThemePart};
+    use crate::plot::theme::{FontSpec, TextElement, TextElementPart, ThemePart};
     use crate::plot::Table;
     use crate::scales::value::Value;
 
@@ -504,12 +539,15 @@ mod tests {
     fn a_tables_families_are_collected() {
         let layout = || beside(Patch::new("t"), Patch::new("u"));
         let part = ThemePart {
-            text: Some(TextElement {
-                font: FontSpec {
-                    family: Some(FontFamily::Named(vec!["Override Sans".into()])),
+            text: Some(TextElementPart {
+                value: TextElement {
+                    font: FontSpec {
+                        family: Some(FontFamily::Named(vec!["Override Sans".into()])),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
+                clears: Vec::new(),
             }),
             ..Default::default()
         };

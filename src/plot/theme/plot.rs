@@ -15,7 +15,7 @@ use super::cascade::{PerChannel, Sided};
 use super::element::{Element, LineElement, RectElement, TextElement};
 use super::geom::GeomTheme;
 use super::legend::LegendTheme;
-use super::length::{Length, Margin};
+use super::length::{Length, Margin, MarginPart};
 use super::palette::ThemeColor;
 
 /// Default gap between stacked legends on the same plot side, pt.
@@ -188,69 +188,171 @@ impl PlotTheme {
 
 /// Sparse mirror of [`PlotTheme`] — every field is optional. Applied
 /// through [`ThemePart`](super::theme::ThemePart) for per-`Plot`
-/// overrides merged on top of the composition's theme at render time.
+/// overrides merged on top of the composition's theme at render time,
+/// slot-by-slot and field-by-field: a part that blanks one grid
+/// channel leaves every other grid slot alone.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PlotThemePart {
     /// Optional panel-background override.
-    pub panel_background: Option<Element<RectElement>>,
+    pub panel_background: Option<Element<super::element::RectElementPart>>,
     /// Optional panel-border override.
-    pub panel_border: Option<Element<RectElement>>,
-    /// Optional major-grid override.
-    pub panel_grid_major: Option<PerChannel<LineElement>>,
-    /// Optional minor-grid override.
-    pub panel_grid_minor: Option<PerChannel<LineElement>>,
+    pub panel_border: Option<Element<super::element::RectElementPart>>,
+    /// Optional major-grid override — merged slot by slot.
+    pub panel_grid_major: Option<PerChannel<super::element::LineElementPart>>,
+    /// Optional minor-grid override — merged slot by slot.
+    pub panel_grid_minor: Option<PerChannel<super::element::LineElementPart>>,
 
-    /// Optional axis override.
-    pub axis: Option<PerAxis>,
+    /// Optional axis override — merged layer by layer, field by field.
+    pub axis: Option<super::axis::PerAxisPart>,
 
-    /// Optional legend override.
-    pub legend: Option<LegendTheme>,
-    /// Optional named legend variants — merged into the existing map
-    /// (a variant key in `part` replaces the entry of the same name
-    /// in `self`).
-    pub legend_variants: HashMap<String, LegendTheme>,
+    /// Optional legend override — applied field-by-field.
+    pub legend: Option<super::legend::LegendThemePart>,
+    /// Optional named legend variants — merged per entry: a variant
+    /// key in `part` merges field-by-field over the entry of the same
+    /// name, or over the (already part-merged) base legend when the
+    /// name isn't registered yet.
+    pub legend_variants: HashMap<String, super::legend::LegendThemePart>,
     /// Optional legend-spacing override.
     pub legend_spacing: Option<Length>,
     /// Optional legend-gap override (panel ↔ legend rail).
     pub legend_gap: Option<Length>,
 
-    /// Optional strip-background override.
-    pub strip_background: Option<Sided<RectElement>>,
-    /// Optional strip-text override.
-    pub strip_text: Option<Sided<TextElement>>,
-    /// Optional strip-padding override.
-    pub strip_padding: Option<Margin>,
+    /// Optional strip-background override — merged slot by slot.
+    pub strip_background: Option<Sided<super::element::RectElementPart>>,
+    /// Optional strip-text override — merged slot by slot.
+    pub strip_text: Option<Sided<super::element::TextElementPart>>,
+    /// Optional strip-padding override — merged per side.
+    pub strip_padding: Option<MarginPart>,
 
-    /// Optional geom defaults override (replaces the whole
-    /// `GeomTheme` wholesale).
-    pub geom: Option<GeomTheme>,
+    /// Optional geom-defaults override — applied geom by geom, field
+    /// by field.
+    pub geom: Option<super::geom::GeomThemePart>,
 }
 
 impl PlotThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &PlotThemePart::default()
+    }
+
     /// Apply this override in place onto `plot`. Set fields on
     /// `self` win; unset fields leave `plot` untouched.
     pub fn apply(&self, plot: &mut PlotTheme) {
-        macro_rules! set_field {
-            ($name:ident) => {
-                if let Some(ref v) = self.$name {
-                    plot.$name = v.clone();
-                }
-            };
+        if let Some(ref part) = self.panel_background {
+            super::element::apply_slot(&mut plot.panel_background, part);
         }
-        set_field!(panel_background);
-        set_field!(panel_border);
-        set_field!(panel_grid_major);
-        set_field!(panel_grid_minor);
-        set_field!(axis);
-        set_field!(legend);
-        set_field!(legend_spacing);
-        set_field!(legend_gap);
-        set_field!(strip_background);
-        set_field!(strip_text);
-        set_field!(strip_padding);
-        set_field!(geom);
-        for (k, v) in &self.legend_variants {
-            plot.legend_variants.insert(k.clone(), v.clone());
+        if let Some(ref part) = self.panel_border {
+            super::element::apply_slot(&mut plot.panel_border, part);
         }
+        if let Some(ref part) = self.panel_grid_major {
+            part.apply_slots_to(&mut plot.panel_grid_major);
+        }
+        if let Some(ref part) = self.panel_grid_minor {
+            part.apply_slots_to(&mut plot.panel_grid_minor);
+        }
+        if let Some(ref part) = self.axis {
+            part.apply_to(&mut plot.axis);
+        }
+        if let Some(ref part) = self.legend {
+            part.apply_to(&mut plot.legend);
+        }
+        for (name, variant_part) in &self.legend_variants {
+            let variant = plot
+                .legend_variants
+                .entry(name.clone())
+                .or_insert_with(|| plot.legend.clone());
+            variant_part.apply_to(variant);
+        }
+        if let Some(v) = self.legend_spacing {
+            plot.legend_spacing = v;
+        }
+        if let Some(v) = self.legend_gap {
+            plot.legend_gap = v;
+        }
+        if let Some(ref part) = self.strip_background {
+            part.apply_slots_to(&mut plot.strip_background);
+        }
+        if let Some(ref part) = self.strip_text {
+            part.apply_slots_to(&mut plot.strip_text);
+        }
+        if let Some(ref part) = self.strip_padding {
+            plot.strip_padding = part.collapse(plot.strip_padding);
+        }
+        if let Some(ref part) = self.geom {
+            part.apply_to(&mut plot.geom);
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        let mut legend_variants = base.legend_variants.clone();
+        for (name, part) in &self.legend_variants {
+            legend_variants
+                .entry(name.clone())
+                .and_modify(|existing| *existing = part.merged_over(existing))
+                .or_insert_with(|| part.clone());
+        }
+        Self {
+            panel_background: super::element::compose_opt_slot(
+                &self.panel_background,
+                &base.panel_background,
+            ),
+            panel_border: super::element::compose_opt_slot(&self.panel_border, &base.panel_border),
+            panel_grid_major: merge_container(&self.panel_grid_major, &base.panel_grid_major),
+            panel_grid_minor: merge_container(&self.panel_grid_minor, &base.panel_grid_minor),
+            axis: super::element::merge_part(&self.axis, &base.axis),
+            legend: super::element::merge_part(&self.legend, &base.legend),
+            legend_variants,
+            legend_spacing: self.legend_spacing.or(base.legend_spacing),
+            legend_gap: self.legend_gap.or(base.legend_gap),
+            strip_background: merge_container(&self.strip_background, &base.strip_background),
+            strip_text: merge_container(&self.strip_text, &base.strip_text),
+            strip_padding: super::element::merge_margin_part(
+                &self.strip_padding,
+                &base.strip_padding,
+            ),
+            geom: super::element::merge_part(&self.geom, &base.geom),
+        }
+    }
+}
+
+/// Compose two optional part containers, `own` over `base`, slot by
+/// slot.
+fn merge_container<C>(own: &Option<C>, base: &Option<C>) -> Option<C>
+where
+    C: Clone + MergesSlots,
+{
+    match (own, base) {
+        (None, b) => b.clone(),
+        (Some(o), Some(b)) => Some(o.merged_slots_over(b)),
+        (Some(o), None) => Some(o.clone()),
+    }
+}
+
+/// The container-composition contract [`merge_container`] relies on.
+pub(crate) trait MergesSlots {
+    /// The part container that means "`self` layered over `base`".
+    fn merged_slots_over(&self, base: &Self) -> Self;
+}
+impl<P> MergesSlots for PerChannel<P>
+where
+    P: super::element::ElementPartOf,
+{
+    fn merged_slots_over(&self, base: &Self) -> Self {
+        PerChannel::merged_slots_over(self, base)
+    }
+}
+impl<P> MergesSlots for Sided<P>
+where
+    P: super::element::ElementPartOf,
+{
+    fn merged_slots_over(&self, base: &Self) -> Self {
+        Sided::merged_slots_over(self, base)
+    }
+}
+
+impl super::element::SparsePart for PlotThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        PlotThemePart::merged_over(self, base)
     }
 }

@@ -26,23 +26,69 @@ Status: **prototype implemented** — the loader and exporter live in
 
 ### A file is a `ThemePart`
 
-Every file deserializes into a sparse `ThemePart`. Loading produces a
-concrete `Theme` by merging the part over a base:
+Every file deserializes into a sparse `ThemePart` — what the file
+states, nothing more. What loading *returns* depends on the
+document's own keys, because a part is useful two ways:
 
-- No `extends` key → merged over `Theme::default()`.
-- `extends: <name>` → merged over that built-in variant (`default`,
-  `dark`, `minimal`, `classic`, `bw`, `void`).
-- `extends: "@name"` → merged over a theme from the **host
-  registry**: `load_theme_with_resolver` takes a resolver mapping the
-  name to source text. The `@` sigil keeps the host namespace apart
-  from built-ins and paths, so a document reads standalone. A
-  registry theme may itself extend a built-in, a path (resolved
-  against the extending document's directory) or another `@name`;
-  cycles through names are a load error. This is how an application
-  (a GUI theme editor, a brand theme suite) gives its themes stable
-  names without the format owning a search path.
-- `extends: <path>` → merged over another theme file (relative to the
-  extending file), resolved recursively. Cycles are a load error.
+- It is a **complete theme** (`Theme`) when a base exists to merge
+  it over: `complete: true` supplies the null theme as that base, and
+  `extends` supplies a built-in variant, a registry theme or another
+  theme file.
+- It is a **theme part** (`ThemePart`) otherwise: a sparse override
+  the caller merges onto a theme themselves — per plot through
+  `Plot::theme_override`, per composition through
+  `PlotComposition::set_theme_override_at`, or onto an explicit
+  `Theme` with `Theme::merge`. The motivating shape is a tweak that
+  must not fork the theme tree: a part that removes the vertical
+  grid lines, applied to the one bar plot in a composition.
+
+The kind rules, precisely:
+
+| document declares | loads as |
+| --- | --- |
+| `complete: true` | `Theme` — part merged over `Theme::null()` |
+| `complete: true`, `extends` a theme | `Theme` — part merged over it |
+| `extends` a built-in variant or a theme file | `Theme` — part merged over it |
+| `extends` a part file | `ThemePart` — composed part-over-part |
+| none of the above (optionally `complete: false`) | `ThemePart` |
+
+`complete: true` against a *part* base is a load error (there is no
+theme to seal), as is `complete: false` against a *theme* base (the
+document is complete by construction — drop the key). Loading merges
+a theme-producing document whole and then validates it: every named
+color reference must resolve against the merged palette, and the
+palette must hold no reference cycle. A part skips that validation —
+a name it doesn't define may be defined where it lands; unknown at
+draw time, a name resolves to ink.
+
+`extends` references:
+
+- `extends: <name>` — a built-in variant (`default`, `dark`,
+  `minimal`, `classic`, `bw`, `void`); always a theme.
+- `extends: "@name"` — a document from the **host registry**:
+  `load_theme_with_resolver` takes a resolver mapping the name to
+  source text. The `@` sigil keeps the host namespace apart from
+  built-ins and paths, so a document reads standalone. A registry
+  document may itself extend a built-in, a path (resolved against the
+  extending document's directory) or another `@name`; cycles through
+  names are a load error, and the kind of the registered document
+  (theme or part) propagates to the extender per the table. This is
+  how an application (a GUI theme editor, a brand theme suite) gives
+  its themes stable names without the format owning a search path.
+- `extends: <path>` — another theme file (relative to the extending
+  file), resolved recursively. Cycles are a load error.
+
+The loader projects one way each: `load_theme` returns a `Theme` and
+errors on a part document, `load_theme_part` returns a `ThemePart`
+and errors on a theme document — each message points at the other
+loader. (`load_theme_file` / `load_theme_part_file` and the
+`_with_meta` / `_with_resolver` variants mirror them.)
+
+A part merges at the granularity the file expresses: element slots
+per field, containers (`panel.grid`, `axis`, `strip`) per slot, geom
+and legend defaults per field, the palette per entry, margins per
+side. Blanking the `y` grid channel really does leave the `x`
+channel and the shared `all` hairline alone.
 
 ### Declaring completeness: `complete: true`
 
@@ -70,9 +116,11 @@ documented format constant at draw time: the element types'
 `DEFAULT_KEY_SIZE` / `DEFAULT_BAR_*` constants. The rendered output
 depends only on the file and those constants — never on a built-in
 variant's current settings, so the theme is sealed against drift when
-the defaults evolve. `complete` is mutually exclusive with
-`extends` — a complete theme consults no base, and its cascade
-parents are all inside the file.
+the defaults evolve. `complete: true` on its own consults no base — the file seals
+itself against the null theme. It *may* still `extends` a theme
+(a built-in, a registry theme or a theme file), in which case the
+file's part merges over that theme; what it may not extend is
+another part, since a part is no base.
 
 Two consequences worth internalizing:
 
@@ -202,7 +250,9 @@ built-in variant's name, a leading `@` — naming the offending files.
 ```rust
 let registry = ThemeRegistry::load_dir("~/.config/myapp/themes")?;
 registry.entries()                 // (name, metadata) pairs, sorted — a theme picker
-registry.load("corporate dark")    // apply a theme by name
+registry.load("corporate dark")    // LoadedTheme::Theme or ::Part — the document's own kind
+registry.load_theme("corporate")   // …typed: errors if the document is a part
+registry.load_part("tweaks")       // …and vice versa
 registry.resolver()                // plug into load_theme_with_resolver,
                                    // so user documents can extends: "@name"
 ```
@@ -310,10 +360,8 @@ are the exemptions.
 
 ### Palette merging is additive
 
-The one place the internal `ThemePart` merge is wholesale — `palette`
-— is deep-merged at the format level, because a file that extends
-`minimal` and adds one brand color must not wipe the base's `named`
-ramp:
+The palette merges granularly — a file that extends `minimal` and
+adds one brand color must not wipe the base's `named` ramp:
 
 - `paper` / `ink` / `accent` merge individually — the child overrides
   only the anchors it names.
@@ -323,18 +371,19 @@ ramp:
   `panel: mix(paper, ink, 0.15)` reads the child's merged anchors, and
   entries referencing `panel` (e.g. the default summary fill) pick up
   the new level — the same semantics as `Palette::set_named`.
-- A **self-reference reads the base definition**: `panel: mix(panel,
-  ink, 0.15)` darkens the *inherited* `panel`; the loader substitutes
-  the base's definition for the self-reference before inserting the
-  override. One level only — mutual references between two entries are
-  cycles and are load **errors** (the format fails fast where the
-  runtime would fall back to `ink`).
-- `named: { panel: none }` removes an entry the base defined
-  (reserved; only meaningful under `extends`).
-
-The loader deep-merges the child's `palette` block onto the resolved
-base palette and hands the result to `ThemePart.palette` as a single
-wholesale replacement — the internal representation does not change.
+- A **self-reference reads the definition in place where the part
+  lands**: `panel: mix(panel, ink, 0.15)` darkens the *inherited*
+  `panel`. The substitution is deferred to application, so a theme
+  part spelling it re-levels whatever palette it is merged onto —
+  `Theme::default()` and `bw()` give it different values, each
+  correct for that target. A theme document that self-references a
+  name with no inherited definition is a load **error**; mutual
+  references between entries are cycles and are load errors (the
+  format fails fast where the runtime would fall back to `ink`).
+- `named: { panel: none }` removes an entry where the part lands. In
+  a *theme* document a removal whose name is still referenced is a
+  load error — the produced theme must be self-consistent; in a part
+  it is fine, and references resolve to `ink` at draw time.
 
 ### Field naming
 
@@ -682,31 +731,28 @@ table:
 
 ## The default theme, serialized
 
-This is `Theme::default()` written in the format — a file with no
-`extends` that fully populates the part. It doubles as the reference
-for every key the format accepts. Fields whose value equals the
-per-type concrete-default safety net are included anyway: a full-theme
-file must not depend on those constants, since it is the thing that
-would replace them.
+This is `Theme::default()` written in the format — a complete
+document, sealed with `complete: true`, that fully populates the
+part. It doubles as the reference for every key the format accepts,
+and it is byte-identical to `export_theme(&Theme::default())` and to
+`tests/fixtures/theme_default.yaml`, whose load must reproduce the
+theme exactly.
 
 ```yaml
-# Theme::default() — mirrors ggplot2's theme_gray().
-
 api_version: hep/v1
-
+complete: true
 palette:
   paper: "#ffffff"
   ink: "#000000"
-  accent: "#3373d9"            # rgb(0.20, 0.45, 0.85)
-  named:                       # the theme_gray ramp, as paper→ink mixes
-    panel: mix(paper, ink, 0.08)      # grey92
-    strip: mix(paper, ink, 0.15)      # grey85
-    strip_text: mix(paper, ink, 0.9)  # grey10
-    tick: mix(paper, ink, 0.8)        # grey20
-    tick_text: mix(paper, ink, 0.7)   # grey30
-    grid: mix(paper, ink, 0.0)        # paper
+  accent: "#3373d9"
+  named:
+    grid: mix(paper, ink, 0)
+    panel: mix(paper, ink, 0.08)
+    strip: mix(paper, ink, 0.15)
+    strip_text: mix(paper, ink, 0.9)
+    tick: mix(paper, ink, 0.8)
+    tick_text: mix(paper, ink, 0.7)
 
-# ── Root elements ────────────────────────────────────────────────
 text:
   color: ink
   size: 11pt
@@ -718,11 +764,8 @@ text:
   underline: false
   strikethrough: false
   margin: 0
-  # text_stroke omitted: None is the terminal "fill only" value.
-  # text_linewidth is inert without a stroke color, so it is
-  # omitted too (its concrete default is 1pt).
+  text_linewidth: 1pt
   markdown: false
-
 line:
   color: ink
   width: 1pt
@@ -730,41 +773,34 @@ line:
   style: single
   cap: butt
   join: miter
+rect:
+  linetype: solid
+  style: single
+  corner_radius: 0
 
-rect:                          # deliberately border- and fill-inert
-  linetype: solid              # cascades dash / style / radius only;
-  style: single                # a border exists only where an element
-  corner_radius: 0             # sets both its color and its width
-
-# ── Titles ───────────────────────────────────────────────────────
 title:
+  font:
+    weight: bold
   size: 1.2x
-  font: { weight: bold }
   align: start
   valign: top
-  margin: [0, 0, 5.5pt, 0]     # half_line below
-
+  margin: [0, 0, 5.5pt]
 subtitle:
   align: start
   valign: top
-  margin: [0, 0, 5.5pt, 0]
-
+  margin: [0, 0, 5.5pt]
 caption:
   size: 0.8x
   align: end
   valign: top
-  margin: [5.5pt, 0, 0, 0]
-
+  margin: [5.5pt, 0, 0]
 text_align_to: panel
-
 background:
   fill: paper
-  width: 0                     # border suppressed by zero width
-
+  width: 0
 margin: 0
-padding: 5.5pt                 # half_line, all sides
+padding: 5.5pt
 
-# ── Plot sub-theme ───────────────────────────────────────────────
 plot:
   panel:
     background:
@@ -773,65 +809,76 @@ plot:
     border: blank
     grid:
       major:
-        all: { color: grid, width: 0.5pt }
+        all:
+          color: grid
+          width: 0.5pt
       minor:
-        all: { color: grid, width: 0.25pt }
-
+        all:
+          color: grid
+          width: 0.25pt
   axis:
     all:
       title:
+        color: ink
         size: 11pt
         angle: along
-        color: ink
       text:
-        size: 0.8x
         color: tick_text
-      line: blank              # theme_gray has no axis baseline
-      ticks: { color: tick, width: 1pt }
-      ticks_minor: { color: tick, width: 1pt }
+        size: 0.8x
+      line: blank
+      ticks:
+        color: tick
+        width: 1pt
+        linetype: solid
+        style: single
+        cap: butt
+        join: miter
+      ticks_minor:
+        color: tick
+        width: 1pt
+        linetype: solid
+        style: single
+        cap: butt
+        join: miter
       tick_length: 2.75pt
       tick_length_minor: 1.375pt
       tick_gap: 2.2pt
       title_gap: 2.75pt
       title_location: outside
       label_location: outside
-
   legend:
     background: blank
     margin: 0
     padding: 6pt
     direction: auto
-    axis:                      # no baseline, no ticks on legends
+    axis:
       line: blank
       ticks: blank
       ticks_minor: blank
     key:
-      frame: { fill: panel, width: 0 }
-      width: 15.84pt           # 1.2 lines at 11pt × 1.2 lineheight
+      frame:
+        fill: panel
+        width: 0
+      width: 15.84pt
       height: 15.84pt
       spacing: 4pt
     bar:
       length: 100pt
       width: 15.84pt
-      frame:
-        fill: none             # the bar's own gradient fills it
-    spacing: 10pt              # legend ↔ legend
-    gap: 10pt                  # panel ↔ legend
-
+      frame: {}
+    spacing: 10pt
+    gap: 10pt
   strip:
     background:
-      all: { fill: strip, width: 0 }
+      all:
+        fill: strip
+        width: 0
     text:
       all:
-        size: 0.8x
         color: strip_text
-        angle: along           # follows the panel edge
+        size: 0.8x
+        angle: along
     padding: 5.5pt
-
-  # Populated with palette-anchored ink, so a geom draws from its
-  # positional channels alone — a point layer from just x and y.
-  # `none` remains available to themes that want an aesthetic to
-  # require a channel (the "channel-or-nothing" semantic).
   geom:
     point:
       size: 5pt
@@ -839,21 +886,78 @@ plot:
       fill: ink
       stroke: none
       stroke_width: 1pt
-    line:    { stroke: ink, width: 1pt, cap: butt, join: miter }
-    segment: { stroke: ink, width: 1pt, cap: butt, join: miter }
-    bspline: { stroke: ink, width: 1pt, cap: butt, join: miter }
-    polygon: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    rect:    { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ellipse: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    wedge:   { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon:  { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon_bspline: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    line:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    segment:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    bspline:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    polygon:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    rect:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ellipse:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    wedge:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ribbon:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ribbon_bspline:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
     text:
       size: 12pt
-      weight: 400
-      fill: ink
       anchor_x: 0.5
       anchor_y: 0.5
+      weight: regular
+      fill: ink
+      bg_fill: none
+      bg_stroke: none
+      bg_linewidth: 1pt
+      tracking: 0
+      underline: false
+      strikethrough: false
+      text_stroke: none
+      text_linewidth: 1pt
+      markdown: false
+    text_path:
+      size: 12pt
+      anchor_x: 0.5
+      anchor_y: 0.5
+      weight: regular
+      fill: ink
       bg_fill: none
       bg_stroke: none
       bg_linewidth: 1pt
@@ -866,24 +970,8 @@ plot:
     text_fit:
       min_font: 6pt
       max_font: 96pt
-      weight: 400
+      weight: regular
       fill: ink
-      bg_fill: none
-      bg_stroke: none
-      bg_linewidth: 1pt
-      tracking: 0
-      underline: false
-      strikethrough: false
-      text_stroke: none
-      text_linewidth: 1pt
-      markdown: false
-    text_path:
-      # same as `text`
-      size: 12pt
-      weight: 400
-      fill: ink
-      anchor_x: 0.5
-      anchor_y: 0.5
       bg_fill: none
       bg_stroke: none
       bg_linewidth: 1pt
@@ -898,90 +986,137 @@ plot:
       anchor_y: 0.5
       fit: stretch
       sampling: bilinear
-      opacity: 1.0
+      opacity: 1
     marker_outline: 0.5pt
 
-# ── Table sub-theme ──────────────────────────────────────────────
 table:
-  # title / subtitle / caption omitted: Inherit — they read exactly
-  # like the shared theme slots above.
   footnote:
+    color: ink
     size: 0.9x
     align: start
     margin: 0
-
   heading:
     all:
-      text: { color: ink }       # children inherit the colour
+      text:
+        color: ink
       padding: [3pt, 3.75pt]
     spanner:
-      text: { valign: bottom }
+      text:
+        valign: bottom
       background:
         color: strip
         width: 0
         sides:
-          bottom: { width: 1.5pt }
+          bottom:
+            width: 1.5pt
     column_label:
-      text: { valign: bottom }
+      text:
+        valign: bottom
       padding: 3.75pt
     stub_head:
-      text: { valign: bottom }
-
+      text:
+        valign: bottom
   body:
     all:
-      text: { color: ink, size: 0.8x, align: start }
-      background: { fill: panel }
-    # odd / even omitted — no striping by default
-  columns: {}                  # no per-column parity layers
-
+      text:
+        color: ink
+        size: 0.8x
+        align: start
+      background:
+        fill: panel
+    odd: {}
+    even: {}
+  columns:
+    all: {}
+    odd: {}
+    even: {}
   stub:
-    text: { align: end }
-
+    text:
+      align: end
   row_group:
-    text: { size: 0.8x, color: strip_text, align: start }
-    background: { fill: strip }
-
+    text:
+      color: strip_text
+      size: 0.8x
+      align: start
+    background:
+      fill: strip
   summary:
-    text: { color: ink, align: start, font: { style: italic } }
-    background: { fill: mix(panel, paper, 0.5) }   # grey96
-
-  grand_summary: {}            # reads as a summary; boxed by its rule
-
+    text:
+      font:
+        style: italic
+      color: ink
+      align: start
+    background:
+      fill: mix(panel, paper, 0.5)
+  grand_summary: {}
   rules:
     all:
-      # No outer box — an explicit zero width, not `blank`, so region
-      # frames can still cascade through.
-      frame: { width: 0 }
-    header:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
-    labels:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
+      frame:
+        width: 0
+    header:
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
+    labels:
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
     stub:
-      vertical: { color: grid, width: 1.5pt }
+      vertical:
+        color: grid
+        width: 1.5pt
       frame:
         sides:
-          top:    { width: 0 }
-          right:  { width: 1.5pt, color: grid }
-          left:   { width: 0 }
+          top:
+            width: 0
+          right:
+            width: 1.5pt
+            color: grid
+          left:
+            width: 0
     body:
-      horizontal: { color: grid, width: 0.75pt }
-      vertical: { width: 0 }   # pinned off — an explicit Set
-      frame: { width: 0, sides: { width: [0, 0, 0, 0] } }   # no box around the body
+      horizontal:
+        color: grid
+        width: 0.75pt
+      vertical:
+        width: 0
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
     summary:
-      horizontal: { width: 0 } # nothing between summary rows
+      horizontal:
+        width: 0
       frame:
         sides:
-          top:    { width: 1.5pt, color: grid }
-          bottom: { width: 1.5pt, color: grid }
+          top:
+            width: 1.5pt
+            color: grid
+          bottom:
+            width: 1.5pt
+            color: grid
     grand_summary:
-      horizontal: { width: 0 }
+      horizontal:
+        width: 0
       frame:
         sides:
-          top:    { width: 1.5pt, color: strip }
-          bottom: { width: 1.5pt, color: strip }
+          top:
+            width: 1.5pt
+            color: strip
+          bottom:
+            width: 1.5pt
+            color: strip
     footer:
-      frame: blank             # nothing may claim those edges
+      frame: blank
     row_group:
-      horizontal: { color: grid, width: 1.5pt }
-
+      horizontal:
+        color: grid
+        width: 1.5pt
   cell_padding: [6pt, 3.75pt]
   title_padding: [3pt, 3.75pt]
   subtitle_padding: [3pt, 3.75pt]
@@ -1001,7 +1136,7 @@ form is therefore one map under the top-level `rich_text` key:
 
 ```yaml
 rich_text:
-  base: default                # or `empty` — see below
+  base: inherit                # or `default` / `empty` — see below
   selectors:
     strong: { weight: 800 }
     code:
@@ -1015,17 +1150,24 @@ rich_text:
 
 ### Base sheet
 
-`base: default` (the default when `base` is omitted) starts from
-`RichTextStyleSheet::new()` — the marquee-parity sheet — and each
-selector entry **overlays** the matching delta per field, exactly like
-`StyleDelta::overlay`: fields the entry sets win, fields it omits keep
-the base sheet's value. A selector the base doesn't define is added;
-an entry of `none` removes one the base defines
-(`selectors: { h1: none }`). `base: empty` starts from
-`RichTextStyleSheet::empty()`, for full manual control.
+`base: inherit` (the default when `base` is omitted) overlays the
+sheet in place where the document's part lands — the theme's current
+sheet for a theme document, the application target's for a theme part.
+`base: default` starts from `RichTextStyleSheet::new()` — the
+marquee-parity sheet — regardless of what is in place, and
+`base: empty` starts from `RichTextStyleSheet::empty()`, for full
+manual control. Each selector entry **overlays** the matching delta
+per field, exactly like `StyleDelta::overlay`: fields the entry sets
+win, fields it omits keep the base sheet's value. A selector the base
+doesn't define is added; an entry of `none` removes one the base
+defines (`selectors: { h1: none }`).
 
 This mirrors the palette rule: a theme file that tweaks `strong` must
-not wipe the heading ramp.
+not wipe the heading ramp. One part-file caveat: a selector's
+`margin` / `padding` / `border_width` shorthand is wholesale per
+entry — a partial shorthand fills its omitted sides with zero, since
+the base entry it would read them from isn't known until the part is
+applied.
 
 ### Selector keys
 
@@ -1184,15 +1326,17 @@ loader sees only the expanded maps.
   `{ fill: mix(panel, paper, 0.5) }` does not parse as one value —
   spell it `{ fill: "mix(panel, paper, 0.5)" }`. Block-style entries
   (`fill: mix(panel, paper, 0.5)` on its own line) need no quoting.
-- **The loader bakes the cascade.** It resolves the `extends` chain
-  first, then applies every slot onto the working theme with the
-  same per-field merge the runtime cascade uses, so wholesale
-  internal fields (`legend`, `geom`, `heading`, …) still honor
-  omission-means-inherit at load time. Subtree `blank` expands to the
-  most-specific cascade layers, which is what lets a deeper `Set`
-  read as an exemption (`axis: { blank: true, x: { bottom: { title:
-  … } } }`) — the internal per-field cascade would let a `Blank` at
-  a parent layer veto it otherwise.
+- **Parsing is base-less; merging is what parts do.** Every document
+  parses into a sparse `ThemePart` — the same type `Plot::theme_override`
+  carries — and only then does the kind rule merge it over a base (or
+  hand it back as a part). Part application merges at the file's own
+  granularity: element slots per field, containers per slot, geom /
+  legend / axis defaults per field, the palette per entry, margins
+  per side. Subtree `blank` expands to the most-specific cascade
+  layers, which is what lets a deeper `Set` read as an exemption
+  (`axis: { blank: true, x: { bottom: { title: … } } }`) — the
+  internal per-field cascade would let a `Blank` at a parent layer
+  veto it otherwise.
 - **`serde_yaml` is deprecated upstream.** The prototype uses it
   (0.9) because it is the battle-tested option and compiles on the
   crate's MSRV; swapping the parser crate later touches only
@@ -1203,11 +1347,13 @@ loader sees only the expanded maps.
   `Locale` fields) can be added later without invalidating the string
   form, since the two are distinguishable by type.
 - **Export (`Theme → YAML`).** Implemented as `export_theme` (full:
-  the whole resolved theme, no `extends` — self-contained, what a GUI
-  theme editor wants for round-tripping) and `export_theme_diff`
-  (only the fields differing from a named base, emitted with
-  `extends` — what a GUI writes when the user started from `bw` and
-  moved two sliders). Emission is canonical key order with the
+  the whole resolved theme, sealed with `complete: true` —
+  self-contained, what a GUI theme editor wants for round-tripping),
+  `export_theme_diff` (only the fields differing from a named base,
+  emitted with `extends` — what a GUI writes when the user started
+  from `bw` and moved two sliders), and `export_theme_part` (a sparse
+  part document — target-relative states like `inherit` spellings and
+  field clears do not survive it). Emission is canonical key order with the
   default-theme serialization above as the layout reference; comments
   are not preserved. Cleared fields spell `null` (`none` on colors),
   so every built-in variant — `classic()`'s unpinned table colors and
@@ -1221,10 +1367,11 @@ loader sees only the expanded maps.
 - **Implementation surface** — the `theme-yaml` cargo feature:
   `serde_yaml` for parsing, a hand-written deserializer layer for the
   micro-grammars (color / length / margin / linetype strings), and a
-  loader that resolves `extends` chains and the additive palette merge
-  before producing a `Theme`. The default-theme serialization above is
-  pinned by a round-trip fixture (`tests/fixtures/theme_default.yaml`
-  must load to exactly `Theme::default()`); edit the two together.
+  loader that resolves `extends` chains, parses sections into a
+  `ThemePart`, and applies the kind rule. The default-theme
+  serialization above is pinned by a round-trip fixture
+  (`tests/fixtures/theme_default.yaml` must load to exactly
+  `Theme::default()`); edit the two together.
 
 ## Considered and deferred (or rejected)
 

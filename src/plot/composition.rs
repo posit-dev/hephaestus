@@ -3176,9 +3176,12 @@ mod tests {
         let mut styled = view_nested().title_at("inner", "Facets").theme_override_at(
             "inner",
             ThemePart {
-                title: Some(Element::Set(TextElement {
-                    size_pt: Some(Length::Abs(48.0)),
-                    ..TextElement::default()
+                title: Some(Element::Set(crate::plot::theme::TextElementPart {
+                    value: TextElement {
+                        size_pt: Some(Length::Abs(48.0)),
+                        ..TextElement::default()
+                    },
+                    clears: Vec::new(),
                 })),
                 ..ThemePart::default()
             },

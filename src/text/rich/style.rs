@@ -1362,3 +1362,104 @@ mod tests {
         assert_eq!(s.get("strong").unwrap().weight, Some(900));
     }
 }
+
+// ─── Sheet parts ────────────────────────────────────────────────────────────
+
+/// The base a [`RichTextSheetPart`] builds on when applied.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RichTextSheetBase {
+    /// The sheet in place where the part lands — the part's entries
+    /// overlay whatever is there. The default.
+    #[default]
+    Inherit,
+    /// The marquee-parity default sheet ([`RichTextStyleSheet::new`]),
+    /// regardless of what is in place.
+    Default,
+    /// A blank sheet ([`RichTextStyleSheet::empty`]).
+    Empty,
+}
+
+/// Sparse mirror of a [`RichTextStyleSheet`], carried by theme parts:
+/// a base choice plus per-selector overlays, where a `None` entry
+/// removes the selector.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RichTextSheetPart {
+    /// The base the entries overlay.
+    pub base: RichTextSheetBase,
+    /// Selector overlays: a `Some` delta overlays the selector per
+    /// field, a `None` removes it.
+    pub entries: HashMap<String, Option<StyleDelta>>,
+}
+
+impl RichTextSheetPart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self.base == RichTextSheetBase::Inherit && self.entries.is_empty()
+    }
+
+    /// Apply this override in place onto `sheet`.
+    pub fn apply_to(&self, sheet: &mut RichTextStyleSheet) {
+        let mut entries: HashMap<String, StyleDelta> = match self.base {
+            RichTextSheetBase::Inherit => sheet
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            RichTextSheetBase::Default => RichTextStyleSheet::new()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect(),
+            RichTextSheetBase::Empty => HashMap::new(),
+        };
+        for (name, delta) in &self.entries {
+            match delta {
+                None => {
+                    entries.remove(name);
+                }
+                Some(d) => {
+                    let merged = entries
+                        .get(name)
+                        .map(|existing| existing.overlay(d))
+                        .unwrap_or_else(|| d.clone());
+                    entries.insert(name.clone(), merged);
+                }
+            }
+        }
+        let mut out = RichTextStyleSheet::empty();
+        for (name, delta) in entries {
+            out.set(name, delta);
+        }
+        *sheet = out;
+    }
+
+    /// The part that means "`self` layered over `base`": a base
+    /// choice of `Inherit` takes `base`'s, and entries compose per
+    /// selector — a removal in `self` wins, a delta over a removal
+    /// redefines the selector.
+    pub fn merged_over(&self, base: &Self) -> Self {
+        let mut entries = base.entries.clone();
+        for (name, delta) in &self.entries {
+            match delta {
+                None => {
+                    entries.insert(name.clone(), None);
+                }
+                Some(d) => {
+                    let composed = match entries.get(name) {
+                        Some(Some(existing)) => existing.overlay(d),
+                        // Absent, or removed by `base`: `self`
+                        // redefines the selector.
+                        _ => d.clone(),
+                    };
+                    entries.insert(name.clone(), Some(composed));
+                }
+            }
+        }
+        Self {
+            base: if self.base == RichTextSheetBase::Inherit {
+                base.base
+            } else {
+                self.base
+            },
+            entries,
+        }
+    }
+}

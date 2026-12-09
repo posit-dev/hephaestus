@@ -325,8 +325,9 @@ impl Theme {
     }
 
     /// Apply a [`ThemePart`] override onto self, returning a new
-    /// `Theme`. `Some(...)` / `Set(...)` fields on `part` win;
-    /// `None` / `Inherit` fields keep `self`'s value.
+    /// `Theme`. Fields the part states win — merged per field, per
+    /// slot, per palette entry — and fields it leaves unset keep
+    /// `self`'s value.
     pub fn merge(&self, part: &ThemePart) -> Theme {
         let mut out = self.clone();
         part.apply(&mut out);
@@ -342,9 +343,12 @@ impl Theme {
     }
 }
 
-/// Sparse mirror of [`Theme`] — every field is optional. Used for
-/// the overrides a plot, a table or a composition's chrome applies on
-/// top of the composition's theme at render time.
+/// Sparse mirror of [`Theme`] — every field is optional, and set
+/// fields merge at the finest granularity the theme expresses:
+/// element slots per field, containers per slot, sub-themes per
+/// geom / legend / region. Used for the overrides a plot, a table or
+/// a composition's chrome applies on top of the composition's theme
+/// at render time.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ThemePart {
     /// Optional palette override. Additive: each anchor overrides
@@ -352,24 +356,24 @@ pub struct ThemePart {
     /// theme's palette (a `None` definition removes the entry), so
     /// a part can add one named color without restating the ramp.
     pub palette: Option<PalettePart>,
-    /// Optional root-text override.
-    pub text: Option<TextElement>,
-    /// Optional root-line override.
-    pub line: Option<LineElement>,
-    /// Optional root-rect override.
-    pub rect: Option<RectElement>,
+    /// Optional root-text override — merged per field.
+    pub text: Option<super::element::TextElementPart>,
+    /// Optional root-line override — merged per field.
+    pub line: Option<super::element::LineElementPart>,
+    /// Optional root-rect override — merged per field.
+    pub rect: Option<super::element::RectElementPart>,
 
     /// Optional title override.
-    pub title: Option<Element<TextElement>>,
+    pub title: Option<Element<super::element::TextElementPart>>,
     /// Optional subtitle override.
-    pub subtitle: Option<Element<TextElement>>,
+    pub subtitle: Option<Element<super::element::TextElementPart>>,
     /// Optional caption override.
-    pub caption: Option<Element<TextElement>>,
+    pub caption: Option<Element<super::element::TextElementPart>>,
     /// Optional text-align-to override.
     pub text_align_to: Option<AlignTo>,
 
     /// Optional background override.
-    pub background: Option<Element<RectElement>>,
+    pub background: Option<Element<super::element::RectElementPart>>,
     /// Optional patch-margin override — merged per side over the
     /// theme's margin.
     pub margin: Option<MarginPart>,
@@ -377,58 +381,122 @@ pub struct ThemePart {
     /// theme's padding.
     pub padding: Option<MarginPart>,
 
-    /// Optional plot-chrome override — applied field-by-field, so
-    /// only the slots set on the part change.
+    /// Optional plot-chrome override — applied slot-by-slot and
+    /// field-by-field, so only what the part states changes.
     pub plot: Option<super::plot::PlotThemePart>,
-    /// Optional table override — applied field-by-field, so only the
-    /// slots set on the part change.
+    /// Optional table override — applied slot-by-slot and
+    /// field-by-field, so only what the part states changes.
     pub table: Option<super::table::TableThemePart>,
 
     /// Optional locale override.
     pub locale: Option<Locale>,
-    /// Optional rich-text style-sheet override (replaces the whole
-    /// sheet). Chrome slots and text geoms that opt into markdown
-    /// resolve their selectors through it.
-    ///
-    pub rich_text: Option<std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
+    /// Optional rich-text style-sheet override: a base choice plus
+    /// per-selector overlays. Chrome slots and text geoms that opt
+    /// into markdown resolve their selectors through the sheet.
+    pub rich_text: Option<crate::text::rich::RichTextSheetPart>,
 }
 
+use super::element::ElementPartOf as _;
+
 impl ThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &ThemePart::default()
+    }
+
     /// Apply this override in place onto `theme`. Set fields on
     /// `self` win; unset fields leave `theme` untouched.
     pub fn apply(&self, theme: &mut Theme) {
-        macro_rules! set_field {
-            ($name:ident) => {
-                if let Some(ref v) = self.$name {
-                    theme.$name = v.clone();
-                }
-            };
-        }
         if let Some(ref palette_part) = self.palette {
             palette_part.apply(&mut theme.palette);
         }
-        set_field!(text);
-        set_field!(line);
-        set_field!(rect);
-        set_field!(title);
-        set_field!(subtitle);
-        set_field!(caption);
-        set_field!(text_align_to);
-        set_field!(background);
+        if let Some(ref part) = self.text {
+            part.apply_to(&mut theme.text);
+        }
+        if let Some(ref part) = self.line {
+            part.apply_to(&mut theme.line);
+        }
+        if let Some(ref part) = self.rect {
+            part.apply_to(&mut theme.rect);
+        }
+        if let Some(ref part) = self.title {
+            super::element::apply_slot(&mut theme.title, part);
+        }
+        if let Some(ref part) = self.subtitle {
+            super::element::apply_slot(&mut theme.subtitle, part);
+        }
+        if let Some(ref part) = self.caption {
+            super::element::apply_slot(&mut theme.caption, part);
+        }
+        if let Some(v) = self.text_align_to {
+            theme.text_align_to = v;
+        }
+        if let Some(ref part) = self.background {
+            super::element::apply_slot(&mut theme.background, part);
+        }
         if let Some(ref margin) = self.margin {
             theme.margin = margin.collapse(theme.margin);
         }
         if let Some(ref padding) = self.padding {
             theme.padding = padding.collapse(theme.padding);
         }
-        set_field!(locale);
-        set_field!(rich_text);
+        if let Some(v) = self.locale.clone() {
+            theme.locale = v;
+        }
+        if let Some(ref part) = self.rich_text {
+            part.apply_to(std::sync::Arc::make_mut(&mut theme.rich_text));
+        }
         if let Some(ref plot_part) = self.plot {
             plot_part.apply(&mut theme.plot);
         }
         if let Some(ref table_part) = self.table {
             table_part.apply(&mut theme.table);
         }
+    }
+
+    /// The part that means "`self` layered over `base`" — an
+    /// `extends` chain of YAML parts, or stacked overrides. Every
+    /// field composes at the granularity it applies: per slot, per
+    /// field, per palette entry, per legend-variant name.
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            palette: merge_palette(&self.palette, &base.palette),
+            text: super::element::merge_part(&self.text, &base.text),
+            line: super::element::merge_part(&self.line, &base.line),
+            rect: super::element::merge_part(&self.rect, &base.rect),
+            title: super::element::compose_opt_slot(&self.title, &base.title),
+            subtitle: super::element::compose_opt_slot(&self.subtitle, &base.subtitle),
+            caption: super::element::compose_opt_slot(&self.caption, &base.caption),
+            text_align_to: self.text_align_to.or(base.text_align_to),
+            background: super::element::compose_opt_slot(&self.background, &base.background),
+            margin: super::element::merge_margin_part(&self.margin, &base.margin),
+            padding: super::element::merge_margin_part(&self.padding, &base.padding),
+            plot: super::element::merge_part(&self.plot, &base.plot),
+            table: super::element::merge_part(&self.table, &base.table),
+            locale: self.locale.clone().or_else(|| base.locale.clone()),
+            rich_text: merge_rich(&self.rich_text, &base.rich_text),
+        }
+    }
+}
+
+/// Compose two optional palette overrides, `own` over `base`.
+fn merge_palette(own: &Option<PalettePart>, base: &Option<PalettePart>) -> Option<PalettePart> {
+    match (own, base) {
+        (None, b) => b.clone(),
+        (Some(o), Some(b)) => Some(o.merged_over(b)),
+        (Some(o), None) => Some(o.clone()),
+    }
+}
+
+/// Compose two optional rich-sheet overrides, `own` over `base`.
+fn merge_rich(
+    own: &Option<crate::text::rich::RichTextSheetPart>,
+    base: &Option<crate::text::rich::RichTextSheetPart>,
+) -> Option<crate::text::rich::RichTextSheetPart> {
+    match (own, base) {
+        (None, b) => b.clone(),
+        (Some(o), Some(b)) => Some(o.merged_over(b)),
+        (Some(o), None) => Some(o.clone()),
     }
 }
 

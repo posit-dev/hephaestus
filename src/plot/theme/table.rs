@@ -484,6 +484,230 @@ impl TableTheme {
     }
 }
 
+/// Sparse mirror of [`TableCellTheme`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableCellThemePart {
+    /// Optional cell-text override.
+    pub text: Option<Element<super::element::TextElementPart>>,
+    /// Optional cell-background override.
+    pub background: Option<Element<super::element::RectElementPart>>,
+    /// Cell padding: `None` keeps the base, `Some(None)` clears the
+    /// cell's own override (the shared `cell_padding` reads through),
+    /// `Some(Some(_))` sets — merged per side.
+    pub padding: Option<Option<MarginPart>>,
+}
+
+impl TableCellThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &TableCellThemePart::default()
+    }
+
+    /// Apply this override in place onto `cell`.
+    pub fn apply_to(&self, cell: &mut TableCellTheme) {
+        if let Some(ref part) = self.text {
+            super::element::apply_slot(&mut cell.text, part);
+        }
+        if let Some(ref part) = self.background {
+            super::element::apply_slot(&mut cell.background, part);
+        }
+        if let Some(ref padding) = self.padding {
+            cell.padding = match padding {
+                None => None,
+                Some(part) => Some(match cell.padding {
+                    Some(ref existing) => part.cascade(existing),
+                    None => *part,
+                }),
+            };
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            text: super::element::compose_opt_slot(&self.text, &base.text),
+            background: super::element::compose_opt_slot(&self.background, &base.background),
+            padding: match (&self.padding, &base.padding) {
+                (None, b) => *b,
+                (Some(None), _) => Some(None),
+                (Some(Some(o)), Some(Some(b))) => Some(Some(o.cascade(b))),
+                (Some(o), _) => o.map(Some),
+            },
+        }
+    }
+}
+
+/// Sparse mirror of [`TableHeading`], layer by layer.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableHeadingPart {
+    /// Optional heading-wide override.
+    pub all: Option<TableCellThemePart>,
+    /// Optional spanner-cell override.
+    pub spanner: Option<TableCellThemePart>,
+    /// Optional column-label override.
+    pub column_label: Option<TableCellThemePart>,
+    /// Optional stub-head override.
+    pub stub_head: Option<TableCellThemePart>,
+}
+
+impl TableHeadingPart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &TableHeadingPart::default()
+    }
+
+    /// Apply this override in place onto `heading`, layer by layer.
+    pub fn apply_to(&self, heading: &mut TableHeading) {
+        if let Some(ref part) = self.all {
+            part.apply_to(&mut heading.all);
+        }
+        if let Some(ref part) = self.spanner {
+            part.apply_to(&mut heading.spanner);
+        }
+        if let Some(ref part) = self.column_label {
+            part.apply_to(&mut heading.column_label);
+        }
+        if let Some(ref part) = self.stub_head {
+            part.apply_to(&mut heading.stub_head);
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        fn m(
+            own: &Option<TableCellThemePart>,
+            base: &Option<TableCellThemePart>,
+        ) -> Option<TableCellThemePart> {
+            match (own, base) {
+                (None, b) => b.clone(),
+                (Some(o), Some(b)) => Some(o.merged_over(b)),
+                (Some(o), None) => Some(o.clone()),
+            }
+        }
+        Self {
+            all: m(&self.all, &base.all),
+            spanner: m(&self.spanner, &base.spanner),
+            column_label: m(&self.column_label, &base.column_label),
+            stub_head: m(&self.stub_head, &base.stub_head),
+        }
+    }
+}
+
+/// Sparse mirror of [`RegionRules`], slot by slot.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RegionRulesPart {
+    /// Optional horizontal-interior override.
+    pub horizontal: Option<Element<super::element::LineElementPart>>,
+    /// Optional vertical-interior override.
+    pub vertical: Option<Element<super::element::LineElementPart>>,
+    /// Optional frame override.
+    pub frame: Option<Element<super::element::RectElementPart>>,
+}
+
+impl RegionRulesPart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &RegionRulesPart::default()
+    }
+
+    /// Apply this override in place onto `rules`.
+    pub fn apply_to(&self, rules: &mut RegionRules) {
+        if let Some(ref part) = self.horizontal {
+            super::element::apply_slot(&mut rules.horizontal, part);
+        }
+        if let Some(ref part) = self.vertical {
+            super::element::apply_slot(&mut rules.vertical, part);
+        }
+        if let Some(ref part) = self.frame {
+            super::element::apply_slot(&mut rules.frame, part);
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            horizontal: super::element::compose_opt_slot(&self.horizontal, &base.horizontal),
+            vertical: super::element::compose_opt_slot(&self.vertical, &base.vertical),
+            frame: super::element::compose_opt_slot(&self.frame, &base.frame),
+        }
+    }
+}
+
+/// Sparse mirror of [`TableRules`], region by region.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TableRulesPart {
+    /// Optional whole-table-region override.
+    pub all: Option<RegionRulesPart>,
+    /// Optional header-region override.
+    pub header: Option<RegionRulesPart>,
+    /// Optional labels-region override.
+    pub labels: Option<RegionRulesPart>,
+    /// Optional stub-region override.
+    pub stub: Option<RegionRulesPart>,
+    /// Optional body-region override.
+    pub body: Option<RegionRulesPart>,
+    /// Optional summary-region override.
+    pub summary: Option<RegionRulesPart>,
+    /// Optional grand-summary-region override.
+    pub grand_summary: Option<RegionRulesPart>,
+    /// Optional footer-region override.
+    pub footer: Option<RegionRulesPart>,
+    /// Optional row-group-region override.
+    pub row_group: Option<RegionRulesPart>,
+}
+
+impl TableRulesPart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &TableRulesPart::default()
+    }
+
+    /// Apply this override in place onto `rules`, region by region.
+    pub fn apply_to(&self, rules: &mut TableRules) {
+        macro_rules! region {
+            ($name:ident) => {
+                if let Some(ref part) = self.$name {
+                    part.apply_to(&mut rules.$name);
+                }
+            };
+        }
+        region!(all);
+        region!(header);
+        region!(labels);
+        region!(stub);
+        region!(body);
+        region!(summary);
+        region!(grand_summary);
+        region!(footer);
+        region!(row_group);
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        fn m(
+            own: &Option<RegionRulesPart>,
+            base: &Option<RegionRulesPart>,
+        ) -> Option<RegionRulesPart> {
+            match (own, base) {
+                (None, b) => b.clone(),
+                (Some(o), Some(b)) => Some(o.merged_over(b)),
+                (Some(o), None) => Some(o.clone()),
+            }
+        }
+        Self {
+            all: m(&self.all, &base.all),
+            header: m(&self.header, &base.header),
+            labels: m(&self.labels, &base.labels),
+            stub: super::element::merge_part(&self.stub, &base.stub),
+            body: m(&self.body, &base.body),
+            summary: super::element::merge_part(&self.summary, &base.summary),
+            grand_summary: super::element::merge_part(&self.grand_summary, &base.grand_summary),
+            footer: m(&self.footer, &base.footer),
+            row_group: super::element::merge_part(&self.row_group, &base.row_group),
+        }
+    }
+}
+
 /// Sparse mirror of [`TableTheme`] — every field is optional. Applied
 /// through [`ThemePart`](super::theme::ThemePart) for per-`Table`
 /// overrides merged on top of the composition's theme at render time,
@@ -492,30 +716,29 @@ impl TableTheme {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TableThemePart {
     /// Optional table-title override.
-    pub title: Option<Element<TextElement>>,
+    pub title: Option<Element<super::element::TextElementPart>>,
     /// Optional table-subtitle override.
-    pub subtitle: Option<Element<TextElement>>,
+    pub subtitle: Option<Element<super::element::TextElementPart>>,
     /// Optional table-caption override.
-    pub caption: Option<Element<TextElement>>,
+    pub caption: Option<Element<super::element::TextElementPart>>,
     /// Optional footnote override.
-    pub footnote: Option<Element<TextElement>>,
-    /// Optional heading-cascade override (replaces the whole
-    /// `TableHeading`).
-    pub heading: Option<TableHeading>,
-    /// Optional body-row cascade override.
-    pub body: Option<Alternating<TableCellTheme>>,
-    /// Optional body-column cascade override.
-    pub columns: Option<Alternating<TableCellTheme>>,
+    pub footnote: Option<Element<super::element::TextElementPart>>,
+    /// Optional heading-cascade override — applied layer by layer.
+    pub heading: Option<TableHeadingPart>,
+    /// Optional body-row cascade override — applied layer by layer.
+    pub body: Option<Alternating<TableCellThemePart>>,
+    /// Optional body-column cascade override — applied layer by layer.
+    pub columns: Option<Alternating<TableCellThemePart>>,
     /// Optional stub-cell override.
-    pub stub: Option<TableCellTheme>,
+    pub stub: Option<TableCellThemePart>,
     /// Optional row-group override.
-    pub row_group: Option<TableCellTheme>,
+    pub row_group: Option<TableCellThemePart>,
     /// Optional summary-row override.
-    pub summary: Option<TableCellTheme>,
+    pub summary: Option<TableCellThemePart>,
     /// Optional grand-summary-row override.
-    pub grand_summary: Option<TableCellTheme>,
-    /// Optional rules override (replaces the whole `TableRules`).
-    pub rules: Option<TableRules>,
+    pub grand_summary: Option<TableCellThemePart>,
+    /// Optional rules override — applied region by region.
+    pub rules: Option<TableRulesPart>,
     /// Optional default cell-padding override — merged per side.
     pub cell_padding: Option<MarginPart>,
     /// Optional title-cell padding override — merged per side.
@@ -535,28 +758,52 @@ pub struct TableThemePart {
 }
 
 impl TableThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &TableThemePart::default()
+    }
+
     /// Apply this override in place onto `table`. Set fields on
     /// `self` win; unset fields leave `table` untouched.
     pub fn apply(&self, table: &mut TableTheme) {
-        macro_rules! set_field {
+        macro_rules! slot {
             ($name:ident) => {
-                if let Some(ref v) = self.$name {
-                    table.$name = v.clone();
+                if let Some(ref part) = self.$name {
+                    super::element::apply_slot(&mut table.$name, part);
                 }
             };
         }
-        set_field!(title);
-        set_field!(subtitle);
-        set_field!(caption);
-        set_field!(footnote);
-        set_field!(heading);
-        set_field!(body);
-        set_field!(columns);
-        set_field!(stub);
-        set_field!(row_group);
-        set_field!(summary);
-        set_field!(grand_summary);
-        set_field!(rules);
+        slot!(title);
+        slot!(subtitle);
+        slot!(caption);
+        slot!(footnote);
+        if let Some(ref part) = self.heading {
+            part.apply_to(&mut table.heading);
+        }
+        for (part, alternating) in [
+            (&self.body, &mut table.body),
+            (&self.columns, &mut table.columns),
+        ] {
+            if let Some(part) = part {
+                part.all.apply_to(&mut alternating.all);
+                part.odd.apply_to(&mut alternating.odd);
+                part.even.apply_to(&mut alternating.even);
+            }
+        }
+        macro_rules! cell {
+            ($name:ident) => {
+                if let Some(ref part) = self.$name {
+                    part.apply_to(&mut table.$name);
+                }
+            };
+        }
+        cell!(stub);
+        cell!(row_group);
+        cell!(summary);
+        cell!(grand_summary);
+        if let Some(ref part) = self.rules {
+            part.apply_to(&mut table.rules);
+        }
         macro_rules! merge_padding {
             ($name:ident) => {
                 if let Some(ref part) = self.$name {
@@ -569,9 +816,88 @@ impl TableThemePart {
         merge_padding!(subtitle_padding);
         merge_padding!(caption_padding);
         merge_padding!(footnote_padding);
-        set_field!(halign);
-        set_field!(valign);
-        set_field!(spanner_gap);
+        if let Some(v) = self.halign {
+            table.halign = v;
+        }
+        if let Some(v) = self.valign {
+            table.valign = v;
+        }
+        if let Some(v) = self.spanner_gap {
+            table.spanner_gap = v;
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        fn alt(
+            own: &Option<Alternating<TableCellThemePart>>,
+            base: &Option<Alternating<TableCellThemePart>>,
+        ) -> Option<Alternating<TableCellThemePart>> {
+            match (own, base) {
+                (None, b) => b.clone(),
+                (Some(o), Some(b)) => Some(Alternating {
+                    all: o.all.merged_over(&b.all),
+                    odd: o.odd.merged_over(&b.odd),
+                    even: o.even.merged_over(&b.even),
+                }),
+                (Some(o), None) => Some(o.clone()),
+            }
+        }
+        Self {
+            title: super::element::compose_opt_slot(&self.title, &base.title),
+            subtitle: super::element::compose_opt_slot(&self.subtitle, &base.subtitle),
+            caption: super::element::compose_opt_slot(&self.caption, &base.caption),
+            footnote: super::element::compose_opt_slot(&self.footnote, &base.footnote),
+            heading: super::element::merge_part(&self.heading, &base.heading),
+            body: alt(&self.body, &base.body),
+            columns: alt(&self.columns, &base.columns),
+            stub: super::element::merge_part(&self.stub, &base.stub),
+            row_group: super::element::merge_part(&self.row_group, &base.row_group),
+            summary: super::element::merge_part(&self.summary, &base.summary),
+            grand_summary: super::element::merge_part(&self.grand_summary, &base.grand_summary),
+            rules: super::element::merge_part(&self.rules, &base.rules),
+            cell_padding: super::element::merge_margin_part(&self.cell_padding, &base.cell_padding),
+            title_padding: super::element::merge_margin_part(
+                &self.title_padding,
+                &base.title_padding,
+            ),
+            subtitle_padding: super::element::merge_margin_part(
+                &self.subtitle_padding,
+                &base.subtitle_padding,
+            ),
+            caption_padding: super::element::merge_margin_part(
+                &self.caption_padding,
+                &base.caption_padding,
+            ),
+            footnote_padding: super::element::merge_margin_part(
+                &self.footnote_padding,
+                &base.footnote_padding,
+            ),
+            halign: self.halign.or(base.halign),
+            valign: self.valign.or(base.valign),
+            spanner_gap: self.spanner_gap.or(base.spanner_gap),
+        }
+    }
+}
+
+impl super::element::SparsePart for TableCellThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        TableCellThemePart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for TableHeadingPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        TableHeadingPart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for RegionRulesPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        RegionRulesPart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for TableRulesPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        TableRulesPart::merged_over(self, base)
     }
 }
 
@@ -1504,5 +1830,11 @@ impl TableTheme {
             background,
             padding: layer.padding,
         }
+    }
+}
+
+impl super::element::SparsePart for TableThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        TableThemePart::merged_over(self, base)
     }
 }

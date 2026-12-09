@@ -1,24 +1,25 @@
-# Theme::default() — mirrors ggplot2's theme_gray().
+# Theme::default() — mirrors ggplot2's theme_gray(), serialized by
+# `export_theme` (see examples/theme_export.rs).
 #
-# Fixture for tests/theme_yaml.rs: loading this file (no `extends`)
-# must reproduce `Theme::default()`. Mirrors the serialization in
-# docs/theme-yaml.md.
+# Fixture for tests/theme_yaml.rs: a complete document — loading it
+# over the null theme must reproduce `Theme::default()` exactly.
+# Mirrors the serialization in docs/theme-yaml.md; regenerate with
+# `cargo run --example theme_export --features theme-yaml`.
 
 api_version: hep/v1
-
+complete: true
 palette:
   paper: "#ffffff"
   ink: "#000000"
-  accent: "#3373d9"            # rgb(0.20, 0.45, 0.85)
-  named:                       # the theme_gray ramp, as paper→ink mixes
-    panel: mix(paper, ink, 0.08)      # grey92
-    strip: mix(paper, ink, 0.15)      # grey85
-    strip_text: mix(paper, ink, 0.9)  # grey10
-    tick: mix(paper, ink, 0.8)        # grey20
-    tick_text: mix(paper, ink, 0.7)   # grey30
-    grid: mix(paper, ink, 0.0)        # paper
+  accent: "#3373d9"
+  named:
+    grid: mix(paper, ink, 0)
+    panel: mix(paper, ink, 0.08)
+    strip: mix(paper, ink, 0.15)
+    strip_text: mix(paper, ink, 0.9)
+    tick: mix(paper, ink, 0.8)
+    tick_text: mix(paper, ink, 0.7)
 
-# ── Root elements ────────────────────────────────────────────────
 text:
   color: ink
   size: 11pt
@@ -30,11 +31,8 @@ text:
   underline: false
   strikethrough: false
   margin: 0
-  # text_stroke omitted: None is the terminal "fill only" value.
-  # text_linewidth is inert without a stroke color, so it is
-  # omitted too (its concrete default is 1pt).
+  text_linewidth: 1pt
   markdown: false
-
 line:
   color: ink
   width: 1pt
@@ -42,41 +40,34 @@ line:
   style: single
   cap: butt
   join: miter
+rect:
+  linetype: solid
+  style: single
+  corner_radius: 0
 
-rect:                          # deliberately border- and fill-inert
-  linetype: solid              # cascades dash / style / radius only;
-  style: single                # a border exists only where an element
-  corner_radius: 0             # sets both its color and its width
-
-# ── Titles ───────────────────────────────────────────────────────
 title:
+  font:
+    weight: bold
   size: 1.2x
-  font: { weight: bold }
   align: start
   valign: top
-  margin: [0, 0, 5.5pt, 0]     # half_line below
-
+  margin: [0, 0, 5.5pt]
 subtitle:
   align: start
   valign: top
-  margin: [0, 0, 5.5pt, 0]
-
+  margin: [0, 0, 5.5pt]
 caption:
   size: 0.8x
   align: end
   valign: top
-  margin: [5.5pt, 0, 0, 0]
-
+  margin: [5.5pt, 0, 0]
 text_align_to: panel
-
 background:
   fill: paper
-  width: 0                     # border suppressed by zero width
-
+  width: 0
 margin: 0
-padding: 5.5pt                 # half_line, all sides
+padding: 5.5pt
 
-# ── Plot sub-theme ───────────────────────────────────────────────
 plot:
   panel:
     background:
@@ -85,65 +76,76 @@ plot:
     border: blank
     grid:
       major:
-        all: { color: grid, width: 0.5pt }
+        all:
+          color: grid
+          width: 0.5pt
       minor:
-        all: { color: grid, width: 0.25pt }
-
+        all:
+          color: grid
+          width: 0.25pt
   axis:
     all:
       title:
+        color: ink
         size: 11pt
         angle: along
-        color: ink
       text:
-        size: 0.8x
         color: tick_text
-      line: blank              # theme_gray has no axis baseline
-      ticks: { color: tick, width: 1pt }
-      ticks_minor: { color: tick, width: 1pt }
+        size: 0.8x
+      line: blank
+      ticks:
+        color: tick
+        width: 1pt
+        linetype: solid
+        style: single
+        cap: butt
+        join: miter
+      ticks_minor:
+        color: tick
+        width: 1pt
+        linetype: solid
+        style: single
+        cap: butt
+        join: miter
       tick_length: 2.75pt
       tick_length_minor: 1.375pt
       tick_gap: 2.2pt
       title_gap: 2.75pt
       title_location: outside
       label_location: outside
-
   legend:
     background: blank
     margin: 0
     padding: 6pt
     direction: auto
-    axis:                      # no baseline, no ticks on legends
+    axis:
       line: blank
       ticks: blank
       ticks_minor: blank
     key:
-      frame: { fill: panel, width: 0 }
-      width: 15.84pt           # 1.2 lines at 11pt × 1.2 lineheight
+      frame:
+        fill: panel
+        width: 0
+      width: 15.84pt
       height: 15.84pt
       spacing: 4pt
     bar:
       length: 100pt
       width: 15.84pt
-      frame:
-        fill: none             # the bar's own gradient fills it
-    spacing: 10pt              # legend ↔ legend
-    gap: 10pt                  # panel ↔ legend
-
+      frame: {}
+    spacing: 10pt
+    gap: 10pt
   strip:
     background:
-      all: { fill: strip, width: 0 }
+      all:
+        fill: strip
+        width: 0
     text:
       all:
-        size: 0.8x
         color: strip_text
-        angle: along           # follows the panel edge
+        size: 0.8x
+        angle: along
     padding: 5.5pt
-
-  # Populated with palette-anchored ink, so a geom draws from its
-  # positional channels alone — a point layer from just x and y.
-  # `none` remains available to themes that want an aesthetic to
-  # require a channel (the "channel-or-nothing" semantic).
   geom:
     point:
       size: 5pt
@@ -151,21 +153,78 @@ plot:
       fill: ink
       stroke: none
       stroke_width: 1pt
-    line:    { stroke: ink, width: 1pt, cap: butt, join: miter }
-    segment: { stroke: ink, width: 1pt, cap: butt, join: miter }
-    bspline: { stroke: ink, width: 1pt, cap: butt, join: miter }
-    polygon: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    rect:    { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ellipse: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    wedge:   { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon:  { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
-    ribbon_bspline: { fill: ink, stroke: none, width: 1pt, cap: butt, join: miter }
+    line:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    segment:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    bspline:
+      stroke: ink
+      width: 1pt
+      cap: butt
+      join: miter
+    polygon:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    rect:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ellipse:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    wedge:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ribbon:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
+    ribbon_bspline:
+      fill: ink
+      stroke: none
+      width: 1pt
+      cap: butt
+      join: miter
     text:
       size: 12pt
-      weight: 400
-      fill: ink
       anchor_x: 0.5
       anchor_y: 0.5
+      weight: regular
+      fill: ink
+      bg_fill: none
+      bg_stroke: none
+      bg_linewidth: 1pt
+      tracking: 0
+      underline: false
+      strikethrough: false
+      text_stroke: none
+      text_linewidth: 1pt
+      markdown: false
+    text_path:
+      size: 12pt
+      anchor_x: 0.5
+      anchor_y: 0.5
+      weight: regular
+      fill: ink
       bg_fill: none
       bg_stroke: none
       bg_linewidth: 1pt
@@ -178,24 +237,8 @@ plot:
     text_fit:
       min_font: 6pt
       max_font: 96pt
-      weight: 400
+      weight: regular
       fill: ink
-      bg_fill: none
-      bg_stroke: none
-      bg_linewidth: 1pt
-      tracking: 0
-      underline: false
-      strikethrough: false
-      text_stroke: none
-      text_linewidth: 1pt
-      markdown: false
-    text_path:
-      # same as `text`
-      size: 12pt
-      weight: 400
-      fill: ink
-      anchor_x: 0.5
-      anchor_y: 0.5
       bg_fill: none
       bg_stroke: none
       bg_linewidth: 1pt
@@ -210,90 +253,137 @@ plot:
       anchor_y: 0.5
       fit: stretch
       sampling: bilinear
-      opacity: 1.0
+      opacity: 1
     marker_outline: 0.5pt
 
-# ── Table sub-theme ──────────────────────────────────────────────
 table:
-  # title / subtitle / caption omitted: Inherit — they read exactly
-  # like the shared theme slots above.
   footnote:
+    color: ink
     size: 0.9x
     align: start
     margin: 0
-
   heading:
     all:
-      text: { color: ink }       # children inherit the colour
+      text:
+        color: ink
       padding: [3pt, 3.75pt]
     spanner:
-      text: { valign: bottom }
+      text:
+        valign: bottom
       background:
         color: strip
         width: 0
         sides:
-          bottom: { width: 1.5pt }
+          bottom:
+            width: 1.5pt
     column_label:
-      text: { valign: bottom }
+      text:
+        valign: bottom
       padding: 3.75pt
     stub_head:
-      text: { valign: bottom }
-
+      text:
+        valign: bottom
   body:
     all:
-      text: { color: ink, size: 0.8x, align: start }
-      background: { fill: panel }
-    # odd / even omitted — no striping by default
-  columns: {}                  # no per-column parity layers
-
+      text:
+        color: ink
+        size: 0.8x
+        align: start
+      background:
+        fill: panel
+    odd: {}
+    even: {}
+  columns:
+    all: {}
+    odd: {}
+    even: {}
   stub:
-    text: { align: end }
-
+    text:
+      align: end
   row_group:
-    text: { size: 0.8x, color: strip_text, align: start }
-    background: { fill: strip }
-
+    text:
+      color: strip_text
+      size: 0.8x
+      align: start
+    background:
+      fill: strip
   summary:
-    text: { color: ink, align: start, font: { style: italic } }
-    background: { fill: "mix(panel, paper, 0.5)" }   # grey96
-
-  grand_summary: {}            # reads as a summary; boxed by its rule
-
+    text:
+      font:
+        style: italic
+      color: ink
+      align: start
+    background:
+      fill: mix(panel, paper, 0.5)
+  grand_summary: {}
   rules:
     all:
-      # No outer box — an explicit zero width, not `blank`, so region
-      # frames can still cascade through.
-      frame: { width: 0 }
-    header:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
-    labels:  { frame: { width: 0, sides: { width: [0, 0, 0, 0] } } }
+      frame:
+        width: 0
+    header:
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
+    labels:
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
     stub:
-      vertical: { color: grid, width: 1.5pt }
+      vertical:
+        color: grid
+        width: 1.5pt
       frame:
         sides:
-          top:    { width: 0 }
-          right:  { width: 1.5pt, color: grid }
-          left:   { width: 0 }
+          top:
+            width: 0
+          right:
+            width: 1.5pt
+            color: grid
+          left:
+            width: 0
     body:
-      horizontal: { color: grid, width: 0.75pt }
-      vertical: { width: 0 }   # pinned off — an explicit Set
-      frame: { width: 0, sides: { width: [0, 0, 0, 0] } }   # no box around the body
+      horizontal:
+        color: grid
+        width: 0.75pt
+      vertical:
+        width: 0
+      frame:
+        color: grid
+        width: 0
+        sides:
+          width: 0
     summary:
-      horizontal: { width: 0 } # nothing between summary rows
+      horizontal:
+        width: 0
       frame:
         sides:
-          top:    { width: 1.5pt, color: grid }
-          bottom: { width: 1.5pt, color: grid }
+          top:
+            width: 1.5pt
+            color: grid
+          bottom:
+            width: 1.5pt
+            color: grid
     grand_summary:
-      horizontal: { width: 0 }
+      horizontal:
+        width: 0
       frame:
         sides:
-          top:    { width: 1.5pt, color: strip }
-          bottom: { width: 1.5pt, color: strip }
+          top:
+            width: 1.5pt
+            color: strip
+          bottom:
+            width: 1.5pt
+            color: strip
     footer:
-      frame: blank             # nothing may claim those edges
+      frame: blank
     row_group:
-      horizontal: { color: grid, width: 1.5pt }
-
+      horizontal:
+        color: grid
+        width: 1.5pt
   cell_padding: [6pt, 3.75pt]
   title_padding: [3pt, 3.75pt]
   subtitle_padding: [3pt, 3.75pt]

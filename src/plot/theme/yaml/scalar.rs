@@ -532,8 +532,9 @@ impl<'a> ColorParser<'a> {
         self.bare(name)
     }
 
-    /// A bare identifier: palette anchor, then a named palette entry,
-    /// then a CSS keyword.
+    /// A bare identifier: palette anchor, then a named palette entry
+    /// the file defines, then a CSS keyword, then — deferred — a
+    /// named reference the application target may define.
     fn bare(&self, name: &str) -> Result<ThemeColor> {
         match name {
             "paper" => return Ok(ThemeColor::Paper),
@@ -549,14 +550,18 @@ impl<'a> ColorParser<'a> {
         if self.palette.named.contains_key(name) {
             return Ok(ThemeColor::named(name));
         }
+        // A CSS keyword is concrete.
         if let Some([r, g, b]) = crate::text::rich::css_color(name) {
             return Ok(ThemeColor::Fixed(crate::color::Color::from_rgba8(
                 r, g, b, 255,
             )));
         }
-        Err(self.err(format!(
-            "unknown color `{name}` — not a palette anchor, a named palette color, or a CSS keyword"
-        )))
+        // Anything else parses as a named reference even though the
+        // file's own palette doesn't define it — a part document may
+        // legitimately reference a name only the theme it lands on
+        // defines. Documents that load as themes are validated after
+        // the merge.
+        Ok(ThemeColor::named(name))
     }
 
     fn hex(&mut self) -> Result<ThemeColor> {

@@ -436,3 +436,171 @@ static AXIS_CONCRETE_DEFAULTS: std::sync::LazyLock<AxisTheme> =
 pub fn axis_concrete_defaults() -> AxisTheme {
     AXIS_CONCRETE_DEFAULTS.clone()
 }
+
+// ─── Axis parts ─────────────────────────────────────────────────────────────
+//
+// The sparse mirrors a theme part carries. `AxisThemePart` is sparse
+// per slot and per field, with tri-state typed fields: `None` keeps
+// the base, `Some(None)` clears back to no-opinion, `Some(Some(v))`
+// sets. `PerAxisPart` mirrors the three cascade layers; a layer left
+// empty has no opinion.
+
+use super::element::{apply_slot, LineElementPart, TextElementPart};
+
+/// Sparse mirror of [`AxisTheme`], carried by theme parts.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AxisThemePart {
+    /// Optional axis-title override.
+    pub title: Option<Element<TextElementPart>>,
+    /// Optional tick-label override.
+    pub text: Option<Element<TextElementPart>>,
+    /// Optional baseline override.
+    pub line: Option<Element<LineElementPart>>,
+    /// Optional major-tick override.
+    pub ticks: Option<Element<LineElementPart>>,
+    /// Optional minor-tick override.
+    pub ticks_minor: Option<Element<LineElementPart>>,
+    /// Major-tick length: `None` keeps the base, `Some(None)` clears,
+    /// `Some(Some(_))` sets.
+    pub tick_length: Option<Option<Length>>,
+    /// Minor-tick length, same convention as `tick_length`.
+    pub tick_length_minor: Option<Option<Length>>,
+    /// Tick ↔ label gap, same convention as `tick_length`.
+    pub tick_gap: Option<Option<Length>>,
+    /// Label rail ↔ title gap, same convention as `tick_length`.
+    pub title_gap: Option<Option<Length>>,
+    /// Title location, same convention as `tick_length`.
+    pub title_location: Option<Option<TitleLocation>>,
+    /// Tick-label location, same convention as `tick_length`.
+    pub label_location: Option<Option<TitleLocation>>,
+}
+
+impl AxisThemePart {
+    /// True when the part states nothing.
+    pub fn is_empty(&self) -> bool {
+        self == &AxisThemePart::default()
+    }
+
+    /// Apply this override in place onto `axis`.
+    pub fn apply_to(&self, axis: &mut AxisTheme) {
+        if let Some(ref part) = self.title {
+            apply_slot(&mut axis.title, part);
+        }
+        if let Some(ref part) = self.text {
+            apply_slot(&mut axis.text, part);
+        }
+        if let Some(ref part) = self.line {
+            apply_slot(&mut axis.line, part);
+        }
+        if let Some(ref part) = self.ticks {
+            apply_slot(&mut axis.ticks, part);
+        }
+        if let Some(ref part) = self.ticks_minor {
+            apply_slot(&mut axis.ticks_minor, part);
+        }
+        if let Some(v) = self.tick_length {
+            axis.tick_length = v;
+        }
+        if let Some(v) = self.tick_length_minor {
+            axis.tick_length_minor = v;
+        }
+        if let Some(v) = self.tick_gap {
+            axis.tick_gap = v;
+        }
+        if let Some(v) = self.title_gap {
+            axis.title_gap = v;
+        }
+        if let Some(v) = self.title_location {
+            axis.title_location = v;
+        }
+        if let Some(v) = self.label_location {
+            axis.label_location = v;
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        use super::element::compose_opt_slot as compose_opt;
+        Self {
+            title: compose_opt(&self.title, &base.title),
+            text: compose_opt(&self.text, &base.text),
+            line: compose_opt(&self.line, &base.line),
+            ticks: compose_opt(&self.ticks, &base.ticks),
+            ticks_minor: compose_opt(&self.ticks_minor, &base.ticks_minor),
+            tick_length: self.tick_length.or(base.tick_length),
+            tick_length_minor: self.tick_length_minor.or(base.tick_length_minor),
+            tick_gap: self.tick_gap.or(base.tick_gap),
+            title_gap: self.title_gap.or(base.title_gap),
+            title_location: self.title_location.or(base.title_location),
+            label_location: self.label_location.or(base.label_location),
+        }
+    }
+}
+
+/// Sparse mirror of [`PerAxis`], layer by layer. An untouched layer
+/// has no opinion.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PerAxisPart {
+    /// Overrides applying to every axis.
+    pub all: AxisThemePart,
+    /// Per-channel overrides: `[x, y]` (or `[theta, radius]`).
+    pub by_channel: [AxisThemePart; 2],
+    /// Per-(channel, side) overrides: `[[bottom, top], [left, right]]`.
+    pub by_channel_side: [[AxisThemePart; 2]; 2],
+}
+
+impl PerAxisPart {
+    /// True when every layer states nothing.
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty()
+            && self.by_channel.iter().all(AxisThemePart::is_empty)
+            && self
+                .by_channel_side
+                .iter()
+                .flatten()
+                .all(AxisThemePart::is_empty)
+    }
+
+    /// Apply this override in place onto `per_axis`, layer by layer.
+    pub fn apply_to(&self, per_axis: &mut PerAxis) {
+        self.all.apply_to(&mut per_axis.all);
+        for ch in 0..2 {
+            self.by_channel[ch].apply_to(&mut per_axis.by_channel[ch]);
+            for side in 0..2 {
+                self.by_channel_side[ch][side].apply_to(&mut per_axis.by_channel_side[ch][side]);
+            }
+        }
+    }
+
+    /// The part that means "`self` layered over `base`".
+    pub fn merged_over(&self, base: &Self) -> Self {
+        Self {
+            all: self.all.merged_over(&base.all),
+            by_channel: [
+                self.by_channel[0].merged_over(&base.by_channel[0]),
+                self.by_channel[1].merged_over(&base.by_channel[1]),
+            ],
+            by_channel_side: [
+                [
+                    self.by_channel_side[0][0].merged_over(&base.by_channel_side[0][0]),
+                    self.by_channel_side[0][1].merged_over(&base.by_channel_side[0][1]),
+                ],
+                [
+                    self.by_channel_side[1][0].merged_over(&base.by_channel_side[1][0]),
+                    self.by_channel_side[1][1].merged_over(&base.by_channel_side[1][1]),
+                ],
+            ],
+        }
+    }
+}
+
+impl super::element::SparsePart for AxisThemePart {
+    fn merged_over(&self, base: &Self) -> Self {
+        AxisThemePart::merged_over(self, base)
+    }
+}
+impl super::element::SparsePart for PerAxisPart {
+    fn merged_over(&self, base: &Self) -> Self {
+        PerAxisPart::merged_over(self, base)
+    }
+}

@@ -80,4 +80,7 @@ pub use length::{
 pub use parser::{parse, RichEvent, Selector};
 pub use reduce::{reduce, BaselineRun, Block, BlockKind, BuiltRuns, InlineObject, InlineRun};
 pub use run::{RichBrush, RichTextRun, RichTextWidth};
-pub use style::{css_color, Direction, ResolvedStyle, RichTextStyleSheet, StyleDelta};
+pub use style::{
+    css_color, Direction, ResolvedStyle, RichTextSheetBase, RichTextSheetPart, RichTextStyleSheet,
+    StyleDelta,
+};

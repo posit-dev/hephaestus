@@ -138,10 +138,12 @@ impl ThemeRegistry {
         }
     }
 
-    /// Load the theme registered under `name`. Registry themes may
-    /// extend built-ins, paths (resolved against the registry folder)
-    /// or other registered names; a cycle is a load error.
-    pub fn load(&self, name: &str) -> Result<super::Theme> {
+    /// Load the document registered under `name`. Registry documents
+    /// may extend built-ins, paths (resolved against the registry
+    /// folder) or other registered names; a cycle is a load error.
+    /// The result is a theme or a part per the document's own kind —
+    /// see [`super::LoadedTheme`].
+    pub fn load(&self, name: &str) -> Result<super::LoadedTheme> {
         let Some(entry) = self.entries.get(name) else {
             return Err(ThemeYamlError::at(
                 "registry",
@@ -162,5 +164,28 @@ impl ThemeRegistry {
             Some(&self.resolver()),
             None,
         )
+        .map(super::Inner::into_loaded)
+    }
+
+    /// [`ThemeRegistry::load`], requiring a theme-kind document.
+    pub fn load_theme(&self, name: &str) -> Result<super::Theme> {
+        match self.load(name)? {
+            super::LoadedTheme::Theme(theme) => Ok(theme),
+            super::LoadedTheme::Part(_) => Err(ThemeYamlError::at(
+                "registry",
+                format!("`{name}` is a theme part, not a complete theme"),
+            )),
+        }
+    }
+
+    /// [`ThemeRegistry::load`], requiring a part-kind document.
+    pub fn load_part(&self, name: &str) -> Result<super::ThemePart> {
+        match self.load(name)? {
+            super::LoadedTheme::Part(part) => Ok(part),
+            super::LoadedTheme::Theme(_) => Err(ThemeYamlError::at(
+                "registry",
+                format!("`{name}` is a complete theme, not a theme part"),
+            )),
+        }
     }
 }
