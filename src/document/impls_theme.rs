@@ -639,7 +639,7 @@ mod tests {
                 ..LegendTheme::default()
             },
         );
-        theme.plot.geom.point.shape = std::sync::Arc::from("diamond");
+        theme.plot.geom.point.shape = Some(std::sync::Arc::from("diamond"));
         theme.locale = crate::scales::locale::Locale::DE_DE;
         theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
 

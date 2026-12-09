@@ -330,7 +330,12 @@ impl Geom for EllipseGeom {
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.plot.geom.ellipse.linewidth_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .ellipse
+                        .linewidth_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                 );
                 let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
                 let dash_pattern = fixed_linetype
@@ -358,7 +363,11 @@ impl Geom for EllipseGeom {
                     xform,
                     pick,
                     ctx.shapes,
-                    ctx.theme.plot.geom.marker_outline_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     ctx.dpi,
                 );
             }

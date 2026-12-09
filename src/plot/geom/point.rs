@@ -265,8 +265,18 @@ impl Geom for PointGeom {
         let fixed_shape: Option<&Shape> = if channel_varies_per_row(shape_ch) {
             None
         } else {
-            let name =
-                resolve_str_channel_or(shape_ch, shape_scale, 0, &ctx.theme.plot.geom.point.shape);
+            let name = resolve_str_channel_or(
+                shape_ch,
+                shape_scale,
+                0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .shape
+                    .as_deref()
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
+            );
             match ctx.shapes.get(name.as_ref()) {
                 Some(s) => Some(s),
                 None => return,
@@ -277,7 +287,12 @@ impl Geom for PointGeom {
                 linewidth_ch,
                 linewidth_scale,
                 0,
-                ctx.theme.plot.geom.point.stroke_width_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .stroke_width_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             )
         });
 
@@ -321,7 +336,12 @@ impl Geom for PointGeom {
                 size_ch,
                 size_scale,
                 i,
-                ctx.theme.plot.geom.point.size_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
             );
 
             // Glyph diameter: pt contribution + band contribution. band_px
@@ -350,7 +370,13 @@ impl Geom for PointGeom {
                         shape_ch,
                         shape_scale,
                         i,
-                        &ctx.theme.plot.geom.point.shape,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .point
+                            .shape
+                            .as_deref()
+                            .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
                     );
                     match ctx.shapes.get(shape_name.as_ref()) {
                         Some(s) => s,
@@ -383,7 +409,12 @@ impl Geom for PointGeom {
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.plot.geom.point.stroke_width_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .stroke_width_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                 )
             });
             let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;

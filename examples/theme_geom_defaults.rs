@@ -76,7 +76,7 @@ fn main() {
     // `theme.plot.geom.point.size_pt` via a per-plot ThemePart.
     let mut shrunk_geom = Theme::default().plot.geom.clone();
     shrunk_geom.point = PointDefaults {
-        size_pt: 2.0,
+        size_pt: Some(2.0),
         ..shrunk_geom.point
     };
     let small_override = hephaestus::plot::theme::ThemePart {

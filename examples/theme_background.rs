@@ -136,8 +136,8 @@ fn main() {
             ..hephaestus::plot::theme::BarTheme::default()
         },
         key: hephaestus::plot::theme::KeyTheme {
-            width: Length::Abs(20.0),
-            height: Length::Abs(20.0),
+            width: Some(Length::Abs(20.0)),
+            height: Some(Length::Abs(20.0)),
             frame: Element::Set(RectElement {
                 fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.08)),
                 color: Some(ThemeColor::Ink),

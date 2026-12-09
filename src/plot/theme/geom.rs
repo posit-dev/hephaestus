@@ -18,6 +18,13 @@
 //! values (ink for fills and strokes), so a geom draws from its
 //! positional channels alone; `None` remains available to themes
 //! that want an aesthetic to require a channel.
+//!
+//! Numeric fields are `Option` too: `None` falls back to the
+//! documented format constants below (`DEFAULT_POINT_SIZE_PT` and
+//! friends) at draw time — the geom counterpart of the element
+//! types' `*_concrete_defaults()` safety net. [`GeomTheme::null`]
+//! leaves every field unset; the built-in variants' [`Default`]
+//! impls populate them.
 
 use std::sync::Arc;
 
@@ -25,7 +32,28 @@ use crate::brush::Sampling;
 use crate::plot::geom::ImageFit;
 use crate::stroke::{Cap, Join};
 
+use super::element::DEFAULT_LINEWIDTH_PT;
 use super::palette::ThemeColor;
+
+/// Draw-time fallback for [`PointDefaults::size_pt`].
+pub const DEFAULT_POINT_SIZE_PT: f64 = 5.0;
+/// Draw-time fallback for [`PointDefaults::shape`].
+pub const DEFAULT_POINT_SHAPE: &str = "circle";
+/// Draw-time fallback for [`GeomTheme::marker_outline_pt`].
+pub const DEFAULT_MARKER_OUTLINE_PT: f64 = 0.5;
+/// Draw-time fallback for [`TextDefaults::size_pt`].
+pub const DEFAULT_TEXT_GEOM_SIZE_PT: f64 = 12.0;
+/// Draw-time fallback for the `weight` fields.
+pub const DEFAULT_GEOM_FONT_WEIGHT: u16 = 400;
+/// Draw-time fallback for the `anchor_x` / `anchor_y` fields (0 =
+/// left / top, 0.5 = center, 1 = right / bottom).
+pub const DEFAULT_GEOM_ANCHOR: f64 = 0.5;
+/// Draw-time fallback for [`TextFitDefaults::min_font_pt`].
+pub const DEFAULT_MIN_FONT_PT: f64 = 6.0;
+/// Draw-time fallback for [`TextFitDefaults::max_font_pt`].
+pub const DEFAULT_MAX_FONT_PT: f64 = 96.0;
+/// Draw-time fallback for [`ImageDefaults::opacity`].
+pub const DEFAULT_IMAGE_OPACITY: f64 = 1.0;
 
 /// Per-geom default style values. Read at draw time when a channel
 /// binding doesn't supply the value.
@@ -62,8 +90,104 @@ pub struct GeomTheme {
     pub image: ImageDefaults,
     /// Stroke width for shape markers stamped into linetype dash
     /// patterns (used by `LineGeom` and descendants when a
-    /// `Marker(...)` step appears in the linetype), pt.
-    pub marker_outline_pt: f64,
+    /// `Marker(...)` step appears in the linetype), pt. `None` reads
+    /// [`DEFAULT_MARKER_OUTLINE_PT`].
+    pub marker_outline_pt: Option<f64>,
+}
+
+impl GeomTheme {
+    /// The null geom defaults: no colors (every aesthetic requires a
+    /// channel) and every numeric field unset, so draw time falls
+    /// back to the format constants. The geom half of the base a
+    /// `complete: true` YAML theme merges over.
+    pub fn null() -> Self {
+        let line = LineDefaults {
+            stroke: None,
+            linewidth_pt: None,
+            cap: Cap::Butt,
+            join: Join::Miter,
+        };
+        let shape = ShapeDefaults {
+            fill: None,
+            stroke: None,
+            linewidth_pt: None,
+            cap: Cap::Butt,
+            join: Join::Miter,
+        };
+        Self {
+            point: PointDefaults {
+                size_pt: None,
+                shape: None,
+                fill: None,
+                stroke: None,
+                stroke_width_pt: None,
+            },
+            line: line.clone(),
+            segment: line.clone(),
+            polygon: shape.clone(),
+            rect: shape.clone(),
+            ellipse: shape.clone(),
+            wedge: shape.clone(),
+            bspline: line.clone(),
+            ribbon: shape.clone(),
+            ribbon_bspline: shape,
+            text: TextDefaults {
+                size_pt: None,
+                weight: None,
+                fill: None,
+                anchor_x: None,
+                anchor_y: None,
+                bg_fill: None,
+                bg_stroke: None,
+                bg_linewidth_pt: None,
+                tracking: 0.0,
+                underline: false,
+                strikethrough: false,
+                text_stroke: None,
+                text_linewidth_pt: None,
+                markdown: false,
+            },
+            text_fit: TextFitDefaults {
+                min_font_pt: None,
+                max_font_pt: None,
+                weight: None,
+                fill: None,
+                bg_fill: None,
+                bg_stroke: None,
+                bg_linewidth_pt: None,
+                tracking: 0.0,
+                underline: false,
+                strikethrough: false,
+                text_stroke: None,
+                text_linewidth_pt: None,
+                markdown: false,
+            },
+            text_path: TextDefaults {
+                size_pt: None,
+                weight: None,
+                fill: None,
+                anchor_x: None,
+                anchor_y: None,
+                bg_fill: None,
+                bg_stroke: None,
+                bg_linewidth_pt: None,
+                tracking: 0.0,
+                underline: false,
+                strikethrough: false,
+                text_stroke: None,
+                text_linewidth_pt: None,
+                markdown: false,
+            },
+            image: ImageDefaults {
+                anchor_x: None,
+                anchor_y: None,
+                fit: ImageFit::Stretch,
+                sampling: Sampling::Bilinear,
+                opacity: None,
+            },
+            marker_outline_pt: None,
+        }
+    }
 }
 
 impl Default for GeomTheme {
@@ -83,7 +207,7 @@ impl Default for GeomTheme {
             text_fit: TextFitDefaults::default(),
             text_path: TextDefaults::default(),
             image: ImageDefaults::default(),
-            marker_outline_pt: 0.5,
+            marker_outline_pt: Some(DEFAULT_MARKER_OUTLINE_PT),
         }
     }
 }
@@ -92,10 +216,11 @@ impl Default for GeomTheme {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PointDefaults {
     /// Marker diameter in pt when no `"size"` channel is bound.
-    pub size_pt: f64,
+    /// `None` reads [`DEFAULT_POINT_SIZE_PT`].
+    pub size_pt: Option<f64>,
     /// Shape-registry name to use when no `"shape"` channel is
-    /// bound.
-    pub shape: Arc<str>,
+    /// bound. `None` reads [`DEFAULT_POINT_SHAPE`].
+    pub shape: Option<Arc<str>>,
     /// Default fill color when no `"fill"` channel is bound.
     /// `None` = no fill rendered.
     pub fill: Option<ThemeColor>,
@@ -103,8 +228,9 @@ pub struct PointDefaults {
     /// `None` = no stroke rendered.
     pub stroke: Option<ThemeColor>,
     /// Stroke width in pt for the marker outline when no
-    /// `"linewidth"` channel is bound.
-    pub stroke_width_pt: f64,
+    /// `"linewidth"` channel is bound. `None` reads
+    /// [`DEFAULT_LINEWIDTH_PT`].
+    pub stroke_width_pt: Option<f64>,
 }
 
 impl Default for PointDefaults {
@@ -113,11 +239,11 @@ impl Default for PointDefaults {
     /// it to `None` to require a fill channel.
     fn default() -> Self {
         Self {
-            size_pt: 5.0,
-            shape: Arc::from("circle"),
+            size_pt: Some(DEFAULT_POINT_SIZE_PT),
+            shape: Some(Arc::from(DEFAULT_POINT_SHAPE)),
             fill: Some(ThemeColor::Ink),
             stroke: None,
-            stroke_width_pt: 1.0,
+            stroke_width_pt: Some(DEFAULT_LINEWIDTH_PT),
         }
     }
 }
@@ -129,7 +255,8 @@ pub struct LineDefaults {
     /// `stroke` to match the channel name used throughout the API.
     pub stroke: Option<ThemeColor>,
     /// Stroke width in pt when no `"linewidth"` channel is bound.
-    pub linewidth_pt: f64,
+    /// `None` reads [`DEFAULT_LINEWIDTH_PT`].
+    pub linewidth_pt: Option<f64>,
     /// Stroke endpoint cap style.
     pub cap: Cap,
     /// Stroke segment join style.
@@ -143,7 +270,7 @@ impl Default for LineDefaults {
     fn default() -> Self {
         Self {
             stroke: Some(ThemeColor::Ink),
-            linewidth_pt: 1.0,
+            linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             cap: Cap::Butt,
             join: Join::Miter,
         }
@@ -162,7 +289,8 @@ pub struct ShapeDefaults {
     /// `None` = no stroke rendered.
     pub stroke: Option<ThemeColor>,
     /// Stroke width in pt when no `"linewidth"` channel is bound.
-    pub linewidth_pt: f64,
+    /// `None` reads [`DEFAULT_LINEWIDTH_PT`].
+    pub linewidth_pt: Option<f64>,
     /// Stroke endpoint cap style.
     pub cap: Cap,
     /// Stroke segment join style.
@@ -177,7 +305,7 @@ impl Default for ShapeDefaults {
         Self {
             fill: Some(ThemeColor::Ink),
             stroke: None,
-            linewidth_pt: 1.0,
+            linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             cap: Cap::Butt,
             join: Join::Miter,
         }
@@ -188,18 +316,21 @@ impl Default for ShapeDefaults {
 /// [`TextPathGeom`](crate::plot::geom::TextPathGeom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextDefaults {
-    /// Font size in pt when no `"size"` channel is bound.
-    pub size_pt: f64,
+    /// Font size in pt when no `"size"` channel is bound. `None`
+    /// reads [`DEFAULT_TEXT_GEOM_SIZE_PT`].
+    pub size_pt: Option<f64>,
     /// Font weight (CSS 100..=900) when no `"weight"` channel is
-    /// bound.
-    pub weight: u16,
+    /// bound. `None` reads [`DEFAULT_GEOM_FONT_WEIGHT`].
+    pub weight: Option<u16>,
     /// Default text fill colour when no `"fill"` channel is bound.
     /// `None` = no text rendered (rare; text usually needs a fill).
     pub fill: Option<ThemeColor>,
     /// `"anchor_x"` fallback (0 = left, 0.5 = center, 1 = right).
-    pub anchor_x: f64,
+    /// `None` reads [`DEFAULT_GEOM_ANCHOR`].
+    pub anchor_x: Option<f64>,
     /// `"anchor_y"` fallback (0 = top, 0.5 = center, 1 = bottom).
-    pub anchor_y: f64,
+    /// `None` reads [`DEFAULT_GEOM_ANCHOR`].
+    pub anchor_y: Option<f64>,
     /// Default background-rect fill colour. `None` = no background
     /// rendered.
     pub bg_fill: Option<ThemeColor>,
@@ -207,8 +338,8 @@ pub struct TextDefaults {
     /// rendered.
     pub bg_stroke: Option<ThemeColor>,
     /// Background outline stroke width in pt when no `"bg_linewidth"`
-    /// channel is bound.
-    pub bg_linewidth_pt: f64,
+    /// channel is bound. `None` reads [`DEFAULT_LINEWIDTH_PT`].
+    pub bg_linewidth_pt: Option<f64>,
     /// Letter spacing (tracking) in 1/1000 em when no `"tracking"`
     /// channel is bound — `20.0` is `0.02 em`. `0.0` is the natural
     /// font advance.
@@ -224,8 +355,8 @@ pub struct TextDefaults {
     pub text_stroke: Option<ThemeColor>,
     /// Default outline thickness in pt when no `"text_linewidth"`
     /// channel is bound. Has no effect unless `text_stroke` resolves
-    /// to a colour.
-    pub text_linewidth_pt: f64,
+    /// to a colour. `None` reads [`DEFAULT_LINEWIDTH_PT`].
+    pub text_linewidth_pt: Option<f64>,
     /// Interpret each row's `"text"` value as marquee-flavoured
     /// markdown (`**bold**`, `{.red x}`, headings, lists, blockquotes,
     /// …) and shape as a [`RichTextRun`](crate::text::rich::RichTextRun)
@@ -241,19 +372,19 @@ impl Default for TextDefaults {
     /// the historic behaviour fell back to a hardcoded black fill.
     fn default() -> Self {
         Self {
-            size_pt: 12.0,
-            weight: 400,
+            size_pt: Some(DEFAULT_TEXT_GEOM_SIZE_PT),
+            weight: Some(DEFAULT_GEOM_FONT_WEIGHT),
             fill: Some(ThemeColor::Ink),
-            anchor_x: 0.5,
-            anchor_y: 0.5,
+            anchor_x: Some(DEFAULT_GEOM_ANCHOR),
+            anchor_y: Some(DEFAULT_GEOM_ANCHOR),
             bg_fill: None,
             bg_stroke: None,
-            bg_linewidth_pt: 1.0,
+            bg_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             tracking: 0.0,
             underline: false,
             strikethrough: false,
             text_stroke: None,
-            text_linewidth_pt: 1.0,
+            text_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             markdown: false,
         }
     }
@@ -262,20 +393,24 @@ impl Default for TextDefaults {
 /// Defaults for [`TextFitGeom`](crate::plot::geom::TextFitGeom).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextFitDefaults {
-    /// Lower bound on the auto-fit font size in pt.
-    pub min_font_pt: f64,
-    /// Upper bound on the auto-fit font size in pt.
-    pub max_font_pt: f64,
-    /// Font weight when no `"weight"` channel is bound.
-    pub weight: u16,
+    /// Lower bound on the auto-fit font size in pt. `None` reads
+    /// [`DEFAULT_MIN_FONT_PT`].
+    pub min_font_pt: Option<f64>,
+    /// Upper bound on the auto-fit font size in pt. `None` reads
+    /// [`DEFAULT_MAX_FONT_PT`].
+    pub max_font_pt: Option<f64>,
+    /// Font weight when no `"weight"` channel is bound. `None` reads
+    /// [`DEFAULT_GEOM_FONT_WEIGHT`].
+    pub weight: Option<u16>,
     /// Default text fill colour.
     pub fill: Option<ThemeColor>,
     /// Default background-rect fill colour.
     pub bg_fill: Option<ThemeColor>,
     /// Default background-rect stroke colour.
     pub bg_stroke: Option<ThemeColor>,
-    /// Background outline stroke width in pt.
-    pub bg_linewidth_pt: f64,
+    /// Background outline stroke width in pt. `None` reads
+    /// [`DEFAULT_LINEWIDTH_PT`].
+    pub bg_linewidth_pt: Option<f64>,
     /// Letter spacing (tracking) in 1/1000 em when no `"tracking"`
     /// channel is bound — `20.0` is `0.02 em`. `0.0` is the natural
     /// font advance.
@@ -288,8 +423,9 @@ pub struct TextFitDefaults {
     /// Default per-glyph outline colour. See
     /// [`TextDefaults::text_stroke`].
     pub text_stroke: Option<ThemeColor>,
-    /// Default per-glyph outline thickness in pt.
-    pub text_linewidth_pt: f64,
+    /// Default per-glyph outline thickness in pt. `None` reads
+    /// [`DEFAULT_LINEWIDTH_PT`].
+    pub text_linewidth_pt: Option<f64>,
     /// Interpret each row's `"text"` value as marquee-flavoured markdown
     /// and shape it as a
     /// [`RichTextRun`](crate::text::rich::RichTextRun) when no
@@ -304,18 +440,18 @@ impl Default for TextFitDefaults {
     /// fill/border by default.
     fn default() -> Self {
         Self {
-            min_font_pt: 6.0,
-            max_font_pt: 96.0,
-            weight: 400,
+            min_font_pt: Some(DEFAULT_MIN_FONT_PT),
+            max_font_pt: Some(DEFAULT_MAX_FONT_PT),
+            weight: Some(DEFAULT_GEOM_FONT_WEIGHT),
             fill: Some(ThemeColor::Ink),
             bg_fill: None,
             bg_stroke: None,
-            bg_linewidth_pt: 1.0,
+            bg_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             tracking: 0.0,
             underline: false,
             strikethrough: false,
             text_stroke: None,
-            text_linewidth_pt: 1.0,
+            text_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
             markdown: false,
         }
     }
@@ -331,9 +467,11 @@ impl Default for TextFitDefaults {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageDefaults {
     /// `"anchor_x"` fallback (0 = left, 0.5 = center, 1 = right).
-    pub anchor_x: f64,
+    /// `None` reads [`DEFAULT_GEOM_ANCHOR`].
+    pub anchor_x: Option<f64>,
     /// `"anchor_y"` fallback (0 = top, 0.5 = center, 1 = bottom).
-    pub anchor_y: f64,
+    /// `None` reads [`DEFAULT_GEOM_ANCHOR`].
+    pub anchor_y: Option<f64>,
     /// How an image whose aspect ratio differs from its box is scaled
     /// into it, when no `"fit"` channel is bound.
     pub fit: ImageFit,
@@ -341,19 +479,20 @@ pub struct ImageDefaults {
     /// size, when no `"sampling"` channel is bound.
     pub sampling: Sampling,
     /// Multiplied with the image's own alpha when no `"opacity"` channel
-    /// is bound. `1.0` leaves the image's alpha alone.
-    pub opacity: f64,
+    /// is bound. `1.0` leaves the image's alpha alone. `None` reads
+    /// [`DEFAULT_IMAGE_OPACITY`].
+    pub opacity: Option<f64>,
 }
 
 impl Default for ImageDefaults {
     /// Centred, stretched to its box, bilinear, fully opaque.
     fn default() -> Self {
         Self {
-            anchor_x: 0.5,
-            anchor_y: 0.5,
+            anchor_x: Some(DEFAULT_GEOM_ANCHOR),
+            anchor_y: Some(DEFAULT_GEOM_ANCHOR),
             fit: ImageFit::Stretch,
             sampling: Sampling::Bilinear,
-            opacity: 1.0,
+            opacity: Some(DEFAULT_IMAGE_OPACITY),
         }
     }
 }

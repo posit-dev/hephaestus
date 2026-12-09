@@ -412,14 +412,30 @@ impl Geom for TextGeom {
             }
 
             // ── Resolve font style. ──
-            let size_pt =
-                resolve_number_channel_or(size_ch, size_scale, i, ctx.theme.plot.geom.text.size_pt);
+            let size_pt = resolve_number_channel_or(
+                size_ch,
+                size_scale,
+                i,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_TEXT_GEOM_SIZE_PT),
+            );
             if !size_pt.is_finite() || size_pt <= 0.0 {
                 continue;
             }
             let weight = resolve_number_channel(weight_ch, weight_scale, i)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.plot.geom.text.weight);
+                .unwrap_or(
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text
+                        .weight
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
+                );
             let italic = resolve_bool_or_italic_string(italic_ch, italic_scale, i);
             let family = resolve_str_channel(family_ch, family_scale, i);
             let tracking = resolve_number_channel_or(
@@ -493,7 +509,12 @@ impl Geom for TextGeom {
                         text_linewidth_scale,
                         i,
                         size_pt,
-                        ctx.theme.plot.geom.text.text_linewidth_pt,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .text
+                            .text_linewidth_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                     ),
                 );
                 // Wrap.
@@ -546,13 +567,23 @@ impl Geom for TextGeom {
                     anchor_x_ch,
                     anchor_x_scale,
                     i,
-                    ctx.theme.plot.geom.text.anchor_x,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text
+                        .anchor_x
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
                 );
                 let anchor_y = resolve_number_channel_or(
                     anchor_y_ch,
                     anchor_y_scale,
                     i,
-                    ctx.theme.plot.geom.text.anchor_y,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text
+                        .anchor_y
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
                 );
                 let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
                 // Background rect (from `bg_*` channels — wraps the
@@ -623,7 +654,12 @@ impl Geom for TextGeom {
                                 bg_linewidth_ch,
                                 bg_linewidth_scale,
                                 i,
-                                ctx.theme.plot.geom.text.bg_linewidth_pt,
+                                ctx.theme
+                                    .plot
+                                    .geom
+                                    .text
+                                    .bg_linewidth_pt
+                                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                             );
                             let lw_px = pt_to_px(lw_pt, ctx.dpi);
                             if lw_px.is_finite() && lw_px > 0.0 {
@@ -643,7 +679,11 @@ impl Geom for TextGeom {
                                     xform,
                                     pick,
                                     ctx.shapes,
-                                    ctx.theme.plot.geom.marker_outline_pt,
+                                    ctx.theme
+                                        .plot
+                                        .geom
+                                        .marker_outline_pt
+                                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                                     ctx.dpi,
                                 );
                             }
@@ -704,13 +744,23 @@ impl Geom for TextGeom {
                 anchor_x_ch,
                 anchor_x_scale,
                 i,
-                ctx.theme.plot.geom.text.anchor_x,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .anchor_x
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
             let anchor_y = resolve_number_channel_or(
                 anchor_y_ch,
                 anchor_y_scale,
                 i,
-                ctx.theme.plot.geom.text.anchor_y,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .anchor_y
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
 
             // ── Fill colour. ──
@@ -733,7 +783,12 @@ impl Geom for TextGeom {
                 text_linewidth_scale,
                 i,
                 size_pt,
-                ctx.theme.plot.geom.text.text_linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .text_linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
 
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
@@ -831,7 +886,12 @@ impl Geom for TextGeom {
                             bg_linewidth_ch,
                             bg_linewidth_scale,
                             i,
-                            ctx.theme.plot.geom.text.bg_linewidth_pt,
+                            ctx.theme
+                                .plot
+                                .geom
+                                .text
+                                .bg_linewidth_pt
+                                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                         );
                         let lw_px = pt_to_px(lw_pt, ctx.dpi);
                         if lw_px.is_finite() && lw_px > 0.0 {
@@ -851,7 +911,11 @@ impl Geom for TextGeom {
                                 xform,
                                 pick,
                                 ctx.shapes,
-                                ctx.theme.plot.geom.marker_outline_pt,
+                                ctx.theme
+                                    .plot
+                                    .geom
+                                    .marker_outline_pt
+                                    .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                                 ctx.dpi,
                             );
                         }

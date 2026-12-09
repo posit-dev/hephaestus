@@ -806,7 +806,11 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_a_pts,
             spec,
         );
@@ -816,7 +820,11 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_b_pts,
             spec,
         );

@@ -8,9 +8,21 @@
 
 use super::axis::AxisTheme;
 use super::element::{Element, TextElement};
-use super::length::{Length, Margin};
+use super::length::{Length, LengthAnchor, Margin};
 use super::palette::ThemeColor;
 use super::RectElement;
+
+/// Draw-time fallback for [`KeyTheme::width`] / [`KeyTheme::height`]
+/// — 1.2 × the root text lineheight (ggplot2's `legend.key.size =
+/// unit(1.2, "lines")`), so an unset key cell tracks the theme's
+/// base text rather than a fixed point size.
+pub const DEFAULT_KEY_SIZE: Length = Length::Anchored(LengthAnchor::TextLineheight, 1.2);
+/// Draw-time fallback for [`BarTheme::length`].
+pub const DEFAULT_BAR_LENGTH: Length = Length::Abs(100.0);
+/// Draw-time fallback for [`BarTheme::width`] — matches
+/// [`DEFAULT_KEY_SIZE`], so a colorbar sits in line with a discrete
+/// key column.
+pub const DEFAULT_BAR_WIDTH: Length = DEFAULT_KEY_SIZE;
 
 /// Direction in which keys / bar flow within a legend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -69,10 +81,11 @@ pub struct KeyTheme {
     /// line keys run the full width as a horizontal rule; point
     /// keys render their marker (sized by
     /// `theme.plot.geom.point.size_pt` or a bound size scale) centered
-    /// within the cell; rect keys fill the cell.
-    pub width: Length,
-    /// Key cell height in pt.
-    pub height: Length,
+    /// within the cell; rect keys fill the cell. `None` reads
+    /// [`DEFAULT_KEY_SIZE`].
+    pub width: Option<Length>,
+    /// Key cell height in pt. `None` reads [`DEFAULT_KEY_SIZE`].
+    pub height: Option<Length>,
     /// Gap between adjacent keys within a single legend (intra-legend
     /// spacing). Spacing **between** legends lives on
     /// `Theme::legend_spacing`. The gap between a key swatch and
@@ -98,9 +111,22 @@ impl Default for KeyTheme {
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()
             }),
-            width: Length::Abs(15.84),
-            height: Length::Abs(15.84),
+            width: Some(Length::Abs(15.84)),
+            height: Some(Length::Abs(15.84)),
             spacing: Length::Abs(4.0),
+        }
+    }
+}
+
+impl KeyTheme {
+    /// The null key theme: frame inherited, cell dimensions unset
+    /// (draw time reads [`DEFAULT_KEY_SIZE`]), keys touching.
+    pub fn null() -> Self {
+        Self {
+            frame: Element::Inherit,
+            width: None,
+            height: None,
+            spacing: Length::Abs(0.0),
         }
     }
 }
@@ -109,10 +135,12 @@ impl Default for KeyTheme {
 /// Symmetric with [`KeyTheme`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarTheme {
-    /// Bar dimension along the legend's [`Direction`], pt.
-    pub length: Length,
+    /// Bar dimension along the legend's [`Direction`], pt. `None`
+    /// reads [`DEFAULT_BAR_LENGTH`].
+    pub length: Option<Length>,
     /// Bar dimension perpendicular to the legend's [`Direction`], pt.
-    pub width: Length,
+    /// `None` reads [`DEFAULT_BAR_WIDTH`].
+    pub width: Option<Length>,
     /// Outline around the bar. Fill is ignored — the bar's own
     /// gradient / bin colors fill the interior.
     pub frame: Element<RectElement>,
@@ -125,14 +153,27 @@ impl Default for BarTheme {
     /// sits visually in line with a discrete key column.
     fn default() -> Self {
         Self {
-            length: Length::Abs(100.0),
-            width: Length::Abs(15.84),
+            length: Some(Length::Abs(100.0)),
+            width: Some(Length::Abs(15.84)),
             frame: Element::Set(RectElement {
                 // Explicit None: the bar's own gradient fills the
                 // interior, so the frame stays unfilled.
                 fill: None,
                 ..RectElement::default()
             }),
+        }
+    }
+}
+
+impl BarTheme {
+    /// The null bar theme: dimensions unset (draw time reads
+    /// [`DEFAULT_BAR_LENGTH`] / [`DEFAULT_BAR_WIDTH`]), frame
+    /// inherited.
+    pub fn null() -> Self {
+        Self {
+            length: None,
+            width: None,
+            frame: Element::Inherit,
         }
     }
 }
@@ -189,6 +230,26 @@ impl Default for LegendTheme {
             },
             key: KeyTheme::default(),
             bar: BarTheme::default(),
+        }
+    }
+}
+
+impl LegendTheme {
+    /// The null legend theme: every slot `Inherit`, margins and
+    /// padding zeroed, key and bar dimensions unset (draw time reads
+    /// the `DEFAULT_KEY_SIZE` / `DEFAULT_BAR_*` constants). The
+    /// legend half of the base a `complete: true` YAML theme merges
+    /// over.
+    pub fn null() -> Self {
+        Self {
+            background: Element::Inherit,
+            title: Element::Inherit,
+            margin: Margin::ZERO,
+            padding: Margin::ZERO,
+            direction: Direction::default(),
+            axis: AxisTheme::default(),
+            key: KeyTheme::null(),
+            bar: BarTheme::null(),
         }
     }
 }

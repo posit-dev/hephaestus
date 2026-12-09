@@ -594,7 +594,11 @@ fn draw_one_bspline_mark(
                 channel_color_space(stroke_scale),
                 &spec,
                 spec.xform,
-                ctx.theme.plot.geom.marker_outline_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .marker_outline_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             );
         }
         return;
@@ -608,7 +612,11 @@ fn draw_one_bspline_mark(
         scene,
         ctx.shapes,
         ctx.dpi,
-        ctx.theme.plot.geom.marker_outline_pt,
+        ctx.theme
+            .plot
+            .geom
+            .marker_outline_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
         &sample_points,
         &spec,
     );

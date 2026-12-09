@@ -58,9 +58,14 @@ pub use font::{
 };
 pub use geom::{
     GeomTheme, ImageDefaults, LineDefaults, PointDefaults, ShapeDefaults, TextDefaults,
-    TextFitDefaults,
+    TextFitDefaults, DEFAULT_GEOM_ANCHOR, DEFAULT_GEOM_FONT_WEIGHT, DEFAULT_IMAGE_OPACITY,
+    DEFAULT_MARKER_OUTLINE_PT, DEFAULT_MAX_FONT_PT, DEFAULT_MIN_FONT_PT, DEFAULT_POINT_SHAPE,
+    DEFAULT_POINT_SIZE_PT, DEFAULT_TEXT_GEOM_SIZE_PT,
 };
-pub use legend::{BarTheme, Direction, KeyTheme, LegendTheme, ResolvedDirection};
+pub use legend::{
+    BarTheme, Direction, KeyTheme, LegendTheme, ResolvedDirection, DEFAULT_BAR_LENGTH,
+    DEFAULT_BAR_WIDTH, DEFAULT_KEY_SIZE,
+};
 pub use length::{pt, rel, Length, LengthAnchor, LengthAnchors, Margin, MarginPart};
 pub use palette::{Palette, PalettePart, ThemeColor};
 pub use plot::{PlotTheme, PlotThemePart, DEFAULT_LEGEND_GAP_PT, DEFAULT_LEGEND_SPACING_PT};

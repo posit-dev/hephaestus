@@ -541,7 +541,14 @@ impl Geom for TextFitGeom {
             // ── Font style (size will be computed by the fit). ──
             let weight = resolve_number_channel(weight_ch, weight_scale, i)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.plot.geom.text_fit.weight);
+                .unwrap_or(
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text_fit
+                        .weight
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
+                );
             let italic = resolve_bool_or_italic_string(italic_ch, italic_scale, i);
             let family = resolve_str_channel(family_ch, family_scale, i);
             let tracking = resolve_number_channel_or(
@@ -567,14 +574,24 @@ impl Geom for TextFitGeom {
                 min_font_ch,
                 min_font_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.min_font_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_fit
+                    .min_font_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_MIN_FONT_PT),
             )
             .max(0.5);
             let max_pt = resolve_number_channel_or(
                 max_font_ch,
                 max_font_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.max_font_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_fit
+                    .max_font_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_MAX_FONT_PT),
             )
             .max(min_pt);
             let min_pt_f32 = min_pt as f32;
@@ -613,7 +630,12 @@ impl Geom for TextFitGeom {
                 text_linewidth_scale,
                 i,
                 max_pt,
-                ctx.theme.plot.geom.text_fit.text_linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_fit
+                    .text_linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
             let row_sheet = if markdown {
                 self.rich_outline_sheets
@@ -802,7 +824,12 @@ impl Geom for TextFitGeom {
                             bg_linewidth_ch,
                             bg_linewidth_scale,
                             i,
-                            ctx.theme.plot.geom.text_fit.bg_linewidth_pt,
+                            ctx.theme
+                                .plot
+                                .geom
+                                .text_fit
+                                .bg_linewidth_pt
+                                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                         );
                         let lw_px = pt_to_px(lw_pt, ctx.dpi);
                         if lw_px.is_finite() && lw_px > 0.0 {

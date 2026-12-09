@@ -245,6 +245,45 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// The null theme: every slot `Inherit`, every root-element field
+    /// unset, margins and paddings zeroed, geom / legend / table
+    /// defaults null, and a grayscale palette with no named colors.
+    /// What a value falls back to is then a documented format
+    /// constant — the element types' `*_concrete_defaults()` safety
+    /// nets and the geom / legend `DEFAULT_*` constants — never a
+    /// built-in variant's setting. This is the base a
+    /// `complete: true` YAML theme merges over.
+    pub fn null() -> Self {
+        Self {
+            // White paper, black ink, neutral gray accent — and no
+            // named colors, so a name only exists if the file defines
+            // it.
+            palette: {
+                let mut palette = Palette::new(
+                    crate::color::rgb(1.0, 1.0, 1.0),
+                    crate::color::rgb(0.0, 0.0, 0.0),
+                    crate::color::rgb(0.5, 0.5, 0.5),
+                );
+                palette.named.clear();
+                palette
+            },
+            text: TextElement::default(),
+            line: LineElement::default(),
+            rect: RectElement::default(),
+            title: Element::Inherit,
+            subtitle: Element::Inherit,
+            caption: Element::Inherit,
+            text_align_to: AlignTo::default(),
+            background: Element::Inherit,
+            margin: Margin::ZERO,
+            padding: Margin::ZERO,
+            plot: PlotTheme::null(),
+            table: TableTheme::null(),
+            locale: Locale::default(),
+            rich_text: std::sync::Arc::new(crate::text::rich::RichTextStyleSheet::new()),
+        }
+    }
+
     /// Construct a theme from explicit fields. Most callers should
     /// start with `Theme::default()` and modify what they need.
     #[inline]

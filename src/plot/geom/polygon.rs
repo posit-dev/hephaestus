@@ -613,7 +613,12 @@ fn draw_one_polygon_mark(
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.plot.geom.polygon.linewidth_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .polygon
+                        .linewidth_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                 );
                 VertexAttrs {
                     // Clamp so a scale range reaching below zero pinches
@@ -687,7 +692,12 @@ fn draw_one_polygon_mark(
         linewidth_ch,
         linewidth_scale,
         i0,
-        ctx.theme.plot.geom.polygon.linewidth_pt,
+        ctx.theme
+            .plot
+            .geom
+            .polygon
+            .linewidth_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
     );
     let dash_offset_pt = resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i0, 0.0);
     let cap = resolve_cap_channel(cap_ch, cap_scale, i0, ctx.theme.plot.geom.polygon.cap);
@@ -715,7 +725,12 @@ fn draw_one_polygon_mark(
                                     linewidth_ch,
                                     linewidth_scale,
                                     i,
-                                    ctx.theme.plot.geom.polygon.linewidth_pt,
+                                    ctx.theme
+                                        .plot
+                                        .geom
+                                        .polygon
+                                        .linewidth_pt
+                                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                                 ),
                                 override_alpha(
                                     resolve_color_channel(stroke_ch, stroke_scale, i),
@@ -822,7 +837,11 @@ fn draw_one_polygon_mark(
                         xform,
                         pick,
                         ctx.shapes,
-                        ctx.theme.plot.geom.marker_outline_pt,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .marker_outline_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                         ctx.dpi,
                     );
                 }
@@ -914,7 +933,11 @@ fn draw_one_polygon_mark(
                         scene,
                         ctx.shapes,
                         ctx.dpi,
-                        ctx.theme.plot.geom.marker_outline_pt,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .marker_outline_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                         &closed_pts,
                         &closed_widths,
                         &closed_colors,

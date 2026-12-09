@@ -457,13 +457,23 @@ impl Geom for ImageGeom {
                 anchor_x_ch,
                 anchor_x_scale,
                 i,
-                ctx.theme.plot.geom.image.anchor_x,
+                ctx.theme
+                    .plot
+                    .geom
+                    .image
+                    .anchor_x
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
             let anchor_y = resolve_number_channel_or(
                 anchor_y_ch,
                 anchor_y_scale,
                 i,
-                ctx.theme.plot.geom.image.anchor_y,
+                ctx.theme
+                    .plot
+                    .geom
+                    .image
+                    .anchor_y
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
 
             // A data-space extent spans anchor→far edge; an absolute one is
@@ -536,7 +546,12 @@ impl Geom for ImageGeom {
                 opacity_ch,
                 opacity_scale,
                 i,
-                ctx.theme.plot.geom.image.opacity,
+                ctx.theme
+                    .plot
+                    .geom
+                    .image
+                    .opacity
+                    .unwrap_or(crate::plot::theme::DEFAULT_IMAGE_OPACITY),
             )
             .clamp(0.0, 1.0) as f32;
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
@@ -1478,9 +1493,9 @@ mod tests {
 
         let mut theme = crate::plot::theme::Theme::default();
         theme.plot.geom.image.sampling = Sampling::Nearest;
-        theme.plot.geom.image.opacity = 0.25;
+        theme.plot.geom.image.opacity = Some(0.25);
         theme.plot.geom.image.fit = ImageFit::Contain;
-        theme.plot.geom.image.anchor_y = 0.0;
+        theme.plot.geom.image.anchor_y = Some(0.0);
 
         let mut scene = RecordingScene::new();
         g.draw(

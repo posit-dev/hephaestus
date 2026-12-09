@@ -307,7 +307,12 @@ impl Geom for SegmentGeom {
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.plot.geom.segment.linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .segment
+                    .linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
             let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
             if !linewidth_px.is_finite() || linewidth_px <= 0.0 {
@@ -485,7 +490,11 @@ impl Geom for SegmentGeom {
                 xform,
                 pick,
                 ctx.shapes,
-                ctx.theme.plot.geom.marker_outline_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .marker_outline_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                 ctx.dpi,
             );
 

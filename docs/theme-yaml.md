@@ -44,6 +44,57 @@ concrete `Theme` by merging the part over a base:
 - `extends: <path>` → merged over another theme file (relative to the
   extending file), resolved recursively. Cycles are a load error.
 
+### Declaring completeness: `complete: true`
+
+The merge over the base is what makes sparse files convenient — and
+what couples them to it: any value a file leaves unset is taken from
+`Theme::default()`, so the file's rendering drifts if the built-in
+default ever changes. A document that wants no such coupling declares
+it with one top-level key:
+
+```yaml
+complete: true
+```
+
+With the flag set, the file merges over the **null theme**
+(`Theme::null()`) instead of `Theme::default()`. The null theme is
+the empty theme: every slot `Inherit`, every root-element field
+unset, margins / paddings / gaps zeroed, geom and legend defaults
+unset, and a grayscale palette (white paper, black ink, neutral gray
+accent) with no named colors. Omission therefore genuinely means
+"no opinion" — an unmentioned slot is `Inherit` and cascades to the
+file's own root elements, and an unmentioned numeric field reads its
+documented format constant at draw time: the element types'
+`*_concrete_defaults()` safety nets, the geom `DEFAULT_*` constants
+(`DEFAULT_POINT_SIZE_PT`, `DEFAULT_LINEWIDTH_PT`, …), and the legend
+`DEFAULT_KEY_SIZE` / `DEFAULT_BAR_*` constants. The rendered output
+depends only on the file and those constants — never on a built-in
+variant's current settings, so the theme is sealed against drift when
+the defaults evolve. `complete` is mutually exclusive with
+`extends` — a complete theme consults no base, and its cascade
+parents are all inside the file.
+
+Two consequences worth internalizing:
+
+- **A minimal complete file is valid and useful.** Roots plus a
+  palette is a real theme: chrome inherits the roots, points render
+  at the format's 5pt default, legend key cells at 1.2 × the root
+  text lineheight. What you don't say, the constants say.
+- **What the constants say is fixed, not styled.** A complete file
+  that wants ggplot2's look must set the panel fill, the key swatch
+  size and so on itself — nothing answers "what would
+  `Theme::default()` do here" anymore. The exporter emits every
+  field explicitly, so an `export_theme` document round-trips over
+  the null base unchanged and is the practical starting point for a
+  hand-tuned complete theme.
+
+A related spelling note: the numeric geom / legend fields are the
+ones whose "no opinion" is a *constant* rather than an inheritance —
+and since a complete file has no base to clear, `field: null` on them
+simply means the same as omission (unset → constant). Against a
+built-in base the same spelling actively resets the field back to the
+constant, which is how a diff export expresses it.
+
 ### Format version
 
 A document may declare the format it is written against with one
@@ -212,8 +263,12 @@ built-ins like `classic()` (unpinned table text colors) and `void()`
 
 Resets apply everywhere a sparse `Option` field parses: the element
 fields (`size`, `color`, `font.weight`, …), the typed axis fields
-(`tick_length`, `title_location`, …), table cell `padding`, and the
-geom-default colors. Three spots merge rather than replace on load
+(`tick_length`, `title_location`, …), table cell `padding`, the
+geom-default colors, and the geom / legend numeric fields whose unset
+state is a format constant rather than an inheritance (`size`,
+`width`, `anchor_x`, `opacity`, the legend `key` / `bar` dimensions,
+…). For those a reset reads "no opinion — read the draw-time
+constant," which is also what a diff export emits for them. Three spots merge rather than replace on load
 and so take no reset: a `RectElement`'s per-side border arrays (a set
 array replaces wholesale and round-trips; clearing the whole array has
 no spelling), a `FontSpec`'s `features` / `variations` lists (per-tag

@@ -452,6 +452,38 @@ pub struct TableTheme {
     pub spanner_gap: Length,
 }
 
+impl TableTheme {
+    /// The null table theme: every cell layer and rule `Inherit`,
+    /// paddings and the spanner gap zeroed. Cells render their text
+    /// alone — no fills, no rules — resolved through the root
+    /// elements and the concrete defaults. The table half of
+    /// [`Theme::null`](super::theme::Theme::null).
+    pub fn null() -> Self {
+        Self {
+            title: Element::Inherit,
+            subtitle: Element::Inherit,
+            caption: Element::Inherit,
+            footnote: Element::Inherit,
+            heading: TableHeading::default(),
+            body: Alternating::default(),
+            columns: Alternating::default(),
+            stub: TableCellTheme::default(),
+            row_group: TableCellTheme::default(),
+            summary: TableCellTheme::default(),
+            grand_summary: TableCellTheme::default(),
+            rules: TableRules::default(),
+            cell_padding: Margin::ZERO,
+            title_padding: Margin::ZERO,
+            subtitle_padding: Margin::ZERO,
+            caption_padding: Margin::ZERO,
+            footnote_padding: Margin::ZERO,
+            halign: super::element::HAlign::default(),
+            valign: super::element::VAlign::default(),
+            spanner_gap: Length::Abs(0.0),
+        }
+    }
+}
+
 /// Sparse mirror of [`TableTheme`] — every field is optional. Applied
 /// through [`ThemePart`](super::theme::ThemePart) for per-`Table`
 /// overrides merged on top of the composition's theme at render time,

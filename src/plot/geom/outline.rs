@@ -72,7 +72,9 @@ impl<'a> From<&'a LineDefaults> for OutlineDefaults<'a> {
     fn from(d: &'a LineDefaults) -> Self {
         OutlineDefaults {
             stroke: d.stroke.as_ref(),
-            linewidth_pt: d.linewidth_pt,
+            linewidth_pt: d
+                .linewidth_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             cap: d.cap,
             join: d.join,
         }
@@ -83,7 +85,9 @@ impl<'a> From<&'a ShapeDefaults> for OutlineDefaults<'a> {
     fn from(d: &'a ShapeDefaults) -> Self {
         OutlineDefaults {
             stroke: d.stroke.as_ref(),
-            linewidth_pt: d.linewidth_pt,
+            linewidth_pt: d
+                .linewidth_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             cap: d.cap,
             join: d.join,
         }
@@ -466,7 +470,11 @@ pub(crate) fn draw_polygon_fill_and_stroke(
             spec.xform,
             spec.pick,
             ctx.shapes,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             ctx.dpi,
         );
     }
@@ -1087,7 +1095,7 @@ mod tests {
         let ctx = GeomContext::new(Rect::new(0.0, 0.0, 100.0, 100.0), 96.0, &shapes, &resolver);
         let defaults = ShapeDefaults {
             stroke: Some(ThemeColor::Ink),
-            linewidth_pt: 3.0,
+            linewidth_pt: Some(3.0),
             cap: Cap::Round,
             join: Join::Bevel,
             ..ShapeDefaults::default()
@@ -1133,6 +1141,11 @@ mod tests {
         // Curve A keeps the unsuffixed bindings.
         let curve_a = spec_for(&ctx, &defaults, &map).expect("curve A stroke draws");
         assert_eq!(curve_a.stroke_color, red);
-        assert_eq!(curve_a.linewidth_pt, defaults.linewidth_pt);
+        assert_eq!(
+            curve_a.linewidth_pt,
+            defaults
+                .linewidth_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT)
+        );
     }
 }

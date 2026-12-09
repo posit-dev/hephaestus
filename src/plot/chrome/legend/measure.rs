@@ -176,8 +176,20 @@ impl LegendMeasure {
 
         let body = match &legend.body {
             LegendBody::Stack(stack) if stack.binned => {
-                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0, anchors), dpi);
-                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0, anchors), dpi);
+                let key_w_floor = pt_to_px(
+                    lt.key
+                        .width
+                        .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
+                        .resolve(0.0, anchors),
+                    dpi,
+                );
+                let key_h_floor = pt_to_px(
+                    lt.key
+                        .height
+                        .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
+                        .resolve(0.0, anchors),
+                    dpi,
+                );
                 // One row per bin, sized from the bin midpoint — the
                 // value `render_binned_stack_body` resolves its keys
                 // at — so reserved bar length and thickness match the
@@ -210,8 +222,20 @@ impl LegendMeasure {
                 // LabelMeasure (natural single-line width / height).
                 // The grid's Auto tracks resolve to content, giving
                 // per-row auto sizing with cross-axis uniformity.
-                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0, anchors), dpi);
-                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0, anchors), dpi);
+                let key_w_floor = pt_to_px(
+                    lt.key
+                        .width
+                        .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
+                        .resolve(0.0, anchors),
+                    dpi,
+                );
+                let key_h_floor = pt_to_px(
+                    lt.key
+                        .height
+                        .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
+                        .resolve(0.0, anchors),
+                    dpi,
+                );
                 let horizontal = matches!(
                     cardinal_side(legend.side),
                     LegendSide::Top | LegendSide::Bottom
@@ -266,7 +290,13 @@ impl LegendMeasure {
                 }
             }
             LegendBody::Colorbar(spec) => BodyMeasure::Colorbar {
-                bar_thickness_px: pt_to_px(lt.bar.width.resolve(0.0, anchors), dpi),
+                bar_thickness_px: pt_to_px(
+                    lt.bar
+                        .width
+                        .unwrap_or(crate::plot::theme::DEFAULT_BAR_WIDTH)
+                        .resolve(0.0, anchors),
+                    dpi,
+                ),
                 samples: spec.samples.max(2),
             },
         };
@@ -801,6 +831,7 @@ mod tests {
                 .legend
                 .key
                 .height
+                .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
                 .resolve(0.0, crate::plot::theme::LengthAnchors::from_theme(&theme)),
             dpi_96(),
         );

@@ -66,13 +66,23 @@ pub(super) fn swatch_dim_for(
 ) -> (f64, f64) {
     match kind {
         LegendKey::Point => {
-            let size_px = pt_to_px(peak.size_pt.unwrap_or(geom.point.size_pt), dpi);
+            let size_px = pt_to_px(
+                peak.size_pt
+                    .or(geom.point.size_pt)
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
+                dpi,
+            );
             let shape = peak.shape.as_deref().and_then(|name| shapes.get(name));
             let (half_w, half_h) = rotate_half_extents(shape_half_extents(shape), peak.angle);
             // The outline straddles the path, so it adds half its
             // width on each side of the marker's own bbox.
             let outline = match point_paints(peak, geom, shape).1 {
-                true => pt_to_px(peak.linewidth_pt.unwrap_or(geom.point.stroke_width_pt), dpi),
+                true => pt_to_px(
+                    peak.linewidth_pt
+                        .or(geom.point.stroke_width_pt)
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    dpi,
+                ),
                 false => 0.0,
             };
             (
@@ -81,7 +91,10 @@ pub(super) fn swatch_dim_for(
             )
         }
         LegendKey::Line => {
-            let lw_pt = peak.linewidth_pt.unwrap_or(geom.line.linewidth_pt);
+            let lw_pt = peak
+                .linewidth_pt
+                .or(geom.line.linewidth_pt)
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
             let lw = pt_to_px(lw_pt, dpi);
             let cap_body = match peak.cap.unwrap_or(geom.line.cap) {
                 Cap::Butt => 0.0,
@@ -103,7 +116,12 @@ pub(super) fn swatch_dim_for(
             // The border is inset to sit inside the cell, so the cell
             // only has to be wide enough to hold it.
             let lw = match rect_paints(peak, geom).1 {
-                true => pt_to_px(peak.linewidth_pt.unwrap_or(geom.rect.linewidth_pt), dpi),
+                true => pt_to_px(
+                    peak.linewidth_pt
+                        .or(geom.rect.linewidth_pt)
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    dpi,
+                ),
                 false => 0.0,
             };
             (lw, lw)
@@ -121,8 +139,11 @@ pub(super) fn swatch_dim_for(
             // its width on each side of the text box.
             let outline = match text_paints_outline(peak, geom) {
                 true => pt_to_px(
-                    peak.text_linewidth_pt
-                        .unwrap_or(geom.text.text_linewidth_pt),
+                    peak.text_linewidth_pt.unwrap_or(
+                        geom.text
+                            .text_linewidth_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    ),
                     dpi,
                 ),
                 false => 0.0,
@@ -141,7 +162,10 @@ fn text_key_run(
     geom: &crate::plot::theme::GeomTheme,
     rich: Option<&RichChrome>,
 ) -> Option<ChromeRun> {
-    let size_pt = resolved.size_pt.unwrap_or(geom.text.size_pt);
+    let size_pt = resolved
+        .size_pt
+        .or(geom.text.size_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_TEXT_GEOM_SIZE_PT);
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
@@ -150,7 +174,12 @@ fn text_key_run(
         return None;
     }
     let mut style = TextStyle::new(size_pt as f32)
-        .weight(resolved.weight.unwrap_or(geom.text.weight))
+        .weight(
+            resolved
+                .weight
+                .or(geom.text.weight)
+                .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
+        )
         .italic(resolved.italic.unwrap_or(false))
         .tracking(resolved.tracking.unwrap_or(geom.text.tracking) as f32)
         .underline(resolved.underline.unwrap_or(geom.text.underline))
@@ -355,7 +384,10 @@ fn render_point(
     geom: &crate::plot::theme::GeomTheme,
     palette: &crate::plot::theme::Palette,
 ) {
-    let size_pt = resolved.size_pt.unwrap_or(geom.point.size_pt);
+    let size_pt = resolved
+        .size_pt
+        .or(geom.point.size_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT);
     let size_px = pt_to_px(size_pt, dpi);
     // A degenerate size collapses the marker to nothing; bail before
     // it can divide the stroke width. Matches `PointGeom`'s guard.
@@ -405,7 +437,10 @@ fn render_point(
     let fill_color = fill.map(|c| Brush::Solid(with_opacity(c, resolved.fill_opacity)));
     let stroke_brush = stroke_color.map(|c| Brush::Solid(with_opacity(c, resolved.stroke_opacity)));
     let stroke_width_px = pt_to_px(
-        resolved.linewidth_pt.unwrap_or(geom.point.stroke_width_pt),
+        resolved
+            .linewidth_pt
+            .or(geom.point.stroke_width_pt)
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
         dpi,
     );
     // Path-backed shapes draw under `Affine::scale(size_px)`, so the
@@ -546,7 +581,10 @@ fn render_line(
         }),
         resolved.stroke_opacity,
     );
-    let lw_pt = resolved.linewidth_pt.unwrap_or(geom.line.linewidth_pt);
+    let lw_pt = resolved
+        .linewidth_pt
+        .or(geom.line.linewidth_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
     let lw_px = pt_to_px(lw_pt, dpi);
     let cap = resolved.cap.unwrap_or(geom.line.cap);
     let join = resolved.join.unwrap_or(geom.line.join);
@@ -583,7 +621,15 @@ fn render_line(
         xform: Affine::IDENTITY,
         corner_rounding: None,
     };
-    draw_curve_outline(scene, shapes, dpi, geom.marker_outline_pt, &[p0, p1], &spec);
+    draw_curve_outline(
+        scene,
+        shapes,
+        dpi,
+        geom.marker_outline_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+        &[p0, p1],
+        &spec,
+    );
 }
 
 /// Translate a key's endpoint-marker aesthetics into the geoms'
@@ -637,7 +683,10 @@ fn render_rect(
                 .unwrap_or(palette.ink),
             resolved.stroke_opacity,
         );
-        let lw_pt = resolved.linewidth_pt.unwrap_or(geom.rect.linewidth_pt);
+        let lw_pt = resolved
+            .linewidth_pt
+            .or(geom.rect.linewidth_pt)
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
         let lw = pt_to_px(lw_pt, dpi);
         let inset = (lw * 0.5)
             .min((cell.x1 - cell.x0) * 0.5)
@@ -740,9 +789,11 @@ fn text_key_outline(
         .or_else(|| geom.text.text_stroke.as_ref().map(|c| c.resolve(palette)))
         .unwrap_or(palette.ink);
     let width_px = pt_to_px(
-        resolved
-            .text_linewidth_pt
-            .unwrap_or(geom.text.text_linewidth_pt),
+        resolved.text_linewidth_pt.unwrap_or(
+            geom.text
+                .text_linewidth_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+        ),
         dpi,
     );
     match width_px.is_finite() && width_px > 0.0 {

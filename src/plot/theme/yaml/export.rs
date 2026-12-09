@@ -1140,10 +1140,10 @@ fn emit_legend_fields(w: &mut Writer, legend: &LegendTheme, base: &LegendTheme, 
             emit_rect_element,
         );
         if full || legend.key.width != base.key.width {
-            w.scalar("width", &fmt_length(legend.key.width));
+            w.scalar("width", &opt_length(&legend.key.width));
         }
         if full || legend.key.height != base.key.height {
-            w.scalar("height", &fmt_length(legend.key.height));
+            w.scalar("height", &opt_length(&legend.key.height));
         }
         if full || legend.key.spacing != base.key.spacing {
             w.scalar("spacing", &fmt_length(legend.key.spacing));
@@ -1153,10 +1153,10 @@ fn emit_legend_fields(w: &mut Writer, legend: &LegendTheme, base: &LegendTheme, 
     if full || legend.bar != base.bar {
         let opened = w.open_map("bar");
         if full || legend.bar.length != base.bar.length {
-            w.scalar("length", &fmt_length(legend.bar.length));
+            w.scalar("length", &opt_length(&legend.bar.length));
         }
         if full || legend.bar.width != base.bar.width {
-            w.scalar("width", &fmt_length(legend.bar.width));
+            w.scalar("width", &opt_length(&legend.bar.width));
         }
         emit_slot(
             w,
@@ -1181,6 +1181,39 @@ fn geom_color(color: &Option<ThemeColor>) -> String {
     }
 }
 
+/// An optional pt scalar: the value with its unit, or `null` —
+/// clear back to the draw-time format constant — when unset.
+fn opt_pt(v: &Option<f64>) -> String {
+    match v {
+        Some(v) => format!("{}pt", fmt_num(*v)),
+        None => "null".to_string(),
+    }
+}
+
+/// An optional unitless-number scalar, same convention as [`opt_pt`].
+fn opt_num(v: &Option<f64>) -> String {
+    match v {
+        Some(v) => fmt_num(*v),
+        None => "null".to_string(),
+    }
+}
+
+/// An optional length scalar, same convention as [`opt_pt`].
+fn opt_length(v: &Option<Length>) -> String {
+    match v {
+        Some(v) => fmt_length(*v),
+        None => "null".to_string(),
+    }
+}
+
+/// An optional font-weight scalar, same convention as [`opt_pt`].
+fn opt_weight(v: &Option<u16>) -> String {
+    match v {
+        Some(v) => weight_str(*v),
+        None => "null".to_string(),
+    }
+}
+
 /// The `plot.geom` map: every geom's concrete defaults, per field in
 /// diff mode.
 fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
@@ -1190,10 +1223,16 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
         if full || d != &base.point {
             let opened = w.open_map("point");
             if full || d.size_pt != base.point.size_pt {
-                w.scalar("size", &format!("{}pt", fmt_num(d.size_pt)));
+                w.scalar("size", &opt_pt(&d.size_pt));
             }
             if full || d.shape != base.point.shape {
-                w.scalar("shape", &yaml_str(&d.shape));
+                w.scalar(
+                    "shape",
+                    &d.shape
+                        .as_deref()
+                        .map(yaml_str)
+                        .unwrap_or_else(|| "null".to_string()),
+                );
             }
             if full || d.fill != base.point.fill {
                 w.scalar("fill", &geom_color(&d.fill));
@@ -1202,7 +1241,7 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
                 w.scalar("stroke", &geom_color(&d.stroke));
             }
             if full || d.stroke_width_pt != base.point.stroke_width_pt {
-                w.scalar("stroke_width", &format!("{}pt", fmt_num(d.stroke_width_pt)));
+                w.scalar("stroke_width", &opt_pt(&d.stroke_width_pt));
             }
             w.close_map("point", opened, Empty::Emit);
         }
@@ -1239,13 +1278,13 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
         if full || d != b {
             let opened = w.open_map(key);
             if full || d.size_pt != b.size_pt {
-                w.scalar("size", &format!("{}pt", fmt_num(d.size_pt)));
+                w.scalar("size", &opt_pt(&d.size_pt));
             }
             if full || d.anchor_x != b.anchor_x {
-                w.scalar("anchor_x", &fmt_num(d.anchor_x));
+                w.scalar("anchor_x", &opt_num(&d.anchor_x));
             }
             if full || d.anchor_y != b.anchor_y {
-                w.scalar("anchor_y", &fmt_num(d.anchor_y));
+                w.scalar("anchor_y", &opt_num(&d.anchor_y));
             }
             emit_text_geom_fields(
                 w,
@@ -1261,10 +1300,10 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
         if full || d != &base.text_fit {
             let opened = w.open_map("text_fit");
             if full || d.min_font_pt != base.text_fit.min_font_pt {
-                w.scalar("min_font", &format!("{}pt", fmt_num(d.min_font_pt)));
+                w.scalar("min_font", &opt_pt(&d.min_font_pt));
             }
             if full || d.max_font_pt != base.text_fit.max_font_pt {
-                w.scalar("max_font", &format!("{}pt", fmt_num(d.max_font_pt)));
+                w.scalar("max_font", &opt_pt(&d.max_font_pt));
             }
             emit_text_geom_fields(
                 w,
@@ -1280,10 +1319,10 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
         if full || d != &base.image {
             let opened = w.open_map("image");
             if full || d.anchor_x != base.image.anchor_x {
-                w.scalar("anchor_x", &fmt_num(d.anchor_x));
+                w.scalar("anchor_x", &opt_num(&d.anchor_x));
             }
             if full || d.anchor_y != base.image.anchor_y {
-                w.scalar("anchor_y", &fmt_num(d.anchor_y));
+                w.scalar("anchor_y", &opt_num(&d.anchor_y));
             }
             if full || d.fit != base.image.fit {
                 w.scalar("fit", fit_name(d.fit));
@@ -1292,16 +1331,13 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
                 w.scalar("sampling", sampling_name(d.sampling));
             }
             if full || d.opacity != base.image.opacity {
-                w.scalar("opacity", &fmt_num(d.opacity));
+                w.scalar("opacity", &opt_num(&d.opacity));
             }
             w.close_map("image", opened, Empty::Emit);
         }
     }
     if full || geom.marker_outline_pt != base.marker_outline_pt {
-        w.scalar(
-            "marker_outline",
-            &format!("{}pt", fmt_num(geom.marker_outline_pt)),
-        );
+        w.scalar("marker_outline", &opt_pt(&geom.marker_outline_pt));
     }
     w.close_map("geom", opened, Empty::Omit);
 }
@@ -1312,7 +1348,7 @@ fn emit_line_defaults(w: &mut Writer, d: &LineDefaults, b: &LineDefaults, full: 
         w.scalar("stroke", &geom_color(&d.stroke));
     }
     if full || d.linewidth_pt != b.linewidth_pt {
-        w.scalar("width", &format!("{}pt", fmt_num(d.linewidth_pt)));
+        w.scalar("width", &opt_pt(&d.linewidth_pt));
     }
     if full || d.cap != b.cap {
         w.scalar("cap", cap_name(d.cap));
@@ -1332,7 +1368,7 @@ fn emit_shape_defaults(w: &mut Writer, d: &ShapeDefaults, b: &ShapeDefaults, ful
         w.scalar("stroke", &geom_color(&d.stroke));
     }
     if full || d.linewidth_pt != b.linewidth_pt {
-        w.scalar("width", &format!("{}pt", fmt_num(d.linewidth_pt)));
+        w.scalar("width", &opt_pt(&d.linewidth_pt));
     }
     if full || d.cap != b.cap {
         w.scalar("cap", cap_name(d.cap));
@@ -1345,16 +1381,16 @@ fn emit_shape_defaults(w: &mut Writer, d: &ShapeDefaults, b: &ShapeDefaults, ful
 /// Read-only views onto the fields `TextDefaults` and
 /// `TextFitDefaults` share, so one emitter covers both.
 struct TextGeomFieldsRef<'a> {
-    weight: &'a u16,
+    weight: &'a Option<u16>,
     fill: &'a Option<ThemeColor>,
     bg_fill: &'a Option<ThemeColor>,
     bg_stroke: &'a Option<ThemeColor>,
-    bg_linewidth_pt: &'a f64,
+    bg_linewidth_pt: &'a Option<f64>,
     tracking: &'a f64,
     underline: &'a bool,
     strikethrough: &'a bool,
     text_stroke: &'a Option<ThemeColor>,
-    text_linewidth_pt: &'a f64,
+    text_linewidth_pt: &'a Option<f64>,
     markdown: &'a bool,
 }
 
@@ -1395,7 +1431,7 @@ impl<'a> TextGeomFieldsRef<'a> {
 /// The fields `TextDefaults` and `TextFitDefaults` share.
 fn emit_text_geom_fields(w: &mut Writer, d: &TextGeomFieldsRef, b: &TextGeomFieldsRef, full: bool) {
     if full || d.weight != b.weight {
-        w.scalar("weight", &weight_str(*d.weight));
+        w.scalar("weight", &opt_weight(d.weight));
     }
     if full || d.fill != b.fill {
         w.scalar("fill", &geom_color(d.fill));
@@ -1407,10 +1443,7 @@ fn emit_text_geom_fields(w: &mut Writer, d: &TextGeomFieldsRef, b: &TextGeomFiel
         w.scalar("bg_stroke", &geom_color(d.bg_stroke));
     }
     if full || d.bg_linewidth_pt != b.bg_linewidth_pt {
-        w.scalar(
-            "bg_linewidth",
-            &format!("{}pt", fmt_num(*d.bg_linewidth_pt)),
-        );
+        w.scalar("bg_linewidth", &opt_pt(d.bg_linewidth_pt));
     }
     if full || d.tracking != b.tracking {
         w.scalar("tracking", &fmt_num(*d.tracking));
@@ -1425,10 +1458,7 @@ fn emit_text_geom_fields(w: &mut Writer, d: &TextGeomFieldsRef, b: &TextGeomFiel
         w.scalar("text_stroke", &geom_color(d.text_stroke));
     }
     if full || d.text_linewidth_pt != b.text_linewidth_pt {
-        w.scalar(
-            "text_linewidth",
-            &format!("{}pt", fmt_num(*d.text_linewidth_pt)),
-        );
+        w.scalar("text_linewidth", &opt_pt(d.text_linewidth_pt));
     }
     if full || d.markdown != b.markdown {
         w.scalar("markdown", &d.markdown.to_string());

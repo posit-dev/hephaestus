@@ -453,14 +453,26 @@ impl Geom for TextPathGeom {
                 size_ch,
                 size_scale,
                 i0,
-                ctx.theme.plot.geom.text_path.size_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_path
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_TEXT_GEOM_SIZE_PT),
             );
             if !size_pt.is_finite() || size_pt <= 0.0 {
                 continue;
             }
             let weight = resolve_number_channel(weight_ch, weight_scale, i0)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.plot.geom.text_path.weight);
+                .unwrap_or(
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text_path
+                        .weight
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
+                );
             let italic = resolve_italic(italic_ch, italic_scale, i0);
             let family = resolve_str_opt(family_ch, family_scale, i0);
             let tracking = resolve_number_channel_or(
@@ -499,7 +511,12 @@ impl Geom for TextPathGeom {
                 text_linewidth_scale,
                 i0,
                 size_pt,
-                ctx.theme.plot.geom.text_path.text_linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_path
+                    .text_linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
             let outline_stroke = match (text_stroke_color, text_linewidth_pt) {
                 (Some(col), pt) if pt > 0.0 => {

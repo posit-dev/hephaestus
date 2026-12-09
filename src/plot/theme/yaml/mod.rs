@@ -7,7 +7,11 @@
 //! same reset). Loading merges the file over a base —
 //! `Theme::default()` when the file has no `extends` key, a built-in
 //! variant or another file when it does — baking the cascade in as it
-//! goes, since the base is right there.
+//! goes, since the base is right there. A file declaring
+//! `complete: true` merges over [`Theme::null`] instead: nothing is
+//! inherited from a built-in variant, and anything the file leaves
+//! unset resolves against the format's documented constants at draw
+//! time.
 //!
 //! The YAML parsing is `serde_yaml`'s; the color / length / margin /
 //! linetype micro-grammars are hand-written in [`scalar`].
@@ -34,7 +38,7 @@ use error::Result;
 use value::Map;
 
 use super::{
-    AxisTheme, Element, GeomTheme, LegendTheme, LineElement, Palette, PalettePart, PerAxis,
+    AxisTheme, Element, GeomTheme, LegendTheme, Length, LineElement, Palette, PalettePart, PerAxis,
     PerChannel, PlotTheme, Sided, Theme, ThemeColor,
 };
 
@@ -277,7 +281,8 @@ fn load_value(
             ));
         }
     }
-    let mut theme = resolve_base(&mut map, dir, stack, names, resolver)?;
+    let complete = map.take_bool("complete")?.unwrap_or(false);
+    let mut theme = resolve_base(&mut map, dir, stack, names, resolver, complete)?;
     for key in ["name", "description", "version"] {
         if let Some(v) = map.take(key)? {
             let s = meta_string(v, key)?;
@@ -290,7 +295,13 @@ fn load_value(
             }
         }
     }
-    apply_palette(&mut theme, &mut map)?;
+    apply_sections(&mut theme, &mut map)?;
+    Ok(theme)
+}
+
+/// Apply every theme section the file sets.
+fn apply_sections(theme: &mut Theme, map: &mut Map) -> Result<()> {
+    apply_palette(theme, map)?;
     let palette = theme.palette.clone();
 
     if let Some(v) = map.take("text")? {
@@ -354,7 +365,7 @@ fn load_value(
         theme.locale = crate::scales::Locale::from(s.to_string());
     }
     if let Some(v) = map.take("rich_text")? {
-        rich::parse_rich_text(&mut theme, v, &palette)?;
+        rich::parse_rich_text(theme, v, &palette)?;
     }
     if let Some(v) = map.take("plot")? {
         parse_plot(&mut theme.plot, v, &palette)?;
@@ -363,7 +374,7 @@ fn load_value(
         table::parse_table(&mut theme.table, v, &palette)?;
     }
     map.finish()?;
-    Ok(theme)
+    Ok(())
 }
 
 /// Parse a value that must be a map (the root elements are not
@@ -378,19 +389,34 @@ fn parse_required_map<T: element::Resettable>(
     parse(&mut map, palette, path)
 }
 
-/// The base theme a file merges over: `Theme::default()` with no
-/// `extends` key, a built-in variant by name, a host-registry theme
-/// by `@name`, or another file by path.
+/// The base theme a file merges over: with no `extends` key,
+/// `Theme::default()` — or `Theme::null()` when the file declares
+/// `complete: true` — a built-in variant by name, a host-registry
+/// theme by `@name`, or another file by path.
 fn resolve_base(
     map: &mut Map,
     dir: &Path,
     stack: &mut Vec<PathBuf>,
     names: &mut Vec<String>,
     resolver: Option<Resolver>,
+    complete: bool,
 ) -> Result<Theme> {
     let Some(extends) = map.take("extends")? else {
-        return Ok(Theme::default());
+        // A complete theme merges over the null theme: nothing is
+        // inherited from a built-in variant, and unset fields resolve
+        // against the format's documented constants at draw time.
+        return Ok(if complete {
+            Theme::null()
+        } else {
+            Theme::default()
+        });
     };
+    if complete {
+        return Err(ThemeYamlError::at(
+            "complete",
+            "`complete: true` forbids `extends` — a complete theme consults no base",
+        ));
+    }
     let name = value::as_str(extends, "extends")?;
     let builtin: Option<fn() -> Theme> = match name {
         "default" => Some(Theme::default),
@@ -539,7 +565,6 @@ fn apply_palette(theme: &mut Theme, map: &mut Map) -> Result<()> {
         }
         check_reference_cycles(&effective)?;
     }
-
     // `named`'s own keys are color names — open-ended — but the
     // palette map itself is closed.
     pmap.finish()?;
@@ -1171,11 +1196,11 @@ fn parse_legend_fields(
                     element::parse_rect_element,
                 )?;
             }
-            if let Some(w) = key.take("width")? {
-                legend.key.width = scalar::parse_length(w, &format!("{kpath}.width"))?;
+            if let Some(w) = take_opt_length(&mut key, "width", &kpath)? {
+                legend.key.width = w;
             }
-            if let Some(h) = key.take("height")? {
-                legend.key.height = scalar::parse_length(h, &format!("{kpath}.height"))?;
+            if let Some(h) = take_opt_length(&mut key, "height", &kpath)? {
+                legend.key.height = h;
             }
             if let Some(s) = key.take("spacing")? {
                 legend.key.spacing = scalar::parse_length(s, &format!("{kpath}.spacing"))?;
@@ -1189,11 +1214,11 @@ fn parse_legend_fields(
             legend.bar.frame = Element::Blank;
         } else {
             let mut bar = Map::track(&bpath, v)?;
-            if let Some(l) = bar.take("length")? {
-                legend.bar.length = scalar::parse_length(l, &format!("{bpath}.length"))?;
+            if let Some(l) = take_opt_length(&mut bar, "length", &bpath)? {
+                legend.bar.length = l;
             }
-            if let Some(w) = bar.take("width")? {
-                legend.bar.width = scalar::parse_length(w, &format!("{bpath}.width"))?;
+            if let Some(w) = take_opt_length(&mut bar, "width", &bpath)? {
+                legend.bar.width = w;
             }
             if let Some(f) = bar.take("frame")? {
                 merge_slot(
@@ -1266,6 +1291,52 @@ fn take_geom_color(
     }
 }
 
+/// A tri-state pt field on a geom or legend default: key absent
+/// leaves the base, `null` sets `None` (the draw-time format
+/// constant reads through), a value sets `Some`.
+fn take_opt_pt(map: &mut Map, key: &str, path: &str) -> Result<Option<Option<f64>>> {
+    match map.take_resettable(key)? {
+        value::Taken::Absent => Ok(None),
+        value::Taken::Reset => Ok(Some(None)),
+        value::Taken::Value(v) => Ok(Some(Some(scalar::parse_pt(v, &format!("{path}.{key}"))?))),
+    }
+}
+
+/// A tri-state unitless-number field (`anchor_x` / `anchor_y` /
+/// `opacity`), same convention as [`take_opt_pt`].
+fn take_opt_num(map: &mut Map, key: &str, path: &str) -> Result<Option<Option<f64>>> {
+    match map.take_resettable(key)? {
+        value::Taken::Absent => Ok(None),
+        value::Taken::Reset => Ok(Some(None)),
+        value::Taken::Value(v) => Ok(Some(Some(value::as_f64(v, &format!("{path}.{key}"))?))),
+    }
+}
+
+/// A tri-state `Length` field (legend key / bar dimensions), same
+/// convention as [`take_opt_pt`].
+fn take_opt_length(map: &mut Map, key: &str, path: &str) -> Result<Option<Option<Length>>> {
+    match map.take_resettable(key)? {
+        value::Taken::Absent => Ok(None),
+        value::Taken::Reset => Ok(Some(None)),
+        value::Taken::Value(v) => Ok(Some(Some(scalar::parse_length(
+            v,
+            &format!("{path}.{key}"),
+        )?))),
+    }
+}
+
+/// A tri-state font-weight field, same convention as [`take_opt_pt`].
+fn take_opt_weight(map: &mut Map, key: &str, path: &str) -> Result<Option<Option<u16>>> {
+    match map.take_resettable(key)? {
+        value::Taken::Absent => Ok(None),
+        value::Taken::Reset => Ok(Some(None)),
+        value::Taken::Value(v) => Ok(Some(Some(scalar::parse_weight(
+            v,
+            &format!("{path}.{key}"),
+        )?))),
+    }
+}
+
 /// Stroke-only geom defaults (`line`, `segment`, `bspline`).
 fn parse_line_defaults(
     defaults: &mut super::LineDefaults,
@@ -1276,8 +1347,8 @@ fn parse_line_defaults(
     if let Some(c) = take_geom_color(map, "stroke", palette, path)? {
         defaults.stroke = c;
     }
-    if let Some(v) = map.take("width")? {
-        defaults.linewidth_pt = scalar::parse_pt(v, &format!("{path}.width"))?;
+    if let Some(w) = take_opt_pt(map, "width", path)? {
+        defaults.linewidth_pt = w;
     }
     if let Some(v) = map.take("cap")? {
         defaults.cap = scalar::parse_cap(v, &format!("{path}.cap"))?;
@@ -1303,8 +1374,8 @@ fn parse_shape_defaults(
     if let Some(c) = take_geom_color(map, "stroke", palette, path)? {
         defaults.stroke = c;
     }
-    if let Some(v) = map.take("width")? {
-        defaults.linewidth_pt = scalar::parse_pt(v, &format!("{path}.width"))?;
+    if let Some(w) = take_opt_pt(map, "width", path)? {
+        defaults.linewidth_pt = w;
     }
     if let Some(v) = map.take("cap")? {
         defaults.cap = scalar::parse_cap(v, &format!("{path}.cap"))?;
@@ -1323,8 +1394,8 @@ fn parse_text_geom_fields(
     path: &str,
     fields: &mut TextGeomFields,
 ) -> Result<()> {
-    if let Some(v) = map.take("weight")? {
-        *fields.weight = scalar::parse_weight(v, &format!("{path}.weight"))?;
+    if let Some(w) = take_opt_weight(map, "weight", path)? {
+        *fields.weight = w;
     }
     if let Some(c) = take_geom_color(map, "fill", palette, path)? {
         *fields.fill = c;
@@ -1335,8 +1406,8 @@ fn parse_text_geom_fields(
     if let Some(c) = take_geom_color(map, "bg_stroke", palette, path)? {
         *fields.bg_stroke = c;
     }
-    if let Some(v) = map.take("bg_linewidth")? {
-        *fields.bg_linewidth_pt = scalar::parse_pt(v, &format!("{path}.bg_linewidth"))?;
+    if let Some(w) = take_opt_pt(map, "bg_linewidth", path)? {
+        *fields.bg_linewidth_pt = w;
     }
     if let Some(v) = map.take("tracking")? {
         *fields.tracking = value::as_f64(v, &format!("{path}.tracking"))?;
@@ -1350,8 +1421,8 @@ fn parse_text_geom_fields(
     if let Some(c) = take_geom_color(map, "text_stroke", palette, path)? {
         *fields.text_stroke = c;
     }
-    if let Some(v) = map.take("text_linewidth")? {
-        *fields.text_linewidth_pt = scalar::parse_pt(v, &format!("{path}.text_linewidth"))?;
+    if let Some(w) = take_opt_pt(map, "text_linewidth", path)? {
+        *fields.text_linewidth_pt = w;
     }
     if let Some(v) = map.take("markdown")? {
         *fields.markdown = scalar::parse_bool(v, &format!("{path}.markdown"))?;
@@ -1362,16 +1433,16 @@ fn parse_text_geom_fields(
 /// Mutable views onto the fields `TextDefaults` and `TextFitDefaults`
 /// share, so one parser covers both.
 struct TextGeomFields<'a> {
-    weight: &'a mut u16,
+    weight: &'a mut Option<u16>,
     fill: &'a mut Option<ThemeColor>,
     bg_fill: &'a mut Option<ThemeColor>,
     bg_stroke: &'a mut Option<ThemeColor>,
-    bg_linewidth_pt: &'a mut f64,
+    bg_linewidth_pt: &'a mut Option<f64>,
     tracking: &'a mut f64,
     underline: &'a mut bool,
     strikethrough: &'a mut bool,
     text_stroke: &'a mut Option<ThemeColor>,
-    text_linewidth_pt: &'a mut f64,
+    text_linewidth_pt: &'a mut Option<f64>,
     markdown: &'a mut bool,
 }
 
@@ -1380,11 +1451,18 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
     if let Some(v) = map.take("point")? {
         let path = "plot.geom.point";
         let mut m = Map::track(path, v)?;
-        if let Some(s) = m.take("size")? {
-            geom.point.size_pt = scalar::parse_pt(s, "plot.geom.point.size")?;
+        if let Some(s) = take_opt_pt(&mut m, "size", path)? {
+            geom.point.size_pt = s;
         }
-        if let Some(s) = m.take_str("shape")? {
-            geom.point.shape = std::sync::Arc::from(s);
+        match m.take_resettable("shape")? {
+            value::Taken::Absent => {}
+            value::Taken::Reset => geom.point.shape = None,
+            value::Taken::Value(s) => {
+                geom.point.shape = Some(std::sync::Arc::from(value::as_str(
+                    s,
+                    "plot.geom.point.shape",
+                )?));
+            }
         }
         if let Some(c) = take_geom_color(&mut m, "fill", palette, path)? {
             geom.point.fill = c;
@@ -1392,8 +1470,8 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
         if let Some(c) = take_geom_color(&mut m, "stroke", palette, path)? {
             geom.point.stroke = c;
         }
-        if let Some(s) = m.take("stroke_width")? {
-            geom.point.stroke_width_pt = scalar::parse_pt(s, "plot.geom.point.stroke_width")?;
+        if let Some(s) = take_opt_pt(&mut m, "stroke_width", path)? {
+            geom.point.stroke_width_pt = s;
         }
         m.finish()?;
     }
@@ -1426,14 +1504,14 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
         if let Some(v) = map.take(key)? {
             let path = format!("plot.geom.{key}");
             let mut m = Map::track(&path, v)?;
-            if let Some(s) = m.take("size")? {
-                defaults.size_pt = scalar::parse_pt(s, &format!("{path}.size"))?;
+            if let Some(s) = take_opt_pt(&mut m, "size", &path)? {
+                defaults.size_pt = s;
             }
-            if let Some(v) = m.take("anchor_x")? {
-                defaults.anchor_x = value::as_f64(v, &format!("{path}.anchor_x"))?;
+            if let Some(x) = take_opt_num(&mut m, "anchor_x", &path)? {
+                defaults.anchor_x = x;
             }
-            if let Some(v) = m.take("anchor_y")? {
-                defaults.anchor_y = value::as_f64(v, &format!("{path}.anchor_y"))?;
+            if let Some(y) = take_opt_num(&mut m, "anchor_y", &path)? {
+                defaults.anchor_y = y;
             }
             let mut fields = TextGeomFields {
                 weight: &mut defaults.weight,
@@ -1456,11 +1534,11 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
         let path = "plot.geom.text_fit";
         let mut m = Map::track(path, v)?;
         let defaults = &mut geom.text_fit;
-        if let Some(s) = m.take("min_font")? {
-            defaults.min_font_pt = scalar::parse_pt(s, "plot.geom.text_fit.min_font")?;
+        if let Some(s) = take_opt_pt(&mut m, "min_font", path)? {
+            defaults.min_font_pt = s;
         }
-        if let Some(s) = m.take("max_font")? {
-            defaults.max_font_pt = scalar::parse_pt(s, "plot.geom.text_fit.max_font")?;
+        if let Some(s) = take_opt_pt(&mut m, "max_font", path)? {
+            defaults.max_font_pt = s;
         }
         let mut fields = TextGeomFields {
             weight: &mut defaults.weight,
@@ -1482,11 +1560,11 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
         let path = "plot.geom.image";
         let mut m = Map::track(path, v)?;
         let defaults = &mut geom.image;
-        if let Some(v) = m.take("anchor_x")? {
-            defaults.anchor_x = value::as_f64(v, "plot.geom.image.anchor_x")?;
+        if let Some(x) = take_opt_num(&mut m, "anchor_x", path)? {
+            defaults.anchor_x = x;
         }
-        if let Some(v) = m.take("anchor_y")? {
-            defaults.anchor_y = value::as_f64(v, "plot.geom.image.anchor_y")?;
+        if let Some(y) = take_opt_num(&mut m, "anchor_y", path)? {
+            defaults.anchor_y = y;
         }
         if let Some(v) = m.take("fit")? {
             defaults.fit = scalar::parse_fit(v, "plot.geom.image.fit")?;
@@ -1494,13 +1572,13 @@ fn parse_geom(geom: &mut GeomTheme, map: &mut Map, palette: &Palette) -> Result<
         if let Some(v) = m.take("sampling")? {
             defaults.sampling = scalar::parse_sampling(v, "plot.geom.image.sampling")?;
         }
-        if let Some(v) = m.take("opacity")? {
-            defaults.opacity = value::as_f64(v, "plot.geom.image.opacity")?;
+        if let Some(o) = take_opt_num(&mut m, "opacity", path)? {
+            defaults.opacity = o;
         }
         m.finish()?;
     }
-    if let Some(v) = map.take("marker_outline")? {
-        geom.marker_outline_pt = scalar::parse_pt(v, "plot.geom.marker_outline")?;
+    if let Some(o) = take_opt_pt(map, "marker_outline", "plot.geom")? {
+        geom.marker_outline_pt = o;
     }
     map.finish()?;
     Ok(())

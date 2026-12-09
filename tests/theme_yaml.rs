@@ -91,8 +91,8 @@ table:
 
     // Geom defaults.
     assert_eq!(theme.plot.geom.point.stroke, Some(ThemeColor::Accent));
-    assert_eq!(theme.plot.geom.point.size_pt, 2.5);
-    assert_eq!(theme.plot.geom.line.linewidth_pt, 1.5);
+    assert_eq!(theme.plot.geom.point.size_pt, Some(2.5));
+    assert_eq!(theme.plot.geom.line.linewidth_pt, Some(1.5));
 
     // The table frame picked up its bottom side.
     let frame = theme.table.rules.body.frame.as_set().unwrap();
@@ -950,4 +950,67 @@ fn api_version_validated() {
     let mut expected = Theme::default();
     quantize_anchors(&mut expected);
     assert_eq!(loaded, expected);
+}
+
+// ─── complete: true ────────────────────────────────────────────────
+
+/// A `complete` document merges over the null theme rather than
+/// `Theme::default()`: slots it never mentions are `Inherit`, its
+/// geom / legend numerics are unset (the draw-time format constants
+/// read through), the palette carries no named colors, and margins
+/// are zeroed.
+#[test]
+fn complete_merges_over_null_theme() {
+    let loaded = load_theme("complete: true\ntext: { size: 12pt }\n").unwrap();
+    let mut expected = Theme::null();
+    expected.text.size_pt = Some(Length::Abs(12.0));
+    assert_eq!(loaded, expected);
+
+    // The null spots, spot-checked: nothing from `Theme::default()`
+    // leaks through.
+    assert!(matches!(loaded.title, Element::Inherit));
+    assert!(loaded.palette.named.is_empty());
+    assert_eq!(loaded.plot.geom.point.fill, None);
+    assert_eq!(loaded.plot.geom.point.size_pt, None);
+    assert_eq!(loaded.plot.legend.key.width, None);
+    assert_eq!(
+        loaded.plot.legend.padding,
+        hephaestus::plot::theme::Margin::ZERO
+    );
+}
+
+/// `complete` consults no base, so it cannot extend one.
+#[test]
+fn complete_rejects_extends() {
+    let err = load_theme("complete: true\nextends: dark\n").unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("`complete: true` forbids `extends`"),
+        "{err}"
+    );
+}
+
+/// The full export of the default theme spells every field
+/// explicitly, so it round-trips over the null base too: sealing it
+/// with `complete: true` reproduces the theme exactly.
+#[test]
+fn complete_exported_default_round_trips() {
+    let yaml = format!(
+        "complete: true\n{}",
+        hephaestus::plot::theme::export_theme(&Theme::default())
+    );
+    let loaded = load_theme(&yaml).unwrap();
+    let mut expected = Theme::default();
+    quantize_anchors(&mut expected);
+    assert_eq!(loaded, expected);
+}
+
+/// `complete: false` keeps the merge over `Theme::default()`.
+#[test]
+fn complete_false_is_a_no_op() {
+    let theme = load_theme("complete: false\ntext: { size: 12pt }\n").unwrap();
+    assert_eq!(theme.text.size_pt, Some(Length::Abs(12.0)));
+    // Default-theme values still fill the gaps.
+    assert!(matches!(theme.title, Element::Set(_)));
+    assert!(!theme.palette.named.is_empty());
 }

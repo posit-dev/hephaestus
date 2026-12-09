@@ -155,6 +155,27 @@ impl Default for PlotTheme {
 }
 
 impl PlotTheme {
+    /// The null plot theme: every slot `Inherit`, every container
+    /// empty, spacing zeroed, geom and legend defaults null. The plot
+    /// half of [`Theme::null`](super::theme::Theme::null).
+    pub fn null() -> Self {
+        PlotTheme {
+            panel_background: Element::Inherit,
+            panel_border: Element::Inherit,
+            panel_grid_major: PerChannel::default(),
+            panel_grid_minor: PerChannel::default(),
+            axis: PerAxis::default(),
+            legend: LegendTheme::null(),
+            legend_variants: HashMap::new(),
+            legend_spacing: Length::Abs(0.0),
+            legend_gap: Length::Abs(0.0),
+            strip_background: Sided::default(),
+            strip_text: Sided::default(),
+            strip_padding: Margin::ZERO,
+            geom: GeomTheme::null(),
+        }
+    }
+
     /// Resolve the [`LegendTheme`] for a legend that opted into the
     /// given variant name. Falls back to the default `legend` when
     /// the variant isn't registered.
