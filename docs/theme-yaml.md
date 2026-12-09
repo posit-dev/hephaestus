@@ -328,6 +328,7 @@ by hand.
 |---|---|
 | `11`, `11pt` | `Length::Abs(11.0)` |
 | `1.2x` | `Length::Rel(1.2)` |
+| `0.5 * text.size` | `Length::Anchored(TextSize, 0.5)` |
 | `{ abs: 11 }`, `{ rel: 1.2 }` | explicit fallback forms |
 
 Bare numbers are pt, not multipliers — pt is the safer misreading, and
@@ -335,12 +336,54 @@ relatives must say so. `x` reads as "times the parent."
 
 Simple arithmetic is allowed and constant-folds at parse time:
 `0.5 * 11pt`, `2 * 5.5pt`, `(4pt + 1pt) / 2`. The grammar is literals,
-`+ - * /` and parentheses over one optional unit suffix, always
-reducing to a single `Abs` or `Rel`. This exists for hand editing
-("half of what it was") without head-math; it is not a variable
-system. (Additive *relative* sizes like "+5pt over the parent" have
-no internal representation — `Length` is exactly `Abs | Rel` — and
-are out of scope.)
+`+ - * /` and parentheses over one optional unit suffix. This exists
+for hand editing ("half of what it was") without head-math; it is not
+a variable system. (Additive *relative* sizes like "+5pt over the
+parent" have no internal representation and are out of scope.)
+
+### Root anchors
+
+Three dotted identifiers stand for the resolved values of the theme's
+root elements, and participate in the same arithmetic — scaled or
+divided by constants, never folded to a number:
+
+| atom | value |
+|---|---|
+| `text.size` | the root text element's resolved size |
+| `text.lineheight` | the root text element's resolved lineheight |
+| `line.width` | the root line element's resolved width |
+
+```yaml
+title:
+  margin: [0, 0, 0.5 * text.size, 0]     # the half_line idiom
+axis:
+  all:
+    tick_length: 2.5 * line.width
+    tick_gap: text.size / 4
+```
+
+An anchored length is **symbolic**: it parses to
+`Length::Anchored(anchor, factor)` and resolves at draw time against
+the *effective* theme's root, the way a palette reference resolves
+against the effective palette. Three consequences:
+
+- An `extends` child that overrides `text.size` re-anchors the base's
+  referenced lengths — the property CSS `rem` has and a baked
+  constant could not give.
+- A per-plot `ThemePart` overriding a root element carries anchored
+  lengths along, since resolution reads the per-plot merged theme.
+- An anchor referenced *inside its own root element*
+  (`text: { size: 1.2 * text.size }`) reads the concrete default, so
+  an anchor never depends on itself — the counterpart of the palette
+  self-reference rule.
+
+Anchors scale and divide only: `text.size * 2`, `text.size / 4` and
+parenthesized forms are valid; adding an anchor to a plain length
+(`text.size + 2pt`), multiplying two anchors, dividing *by* an
+anchor, or combining one with `x` are load errors. Where no theme is
+in scope — the rich-text shaping path, which has its own `em` / `rem`
+units — an anchored length falls back to the concrete defaults
+(11pt text, 1pt line).
 
 ### Color
 

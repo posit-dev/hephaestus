@@ -298,8 +298,9 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
     use crate::composition::Slot;
     use crate::layout::{Cell, Extent, Inset};
     let root_pt = crate::plot::chrome::root_text_pt(theme);
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let margin_inset = {
-        let (mt, mr, mb, ml) = theme.margin.resolve(root_pt);
+        let (mt, mr, mb, ml) = theme.margin.resolve(root_pt, anchors);
         (mt != 0.0 || mr != 0.0 || mb != 0.0 || ml != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(mt))
@@ -309,7 +310,7 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
         })
     };
     let padding_inset = {
-        let (pt, pr, pb, pl) = theme.padding.resolve(root_pt);
+        let (pt, pr, pb, pl) = theme.padding.resolve(root_pt, anchors);
         (pt != 0.0 || pr != 0.0 || pb != 0.0 || pl != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(pt))
@@ -649,6 +650,7 @@ impl CompositionChrome {
                 rect,
                 &theme.palette,
                 root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
                 dpi,
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
@@ -674,9 +676,10 @@ impl CompositionChrome {
             // The same title gap the plot-level path and the slot
             // reservation apply.
             let title_gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-                resolved_axis
-                    .title_gap
-                    .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+                resolved_axis.title_gap.resolve(
+                    crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                ),
                 dpi,
             );
             let rect = crate::plot::chrome::text::inset_title_rect(rect, side, title_gap_px);
@@ -689,7 +692,11 @@ impl CompositionChrome {
                 .angle
                 .or(text_defaults.angle)
                 .expect("text_concrete_defaults sets angle");
-            let style = crate::plot::chrome::text::text_style_from(&el, root_pt);
+            let style = crate::plot::chrome::text::text_style_from(
+                &el,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             scene.push_pick_scope(&crate::plot::pick::region_scope(cartesian_axis_title_slot(
                 side,
             )));
@@ -712,8 +719,12 @@ impl CompositionChrome {
                 );
             } else {
                 let run = TextRun::new(title, &style, dpi);
-                let outline =
-                    crate::plot::chrome::text::text_outline_from(&el, &theme.palette, dpi);
+                let outline = crate::plot::chrome::text::text_outline_from(
+                    &el,
+                    &theme.palette,
+                    dpi,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
                 draw_axis_title(
                     scene,
                     &run,

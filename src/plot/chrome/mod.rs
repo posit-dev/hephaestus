@@ -24,6 +24,11 @@ pub(crate) fn root_text_pt(theme: &crate::plot::theme::Theme) -> f64 {
     theme
         .text
         .size_pt
-        .map(|l| l.resolve(DEFAULT_TEXT_SIZE_PT))
+        .map(|l| {
+            l.resolve(
+                DEFAULT_TEXT_SIZE_PT,
+                crate::plot::theme::LengthAnchors::DEFAULT,
+            )
+        })
         .unwrap_or(DEFAULT_TEXT_SIZE_PT)
 }

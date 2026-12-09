@@ -33,7 +33,8 @@ use crate::scales::geometry::{Geometry, Polygon};
 use crate::scales::value::{DataColumn, Value};
 use crate::stroke::{Cap, Join, Stroke};
 use crate::style_vocab::{
-    HAlign, Length, LinetypeStep, Margin, MarginPart, Palette, PalettePart, ThemeColor, VAlign,
+    HAlign, Length, LengthAnchor, LinetypeStep, Margin, MarginPart, Palette, PalettePart,
+    ThemeColor, VAlign,
 };
 
 // ─── Colour ──────────────────────────────────────────────────────────────────
@@ -181,9 +182,16 @@ impl Decode for Stroke {
 // ─── Style vocabulary ────────────────────────────────────────────────────────
 
 impl_codec! {
+    enum LengthAnchor {
+        0 => TextSize,
+        1 => TextLineheight,
+        2 => LineWidth,
+    }
+
     enum Length {
         0 => Abs(pt),
         1 => Rel(factor),
+        2 => Anchored(anchor, factor),
     }
 
     struct Margin { top, right, bottom, left }
@@ -859,6 +867,10 @@ mod tests {
     fn style_vocabulary_round_trips() {
         assert_roundtrip(Length::Abs(12.0));
         assert_roundtrip(Length::Rel(1.5));
+        assert_roundtrip(Length::Anchored(
+            crate::style_vocab::LengthAnchor::TextLineheight,
+            0.5,
+        ));
         assert_roundtrip(Margin {
             top: Length::Abs(1.0),
             right: Length::Rel(2.0),

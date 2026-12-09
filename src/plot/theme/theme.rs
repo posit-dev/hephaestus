@@ -11,11 +11,42 @@
 use std::sync::Arc;
 
 use super::element::{AlignTo, Element, LineElement, RectElement, TextElement};
-use super::length::{Margin, MarginPart};
+use super::length::{Length, LengthAnchors, Margin, MarginPart};
 use super::palette::{Palette, PalettePart};
 use super::plot::PlotTheme;
 use super::table::TableTheme;
 use crate::scales::Locale;
+
+impl LengthAnchors {
+    /// The anchors a theme's root elements imply: the root text size
+    /// and lineheight and the root linewidth, resolved the way chrome
+    /// resolves them — a field still `None` after the cascade reads
+    /// its concrete default, and an anchored length inside the root
+    /// elements themselves resolves against the concrete defaults, so
+    /// anchors never depend on themselves.
+    pub fn from_theme(theme: &Theme) -> Self {
+        let text_size_pt = theme
+            .text
+            .size_pt
+            .unwrap_or(Length::Abs(crate::style_vocab::DEFAULT_TEXT_SIZE_PT))
+            .resolve(crate::style_vocab::DEFAULT_TEXT_SIZE_PT, Self::DEFAULT);
+        let text_lineheight_pt = theme
+            .text
+            .lineheight
+            .unwrap_or(Length::Rel(crate::style_vocab::DEFAULT_TEXT_LINEHEIGHT))
+            .resolve(text_size_pt, Self::DEFAULT);
+        let line_width_pt = theme
+            .line
+            .linewidth_pt
+            .unwrap_or(Length::Abs(crate::style_vocab::DEFAULT_LINEWIDTH_PT))
+            .resolve(crate::style_vocab::DEFAULT_LINEWIDTH_PT, Self::DEFAULT);
+        Self {
+            text_size_pt,
+            text_lineheight_pt,
+            line_width_pt,
+        }
+    }
+}
 
 /// ggplot2's `half_line = base_size / 2` — the primary spacing unit of
 /// the built-in themes (patch padding, title margins, strip padding).

@@ -67,9 +67,24 @@ fn theme_invert_swaps_paper_and_ink() {
 
 #[test]
 fn length_resolve_handles_abs_and_rel() {
-    assert_eq!(Length::Abs(8.0).resolve(11.0), 8.0);
-    assert_eq!(Length::Rel(1.5).resolve(11.0), 16.5);
-    assert_eq!(Length::Rel(0.5).resolve(20.0), 10.0);
+    let d = crate::plot::theme::LengthAnchors::DEFAULT;
+    assert_eq!(Length::Abs(8.0).resolve(11.0, d), 8.0);
+    assert_eq!(Length::Rel(1.5).resolve(11.0, d), 16.5);
+    assert_eq!(Length::Rel(0.5).resolve(20.0, d), 10.0);
+    // Anchored lengths read the anchors, not the parent.
+    use crate::plot::theme::LengthAnchor;
+    assert_eq!(
+        Length::Anchored(LengthAnchor::TextSize, 0.5).resolve(99.0, d),
+        5.5
+    );
+    let custom = crate::plot::theme::LengthAnchors {
+        text_size_pt: 20.0,
+        ..d
+    };
+    assert_eq!(
+        Length::Anchored(LengthAnchor::TextSize, 0.5).resolve(99.0, custom),
+        10.0
+    );
 }
 
 #[test]
@@ -462,7 +477,8 @@ fn themed_grid_dash_pattern_reaches_stroke() {
         linetype: Some(Arc::from([LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)])),
         ..LineElement::default()
     };
-    let stroke = stroke_from_line_element(&element, 96.0);
+    let stroke =
+        stroke_from_line_element(&element, 96.0, crate::plot::theme::LengthAnchors::DEFAULT);
     assert!(
         !stroke.dash_pattern.is_empty(),
         "dashed LineElement must produce a non-empty stroke dash pattern"

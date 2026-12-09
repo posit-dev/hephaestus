@@ -10,8 +10,8 @@ use serde_yaml::Value;
 use super::error::{Result, ThemeYamlError};
 use super::value::{as_bool, as_f64, as_str, Map, Taken};
 use crate::plot::theme::{
-    Direction, FontFamily, FontSpec, FontStyle, FontWeight, FontWidth, HAlign, Length, LineStyle,
-    MarginPart, Palette, Rotation, ThemeColor, TitleLocation, VAlign,
+    Direction, FontFamily, FontSpec, FontStyle, FontWeight, FontWidth, HAlign, Length,
+    LengthAnchor, LineStyle, MarginPart, Palette, Rotation, ThemeColor, TitleLocation, VAlign,
 };
 use crate::stroke::{Cap, Join};
 use crate::style_vocab::LinetypeStep;
@@ -51,11 +51,14 @@ impl Unit {
     }
 }
 
-/// A constant-folded subexpression: a value and its unit.
+/// A constant-folded subexpression: a value and its unit, plus the
+/// root anchor the value scales against when the expression
+/// referenced one (`0.5 * text.size` folds to `{ v: 0.5, pt, TextSize }`).
 #[derive(Debug, Clone, Copy)]
 struct Term {
     v: f64,
     unit: Unit,
+    anchor: Option<LengthAnchor>,
 }
 
 impl Term {
@@ -72,9 +75,16 @@ impl Term {
                 ),
             ));
         }
+        if self.anchor != other.anchor {
+            return Err(ThemeYamlError::at(
+                path,
+                "a root reference can only be scaled — not added to a different quantity",
+            ));
+        }
         Ok(Term {
             v: self.v + other.v,
             unit: self.unit,
+            anchor: self.anchor,
         })
     }
 
@@ -88,9 +98,19 @@ impl Term {
                 ))
             }
         };
+        let anchor = match (self.anchor, other.anchor) {
+            (a, None) | (None, a) => a,
+            _ => {
+                return Err(ThemeYamlError::at(
+                    path,
+                    "cannot multiply two root references",
+                ))
+            }
+        };
         Ok(Term {
             v: self.v * other.v,
             unit,
+            anchor,
         })
     }
 
@@ -108,9 +128,21 @@ impl Term {
                 ))
             }
         };
+        let anchor = match (self.anchor, other.anchor) {
+            (a, None) => a,
+            // A ratio of two pt quantities — anchor and unit cancel.
+            (Some(_), Some(_)) => None,
+            (None, Some(_)) => {
+                return Err(ThemeYamlError::at(
+                    path,
+                    "cannot divide by a root reference",
+                ))
+            }
+        };
         Ok(Term {
             v: self.v / other.v,
             unit,
+            anchor,
         })
     }
 }
@@ -164,6 +196,7 @@ impl<'a> ExprParser<'a> {
                     Term {
                         v: -rhs.v,
                         unit: rhs.unit,
+                        anchor: rhs.anchor,
                     },
                     self.path,
                 )?;
@@ -202,6 +235,33 @@ impl<'a> ExprParser<'a> {
         }
         if self.eat(b'+') {
             return self.factor();
+        }
+        // A root-anchor reference: a dotted identifier evaluating to
+        // the anchor's pt value at draw time.
+        if self.s.get(self.i).is_some_and(u8::is_ascii_alphabetic) {
+            let start = self.i;
+            while self.i < self.s.len()
+                && (self.s[self.i].is_ascii_alphanumeric() || self.s[self.i] == b'.')
+            {
+                self.i += 1;
+            }
+            let name = std::str::from_utf8(&self.s[start..self.i])
+                .map_err(|_| self.err("invalid anchor"))?;
+            let anchor = match name {
+                "text.size" => LengthAnchor::TextSize,
+                "text.lineheight" => LengthAnchor::TextLineheight,
+                "line.width" => LengthAnchor::LineWidth,
+                _ => {
+                    return Err(self.err(format!(
+                    "unknown anchor `{name}` (expected text.size, text.lineheight or line.width)"
+                )))
+                }
+            };
+            return Ok(Term {
+                v: 1.0,
+                unit: Unit::Pt,
+                anchor: Some(anchor),
+            });
         }
         // A number with an optional unit suffix.
         let start = self.i;
@@ -252,7 +312,11 @@ impl<'a> ExprParser<'a> {
         } else {
             Unit::None
         };
-        Ok(Term { v, unit })
+        Ok(Term {
+            v,
+            unit,
+            anchor: None,
+        })
     }
 
     fn finish(mut self) -> Result<Term> {
@@ -275,21 +339,29 @@ fn parse_term(text: &str, path: &str) -> Result<Term> {
 
 /// A theme `Length` from a YAML scalar: a bare number is pt, `Npt` is
 /// absolute, `Nx` is relative to the parent, and simple arithmetic
-/// constant-folds. `em` / `rem` are rich-text units and are rejected
-/// here.
+/// constant-folds. A root-anchor atom (`text.size`, `text.lineheight`,
+/// `line.width`) evaluates symbolically — `0.5 * text.size` folds to
+/// an anchored length, not a number. `em` / `rem` are rich-text units
+/// and are rejected here.
 pub(crate) fn parse_length(value: &Value, path: &str) -> Result<Length> {
     let term = match value {
         Value::Number(n) => Term {
             v: n.as_f64().unwrap_or(f64::NAN),
             unit: Unit::Pt,
+            anchor: None,
         },
         Value::String(s) => parse_term(s, path)?,
         _ => return Err(ThemeYamlError::at(path, "expected a length")),
     };
-    match term.unit {
-        Unit::None | Unit::Pt => Ok(Length::Abs(term.v)),
-        Unit::X => Ok(Length::Rel(term.v)),
-        u => Err(ThemeYamlError::at(
+    match (term.unit, term.anchor) {
+        (Unit::None | Unit::Pt, Some(a)) => Ok(Length::Anchored(a, term.v)),
+        (Unit::None | Unit::Pt, None) => Ok(Length::Abs(term.v)),
+        (Unit::X, None) => Ok(Length::Rel(term.v)),
+        (Unit::X, Some(_)) => Err(ThemeYamlError::at(
+            path,
+            "a root reference cannot be relative to the parent too",
+        )),
+        (u, _) => Err(ThemeYamlError::at(
             path,
             format!(
                 "`{}` is a rich-text unit; theme lengths are pt or x",
@@ -310,10 +382,17 @@ pub(crate) fn parse_length_spec(
         Value::Number(n) => Term {
             v: n.as_f64().unwrap_or(f64::NAN),
             unit: Unit::Pt,
+            anchor: None,
         },
         Value::String(s) => parse_term(s, path)?,
         _ => return Err(ThemeYamlError::at(path, "expected a length")),
     };
+    if term.anchor.is_some() {
+        return Err(ThemeYamlError::at(
+            path,
+            "root references are theme lengths — rich text has em and rem instead",
+        ));
+    }
     Ok(match term.unit {
         Unit::None | Unit::Pt => LengthSpec::Pt(term.v),
         Unit::X => LengthSpec::Relative(term.v),
@@ -333,6 +412,12 @@ pub(crate) fn parse_lineheight_spec(
         Value::Number(n) => Ok(LineHeightSpec::Mult(n.as_f64().unwrap_or(f64::NAN))),
         Value::String(s) => {
             let term = parse_term(s, path)?;
+            if term.anchor.is_some() {
+                return Err(ThemeYamlError::at(
+                    path,
+                    "root references are theme lengths — rich text has em and rem instead",
+                ));
+            }
             Ok(match term.unit {
                 Unit::None => LineHeightSpec::Mult(term.v),
                 Unit::Pt => LineHeightSpec::Pt(term.v),
@@ -354,9 +439,9 @@ pub(crate) fn parse_lineheight_spec(
 pub(crate) fn parse_pt(value: &Value, path: &str) -> Result<f64> {
     match parse_length(value, path)? {
         Length::Abs(v) => Ok(v),
-        Length::Rel(_) => Err(ThemeYamlError::at(
+        Length::Rel(_) | Length::Anchored(..) => Err(ThemeYamlError::at(
             path,
-            "expected an absolute pt value, not a relative one",
+            "expected an absolute pt value, not a relative or anchored one",
         )),
     }
 }

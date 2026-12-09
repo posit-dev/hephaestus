@@ -68,7 +68,10 @@ fn resolved_text(theme: &Theme, side: AxisSide) -> Option<TextElement> {
 /// tuple in pixels.
 fn strip_padding_px(theme: &Theme, dpi: f64) -> (f64, f64, f64, f64) {
     let root_pt = crate::plot::chrome::root_text_pt(theme);
-    let (mt, mr, mb, ml) = theme.plot.strip_padding.resolve(root_pt);
+    let (mt, mr, mb, ml) = theme.plot.strip_padding.resolve(
+        root_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     (
         pt_to_px(mt, dpi),
         pt_to_px(mr, dpi),
@@ -81,12 +84,17 @@ fn strip_padding_px(theme: &Theme, dpi: f64) -> (f64, f64, f64, f64) {
 /// left)` tuple in pixels. [`draw_text_element_in_rect`] insets by it
 /// before wrapping, so the strip's reserved thickness has to carry it
 /// too.
-fn text_margin_px(el: &TextElement, root_pt: f64, dpi: f64) -> (f64, f64, f64, f64) {
+fn text_margin_px(
+    el: &TextElement,
+    root_pt: f64,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> (f64, f64, f64, f64) {
     let margin = el
         .margin
         .or(text_concrete_defaults().margin)
         .expect("text margin default");
-    let (mt, mr, mb, ml) = margin.resolve(root_pt);
+    let (mt, mr, mb, ml) = margin.resolve(root_pt, anchors);
     (
         pt_to_px(mt, dpi),
         pt_to_px(mr, dpi),
@@ -134,9 +142,18 @@ impl StripMeasure {
         let text_el = resolved_text(theme, side)?;
         let root_pt = crate::plot::chrome::root_text_pt(theme);
         let (pt_top, pt_right, pt_bottom, pt_left) = strip_padding_px(theme, dpi);
-        let (mt, mr, mb, ml) = text_margin_px(&text_el, root_pt, dpi);
+        let (mt, mr, mb, ml) = text_margin_px(
+            &text_el,
+            root_pt,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
 
-        let style = text_style_from(&text_el, root_pt);
+        let style = text_style_from(
+            &text_el,
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let defaults = text_concrete_defaults();
         let run = if matches!(text_el.markdown, Some(true)) {
             let color = text_el
@@ -325,7 +342,14 @@ pub fn draw_strip(
     };
 
     let bg = resolved_background(theme, side);
-    let bg_path = bg.as_ref().map(|el| strip_background_path(el, rect, dpi));
+    let bg_path = bg.as_ref().map(|el| {
+        strip_background_path(
+            el,
+            rect,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        )
+    });
     if let (Some(el), Some(path)) = (bg.as_ref(), bg_path.as_ref()) {
         scene.push_pick_scope(&part_scope(PlotPart::StripBackground));
         paint_strip_background(scene, el, path, rect, theme, dpi);
@@ -348,7 +372,11 @@ pub fn draw_strip(
     // axis-labels already use, since the rect size is fixed here and
     // we can't reshape the background.
     let ink_offset_px = {
-        let style = text_style_from(&text_el, root_pt);
+        let style = text_style_from(
+            &text_el,
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let run = TextRun::new(text, &style, dpi);
         let _ = run.set_max_width(f32::INFINITY, HAlign::Start);
         run.baseline_offset() - run.cap_height() * 0.5 - run.natural_height() * 0.5
@@ -388,6 +416,7 @@ pub fn draw_strip(
         interior,
         &theme.palette,
         root_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
         dpi,
         PickId::Skip,
         Some(&theme.rich_text),
@@ -451,12 +480,17 @@ fn padding_with_ink_offset(
 /// Build the strip background path, honoring `corner_radius`. Shared
 /// by the fill + border pass and by the clip layer wrapping the
 /// label, so both use the exact same shape.
-fn strip_background_path(bg: &RectElement, rect: Rect, dpi: f64) -> Path {
+fn strip_background_path(
+    bg: &RectElement,
+    rect: Rect,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Path {
     let defaults = rect_concrete_defaults();
     let radius_pt = bg
         .corner_radius
         .or(defaults.corner_radius)
-        .map(|l| l.resolve(0.0))
+        .map(|l| l.resolve(0.0, anchors))
         .unwrap_or(0.0);
     let radius_px = pt_to_px(radius_pt, dpi).max(0.0);
     if radius_px > 0.0 {
@@ -488,7 +522,14 @@ fn paint_strip_background(
             PickId::Skip,
         );
     }
-    crate::plot::chrome::panel::stroke_rect_element_sides(scene, bg, &theme.palette, area, dpi);
+    crate::plot::chrome::panel::stroke_rect_element_sides(
+        scene,
+        bg,
+        &theme.palette,
+        area,
+        dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
 }
 
 /// Map an [`AxisSide`] to the matching [`Slot`](crate::composition::Slot)

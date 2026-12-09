@@ -1051,7 +1051,11 @@ pub(crate) fn paint_background_slot(
         return;
     }
     use crate::geometry::Shape as _;
-    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(&bg, dpi);
+    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(
+        &bg,
+        dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     // Fill and border are siblings under one part: "the plot background"
     // is one target, and a hover does not care which of the two
     // primitives it landed on.
@@ -1082,6 +1086,7 @@ pub(crate) fn paint_background_slot(
         rect,
         radius_px,
         dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
     );
     scene.pop_pick_scope();
     scene.pop_pick_scope();
@@ -2162,6 +2167,7 @@ impl Plot {
                 rect,
                 &theme.palette,
                 root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
                 dpi,
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
@@ -2216,14 +2222,23 @@ impl Plot {
                 continue;
             }
             let Some(el) = resolved.title else { continue };
-            let style = text_style_from(&el, root_pt);
+            let style = text_style_from(
+                &el,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             let color = el
                 .color
                 .clone()
                 .or_else(|| text_defaults.color.clone())
                 .expect("text_concrete_defaults sets color");
             let brush = Brush::Solid(color.resolve(&theme.palette));
-            let outline = text_outline_from(&el, &theme.palette, dpi);
+            let outline = text_outline_from(
+                &el,
+                &theme.palette,
+                dpi,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             let angle = el
                 .angle
                 .or(text_defaults.angle)
@@ -2241,9 +2256,10 @@ impl Plot {
                         // panel by the title gap — the same margin
                         // `axis_title_cell` reserves.
                         let title_gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-                            resolved
-                                .title_gap
-                                .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+                            resolved.title_gap.resolve(
+                                crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+                                crate::plot::theme::LengthAnchors::from_theme(theme),
+                            ),
                             dpi,
                         );
                         let rect =
@@ -2336,7 +2352,10 @@ impl Plot {
                         text_h,
                         theta.to_degrees() as f32,
                     );
-                    let (mt, mr, mb, ml) = margin.resolve(root_pt);
+                    let (mt, mr, mb, ml) = margin.resolve(
+                        root_pt,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
+                    );
                     let pt_to_px = dpi / 72.0;
                     // An inside title sits beyond the axis's own inside
                     // label rail — flush against the panel edge only when
@@ -2410,6 +2429,7 @@ impl Plot {
                         strip_rect,
                         &theme.palette,
                         root_pt,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
                         dpi,
                         crate::pick::PickId::Skip,
                         Some(&theme.rich_text),
@@ -2563,7 +2583,7 @@ mod tests {
             },
             ..TextElement::default()
         };
-        let style = text_style_from(&element, 10.0);
+        let style = text_style_from(&element, 10.0, crate::plot::theme::LengthAnchors::DEFAULT);
         assert!((style.size_pt - 12.0).abs() < 1e-3);
         assert_eq!(style.weight, 700);
         assert!((style.width - 0.75).abs() < 1e-6);
@@ -2591,7 +2611,7 @@ mod tests {
             },
             ..TextElement::default()
         };
-        let s2 = text_style_from(&serif, 10.0);
+        let s2 = text_style_from(&serif, 10.0, crate::plot::theme::LengthAnchors::DEFAULT);
         assert_eq!(
             s2.families,
             vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)]
@@ -2608,7 +2628,7 @@ mod tests {
             ..TextElement::default()
         };
         assert_eq!(
-            text_style_from(&rel, 10.0).line_height,
+            text_style_from(&rel, 10.0, crate::plot::theme::LengthAnchors::DEFAULT).line_height,
             LineHeight::Relative(1.4)
         );
         let abs = TextElement {
@@ -2616,7 +2636,7 @@ mod tests {
             ..TextElement::default()
         };
         assert_eq!(
-            text_style_from(&abs, 10.0).line_height,
+            text_style_from(&abs, 10.0, crate::plot::theme::LengthAnchors::DEFAULT).line_height,
             LineHeight::Absolute(14.0)
         );
     }
@@ -2630,7 +2650,13 @@ mod tests {
             text_linewidth_pt: Some(Length::Abs(2.0)),
             ..TextElement::default()
         };
-        assert!(text_outline_from(&el, &Palette::default(), 96.0).is_none());
+        assert!(text_outline_from(
+            &el,
+            &Palette::default(),
+            96.0,
+            crate::plot::theme::LengthAnchors::DEFAULT
+        )
+        .is_none());
     }
 
     #[test]
@@ -2642,7 +2668,13 @@ mod tests {
             ..TextElement::default()
         };
         let palette = Palette::default();
-        let o = text_outline_from(&el, &palette, 144.0).expect("outline");
+        let o = text_outline_from(
+            &el,
+            &palette,
+            144.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
+        )
+        .expect("outline");
         // 2 pt at 144 dpi = 4 px.
         assert!((o.stroke.width - 4.0).abs() < 1e-9, "{}", o.stroke.width);
         assert!(o.brush.key_eq(&crate::brush::Brush::Solid(palette.accent)));
@@ -2658,7 +2690,13 @@ mod tests {
             text_linewidth_pt: Some(Length::Abs(0.0)),
             ..TextElement::default()
         };
-        assert!(text_outline_from(&el, &Palette::default(), 96.0).is_none());
+        assert!(text_outline_from(
+            &el,
+            &Palette::default(),
+            96.0,
+            crate::plot::theme::LengthAnchors::DEFAULT
+        )
+        .is_none());
     }
 
     /// Every recorded glyph run, split into (stroked, filled) passes in
@@ -2707,6 +2745,7 @@ mod tests {
             Rect::new(0.0, 0.0, 200.0, 40.0),
             &Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Id(7),
             None,
@@ -2779,6 +2818,7 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 40.0),
             &crate::plot::theme::Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Skip,
             Some(&sheet),
@@ -2819,6 +2859,7 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 40.0),
             &crate::plot::theme::Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Skip,
             Some(&sheet),

@@ -121,14 +121,15 @@ fn length_arithmetic_folds() {
 fn margin_shorthands() {
     let theme = load_theme("padding: [0, 0, inherit, 0]").unwrap();
     // Base padding is 5.5pt on every side; the inherit keeps bottom.
-    assert_eq!(theme.padding.resolve(0.0), (0.0, 0.0, 5.5, 0.0));
+    let d = hephaestus::plot::theme::LengthAnchors::DEFAULT;
+    assert_eq!(theme.padding.resolve(0.0, d), (0.0, 0.0, 5.5, 0.0));
 
     let theme = load_theme("padding: { any: 5pt, bottom: 11pt }").unwrap();
-    assert_eq!(theme.padding.resolve(0.0), (5.0, 5.0, 11.0, 5.0));
+    assert_eq!(theme.padding.resolve(0.0, d), (5.0, 5.0, 11.0, 5.0));
 
     // A single scalar sets all four sides.
     let theme = load_theme("padding: 2pt").unwrap();
-    assert_eq!(theme.padding.resolve(0.0), (2.0, 2.0, 2.0, 2.0));
+    assert_eq!(theme.padding.resolve(0.0, d), (2.0, 2.0, 2.0, 2.0));
 }
 
 /// A named palette definition that references its own name reads the
@@ -579,6 +580,110 @@ fn blank_on_a_border_side() {
     let widths = border.border_widths_pt.unwrap();
     assert_eq!(widths[2], Some(Length::Abs(0.0)));
     assert_eq!(widths[0], None);
+}
+
+// ─── Root anchors ──────────────────────────────────────────────────
+
+/// Root-anchor atoms parse symbolically: bare, scaled, and divided
+/// forms, as `Length::Anchored` — not folded against any value.
+#[test]
+fn root_anchor_atoms_parse() {
+    use hephaestus::plot::theme::LengthAnchor;
+    let theme = load_theme(
+        "title: { margin: [0, 0, 0.5 * text.size, 0] }\nplot: { axis: { all: { tick_length: 2 * line.width, tick_gap: text.lineheight / 4 } } }\n",
+    )
+    .unwrap();
+    let margin = theme.title.as_set().unwrap().margin.unwrap();
+    assert_eq!(
+        margin.bottom,
+        Some(Length::Anchored(LengthAnchor::TextSize, 0.5))
+    );
+    let axis = &theme.plot.axis.all;
+    assert_eq!(
+        axis.tick_length,
+        Some(Length::Anchored(LengthAnchor::LineWidth, 2.0))
+    );
+    assert_eq!(
+        axis.tick_gap,
+        Some(Length::Anchored(LengthAnchor::TextLineheight, 0.25))
+    );
+}
+
+/// Anchor atoms cannot be added to plain lengths, multiplied
+/// together, divided into, or combined with the parent-relative
+/// unit; an unknown anchor name is an error.
+#[test]
+fn root_anchor_misuse_errors() {
+    for bad in [
+        "text.size + 2pt",
+        "text.size * line.width",
+        "2pt / text.size",
+        "text.size * 2x",
+        "text.color",
+    ] {
+        let err = load_theme(&format!("title: {{ margin: [0, 0, {bad}, 0] }}\n")).unwrap_err();
+        assert!(err.to_string().contains("title"), "{bad}: {err}");
+    }
+}
+
+/// Anchored lengths resolve against the *effective* root at draw
+/// time: an `extends` child that overrides the root text size
+/// re-anchors the base's referenced lengths, the live-propagation a
+/// baked reference could not give.
+#[test]
+fn root_anchors_follow_the_effective_root() {
+    let theme = load_theme(
+        "extends: bw\ntext: { size: 20pt }\ntitle: { margin: [0, 0, 0.5 * text.size, 0] }\n",
+    )
+    .unwrap();
+    let anchors = hephaestus::plot::theme::LengthAnchors::from_theme(&theme);
+    assert_eq!(anchors.text_size_pt, 20.0);
+    let margin = theme.title.as_set().unwrap().margin.unwrap();
+    assert_eq!(margin.bottom.unwrap().resolve(0.0, anchors), 10.0);
+
+    // A `bw` margin spelled against its own root re-reads the
+    // child's 20pt root when the child changes it.
+    let mut base = Theme::bw();
+    let mut title = base.title.as_set().cloned().unwrap_or_default();
+    title.margin.as_mut().unwrap().bottom = Some(Length::Anchored(
+        hephaestus::plot::theme::LengthAnchor::TextSize,
+        1.0,
+    ));
+    base.title = Element::Set(title);
+    let yaml = hephaestus::plot::theme::export_theme_diff(&base, &Theme::bw(), "bw");
+    let theme = load_theme(&format!("{yaml}\ntext: {{ size: 20pt }}\n")).unwrap();
+    let anchors = hephaestus::plot::theme::LengthAnchors::from_theme(&theme);
+    let margin = theme.title.as_set().unwrap().margin.unwrap();
+    assert_eq!(margin.bottom.unwrap().resolve(0.0, anchors), 20.0);
+}
+
+/// An anchor referenced inside its own root element resolves against
+/// the concrete defaults, so an anchor never depends on itself.
+#[test]
+fn root_anchor_in_own_element_reads_the_default() {
+    let theme = load_theme("text: { size: 2 * text.size }\n").unwrap();
+    let anchors = hephaestus::plot::theme::LengthAnchors::from_theme(&theme);
+    assert_eq!(anchors.text_size_pt, 22.0);
+}
+
+/// The exporter spells anchored lengths with the anchor name, and
+/// the spelling loads back to the same theme.
+#[test]
+fn root_anchor_export_round_trips() {
+    let mut theme = Theme::default();
+    let mut title = theme.title.as_set().cloned().unwrap_or_default();
+    title.margin.as_mut().unwrap().bottom = Some(Length::Anchored(
+        hephaestus::plot::theme::LengthAnchor::TextSize,
+        0.5,
+    ));
+    theme.title = Element::Set(title);
+    let yaml = hephaestus::plot::theme::export_theme(&theme);
+    assert!(yaml.contains("0.5 * text.size"), "{yaml}");
+    let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    // The accent anchor round-trips through 8-bit hex (see
+    // `default_theme_fixture_round_trips`).
+    theme.palette.accent = hephaestus::color::Color::from_rgba8(0x33, 0x73, 0xd9, 255);
+    assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
 }
 
 /// A diff export carries only the changed fields, and loading it

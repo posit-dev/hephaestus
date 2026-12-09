@@ -63,6 +63,9 @@ pub(crate) struct LegendMeasure {
     /// shrinks the slot rect on the panel-facing side by the same
     /// amount before drawing.
     legend_gap_px: f64,
+    /// Root anchors from the construction theme, kept so the
+    /// `Measure` impl can resolve anchored lengths without a theme.
+    anchors: crate::plot::theme::LengthAnchors,
 }
 
 pub(super) enum BodyMeasure {
@@ -115,6 +118,7 @@ impl LegendMeasure {
         legend_gap_px: f64,
         root_pt: f64,
     ) -> Self {
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         // Label + title styles come from the LegendTheme so measure
         // and draw size identical glyph runs. `Blank` short-circuits
         // to `None` — the corresponding cell reserves zero space
@@ -130,10 +134,10 @@ impl LegendMeasure {
             .and_then(|el| crate::plot::chrome::text::rich_chrome_for(el, theme, dpi, images));
         let label_style = label_el
             .as_ref()
-            .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt));
+            .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt, anchors));
         let title_style = title_el
             .as_ref()
-            .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt));
+            .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt, anchors));
         let domain = registry.get(&legend.domain_scale);
         let breaks = domain
             .map(|s| s.breaks(DEFAULT_BREAK_COUNT))
@@ -166,14 +170,14 @@ impl LegendMeasure {
         // Resolve LegendTheme layout sizes the construction step needs
         // as px. `swatch_label_gap_px` is pulled forward of the body
         // match so the grid build below sees a `Fixed` gap track.
-        let padding_px = pt_to_px(lt.padding.left.resolve(0.0), dpi);
-        let row_gap_px = pt_to_px(lt.key.spacing.resolve(0.0), dpi);
-        let swatch_label_gap_px = pt_to_px(lt.axis.resolved().tick_gap.resolve(0.0), dpi);
+        let padding_px = pt_to_px(lt.padding.left.resolve(0.0, anchors), dpi);
+        let row_gap_px = pt_to_px(lt.key.spacing.resolve(0.0, anchors), dpi);
+        let swatch_label_gap_px = pt_to_px(lt.axis.resolved().tick_gap.resolve(0.0, anchors), dpi);
 
         let body = match &legend.body {
             LegendBody::Stack(stack) if stack.binned => {
-                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0), dpi);
-                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0), dpi);
+                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0, anchors), dpi);
+                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0, anchors), dpi);
                 // One row per bin, sized from the bin midpoint — the
                 // value `render_binned_stack_body` resolves its keys
                 // at — so reserved bar length and thickness match the
@@ -206,8 +210,8 @@ impl LegendMeasure {
                 // LabelMeasure (natural single-line width / height).
                 // The grid's Auto tracks resolve to content, giving
                 // per-row auto sizing with cross-axis uniformity.
-                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0), dpi);
-                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0), dpi);
+                let key_w_floor = pt_to_px(lt.key.width.resolve(0.0, anchors), dpi);
+                let key_h_floor = pt_to_px(lt.key.height.resolve(0.0, anchors), dpi);
                 let horizontal = matches!(
                     cardinal_side(legend.side),
                     LegendSide::Top | LegendSide::Bottom
@@ -262,7 +266,7 @@ impl LegendMeasure {
                 }
             }
             LegendBody::Colorbar(spec) => BodyMeasure::Colorbar {
-                bar_thickness_px: pt_to_px(lt.bar.width.resolve(0.0), dpi),
+                bar_thickness_px: pt_to_px(lt.bar.width.resolve(0.0, anchors), dpi),
                 samples: spec.samples.max(2),
             },
         };
@@ -296,6 +300,7 @@ impl LegendMeasure {
             swatch_label_gap_px,
             axis: lt.axis.clone(),
             legend_gap_px,
+            anchors,
         }
     }
 
@@ -338,8 +343,8 @@ impl LegendMeasure {
         // Reservation uses the tick magnitude — sign flips draw
         // direction but the slot fits the tick either way.
         let axis_resolved = self.axis.resolved();
-        let tick_px = pt_to_px(axis_resolved.tick_length.resolve(0.0), dpi).abs();
-        let label_gap_axis = pt_to_px(axis_resolved.tick_gap.resolve(0.0), dpi);
+        let tick_px = pt_to_px(axis_resolved.tick_length.resolve(0.0, self.anchors), dpi).abs();
+        let label_gap_axis = pt_to_px(axis_resolved.tick_gap.resolve(0.0, self.anchors), dpi);
 
         let body_dim = match (&self.body, self.side) {
             (BodyMeasure::Stack { layout, .. }, LegendSide::Right | LegendSide::Left) => {
@@ -790,7 +795,15 @@ mod tests {
         ))
         .len();
         assert_eq!(n_bins, 3);
-        let key_h_floor = pt_to_px(theme.plot.legend.key.height.resolve(0.0), dpi_96());
+        let key_h_floor = pt_to_px(
+            theme
+                .plot
+                .legend
+                .key
+                .height
+                .resolve(0.0, crate::plot::theme::LengthAnchors::from_theme(&theme)),
+            dpi_96(),
+        );
         // No title, so the reserved cross extent is bar + padding only.
         let expected = (n_bins as f64) * key_h_floor + 2.0 * m.padding_px;
         assert!(

@@ -35,14 +35,18 @@ use crate::text::TextStyle;
 /// `crate::linetype`). Width resolves against 1.0 pt parent
 /// (the `theme.line` root width default). Any `None` field falls
 /// through to `line_concrete_defaults()`.
-pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
+pub(crate) fn stroke_from_line_element(
+    el: &LineElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::line_concrete_defaults;
     let defaults = line_concrete_defaults();
     let width_pt = el
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("line linewidth default")
-        .resolve(1.0);
+        .resolve(1.0, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let cap = el.cap.or(defaults.cap).expect("line cap default");
     let join = el.join.or(defaults.join).expect("line join default");
@@ -59,14 +63,18 @@ pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
 /// (closed paths don't expose endpoints); the helper picks
 /// `Cap::Butt` + `Join::Miter` (the kurbo defaults for closed
 /// strokes). Width resolves against the 1.0 pt root linewidth.
-pub(crate) fn stroke_from_rect_border(el: &RectElement, dpi: f64) -> Stroke {
+pub(crate) fn stroke_from_rect_border(
+    el: &RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
     let width_pt = el
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("rect linewidth default")
-        .resolve(1.0);
+        .resolve(1.0, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let linetype = el
         .linetype
@@ -159,6 +167,7 @@ impl AxisChromeStyle {
     ) -> Self {
         use crate::plot::theme::{line_concrete_defaults, text_concrete_defaults};
         let palette = &theme.palette;
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         let fallback_stroke = || Stroke::new(pt_to_px(STROKE_WIDTH_PT, dpi));
         let mk_brush = |c: Color| Brush::Solid(c);
         let line_defaults = line_concrete_defaults();
@@ -175,7 +184,7 @@ impl AxisChromeStyle {
         let (line_brush, line_stroke, line_style) = match &resolved.line {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -187,7 +196,7 @@ impl AxisChromeStyle {
         let (tick_brush, tick_stroke, tick_style) = match &resolved.ticks {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -199,7 +208,7 @@ impl AxisChromeStyle {
         let (minor_brush, minor_stroke, minor_style) = match &resolved.ticks_minor {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -222,9 +231,9 @@ impl AxisChromeStyle {
                     // weight, width, style, features, variations, line
                     // height, letter spacing and decorations are all
                     // themeable on tick labels.
-                    crate::plot::chrome::text::text_style_from(el, root_pt),
+                    crate::plot::chrome::text::text_style_from(el, root_pt, anchors),
                     mk_brush(color),
-                    crate::plot::chrome::text::text_outline_from(el, palette, dpi),
+                    crate::plot::chrome::text::text_outline_from(el, palette, dpi, anchors),
                     crate::plot::chrome::text::rich_chrome_for(el, theme, dpi, images),
                     true,
                 )
@@ -248,13 +257,15 @@ impl AxisChromeStyle {
             minor_brush,
             minor_stroke,
             minor_style,
-            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT), dpi),
+            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT, anchors), dpi),
             minor_tick_length_px: pt_to_px(
-                resolved.tick_length_minor.resolve(MINOR_TICK_LENGTH_PT),
+                resolved
+                    .tick_length_minor
+                    .resolve(MINOR_TICK_LENGTH_PT, anchors),
                 dpi,
             ),
-            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT), dpi),
-            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT), dpi),
+            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT, anchors), dpi),
+            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT, anchors), dpi),
             text_style,
             text_brush,
             text_outline,

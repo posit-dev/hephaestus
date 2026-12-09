@@ -140,6 +140,7 @@ pub(super) fn render_binned_stack_body(
     root_pt: f64,
 ) {
     let palette = &theme.palette;
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let styles = legend_text_styles(lt, theme, dpi, root_pt, images);
     let domain = match registry.get(&legend.domain_scale) {
         Some(s) => s,
@@ -245,7 +246,9 @@ pub(super) fn render_binned_stack_body(
     // of the bins.
     let bar_frame = lt.bar.frame.as_set();
     if let Some(frame_el) = bar_frame {
-        paint_rect_frame(scene, frame_el, palette, bar_rect, dpi, true, false);
+        paint_rect_frame(
+            scene, frame_el, palette, bar_rect, dpi, true, false, anchors,
+        );
     }
 
     // For Right/Left the bar runs BOTTOM (low frac) to TOP (high
@@ -288,7 +291,9 @@ pub(super) fn render_binned_stack_body(
 
     // Frame border on top of the bins.
     if let Some(frame_el) = bar_frame {
-        paint_rect_frame(scene, frame_el, palette, bar_rect, dpi, false, true);
+        paint_rect_frame(
+            scene, frame_el, palette, bar_rect, dpi, false, true, anchors,
+        );
     }
 
     // Axis along the bar's long edge (away from the panel) with
@@ -342,6 +347,7 @@ pub(super) fn render_colorbar_body(
     root_pt: f64,
 ) {
     let palette = &theme.palette;
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let styles = legend_text_styles(lt, theme, dpi, root_pt, images);
     let domain = match registry.get(&legend.domain_scale) {
         Some(s) => s,
@@ -433,10 +439,12 @@ pub(super) fn render_colorbar_body(
     let frame = lt.bar.frame.as_set();
     let bar_radius_px = frame
         .and_then(|f| f.corner_radius.or(rect_defaults.corner_radius))
-        .map(|l| (l.resolve(0.0) * dpi / 72.0).max(0.0))
+        .map(|l| (l.resolve(0.0, anchors) * dpi / 72.0).max(0.0))
         .unwrap_or(0.0);
     if let Some(frame_el) = frame {
-        paint_rect_frame(scene, frame_el, palette, bar_rect, dpi, true, false);
+        paint_rect_frame(
+            scene, frame_el, palette, bar_rect, dpi, true, false, anchors,
+        );
     }
     // Bar and frame are one target: hovering the ramp should not report
     // something different depending on whether the pointer is over its edge.
@@ -455,7 +463,9 @@ pub(super) fn render_colorbar_body(
         dpi,
     );
     if let Some(frame_el) = frame {
-        paint_rect_frame(scene, frame_el, palette, bar_rect, dpi, false, true);
+        paint_rect_frame(
+            scene, frame_el, palette, bar_rect, dpi, false, true, anchors,
+        );
     }
     scene.pop_pick_scope();
     let _ = samples; // sample count carried on the spec, used inside draw_gradient_bar

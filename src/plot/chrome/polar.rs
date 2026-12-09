@@ -113,6 +113,7 @@ pub fn draw_radius_axis(
                 style.title_gap_px,
                 dpi,
                 crate::plot::chrome::root_text_pt(theme),
+                crate::plot::theme::LengthAnchors::from_theme(theme),
             );
         }
     }
@@ -312,6 +313,7 @@ pub fn draw_angular_axis(
                         chrome_style.title_gap_px,
                         dpi,
                         crate::plot::chrome::root_text_pt(theme),
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
                     );
                 }
                 AngularRing::Inner => {
@@ -524,6 +526,7 @@ pub(crate) fn compute_polar_bleed(
                     let Some(title_text_style) = angular_title_text_style(
                         &theme.resolved_axis(0, 0),
                         crate::plot::chrome::root_text_pt(theme),
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
                     ) else {
                         continue;
                     };
@@ -659,11 +662,12 @@ const ANGULAR_TITLE_ARC_SEGMENTS: usize = 32;
 fn angular_title_text_style(
     resolved: &crate::plot::theme::ResolvedAxis,
     root_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextStyle> {
     resolved
         .title
         .as_ref()
-        .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt))
+        .map(|el| crate::plot::chrome::text::text_style_from(el, root_pt, anchors))
 }
 
 /// Render a radius axis title past the outer end of the tick labels,
@@ -691,6 +695,7 @@ fn draw_radius_title(
     title_gap_px: f64,
     dpi: f64,
     root_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     let g = polar.geometry(panel);
     if g.r_outer <= 0.0 {
@@ -705,7 +710,7 @@ fn draw_radius_title(
     // Rotation angle (screen coords, y-down).
     let mut theta_spoke = sy.atan2(sx);
 
-    let style = crate::plot::chrome::text::text_style_from(title_el, root_pt);
+    let style = crate::plot::chrome::text::text_style_from(title_el, root_pt, anchors);
     let run = crate::text::TextRun::new(title, &style, dpi);
     let title_w = run.natural_width();
     let title_h = run.set_max_width(f32::INFINITY, HAlign::Start) as f64;
@@ -763,7 +768,7 @@ fn draw_radius_title(
         .expect("text_concrete_defaults sets color")
         .resolve(palette);
     let brush = Brush::Solid(title_color);
-    let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi);
+    let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi, anchors);
     for g_glyph in &glyphs {
         let y_above_baseline = g_glyph.y as f64 - baseline_ref;
         let xform = Affine::translate(Vec2::new(origin_x, origin_y))
@@ -828,12 +833,13 @@ fn draw_angular_title(
     title_gap_px: f64,
     dpi: f64,
     root_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     let g = polar.geometry(panel);
     if g.r_outer <= 0.0 {
         return;
     }
-    let style = crate::plot::chrome::text::text_style_from(title_el, root_pt);
+    let style = crate::plot::chrome::text::text_style_from(title_el, root_pt, anchors);
     let run = crate::text::TextRun::new(title, &style, dpi);
     let text_w = run.natural_width();
     let _title_h = run.set_max_width(f32::INFINITY, HAlign::Start) as f64;
@@ -934,7 +940,7 @@ fn draw_angular_title(
         .expect("text_concrete_defaults sets color")
         .resolve(palette);
     let brush = Brush::Solid(title_color);
-    let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi);
+    let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi, anchors);
     for gph in &glyphs {
         let half_advance = gph.advance as f64 * 0.5;
         let d_glyph = hjust_shift + gph.x as f64 + half_advance;

@@ -791,7 +791,11 @@ impl Table {
             _ => Slot::Panel,
         };
         let pt_to_px = dpi / 72.0;
-        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * pt_to_px / 2.0;
+        let half_gap = table_theme.spanner_gap.resolve(
+            root_text_pt(theme),
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ) * pt_to_px
+            / 2.0;
 
         // Backgrounds first, under every rule and label. Each fill
         // overhangs its right and bottom edges by half a device pixel
@@ -834,7 +838,10 @@ impl Table {
             let Some(fill) = &bg.fill else {
                 continue;
             };
-            let radius_pt = bg.corner_radius.map(|l| l.resolve(0.0)).unwrap_or(0.0);
+            let radius_pt = bg
+                .corner_radius
+                .map(|l| l.resolve(0.0, crate::plot::theme::LengthAnchors::from_theme(theme)))
+                .unwrap_or(0.0);
             let radius_px = (radius_pt * dpi / 72.0).max(0.0);
             let path: crate::path::Path = if radius_px > 0.0 {
                 crate::primitives::rounded_rect(rect, radius_px)
@@ -968,7 +975,11 @@ impl Table {
             return;
         }
         let pt_to_px = dpi / 72.0;
-        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * pt_to_px / 2.0;
+        let half_gap = table_theme.spanner_gap.resolve(
+            root_text_pt(theme),
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ) * pt_to_px
+            / 2.0;
         // The rect a cell's border claims sit on. Region boxes and
         // bounding extents keep the full track rects: a spanner's gap
         // trims its own claims, never the blocks' inference extents
@@ -1003,10 +1014,10 @@ impl Table {
             rule_cache[rule_slot(pos)]
                 .get_or_init(|| {
                     table_theme.resolved_rule(pos, theme).map(|rule| RuleInfo {
-                        width_px: rule
-                            .linewidth_pt
-                            .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT)
-                            * pt_to_px,
+                        width_px: rule.linewidth_pt.resolve(
+                            crate::plot::theme::DEFAULT_LINEWIDTH_PT,
+                            crate::plot::theme::LengthAnchors::from_theme(theme),
+                        ) * pt_to_px,
                         double: rule.style == crate::plot::theme::LineStyle::Double,
                         rule,
                     })
@@ -1143,8 +1154,13 @@ impl Table {
             // form of the scalar "a border exists only where a color
             // is set".
             let mut widths = bg.side_widths_pt().map(|w| {
-                w.map(|l| l.resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT) * pt_to_px)
-                    .unwrap_or(0.0)
+                w.map(|l| {
+                    l.resolve(
+                        crate::plot::theme::DEFAULT_LINEWIDTH_PT,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
+                    ) * pt_to_px
+                })
+                .unwrap_or(0.0)
             });
             for (w, c) in widths.iter_mut().zip(&colors) {
                 if c.is_none() {
@@ -2538,7 +2554,10 @@ impl TableCell {
         let margin = padding
             .map(|p| p.collapse(table_theme.cell_padding))
             .unwrap_or(table_theme.cell_padding);
-        let (t, r, b, l) = margin.resolve(root_pt);
+        let (t, r, b, l) = margin.resolve(
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let padding_px = (t * pt_to_px, r * pt_to_px, b * pt_to_px, l * pt_to_px);
         let Some(el) = text_el else {
             return StyledCell {
@@ -2558,14 +2577,23 @@ impl TableCell {
             .or(el.align)
             .expect("text_concrete_defaults sets align");
         let valign = el.valign.expect("text_concrete_defaults sets valign");
-        let style = text_style_from(&el, root_pt);
+        let style = text_style_from(
+            &el,
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let color = el
             .color
             .clone()
             .or_else(|| text_concrete_defaults().color.clone())
             .expect("text_concrete_defaults sets color")
             .resolve(&theme.palette);
-        let outline = text_outline_from(&el, &theme.palette, dpi);
+        let outline = text_outline_from(
+            &el,
+            &theme.palette,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let rich = rich_chrome_for(&el, theme, dpi, images);
         StyledCell {
             kind: self.kind,

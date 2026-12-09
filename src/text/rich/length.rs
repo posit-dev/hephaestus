@@ -70,12 +70,16 @@ impl Default for LengthSpec {
 }
 
 impl From<Length> for LengthSpec {
-    /// Bridge from the theme's two-variant length: `Abs` is `Pt`, and
-    /// `Rel` reads as a multiplier on the parent's same field.
+    /// Bridge from the theme's length: `Abs` is `Pt`, and `Rel` reads
+    /// as a multiplier on the parent's same field. `Anchored`
+    /// concretizes against the bottom-of-cascade defaults — the
+    /// shaping path has no theme in scope, so the default anchors are
+    /// the only ones it can honor.
     fn from(l: Length) -> Self {
         match l {
             Length::Abs(v) => LengthSpec::Pt(v),
             Length::Rel(m) => LengthSpec::Relative(m),
+            Length::Anchored(a, m) => LengthSpec::Pt(a.default_pt() * m),
         }
     }
 }

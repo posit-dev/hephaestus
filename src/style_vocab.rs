@@ -3,14 +3,16 @@
 //!
 //! Three groups live here:
 //!
-//! - **[`Length`] / [`Margin`]** — a measurement that's either an
-//!   absolute pt value or a multiplier against a parent's resolved
-//!   length, plus the four-sided container over it. Mirrors ggplot2's
-//!   `rel()` affordance: a sub-element's `size_pt` can be `Rel(1.5)`
-//!   to read as "1.5× the inherited parent size" without recomputing
-//!   absolute values. Resolution is one step —
-//!   `length.resolve(parent_pt)`; walking the inheritance chain is
-//!   the caller's job.
+//! - **[`Length`] / [`Margin`]** — a measurement that's an absolute
+//!   pt value, a multiplier against a parent's resolved length, or a
+//!   multiplier against a root element's resolved value (a
+//!   [`LengthAnchor`]), plus the four-sided container over it. Mirrors
+//!   ggplot2's `rel()` affordance: a sub-element's `size_pt` can be
+//!   `Rel(1.5)` to read as "1.5× the inherited parent size" without
+//!   recomputing absolute values. Resolution is one step —
+//!   `length.resolve(parent_pt, anchors)`; walking the inheritance
+//!   chain is the caller's job, and [`LengthAnchors::DEFAULT`] stands
+//!   in where no theme is in scope.
 //! - **[`Palette`] / [`ThemeColor`]** — three semantic colour anchors
 //!   (`paper` / `ink` / `accent`) and references into them. Swapping
 //!   `paper` ↔ `ink` inverts every element that references them,
@@ -36,7 +38,89 @@ pub use zygos::LinetypeStep;
 
 // ─── Length ─────────────────────────────────────────────────────────────────
 
-/// A measurement that's either absolute or relative to a parent.
+/// Default text size, pt. Single source of truth shared by the text
+/// concrete defaults (which wrap it in `Length::Abs`) and any chrome
+/// site that needs the bottom-of-cascade parent value to resolve a
+/// `Length::Rel`. Matches ggplot2's `base_size = 11`.
+pub const DEFAULT_TEXT_SIZE_PT: f64 = 11.0;
+/// Default text lineheight multiplier — applied as `Rel(_)` against
+/// the resolved text size.
+pub const DEFAULT_TEXT_LINEHEIGHT: f64 = 1.2;
+/// Default line width, pt. Shared by the line concrete defaults and
+/// any chrome site that needs the bottom-of-cascade parent value to
+/// resolve a `Length::Rel`.
+pub const DEFAULT_LINEWIDTH_PT: f64 = 1.0;
+
+/// A root-element value an anchored [`Length`] resolves against.
+/// Anchors give a measurement a fixed, nameable reference frame that
+/// does not depend on which slot consumes it — the way CSS `rem`
+/// reads the root font size regardless of nesting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LengthAnchor {
+    /// The root text element's resolved size.
+    TextSize,
+    /// The root text element's resolved lineheight.
+    TextLineheight,
+    /// The root line element's resolved width.
+    LineWidth,
+}
+
+impl LengthAnchor {
+    /// The value this anchor takes with no theme in scope: the
+    /// concrete bottom-of-cascade defaults.
+    pub fn default_pt(self) -> f64 {
+        match self {
+            Self::TextSize => DEFAULT_TEXT_SIZE_PT,
+            Self::TextLineheight => DEFAULT_TEXT_SIZE_PT * DEFAULT_TEXT_LINEHEIGHT,
+            Self::LineWidth => DEFAULT_LINEWIDTH_PT,
+        }
+    }
+}
+
+/// The resolved root-element values that anchored [`Length`]s read.
+/// Carried by value so resolution stays a pure function of the length
+/// and its context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LengthAnchors {
+    /// Root text size, pt.
+    pub text_size_pt: f64,
+    /// Root text lineheight, pt.
+    pub text_lineheight_pt: f64,
+    /// Root linewidth, pt.
+    pub line_width_pt: f64,
+}
+
+impl LengthAnchors {
+    /// The concrete bottom-of-cascade values — what anchored lengths
+    /// resolve against where no theme is in scope (the rich-text
+    /// shaping path), and what an anchor referenced *inside* its own
+    /// root element reads, so an anchor never depends on itself.
+    pub const DEFAULT: Self = Self {
+        text_size_pt: DEFAULT_TEXT_SIZE_PT,
+        text_lineheight_pt: DEFAULT_TEXT_SIZE_PT * DEFAULT_TEXT_LINEHEIGHT,
+        line_width_pt: DEFAULT_LINEWIDTH_PT,
+    };
+
+    /// The resolved value of one anchor.
+    #[inline]
+    pub fn get(&self, anchor: LengthAnchor) -> f64 {
+        match anchor {
+            LengthAnchor::TextSize => self.text_size_pt,
+            LengthAnchor::TextLineheight => self.text_lineheight_pt,
+            LengthAnchor::LineWidth => self.line_width_pt,
+        }
+    }
+}
+
+impl Default for LengthAnchors {
+    /// [`Self::DEFAULT`] — the concrete bottom-of-cascade values.
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// A measurement: absolute, relative to a parent, or anchored to a
+/// root element's resolved value.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Length {
     /// Absolute size in pt.
@@ -44,17 +128,23 @@ pub enum Length {
     /// Multiplier against the inherited parent's resolved length.
     /// `Rel(1.5)` on a child = 1.5× the parent's resolved pt value.
     Rel(f64),
+    /// Multiplier against a root element's resolved value, read from
+    /// the [`LengthAnchors`] in scope rather than from the parent —
+    /// `Anchored(TextSize, 0.5)` is half the root text size wherever
+    /// the length sits.
+    Anchored(LengthAnchor, f64),
 }
 
 impl Length {
-    /// Resolve against the parent's already-resolved pt value. For
-    /// `Abs`, the parent is ignored. For `Rel(m)`, returns
-    /// `parent_pt * m`.
+    /// Resolve against the parent's already-resolved pt value and the
+    /// anchors in scope. `Abs` ignores both; `Rel(m)` returns
+    /// `parent_pt * m`; `Anchored(a, m)` returns `anchors.get(a) * m`.
     #[inline]
-    pub fn resolve(self, parent_pt: f64) -> f64 {
+    pub fn resolve(self, parent_pt: f64, anchors: LengthAnchors) -> f64 {
         match self {
             Length::Abs(v) => v,
             Length::Rel(m) => parent_pt * m,
+            Length::Anchored(a, m) => anchors.get(a) * m,
         }
     }
 
@@ -125,15 +215,16 @@ impl Margin {
         }
     }
 
-    /// Resolve every side against `parent_pt`, returning a fully
-    /// concretized `(top, right, bottom, left)` tuple in pt.
+    /// Resolve every side against `parent_pt` and the anchors in
+    /// scope, returning a fully concretized `(top, right, bottom,
+    /// left)` tuple in pt.
     #[inline]
-    pub fn resolve(&self, parent_pt: f64) -> (f64, f64, f64, f64) {
+    pub fn resolve(&self, parent_pt: f64, anchors: LengthAnchors) -> (f64, f64, f64, f64) {
         (
-            self.top.resolve(parent_pt),
-            self.right.resolve(parent_pt),
-            self.bottom.resolve(parent_pt),
-            self.left.resolve(parent_pt),
+            self.top.resolve(parent_pt, anchors),
+            self.right.resolve(parent_pt, anchors),
+            self.bottom.resolve(parent_pt, anchors),
+            self.left.resolve(parent_pt, anchors),
         )
     }
 
@@ -152,8 +243,13 @@ impl Margin {
     /// (`Element::Inherit`, chrome axes, geom rects) still use
     /// [`Self::resolve`].
     #[inline]
-    pub fn resolve_for_direction(&self, parent_pt: f64, is_rtl: bool) -> (f64, f64, f64, f64) {
-        let (t, r, b, l) = self.resolve(parent_pt);
+    pub fn resolve_for_direction(
+        &self,
+        parent_pt: f64,
+        is_rtl: bool,
+        anchors: LengthAnchors,
+    ) -> (f64, f64, f64, f64) {
+        let (t, r, b, l) = self.resolve(parent_pt, anchors);
         if is_rtl {
             (t, l, b, r)
         } else {
@@ -240,8 +336,8 @@ impl MarginPart {
     /// pinned by the concrete defaults, so zero is a defensive
     /// fallback for hand-built parts only.
     #[inline]
-    pub fn resolve(&self, parent_pt: f64) -> (f64, f64, f64, f64) {
-        let side = |s: Option<Length>| s.unwrap_or(Length::Abs(0.0)).resolve(parent_pt);
+    pub fn resolve(&self, parent_pt: f64, anchors: LengthAnchors) -> (f64, f64, f64, f64) {
+        let side = |s: Option<Length>| s.unwrap_or(Length::Abs(0.0)).resolve(parent_pt, anchors);
         (
             side(self.top),
             side(self.right),

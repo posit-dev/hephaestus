@@ -30,13 +30,20 @@ pub(crate) fn text_cell_for_element(
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) -> Cell {
     use crate::plot::theme::text_concrete_defaults;
-    let style = text_style_from(el, parent_pt);
+    let style = text_style_from(
+        el,
+        parent_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     let run = measure_for_element(s, el, &style, dpi, theme, images);
     let margin = el
         .margin
         .or(text_concrete_defaults().margin)
         .expect("text_concrete_defaults sets margin");
-    let (mt, mr, mb, ml) = margin.resolve(parent_pt);
+    let (mt, mr, mb, ml) = margin.resolve(
+        parent_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     let pt_to_px = dpi / 72.0;
     let margins_px = (mt * pt_to_px, mr * pt_to_px, mb * pt_to_px, ml * pt_to_px);
     if margins_px.0 == 0.0 && margins_px.1 == 0.0 && margins_px.2 == 0.0 && margins_px.3 == 0.0 {
@@ -89,6 +96,7 @@ pub(crate) fn measure_for_element(
 pub(crate) fn text_style_from(
     el: &crate::plot::theme::TextElement,
     parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> crate::text::TextStyle {
     use crate::plot::theme::{text_concrete_defaults, FontFamily, FontStyle, FontWidth, Length};
     use crate::text::{
@@ -97,7 +105,7 @@ pub(crate) fn text_style_from(
     };
     let defaults = text_concrete_defaults();
     let size_len = el.size_pt.or(defaults.size_pt).expect("size_pt default");
-    let size = size_len.resolve(parent_pt) as f32;
+    let size = size_len.resolve(parent_pt, anchors) as f32;
     let mut style = crate::text::TextStyle::new(size);
     // Line height: `Length::Rel(m)` → font-size multiplier; `Abs(pt)`
     // → absolute pt. Preserves the resolved-vs-relative semantics
@@ -109,6 +117,9 @@ pub(crate) fn text_style_from(
     style = style.line_height(match lineheight {
         Length::Rel(mult) => LineHeight::Relative(mult as f32),
         Length::Abs(pt) => LineHeight::Absolute(pt as f32),
+        // An anchored lineheight is a fixed pt value at draw time,
+        // not a multiple of the shaped size.
+        Length::Anchored(a, m) => LineHeight::Absolute((anchors.get(a) * m) as f32),
     });
     let tracking = el.tracking.or(defaults.tracking).expect("tracking default");
     // The shaper takes 1/1000 em: `Rel(m)` is m em already, and an
@@ -117,6 +128,8 @@ pub(crate) fn text_style_from(
         Length::Rel(mult) => mult * 1000.0,
         Length::Abs(pt) if size > 0.0 => pt / size as f64 * 1000.0,
         Length::Abs(_) => 0.0,
+        Length::Anchored(a, m) if size > 0.0 => anchors.get(a) * m / size as f64 * 1000.0,
+        Length::Anchored(..) => 0.0,
     };
     style = style.tracking(tracking_per_mille as f32);
     let underline = el
@@ -217,13 +230,14 @@ pub(crate) fn text_outline_from(
     el: &crate::plot::theme::TextElement,
     palette: &crate::plot::theme::Palette,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextOutline> {
     let color = el.text_stroke.as_ref()?.resolve(palette);
     let width_pt = el
         .text_linewidth_pt
         .or_else(|| crate::plot::theme::text_concrete_defaults().text_linewidth_pt)
         .expect("text_concrete_defaults sets text_linewidth_pt")
-        .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
+        .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT, anchors);
     let width_px = width_pt * dpi / 72.0;
     if !width_px.is_finite() || width_px <= 0.0 {
         return None;
@@ -331,7 +345,15 @@ pub(crate) fn rich_chrome_for(
         .or_else(|| text_concrete_defaults().color.clone())
         .expect("text_concrete_defaults sets color")
         .resolve(&theme.palette);
-    let sheet = match (&el.text_stroke, text_outline_from(el, &theme.palette, dpi)) {
+    let sheet = match (
+        &el.text_stroke,
+        text_outline_from(
+            el,
+            &theme.palette,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
+    ) {
         (Some(stroke_color), Some(o)) => {
             let mut s = (*theme.rich_text).clone();
             let base = s.get("base").cloned().unwrap_or_default();
@@ -614,12 +636,17 @@ pub(crate) fn axis_title_cell(
     let Some(el) = resolved.title else {
         return Cell::empty();
     };
-    let style = text_style_from(&el, root_pt);
+    let style = text_style_from(
+        &el,
+        root_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     let run = measure_for_element(title, &el, &style, dpi, theme, images);
     let gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-        resolved
-            .title_gap
-            .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+        resolved.title_gap.resolve(
+            crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
         dpi,
     );
     let measured: Box<dyn crate::layout::Measure> = if side.is_vertical() {
@@ -690,6 +717,7 @@ pub(crate) fn draw_text_element_in_rect(
     rect: Rect,
     palette: &crate::plot::theme::Palette,
     parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
     dpi: f64,
     pick_id: crate::pick::PickId,
     // `Some` routes through [`crate::text::rich::draw_rich_text`]
@@ -712,7 +740,7 @@ pub(crate) fn draw_text_element_in_rect(
     let defaults = text_concrete_defaults();
     // Inset by margin (pt → px).
     let margin = el.margin.or(defaults.margin).expect("margin default");
-    let (mt, mr, mb, ml) = margin.resolve(parent_pt);
+    let (mt, mr, mb, ml) = margin.resolve(parent_pt, anchors);
     let pt_to_px = dpi / 72.0;
     let inset = Rect::new(
         rect.x0 + ml * pt_to_px,
@@ -720,14 +748,14 @@ pub(crate) fn draw_text_element_in_rect(
         (rect.x1 - mr * pt_to_px).max(rect.x0 + ml * pt_to_px),
         (rect.y1 - mb * pt_to_px).max(rect.y0 + mt * pt_to_px),
     );
-    let style = text_style_from(el, parent_pt);
+    let style = text_style_from(el, parent_pt, anchors);
     let color = el
         .color
         .clone()
         .or_else(|| defaults.color.clone())
         .expect("color default");
     let brush = Brush::Solid(color.resolve(palette));
-    let outline = text_outline_from(el, palette, dpi);
+    let outline = text_outline_from(el, palette, dpi, anchors);
 
     // ── Markdown branch. ──
     //

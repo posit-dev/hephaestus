@@ -38,7 +38,7 @@ use crate::brush::Sampling;
 use crate::color::{Color, ColorSpace};
 use crate::plot::geom::ImageFit;
 use crate::stroke::{Cap, Join};
-use crate::style_vocab::LinetypeStep;
+use crate::style_vocab::{LengthAnchor, LinetypeStep};
 use crate::text::rich::length::{LengthSpec, LineHeightSpec, RichMargin, StyleField};
 use crate::text::rich::{Direction as RichDirection, RichTextStyleSheet, StyleDelta};
 
@@ -248,13 +248,25 @@ fn fmt_hex(c: &Color) -> String {
     }
 }
 
-/// A theme `Length`: `Npt` absolute, `Nx` relative, bare `0` for a
-/// zero of either unit (zero needs no unit).
+/// The YAML name of a root anchor, as the length grammar spells it.
+fn anchor_name(a: LengthAnchor) -> &'static str {
+    match a {
+        LengthAnchor::TextSize => "text.size",
+        LengthAnchor::TextLineheight => "text.lineheight",
+        LengthAnchor::LineWidth => "line.width",
+    }
+}
+
+/// A theme `Length`: `Npt` absolute, `Nx` relative, an anchored
+/// reference (`text.size`, `0.5 * line.width`), bare `0` for a zero of
+/// either unit (zero needs no unit).
 fn fmt_length(l: Length) -> String {
     match l {
         Length::Abs(0.0) => "0".to_string(),
         Length::Abs(v) => format!("{}pt", fmt_num(v)),
         Length::Rel(m) => format!("{}x", fmt_num(m)),
+        Length::Anchored(a, 1.0) => anchor_name(a).to_string(),
+        Length::Anchored(a, m) => format!("{} * {}", fmt_num(m), anchor_name(a)),
     }
 }
 

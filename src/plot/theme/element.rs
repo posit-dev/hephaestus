@@ -269,14 +269,10 @@ impl TextElement {
     }
 }
 
-/// Default text size, pt. Single source of truth shared by
-/// [`text_concrete_defaults`] (which wraps it in `Length::Abs`) and
-/// any chrome site that needs the bottom-of-cascade parent value to
-/// resolve a `Length::Rel`. Matches ggplot2's `base_size = 11`.
-pub const DEFAULT_TEXT_SIZE_PT: f64 = 11.0;
-/// Default text lineheight multiplier — applied as `Rel(_)` against
-/// the resolved text size.
-pub const DEFAULT_TEXT_LINEHEIGHT: f64 = 1.2;
+// The `DEFAULT_*` constants live in `crate::style_vocab` — the
+// bottom-of-cascade values `LengthAnchor::default_pt` reads — and are
+// re-exported here where the concrete defaults consume them.
+pub use crate::style_vocab::{DEFAULT_TEXT_LINEHEIGHT, DEFAULT_TEXT_SIZE_PT};
 
 /// Concrete fallback values for a `TextElement` — 10pt regular ink
 /// text, centered, no rotation, 1.2× lineheight, zero margin, no
@@ -416,7 +412,7 @@ impl LineElement {
 /// Default line width, pt. Shared by [`line_concrete_defaults`] and
 /// any chrome site that needs the bottom-of-cascade parent value to
 /// resolve a `Length::Rel`.
-pub const DEFAULT_LINEWIDTH_PT: f64 = 1.0;
+pub use crate::style_vocab::DEFAULT_LINEWIDTH_PT;
 
 /// Concrete fallback values for a `LineElement` — 1pt solid ink
 /// line, butt cap, miter join. Used as the safety net for any

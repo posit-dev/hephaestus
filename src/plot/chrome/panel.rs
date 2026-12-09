@@ -106,6 +106,7 @@ pub(crate) fn draw_panel_chrome(
         crate::geometry::Affine::IDENTITY,
         &outline_path,
     );
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let major_0 = theme.plot.panel_grid_major.resolve(0);
     let minor_0 = theme.plot.panel_grid_minor.resolve(0);
     let major_1 = theme.plot.panel_grid_major.resolve(1);
@@ -129,6 +130,7 @@ pub(crate) fn draw_panel_chrome(
             minor_1,
             &theme.palette,
             dpi,
+            anchors,
         );
     } else {
         if let Some(scale) = scales.channel_0 {
@@ -142,6 +144,7 @@ pub(crate) fn draw_panel_chrome(
                 minor_0,
                 &theme.palette,
                 dpi,
+                anchors,
             );
         }
         if let Some(scale) = scales.channel_1 {
@@ -155,6 +158,7 @@ pub(crate) fn draw_panel_chrome(
                 minor_1,
                 &theme.palette,
                 dpi,
+                anchors,
             );
         }
     }
@@ -184,6 +188,7 @@ pub(crate) fn draw_panel_outline(
         return;
     };
     let radius_px = panel_corner_radius_px(theme, dpi);
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     scene.push_pick_scope(&part_scope(PlotPart::PanelOutline));
     match projection {
         Projection::Cartesian => {
@@ -194,6 +199,7 @@ pub(crate) fn draw_panel_outline(
                 panel,
                 radius_px,
                 dpi,
+                anchors,
             );
         }
         // A non-rectangular outline has no axis-aligned sides;
@@ -207,7 +213,7 @@ pub(crate) fn draw_panel_outline(
                 scales.channel_0,
                 scales.channel_1,
             );
-            stroke_rect_element_border(scene, border, &theme.palette, &outline_path, dpi);
+            stroke_rect_element_border(scene, border, &theme.palette, &outline_path, dpi, anchors);
         }
     }
     scene.pop_pick_scope();
@@ -246,14 +252,15 @@ fn stroke_rect_element_border(
     palette: &crate::plot::theme::Palette,
     path: &Path,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     let (Some(lw), Some(color)) = (rect.linewidth_pt, rect.color.as_ref()) else {
         return;
     };
-    if lw.resolve(1.0) <= 0.0 {
+    if lw.resolve(1.0, anchors) <= 0.0 {
         return;
     }
-    let stroke = stroke_from_rect_border(rect, dpi);
+    let stroke = stroke_from_rect_border(rect, dpi, anchors);
     let brush = Brush::Solid(color.resolve(palette));
     let style = rect.style.unwrap_or(LineStyle::Single);
     stroke_path_styled(scene, &stroke, style, &brush, path);
@@ -443,12 +450,16 @@ fn collinear_normal(path: &Path) -> Option<crate::geometry::Vec2> {
 /// Resolve a [`RectElement`]'s corner radius to px, with the concrete
 /// default as fallback. Shared by every paint site that wants the
 /// fill path and the border chains to agree on the shape.
-pub(crate) fn rect_element_corner_radius_px(rect: &RectElement, dpi: f64) -> f64 {
+pub(crate) fn rect_element_corner_radius_px(
+    rect: &RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> f64 {
     let defaults = crate::plot::theme::rect_concrete_defaults();
     let radius_pt = rect
         .corner_radius
         .or(defaults.corner_radius)
-        .map(|l| l.resolve(0.0))
+        .map(|l| l.resolve(0.0, anchors))
         .unwrap_or(0.0);
     (radius_pt * dpi / 72.0).max(0.0)
 }
@@ -466,9 +477,10 @@ pub(crate) fn stroke_rect_element_sides(
     palette: &crate::plot::theme::Palette,
     area: Rect,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
-    let radius_px = rect_element_corner_radius_px(rect, dpi);
-    stroke_rect_sides_with_radius(scene, rect, palette, area, radius_px, dpi);
+    let radius_px = rect_element_corner_radius_px(rect, dpi, anchors);
+    stroke_rect_sides_with_radius(scene, rect, palette, area, radius_px, dpi, anchors);
 }
 
 /// [`stroke_rect_element_sides`] with the corner radius supplied by
@@ -482,6 +494,7 @@ pub(crate) fn stroke_rect_sides_with_radius(
     area: Rect,
     radius_px: f64,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
@@ -490,7 +503,7 @@ pub(crate) fn stroke_rect_sides_with_radius(
     // concrete default covers a rect that sets neither.
     let widths_px = rect.side_widths_pt().map(|w| {
         w.or(defaults.linewidth_pt)
-            .map(|l| l.resolve(1.0) * pt_to_px)
+            .map(|l| l.resolve(1.0, anchors) * pt_to_px)
             .unwrap_or(0.0)
     });
     if widths_px.iter().all(|&w| w <= 0.0) {
@@ -640,6 +653,7 @@ fn draw_grid_lines<F>(
     minor: Option<&LineElement>,
     palette: &crate::plot::theme::Palette,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) where
     F: FnMut(f64) -> Option<Path>,
 {
@@ -660,14 +674,14 @@ fn draw_grid_lines<F>(
     };
     let minor_resolved = minor.map(|el| {
         (
-            stroke_from_line_element(el, dpi),
+            stroke_from_line_element(el, dpi, anchors),
             resolve_color(el),
             style_of(el),
         )
     });
     let major_resolved = major.map(|el| {
         (
-            stroke_from_line_element(el, dpi),
+            stroke_from_line_element(el, dpi, anchors),
             resolve_color(el),
             style_of(el),
         )
@@ -735,6 +749,7 @@ fn draw_custom_graticules(
     minor_y: Option<&LineElement>,
     palette: &crate::plot::theme::Palette,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     // Resolve the trimmed outline rings once — used as the clip
     // polygon for every graticule bucket below.
@@ -765,7 +780,7 @@ fn draw_custom_graticules(
     // to panel-pixel space, clip against the outline, stroke.
     let mut render = |lines: &[Vec<crate::scales::geometry::Coord>], el: Option<&LineElement>| {
         let Some(el) = el else { return };
-        let stroke = stroke_from_line_element(el, dpi);
+        let stroke = stroke_from_line_element(el, dpi, anchors);
         let style = el
             .style
             .or(crate::plot::theme::line_concrete_defaults().style)
@@ -899,11 +914,13 @@ fn custom_panel_outline(
 /// always trace the same outline. Returns 0 when the background is
 /// `Element::Blank` or has sharp corners.
 pub(crate) fn panel_corner_radius_px(theme: &Theme, dpi: f64) -> f64 {
-    theme
-        .plot
-        .panel_background
-        .as_set()
-        .map_or(0.0, |bg| rect_element_corner_radius_px(bg, dpi))
+    theme.plot.panel_background.as_set().map_or(0.0, |bg| {
+        rect_element_corner_radius_px(
+            bg,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        )
+    })
 }
 
 /// Grid line for `channel` (0 or 1) at fraction `frac` ∈ [0, 1].

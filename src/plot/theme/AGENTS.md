@@ -56,14 +56,15 @@ The `cascade_*` helpers in `axis.rs` implement steps 3–5 for the axis layers; 
 
 **`Blank` is not `None`.** `Element::Blank` means "the user said hide this"; it does not walk further up. `Element::Inherit` means "no opinion at this layer"; it falls through.
 
-## Length and `rel()`
+## Length, `rel()` and root anchors
 
 Every numeric measurement that benefits from inheritance is a `Length`:
 
 - `Length::Abs(pt)` — absolute pt value. Parent ignored.
 - `Length::Rel(m)` — multiplier against the parent's already-resolved pt value. `Rel(1.5)` = 1.5× the parent.
+- `Length::Anchored(anchor, m)` — multiplier against a root element's resolved value (`LengthAnchor::TextSize` / `TextLineheight` / `LineWidth`), read from the `LengthAnchors` in scope rather than from the parent. This is the theme-level counterpart of CSS `rem`: a fixed, nameable reference frame that does not depend on which slot consumes the length. `LengthAnchors::from_theme(theme)` derives the context from a theme's root elements (the way chrome draws them); `LengthAnchors::DEFAULT` is the bottom-of-cascade fallback for contexts with no theme — and for anchors referenced inside their own root element, so an anchor never depends on itself. Anchored lengths are symbolic, so an `extends` child or per-plot override that changes a root element re-anchors every referenced length.
 
-Resolution is one hop: `length.resolve(parent_pt)`. The caller is responsible for assembling the parent chain. The `DEFAULT_*_PT` constants exported from each submodule (`DEFAULT_TEXT_SIZE_PT`, `DEFAULT_LINEWIDTH_PT`, `DEFAULT_TICK_LENGTH_PT`, etc.) are the bottom-of-chain parent values — chrome sites that need to resolve a `Rel(_)` without a deeper parent use those constants directly.
+Resolution is one hop: `length.resolve(parent_pt, anchors)`. The caller is responsible for assembling the parent chain and, where a theme is in scope, the anchors. The `DEFAULT_*_PT` constants (living in `style_vocab.rs`, re-exported from each submodule: `DEFAULT_TEXT_SIZE_PT`, `DEFAULT_LINEWIDTH_PT`, `DEFAULT_TICK_LENGTH_PT`, etc.) are the bottom-of-chain parent values — chrome sites that need to resolve a `Rel(_)` without a deeper parent use those constants directly.
 
 `Length::default() = Rel(1.0)` — "same as the parent". A safe default for sub-element fields that should inherit unless explicitly overridden.
 
