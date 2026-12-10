@@ -3,8 +3,9 @@
 //!
 //! A strip is a horizontal (top / bottom) or vertical (left / right)
 //! band drawn between the panel and any outer chrome. Each strip
-//! consumes three theme entries — [`Theme::strip_background`],
-//! [`Theme::strip_text`], and [`Theme::strip_padding`] — resolved
+//! consumes three theme entries — [`PlotTheme::strip_background`](crate::plot::theme::PlotTheme::strip_background),
+//! [`PlotTheme::strip_text`](crate::plot::theme::PlotTheme::strip_text), and
+//! [`PlotTheme::strip_padding`](crate::plot::theme::PlotTheme::strip_padding) — resolved
 //! against the strip's `(channel, side)` pair via the standard
 //! `Sided<_>` cascade.
 //!

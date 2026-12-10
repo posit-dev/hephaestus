@@ -405,8 +405,8 @@ impl<'a> ScaleResolver for DirectScaleResolver<'a> {
 /// registry, and the channel→scale resolver.
 ///
 /// Picking is driven entirely by each geom's `"pick_id"` channel: the
-/// resolved value is the 24-bit id reported by
-/// [`pick_at`](crate::backend::vello::VelloRenderer::pick_at). Unset
+/// resolved value is the id reported through
+/// [`pick_index`](crate::backend::vello::VelloRenderer::pick_index). Unset
 /// channel → `PickId::Skip` for the whole geom (no participation in
 /// no authoring id); any other resolved value → `PickId::Id(value)`, `0`
 /// included, since no id value is reserved. The context does not

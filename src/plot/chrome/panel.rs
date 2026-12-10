@@ -9,8 +9,8 @@
 //! 3. **Major grid lines**, same shape at each `scale.breaks()` position.
 //! 4. **Panel outline stroke**, the boundary of the plotting area.
 //!
-//! The first three are [`draw_panel_chrome`] and always sit under the
-//! geoms. The outline is [`draw_panel_outline`], drawn in its own pass
+//! The first three are `draw_panel_chrome` and always sit under the
+//! geoms. The outline is `draw_panel_outline`, drawn in its own pass
 //! because which side of the geoms it belongs on depends on whether
 //! they are clipped — see the draw-order convention in
 //! `src/plot/AGENTS.md`.

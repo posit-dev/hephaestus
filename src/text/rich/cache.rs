@@ -18,7 +18,7 @@
 //! named colors, too costly to clone into every key and compare on
 //! every hit. Each distinct palette value gets an id no other value
 //! ever receives, so two keys compare palettes by one integer. Callers
-//! that hold the interned `Arc` ([`RichKey::shared_palette`]) skip even
+//! that hold the interned `Arc` (`RichKey::shared_palette`) skip even
 //! the value comparison interning otherwise costs.
 //!
 //! Entries are `Rc`, not `Arc`: a `RichTextRun` holds `RefCell`s and

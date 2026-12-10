@@ -133,6 +133,10 @@ jobs:
             cargo test --all-features --test "$t" -- --test-threads=1
           done
 
+      # Broken intra-doc links are warnings by default; fail on them.
+      - name: cargo doc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
+
   # `vello`, `vello_hybrid` and `parley` all declare 1.88, so that is the floor
   # for any build that includes them, whatever `rust-version` says. The jobs above all run on
   # stable and would not catch a newer language or std feature creeping in.

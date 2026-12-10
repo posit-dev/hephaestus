@@ -7,7 +7,7 @@
 //! [`ScaleDefaults`](crate::plot::theme::ScaleDefaults) are resolved
 //! into concrete output ranges — palette-relative colours against the
 //! theme's palette, anchored lengths against its
-//! [`LengthAnchors`](crate::plot::theme::LengthAnchors) — and set on
+//! [`LengthAnchors`] — and set on
 //! the bound scales that lack a range, producing an *effective*
 //! registry for the draw. The authored registry is never mutated, so a
 //! theme swap or a retrained domain simply re-derives the effective

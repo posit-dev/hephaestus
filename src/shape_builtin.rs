@@ -6,12 +6,11 @@
 //! definition to fix. What stays here is what zygos doesn't have: the
 //! [`Shape`] type itself (glyph-backed shapes, [`Shape::with_anchor`],
 //! the cached bounding box) and
-//! [`ShapeRegistry`](crate::shape::ShapeRegistry).
+//! [`ShapeRegistry`].
 //!
 //! Each constructor returns a fresh [`Shape`] in the unit reference
-//! frame every geom scales from; [`NAMES`] is the canonical list, and
-//! [`ShapeRegistry::with_builtins`](crate::shape::ShapeRegistry::with_builtins)
-//! registers all of them at once.
+//! frame every geom scales from; `NAMES` is the canonical list, and
+//! [`ShapeRegistry::with_builtins`] registers all of them at once.
 
 use crate::shape::{Shape, ShapeStyle};
 use zygos::patterns::shape as shared;

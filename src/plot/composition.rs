@@ -1673,7 +1673,8 @@ impl PlotComposition {
     ///
     /// # Panics
     ///
-    /// On any [`CompositionError`], like [`Composition::solve`]. Also
+    /// On any [`CompositionError`](crate::composition::CompositionError), like
+    /// [`Composition::solve`]. Also
     /// panics on a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError), like
     /// [`Self::render`].
     pub fn natural_size(&self, dpi: f64) -> Size {

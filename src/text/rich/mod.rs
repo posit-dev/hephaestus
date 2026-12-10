@@ -58,11 +58,18 @@ pub mod cache;
 pub mod draw;
 pub mod flat;
 mod image;
-pub mod parser;
-pub mod reduce;
 pub mod run;
 mod shape;
 mod wrap;
+
+// Parsing and the style cascade live in the `graphe` crate; wrapped in
+// modules so `rich::parser` / `rich::reduce` keep their old paths.
+pub mod parser {
+    pub use graphe::parser::*;
+}
+pub mod reduce {
+    pub use graphe::reduce::*;
+}
 
 // The style-sheet and length vocabulary lives in `agalma` alongside
 // the theme tree; re-exported as modules so `rich::style` /

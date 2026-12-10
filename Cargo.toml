@@ -262,9 +262,9 @@ parley = "0.9"
 skrifa = { version = "0.44", optional = true, default-features = false, features = [
     "std",
 ] }
-# CommonMark parser for rich text. `default-features = false` drops the
-# optional HTML-rendering helpers we don't use.
-pulldown-cmark = { version = "0.13", default-features = false }
+# Marquee-flavoured markdown for rich text: parse and style-cascade
+# (`text::rich::parser` / `text::rich::reduce` re-export it).
+graphe = "0.1.0"
 clipper2-rust = "1.1"
 
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.

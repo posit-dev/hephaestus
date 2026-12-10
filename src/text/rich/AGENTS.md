@@ -6,10 +6,10 @@ Modelled on the R package [marquee](https://marquee.r-lib.org). Where this modul
 
 ## The pipeline
 
-Four stages, each in its own file, each consuming the previous stage's output and nothing else:
+Four stages, each consuming the previous stage's output and nothing else. The first two live in the **`graphe` crate** (sibling checkout `../graphe`, re-exported here as `rich::parser` / `rich::reduce`) so renderer-free consumers — ggsql's HTML table writer is the driver — can parse markdown without pulling in a scene renderer:
 
-1. **`parser.rs`** — markdown → `Vec<RichEvent>`. Wraps `pulldown-cmark` (strikethrough / superscript / subscript / math enabled) and layers on two extensions: a line-based pre-pass for `:::class` fenced divs, and a per-`Text`-payload post-pass for `{selector body}` inline spans.
-2. **`reduce.rs`** — events → `BuiltRuns { text, inline, baseline_shifts, blocks, objects }`. Flattens the document into one `String` plus byte-ranged side tables. This is where the style cascade happens: the reducer keeps a stack of `ResolvedStyle` and hands every inline run and every block a fully resolved style, lengths already in points.
+1. **`graphe::parser`** — markdown → `Vec<RichEvent>`. Wraps `pulldown-cmark` (strikethrough / superscript / subscript / math enabled) and layers on two extensions: a line-based pre-pass for `:::class` fenced divs, and a per-`Text`-payload post-pass for `{selector body}` inline spans.
+2. **`graphe::reduce`** — events → `BuiltRuns { text, inline, baseline_shifts, blocks, objects }`. Flattens the document into one `String` plus byte-ranged side tables. This is where the style cascade happens: the reducer keeps a stack of `ResolvedStyle` and hands every inline run and every block a fully resolved style, lengths already in points.
 3. **`shape.rs`** — `BuiltRuns` → `RichTextRun`. One `parley::Layout<RichBrush>` per top-level *leaf* block, shaped at its effective content width; container blocks contribute insets, spacing chains and list markers to the leaves inside them. `wrap.rs::stack_blocks` then positions the leaves vertically. Color resolution is backdrop-aware: a `ThemeColor::Contrast` on a span resolves against the innermost background between the span and the run's backdrop (the span's chip background, then enclosing block backgrounds outermost-in, then the caller-supplied `backdrop`, defaulting to the palette's `paper`). The base color can also arrive in palette terms (`base_color`): spans and blocks **without** an explicit `color` re-resolve it against their own backdrop — a dark div or chip flips its inherited text with no stylesheet opt-in (the shaper pushes a brush only when the re-resolution actually differs, so no parley run splits in the common case). Both backdrop and base color are stored on the run (and the per-block backdrop and default brush on each `BlockLayout`), re-used verbatim by `wrap.rs` re-shapes and by `draw.rs`'s span-chip / outline resolution — and both are part of the `RichShapeCache` key, so two rows sharing a source but differing in `bg_fill` can't collide on a stale entry.
 4. **`draw.rs`** / **`border.rs`** — a positioned `RichTextRun` → `SceneBuilder` calls: block paints first, then list markers, then glyph runs with their span chrome and decorations.
 
@@ -128,7 +128,7 @@ This replaced a heuristic that matched on resolved colour, and with it the limit
 
 ## Links carry their destination
 
-`reduce.rs` records a `LinkRun { range, dest }` side table beside `baseline_shifts`, and it reaches a glyph run as `TextSource::link`. The `link` style selector is still what colours and underlines a link; this is the destination, which styling has no place for. A rasteriser ignores it — a link has never been interactive when drawn to pixels — and `backend/svg/` turns it into an `<a href>`.
+`graphe::reduce` records a `LinkRun { range, dest }` side table beside `baseline_shifts`, and it reaches a glyph run as `TextSource::link`. The `link` style selector is still what colours and underlines a link; this is the destination, which styling has no place for. A rasteriser ignores it — a link has never been interactive when drawn to pixels — and `backend/svg/` turns it into an `<a href>`.
 
 `MarkerLayout` retains its `text` for the same reason, so a list bullet or ordinal travels as text rather than as anonymous glyphs, and `BlockLayout` carries `continuation_text`: a wrapped block's continuation lines are shaped from a *different* string than `source_text`, and their byte ranges index into that one.
 
