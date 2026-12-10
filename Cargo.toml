@@ -149,6 +149,11 @@ geom-geojson = ["zygos/geom-geojson"]
 document-read = []
 document-write = []
 document = ["document-read", "document-write"]
+# Hand-authorable YAML themes: parse a theme file into a `Theme`, resolving
+# `extends` chains and the additive palette merge, per
+# `docs/theme-yaml.md`. The loader / exporter lives in `agalma`;
+# this gate forwards to it.
+theme-yaml = ["agalma/yaml"]
 # Placeholders for future backends — wired through cargo but not implemented yet.
 blend2d = []
 # Vector output: implements `SceneBuilder` and emits SVG text rather
@@ -189,6 +194,10 @@ thiserror = "2"
 # `hephaestus::scales` and `hephaestus::color`; the `geom-*` and datetime
 # feature gates above forward to it.
 zygos = "0.5.1"
+# Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
+# font-description types) and the theme tree, re-exported through
+# `plot::theme` and `text::rich`.
+agalma = "0.2"
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is

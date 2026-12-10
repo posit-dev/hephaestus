@@ -12,7 +12,7 @@ use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
 use crate::stroke::Stroke;
-use crate::style_vocab::FontSpec;
+use agalma::text::FontRequest;
 
 /// One captured draw operation.
 #[derive(Debug, Clone)]
@@ -74,7 +74,7 @@ pub struct OwnedGlyphRun {
     /// stroke them.
     pub style: Option<crate::stroke::Stroke>,
     /// Owned counterpart of `TextSource`. Boxed to keep `Op` small:
-    /// a `FontSpec` carries three `Vec`s and a `String`, which would
+    /// a `FontRequest` carries three `Vec`s, which would
     /// otherwise make `DrawGlyphs` dominate the enum's size.
     pub source: Option<Box<OwnedTextSource>>,
     pub pick_id: PickId,
@@ -193,7 +193,7 @@ impl PartialEq for OwnedGlyphRun {
 #[derive(Debug, Clone)]
 pub struct OwnedTextSource {
     pub text: String,
-    pub font: FontSpec,
+    pub font: FontRequest,
     pub advance: f32,
     pub rtl: bool,
     pub decorations: Decorations,

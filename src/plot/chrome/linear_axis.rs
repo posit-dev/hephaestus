@@ -32,17 +32,24 @@ use crate::text::TextStyle;
 /// honoring linewidth, linetype (dash pattern), cap, and join.
 /// Width is pt, converted to px via the standard `pt * dpi / 72`
 /// factor; dash lengths are multiples of that width (see
-/// `crate::linetype`). Width resolves against 1.0 pt parent
-/// (the `theme.line` root width default). Any `None` field falls
-/// through to `line_concrete_defaults()`.
-pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
+/// `crate::linetype`). The element cascades over `root` — the
+/// theme's root line — before any remaining `None` field falls
+/// through to `line_concrete_defaults()`, so a relative width reads
+/// against the root width (`anchors.line_width_pt`).
+pub(crate) fn stroke_from_line_element(
+    el: &LineElement,
+    root: &LineElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::line_concrete_defaults;
     let defaults = line_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("line linewidth default")
-        .resolve(1.0);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let cap = el.cap.or(defaults.cap).expect("line cap default");
     let join = el.join.or(defaults.join).expect("line join default");
@@ -59,14 +66,20 @@ pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
 /// (closed paths don't expose endpoints); the helper picks
 /// `Cap::Butt` + `Join::Miter` (the kurbo defaults for closed
 /// strokes). Width resolves against the 1.0 pt root linewidth.
-pub(crate) fn stroke_from_rect_border(el: &RectElement, dpi: f64) -> Stroke {
+pub(crate) fn stroke_from_rect_border(
+    el: &RectElement,
+    root: &RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("rect linewidth default")
-        .resolve(1.0);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let linetype = el
         .linetype
@@ -159,23 +172,26 @@ impl AxisChromeStyle {
     ) -> Self {
         use crate::plot::theme::{line_concrete_defaults, text_concrete_defaults};
         let palette = &theme.palette;
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         let fallback_stroke = || Stroke::new(pt_to_px(STROKE_WIDTH_PT, dpi));
         let mk_brush = |c: Color| Brush::Solid(c);
         let line_defaults = line_concrete_defaults();
         let text_defaults = text_concrete_defaults();
 
-        let line_color =
-            |el: &LineElement| -> Color { resolve_line_color(el, &line_defaults).resolve(palette) };
+        let line_color = |el: &LineElement| -> Color {
+            resolve_line_color(&el.cascade(&theme.line), &line_defaults).resolve(palette)
+        };
 
         let style_of = |el: &LineElement| {
-            el.style
+            el.cascade(&theme.line)
+                .style
                 .or(line_defaults.style)
                 .expect("line style default")
         };
         let (line_brush, line_stroke, line_style) = match &resolved.line {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -187,7 +203,7 @@ impl AxisChromeStyle {
         let (tick_brush, tick_stroke, tick_style) = match &resolved.ticks {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -199,7 +215,7 @@ impl AxisChromeStyle {
         let (minor_brush, minor_stroke, minor_style) = match &resolved.ticks_minor {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -222,9 +238,9 @@ impl AxisChromeStyle {
                     // weight, width, style, features, variations, line
                     // height, letter spacing and decorations are all
                     // themeable on tick labels.
-                    crate::plot::chrome::text::text_style_from(el, root_pt),
+                    crate::plot::chrome::text::text_style_from(el, root_pt, anchors),
                     mk_brush(color),
-                    crate::plot::chrome::text::text_outline_from(el, palette, dpi),
+                    crate::plot::chrome::text::text_outline_from(el, palette, dpi, anchors),
                     crate::plot::chrome::text::rich_chrome_for(el, theme, dpi, images),
                     true,
                 )
@@ -248,13 +264,15 @@ impl AxisChromeStyle {
             minor_brush,
             minor_stroke,
             minor_style,
-            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT), dpi),
+            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT, anchors), dpi),
             minor_tick_length_px: pt_to_px(
-                resolved.tick_length_minor.resolve(MINOR_TICK_LENGTH_PT),
+                resolved
+                    .tick_length_minor
+                    .resolve(MINOR_TICK_LENGTH_PT, anchors),
                 dpi,
             ),
-            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT), dpi),
-            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT), dpi),
+            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT, anchors), dpi),
+            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT, anchors), dpi),
             text_style,
             text_brush,
             text_outline,
@@ -410,6 +428,23 @@ fn bisect_keep(boxes: &[LabelBox], fracs: &[f64]) -> Vec<bool> {
     keep
 }
 
+/// Signed standoff of the label rail's anchor from the baseline, px,
+/// positive outward along the tick direction. `Outside` labels hold
+/// the full tick magnitude off the baseline even when the tick itself
+/// grows inward; `Inside` mirrors the rail across the baseline —
+/// beyond the inward tick end when the tick points inward, else a
+/// bare gap — yielding a negative (inward) standoff. Shared by the
+/// draw's [`label_anchor`] and the polar bleed reservation so both
+/// place the rail by the same rule.
+pub(crate) fn label_rail_standoff_px(style: &AxisChromeStyle) -> f64 {
+    match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => style.tick_length_px.abs() + style.gap_px,
+        crate::plot::theme::TitleLocation::Inside => {
+            -((-style.tick_length_px).max(0.0) + style.gap_px)
+        }
+    }
+}
+
 /// Where the label at `pos` sits: the anchor its near edge aligns to,
 /// and the direction the label extends into, as a unit vector.
 ///
@@ -424,21 +459,15 @@ fn label_anchor(
     style: &AxisChromeStyle,
 ) -> (Point, (f64, f64)) {
     let (tx, ty) = tick_direction;
+    let standoff = label_rail_standoff_px(style);
     // Unit vector from the baseline toward the label rail. Outside,
     // that is the tick direction; inside, its mirror.
-    let (dir_x, dir_y) = match style.label_location {
-        crate::plot::theme::TitleLocation::Outside => (tx, ty),
-        crate::plot::theme::TitleLocation::Inside => (-tx, -ty),
+    let sign = match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => 1.0,
+        crate::plot::theme::TitleLocation::Inside => -1.0,
     };
-    // Tick extent toward the rail. Outside, the label holds the full
-    // tick magnitude off the baseline even when the tick itself grows
-    // inward — the rail keeps its usual standoff. Inside, only an
-    // inward (negative) tick pushes the label further in.
-    let extent = match style.label_location {
-        crate::plot::theme::TitleLocation::Outside => style.tick_length_px.abs(),
-        crate::plot::theme::TitleLocation::Inside => (-style.tick_length_px).max(0.0),
-    };
-    let offset = extent + style.gap_px;
+    let offset = standoff.abs();
+    let (dir_x, dir_y) = (sign * tx, sign * ty);
     (
         Point::new(pos.x + offset * dir_x, pos.y + offset * dir_y),
         (dir_x, dir_y),
@@ -1183,5 +1212,32 @@ mod tests {
             DPI,
         );
         assert_eq!(glyph_run_count(&scene), majors.len());
+    }
+
+    #[test]
+    fn themed_grid_dash_pattern_reaches_stroke() {
+        // theme.plot.panel_grid_major with a dashed linetype produces a
+        // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
+        // proving linetype actually wires through to the renderer.
+        use crate::plot::theme::{Length, LengthAnchors, LineElement};
+        use agalma::style::LinetypeStep;
+        use std::sync::Arc;
+
+        let element = LineElement {
+            linewidth_pt: Some(Length::Abs(1.0)),
+            linetype: Some(Arc::from([LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)])),
+            ..LineElement::default()
+        };
+        let stroke = stroke_from_line_element(
+            &element,
+            &LineElement::default(),
+            96.0,
+            LengthAnchors::DEFAULT,
+        );
+        assert!(
+            !stroke.dash_pattern.is_empty(),
+            "dashed LineElement must produce a non-empty stroke dash pattern"
+        );
+        assert_eq!(stroke.dash_pattern.len(), 2);
     }
 }

@@ -43,39 +43,17 @@ pub(crate) enum SplineFamily {
     CatmullRom,
 }
 
-impl SplineFamily {
-    /// The per-geom theme entry carrying this family's style defaults
-    /// for the curve geoms.
-    pub(crate) fn curve_theme<'a>(&self, theme: &'a Theme) -> &'a LineDefaults {
-        let g = &theme.plot.geom;
-        match self {
-            SplineFamily::BSpline => &g.bspline,
-            SplineFamily::S9 => &g.s9,
-            SplineFamily::CatmullRom => &g.catmull_rom,
-        }
-    }
+/// The theme entry the curve geoms read their style defaults from:
+/// the stroke-only archetype, shared with `LineGeom` and `SegmentGeom`.
+pub(crate) fn curve_theme(theme: &Theme) -> &LineDefaults {
+    &theme.plot.geom.line
+}
 
-    /// The per-geom theme entry carrying this family's style defaults
-    /// for the ribbon geoms.
-    pub(crate) fn ribbon_theme<'a>(&self, theme: &'a Theme) -> &'a ShapeDefaults {
-        let g = &theme.plot.geom;
-        match self {
-            SplineFamily::BSpline => &g.ribbon_bspline,
-            SplineFamily::S9 => &g.ribbon_s9,
-            SplineFamily::CatmullRom => &g.ribbon_catmull_rom,
-        }
-    }
-
-    /// The per-geom theme entry carrying this family's style defaults
-    /// for the smoothed-polygon geoms.
-    pub(crate) fn polygon_theme<'a>(&self, theme: &'a Theme) -> &'a ShapeDefaults {
-        let g = &theme.plot.geom;
-        match self {
-            SplineFamily::BSpline => &g.polygon_bspline,
-            SplineFamily::S9 => &g.polygon_s9,
-            SplineFamily::CatmullRom => &g.polygon_catmull_rom,
-        }
-    }
+/// The theme entry the ribbon and smoothed-polygon geoms read their
+/// style defaults from: the filled-shape archetype, shared with
+/// `PolygonGeom` and `RibbonGeom`.
+pub(crate) fn shape_theme(theme: &Theme) -> &ShapeDefaults {
+    &theme.plot.geom.polygon
 }
 
 /// The per-mark setting of the family's parameter, resolved from the

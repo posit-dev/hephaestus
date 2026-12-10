@@ -72,10 +72,10 @@ use crate::plot::chrome::text::{
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
 use crate::plot::theme::{
-    rect_concrete_defaults, text_concrete_defaults, Element, FontFamily, FontStyle, FontWeight,
-    FontWidth, FrameSide, HAlign, InteriorOrientation, Length, RectElement, ResolvedTableCells,
-    RulePosition, RuleRegion, TableCellTheme, TableTheme, TextElement, Theme, ThemeColor,
-    ThemePart, VAlign,
+    rect_concrete_defaults, text_concrete_defaults, Element, FontFamilyEntry, FontStyle,
+    FontWeight, FontWidth, FrameSide, GenericFamilyKind, HAlign, InteriorOrientation, Length,
+    RectElement, ResolvedTableCells, RulePosition, RuleRegion, TableCellTheme, TableTheme,
+    TextElement, Theme, ThemeColor, ThemePart, VAlign,
 };
 use crate::scales::Value;
 use crate::scene::SceneBuilder;
@@ -630,7 +630,7 @@ impl Table {
         let align_to = self.align_to.unwrap_or(theme.text_align_to);
         let (body_col, body_col_span) = match align_to {
             crate::plot::theme::AlignTo::Panel => (PANEL_COL, 1),
-            crate::plot::theme::AlignTo::Plot => (PLOT_LEFT, PLOT_RIGHT - PLOT_LEFT + 1),
+            crate::plot::theme::AlignTo::Edge => (PLOT_LEFT, PLOT_RIGHT - PLOT_LEFT + 1),
         };
         if !self.anatomy_chrome {
             let measure = TableMeasure {
@@ -792,7 +792,11 @@ impl Table {
             _ => Slot::Panel,
         };
         let pt_to_px = dpi / 72.0;
-        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * pt_to_px / 2.0;
+        let half_gap = table_theme.spanner_gap.resolve(
+            root_text_pt(theme),
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ) * pt_to_px
+            / 2.0;
 
         // Backgrounds first, under every rule and label. Each fill
         // overhangs its right and bottom edges by half a device pixel
@@ -835,7 +839,10 @@ impl Table {
             let Some(fill) = &bg.fill else {
                 continue;
             };
-            let radius_pt = bg.corner_radius.map(|l| l.resolve(0.0)).unwrap_or(0.0);
+            let radius_pt = bg
+                .corner_radius
+                .map(|l| l.resolve(0.0, crate::plot::theme::LengthAnchors::from_theme(theme)))
+                .unwrap_or(0.0);
             let radius_px = (radius_pt * dpi / 72.0).max(0.0);
             let path: crate::path::Path = if radius_px > 0.0 {
                 crate::primitives::rounded_rect(rect, radius_px)
@@ -969,7 +976,11 @@ impl Table {
             return;
         }
         let pt_to_px = dpi / 72.0;
-        let half_gap = table_theme.spanner_gap.resolve(root_text_pt(theme)) * pt_to_px / 2.0;
+        let half_gap = table_theme.spanner_gap.resolve(
+            root_text_pt(theme),
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ) * pt_to_px
+            / 2.0;
         // The rect a cell's border claims sit on. Region boxes and
         // bounding extents keep the full track rects: a spanner's gap
         // trims its own claims, never the blocks' inference extents
@@ -1004,10 +1015,10 @@ impl Table {
             rule_cache[rule_slot(pos)]
                 .get_or_init(|| {
                     table_theme.resolved_rule(pos, theme).map(|rule| RuleInfo {
-                        width_px: rule
-                            .linewidth_pt
-                            .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT)
-                            * pt_to_px,
+                        width_px: rule.linewidth_pt.resolve(
+                            crate::plot::theme::DEFAULT_LINEWIDTH_PT,
+                            crate::plot::theme::LengthAnchors::from_theme(theme),
+                        ) * pt_to_px,
                         double: rule.style == crate::plot::theme::LineStyle::Double,
                         rule,
                     })
@@ -1144,8 +1155,13 @@ impl Table {
             // form of the scalar "a border exists only where a color
             // is set".
             let mut widths = bg.side_widths_pt().map(|w| {
-                w.map(|l| l.resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT) * pt_to_px)
-                    .unwrap_or(0.0)
+                w.map(|l| {
+                    l.resolve(
+                        crate::plot::theme::DEFAULT_LINEWIDTH_PT,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
+                    ) * pt_to_px
+                })
+                .unwrap_or(0.0)
             });
             for (w, c) in widths.iter_mut().zip(&colors) {
                 if c.is_none() {
@@ -2058,65 +2074,24 @@ impl Table {
 
 /// What a cell is, structurally. Decides which theme layer styles it
 /// and which pick part it reports — a column label is a `ColumnLabel`
-/// cell, not "whatever is in row 0".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableCellKind {
-    /// The table's title.
-    Title,
-    /// The table's subtitle.
-    Subtitle,
-    /// The table's caption.
-    Caption,
-    /// A label spanning several columns, grouping them under one
-    /// heading.
-    Spanner,
-    /// A column's heading label.
-    ColumnLabel,
-    /// The stub's own header cell — the corner cell above the stub
-    /// columns.
-    StubHead,
-    /// A row-label cell in a stub column.
-    Stub {
-        /// 0-based body row ordinal.
-        row: usize,
-    },
-    /// A data value.
-    Body {
-        /// 0-based body row ordinal.
-        row: usize,
-    },
-    /// A group label spanning the body's width — typically placed by
-    /// the caller on its own row heading the group. The row-group rule
-    /// doesn't follow the label: it claims the boundaries between rows
-    /// tagged with different groups (see [`Table::row_group`]).
-    RowGroup,
-    /// A group label in a stub column, rowspanned over the group's
-    /// rows. Styled through the same `row_group` theme layer as a
-    /// full-width [`RowGroup`](Self::RowGroup), but it belongs to the stub's rule
-    /// region, so the stub's verticals pass between it and the
-    /// neighbouring stub columns.
-    StubRowGroup,
-    /// A summary value. Summary cells form their own rule region, so
-    /// the summary frame boxes each contiguous run wherever the
-    /// caller places it.
-    Summary {
-        /// 0-based summary row ordinal.
-        row: usize,
-    },
-    /// A grand summary value. Its own rule region boxes each run with
-    /// the theme's grand-summary frame — a double rule in the gt
-    /// look.
-    GrandSummary {
-        /// 0-based grand summary row ordinal.
-        row: usize,
-    },
-    /// A footnote.
-    Footnote,
+/// cell, not "whatever is in row 0". Defined in `agalma` with the
+/// table theme, re-exported here.
+pub use agalma::theme::TableCellKind;
+
+/// Pick reporting for [`TableCellKind`]. The kind enum lives in
+/// `agalma`, which cannot name [`PlotPart`], so the mapping rides on
+/// an extension trait.
+pub(crate) trait TableCellKindPick {
+    /// The pick part this cell reports.
+    fn part(&self) -> PlotPart;
+    /// The pick item ordinal for body, stub, summary and grand summary
+    /// cells — the 0-based row ordinal within its section. Heading,
+    /// row-group and free-text cells carry no item.
+    fn item(&self) -> Option<u32>;
 }
 
-impl TableCellKind {
-    /// The pick part this cell reports.
-    pub(crate) fn part(&self) -> PlotPart {
+impl TableCellKindPick for TableCellKind {
+    fn part(&self) -> PlotPart {
         match self {
             TableCellKind::Title => PlotPart::TableTitle,
             TableCellKind::Subtitle => PlotPart::TableSubtitle,
@@ -2133,10 +2108,7 @@ impl TableCellKind {
         }
     }
 
-    /// The pick item ordinal for body, stub, summary and grand summary
-    /// cells — the 0-based row ordinal within its section. Heading,
-    /// row-group and free-text cells carry no item.
-    pub(crate) fn item(&self) -> Option<u32> {
+    fn item(&self) -> Option<u32> {
         match self {
             TableCellKind::Stub { row }
             | TableCellKind::Body { row }
@@ -2201,18 +2173,23 @@ pub enum CellAesthetic {
     Themed(ThemeColor),
 }
 
-/// Resolve a family name to a [`FontFamily`]: the CSS generic names
-/// map to generic families, anything else is a named family.
-fn parse_font_family(s: &str) -> FontFamily {
-    match s.to_ascii_lowercase().as_str() {
-        "serif" => FontFamily::Serif,
-        "sans-serif" | "sans" => FontFamily::SansSerif,
-        "monospace" | "mono" => FontFamily::Mono,
-        "cursive" => FontFamily::Cursive,
-        "fantasy" => FontFamily::Fantasy,
-        "system-ui" => FontFamily::SystemUi,
-        _ => FontFamily::Named(vec![s.to_string()]),
-    }
+/// Resolve a family name to a one-entry [`FontFamilyEntry`] chain:
+/// the CSS generic names map to generic families, anything else is a
+/// named family.
+fn parse_font_family(s: &str) -> Vec<FontFamilyEntry> {
+    let generic = match s.to_ascii_lowercase().as_str() {
+        "serif" => Some(GenericFamilyKind::Serif),
+        "sans-serif" | "sans" => Some(GenericFamilyKind::SansSerif),
+        "monospace" | "mono" => Some(GenericFamilyKind::Mono),
+        "cursive" => Some(GenericFamilyKind::Cursive),
+        "fantasy" => Some(GenericFamilyKind::Fantasy),
+        "system-ui" => Some(GenericFamilyKind::SystemUi),
+        _ => None,
+    };
+    vec![match generic {
+        Some(kind) => FontFamilyEntry::Generic(kind),
+        None => FontFamilyEntry::Named(s.to_string()),
+    }]
 }
 
 /// Kebab-case font-width name → [`FontWidth`].
@@ -2585,8 +2562,13 @@ impl TableCell {
             Some(o) => resolved.with_override(o),
             None => resolved,
         };
-        let margin = padding.unwrap_or(table_theme.cell_padding);
-        let (t, r, b, l) = margin.resolve(root_pt);
+        let margin = padding
+            .map(|p| p.collapse(table_theme.cell_padding))
+            .unwrap_or(table_theme.cell_padding);
+        let (t, r, b, l) = margin.resolve(
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
         let padding_px = (t * pt_to_px, r * pt_to_px, b * pt_to_px, l * pt_to_px);
         let Some(el) = text_el else {
             return StyledCell {
@@ -2606,7 +2588,8 @@ impl TableCell {
             .or(el.align)
             .expect("text_concrete_defaults sets align");
         let valign = el.valign.expect("text_concrete_defaults sets valign");
-        let style = text_style_from(&el, root_pt);
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let style = text_style_from(&el, root_pt, anchors);
         // The fill the draw pass paints under this cell, cascaded the
         // same way — the backdrop a `Contrast` text color or outline
         // measures itself against. A cell without a fill measures
@@ -2627,8 +2610,8 @@ impl TableCell {
             None => color_tc.resolve(&theme.palette),
         };
         let outline = match fill_color {
-            Some(bg) => text_outline_from_against(&el, &theme.palette, bg, dpi),
-            None => text_outline_from(&el, &theme.palette, dpi),
+            Some(bg) => text_outline_from_against(&el, &theme.palette, bg, dpi, anchors),
+            None => text_outline_from(&el, &theme.palette, dpi, anchors),
         };
         let rich = match fill_color {
             Some(bg) => rich_chrome_for_against(&el, theme, bg, dpi, images),

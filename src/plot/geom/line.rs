@@ -540,7 +540,12 @@ fn draw_one_mark(
                             linewidth_ch,
                             linewidth_scale,
                             i,
-                            ctx.theme.plot.geom.line.linewidth_pt,
+                            ctx.theme
+                                .plot
+                                .geom
+                                .line
+                                .linewidth_pt
+                                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                         ),
                         override_alpha(
                             resolve_color_channel(stroke_ch, stroke_scale, i),
@@ -587,7 +592,12 @@ fn draw_one_mark(
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.plot.geom.line.linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .line
+                    .linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
             VertexAttrs {
                 // Clamp so a scale range reaching below zero pinches the
@@ -738,7 +748,12 @@ fn draw_one_mark(
                         stroke_space,
                         &run_spec,
                         run_spec.xform,
-                        ctx.theme.plot.geom.marker_outline_pt,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .point
+                            .marker_outline_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     );
                 }
             }
@@ -773,7 +788,12 @@ fn draw_one_mark(
                     scene,
                     ctx.shapes,
                     ctx.dpi,
-                    ctx.theme.plot.geom.marker_outline_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     pts,
                     &run_spec,
                 );
@@ -1681,6 +1701,9 @@ mod tests {
 
     #[test]
     fn no_stroke_channel_means_no_draw() {
+        // Stroke default cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.line.stroke = None;
         let mut g = LineGeom::builder()
             .set("x", vec![0.0_f64, 1.0])
             .set("y", vec![0.0_f64, 1.0])
@@ -1688,7 +1711,7 @@ mod tests {
         g.rebuild_diff_against_previous();
         let shapes = registry();
         let scales = no_scales();
-        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme);
         let mut scene = RecordingScene::default();
         g.draw(&mut scene, &c);
         let strokes = scene

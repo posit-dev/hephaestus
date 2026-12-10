@@ -776,7 +776,7 @@ impl SceneBuilder for SvgScene {
                 pending
                     .spec
                     .families
-                    .insert(0, crate::style_vocab::FontFamilyEntry::Named(name));
+                    .insert(0, agalma::font::FontFamilyEntry::Named(name));
             }
             if !fonts::is_embeddable(run.font) {
                 self.warnings.note(SvgWarning::FontNotEmbeddable);

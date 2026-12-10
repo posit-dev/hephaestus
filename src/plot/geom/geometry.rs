@@ -270,7 +270,17 @@ impl Geom for GeometryGeom {
             polygon_join: (!channel_varies_per_row(join_ch))
                 .then(|| resolve_join_channel(join_ch, join_scale, 0, theme.polygon.join)),
             shape_name: (!channel_varies_per_row(shape_ch)).then(|| {
-                resolve_str_channel_or(shape_ch, shape_scale, 0, &theme.point.shape).into_owned()
+                resolve_str_channel_or(
+                    shape_ch,
+                    shape_scale,
+                    0,
+                    theme
+                        .point
+                        .shape
+                        .as_deref()
+                        .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
+                )
+                .into_owned()
             }),
             start_marker_name: (!channel_varies_per_row(start_marker_ch)).then(|| {
                 resolve_str_channel_or(start_marker_ch, start_marker_scale, 0, "").into_owned()
@@ -668,7 +678,12 @@ fn draw_point(
         dc.size_ch,
         dc.size_scale,
         dc.i,
-        ctx.theme.plot.geom.point.size_pt,
+        ctx.theme
+            .plot
+            .geom
+            .point
+            .size_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
     );
     let size_px = pt_to_px(size_pt, ctx.dpi);
     if !size_px.is_finite() || size_px <= 0.0 {
@@ -679,7 +694,13 @@ fn draw_point(
         dc.shape_ch,
         dc.shape_scale,
         dc.i,
-        &ctx.theme.plot.geom.point.shape,
+        ctx.theme
+            .plot
+            .geom
+            .point
+            .shape
+            .as_deref()
+            .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
     );
     let shape: &Shape = match ctx.shapes.get(shape_name.as_ref()) {
         Some(s) => s,
@@ -689,7 +710,12 @@ fn draw_point(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.plot.geom.point.stroke_width_pt,
+        ctx.theme
+            .plot
+            .geom
+            .point
+            .stroke_width_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
     );
     let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;
 
@@ -785,7 +811,12 @@ fn draw_lines(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.plot.geom.line.linewidth_pt,
+        ctx.theme
+            .plot
+            .geom
+            .line
+            .linewidth_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
     );
     let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
     if !linewidth_px.is_finite() || linewidth_px <= 0.0 {
@@ -924,7 +955,12 @@ fn draw_lines(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .point
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &projected,
             &spec,
         );
@@ -1016,7 +1052,12 @@ fn draw_polygons(
         dc.linewidth_ch,
         dc.linewidth_scale,
         dc.i,
-        ctx.theme.plot.geom.polygon.linewidth_pt,
+        ctx.theme
+            .plot
+            .geom
+            .polygon
+            .linewidth_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
     );
     let cap = dc.fixed.polygon_cap.unwrap_or_else(|| {
         resolve_cap_channel(
@@ -1067,9 +1108,9 @@ fn draw_polygons(
         cap,
         join,
         corner_rounding,
-        marker_fill: fill_solid.unwrap_or_else(|| {
-            stroke_color.unwrap_or(crate::color::Color::new([0.0, 0.0, 0.0, 1.0]))
-        }),
+        // No fill or stroke anywhere: fall back to the palette's ink,
+        // like the text geoms, rather than pinning black.
+        marker_fill: fill_solid.unwrap_or_else(|| stroke_color.unwrap_or(ctx.theme.palette.ink)),
         xform,
         pick,
     };

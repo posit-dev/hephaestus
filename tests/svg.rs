@@ -16,9 +16,10 @@ use hephaestus::path::{FillRule, Path};
 use hephaestus::pick::{PickId, PickScope};
 use hephaestus::scene::SceneBuilder;
 use hephaestus::stroke::Stroke;
-use hephaestus::style_vocab::{FontFeatureSetting, FontVariationSetting, HAlign, Palette};
 use hephaestus::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
 use hephaestus::text::{draw_text, TextRun, TextStyle};
+use hephaestus::text::{FontFeature, FontVariation};
+use hephaestus::{HAlign, Palette};
 
 const W: f64 = 320.0;
 const H: f64 = 200.0;
@@ -1437,11 +1438,11 @@ fn a_normal_width_says_nothing() {
 #[test]
 fn opentype_features_reach_the_element() {
     let svg = styled(TextStyle::new(12.0).features([
-        FontFeatureSetting {
+        FontFeature {
             tag: *b"tnum",
             value: 1,
         },
-        FontFeatureSetting {
+        FontFeature {
             tag: *b"liga",
             value: 0,
         },
@@ -1458,7 +1459,7 @@ fn opentype_features_reach_the_element() {
 
 #[test]
 fn variable_font_axes_reach_the_element() {
-    let svg = styled(TextStyle::new(12.0).variations([FontVariationSetting {
+    let svg = styled(TextStyle::new(12.0).variations([FontVariation {
         tag: *b"wght",
         value: 550.0,
     }]));
@@ -1470,11 +1471,11 @@ fn variable_font_axes_reach_the_element() {
 fn features_and_axes_share_one_style_attribute() {
     let svg = styled(
         TextStyle::new(12.0)
-            .features([FontFeatureSetting {
+            .features([FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }])
-            .variations([FontVariationSetting {
+            .variations([FontVariation {
                 tag: *b"wdth",
                 value: 75.0,
             }]),
@@ -1493,7 +1494,7 @@ fn features_and_axes_share_one_style_attribute() {
 
 #[test]
 fn a_tag_that_would_break_the_css_string_is_dropped() {
-    let svg = styled(TextStyle::new(12.0).features([FontFeatureSetting {
+    let svg = styled(TextStyle::new(12.0).features([FontFeature {
         tag: *b"tn'm",
         value: 1,
     }]));

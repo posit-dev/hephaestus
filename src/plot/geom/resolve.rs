@@ -453,6 +453,23 @@ pub(crate) fn resolve_bool_channel_or(
     }
 }
 
+/// Resolve an `"italic"`-style channel: `Value::Bool`, or the
+/// conventional `"italic"` / `"oblique"` / `"normal"` strings. `None`
+/// when the channel is unbound or resolves to something else — the
+/// caller falls back to the theme's font spec rather than to upright,
+/// so an unbound channel inherits a themed slant.
+pub(crate) fn resolve_bool_or_italic_string(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<bool> {
+    match resolve_value(channel, scale, i).as_deref() {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => Some(matches!(&**s, "italic" | "oblique")),
+        _ => None,
+    }
+}
+
 /// Resolve a rotation angle channel. Radians, mathematical CCW (positive
 /// rotates +x toward +y in math coords; geoms flip internally when
 /// emitting to the y-down render space). Returns `0.0` (no rotation)

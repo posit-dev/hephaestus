@@ -19,9 +19,9 @@ use hephaestus::plot::{
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scales::Value;
 use hephaestus::scene::recording::{Op, RecordingScene};
-use hephaestus::style_vocab::Palette;
 use hephaestus::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
 use hephaestus::text::TextStyle;
+use hephaestus::Palette;
 
 const DPI: f64 = 96.0;
 const BASE_PT: f32 = 12.0;
@@ -129,7 +129,7 @@ fn a_size_span_scales_an_inline_image() {
 #[test]
 fn a_lone_image_paragraph_fills_the_width_it_is_broken_to() {
     let run = shape("![](wide)", &register());
-    run.set_max_width(300.0, hephaestus::style_vocab::HAlign::Start);
+    run.set_max_width(300.0, hephaestus::HAlign::Start);
     let boxes = image_boxes(&record(&run));
     assert_eq!(boxes.len(), 1);
     let (w, h) = boxes[0];
@@ -222,7 +222,7 @@ fn a_broken_block_image_stays_a_square_rather_than_filling_the_column() {
     // box would need one to get a height. A missing picture also has no
     // claim on the space a real one would have taken.
     let run = shape("![](nope)", &register());
-    run.set_max_width(330.0, hephaestus::style_vocab::HAlign::Start);
+    run.set_max_width(330.0, hephaestus::HAlign::Start);
     let frame = record(&run)
         .ops
         .iter()
@@ -251,7 +251,7 @@ fn a_block_image_centres_in_its_column() {
     // would do. Here the natural width is the image's own.
     let run = shape("![](wide)", &register());
     let natural = run.natural_width() as f32;
-    run.set_max_width(natural, hephaestus::style_vocab::HAlign::Start);
+    run.set_max_width(natural, hephaestus::HAlign::Start);
     let boxes = image_boxes(&record(&run));
     assert!(
         (boxes[0].0 - f64::from(natural)).abs() < 1.0,

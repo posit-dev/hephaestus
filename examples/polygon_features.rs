@@ -138,6 +138,7 @@ fn main() {
                     .keys(vec![(i * 10) as i64; n])
                     .set("x", Raw(xs0.clone()))
                     .set("y", Raw(ys0.clone()))
+                    .set("fill", Color::TRANSPARENT)
                     .set("stroke", rgba(0.3, 0.3, 0.4, 0.5))
                     .set("linewidth", 1.0_f64)
                     .set(

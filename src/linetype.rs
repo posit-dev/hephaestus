@@ -59,7 +59,7 @@ use crate::stroke::Stroke;
 
 // ─── Linetype steps ──────────────────────────────────────────────────────────
 
-pub use crate::style_vocab::LinetypeStep;
+pub use agalma::style::LinetypeStep;
 
 /// Arc-length tolerance below which two cursor positions count as
 /// coincident.
@@ -220,29 +220,11 @@ pub fn check_pattern(pattern: &[LinetypeStep]) -> Result<(), PatternError> {
     }
     Ok(())
 }
-
-/// No dashing — a continuous solid line.
-pub fn solid() -> Arc<[LinetypeStep]> {
-    Arc::from(Vec::<LinetypeStep>::new())
-}
-
-/// `[Dash(6), Gap(4)]` — the shared table from
-/// `zygos::patterns::linetype`.
-pub fn dashed() -> Arc<[LinetypeStep]> {
-    Arc::from(zygos::patterns::linetype::DASHED)
-}
-
-/// `[Dash(1), Gap(2)]` — the shared table from
-/// `zygos::patterns::linetype`.
-pub fn dotted() -> Arc<[LinetypeStep]> {
-    Arc::from(zygos::patterns::linetype::DOTTED)
-}
-
-/// `[Dash(1), Gap(2), Dash(6), Gap(2)]` — the shared table from
-/// `zygos::patterns::linetype`.
-pub fn dashdot() -> Arc<[LinetypeStep]> {
-    Arc::from(zygos::patterns::linetype::DOTDASH)
-}
+/// The named constructors — `solid` / `dashed` / `dotted` /
+/// `dashdot` — live in `agalma::style` alongside `LinetypeStep`
+/// itself, so the theme tree's defaults and the YAML vocabulary can
+/// name them; re-exported here.
+pub use agalma::style::{dashdot, dashed, dotted, solid};
 
 /// Walk one or more [`PolylineSampler`]s through a linetype pattern,
 /// emitting `scene.stroke` for each `Dash` segment and

@@ -330,9 +330,9 @@ fn a_translucent_image_fades_instead_of_panicking() {
 /// included — and asserts ink landed where the block was placed.
 #[test]
 fn text_draws_ink_inside_its_block() {
-    use hephaestus::style_vocab::{HAlign, Palette};
     use hephaestus::text::rich::{RichAnchor, RichTextRun, RichTextStyleSheet};
     use hephaestus::text::TextStyle;
+    use hephaestus::{HAlign, Palette};
 
     let sheet = RichTextStyleSheet::new();
     let palette = Palette::default();
@@ -687,9 +687,9 @@ fn the_presented_frame_matches_the_headless_render() {
 /// an antialiased circle, a gradient fill, and a line of text.
 fn coverage_sensitive_scene(scene: &mut dyn SceneBuilder) {
     use hephaestus::brush::Gradient;
-    use hephaestus::style_vocab::{HAlign, Palette};
     use hephaestus::text::rich::{RichAnchor, RichTextRun, RichTextStyleSheet};
     use hephaestus::text::TextStyle;
+    use hephaestus::{HAlign, Palette};
 
     scene.fill(
         FillRule::NonZero,

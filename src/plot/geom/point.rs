@@ -265,8 +265,18 @@ impl Geom for PointGeom {
         let fixed_shape: Option<&Shape> = if channel_varies_per_row(shape_ch) {
             None
         } else {
-            let name =
-                resolve_str_channel_or(shape_ch, shape_scale, 0, &ctx.theme.plot.geom.point.shape);
+            let name = resolve_str_channel_or(
+                shape_ch,
+                shape_scale,
+                0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .shape
+                    .as_deref()
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
+            );
             match ctx.shapes.get(name.as_ref()) {
                 Some(s) => Some(s),
                 None => return,
@@ -277,7 +287,12 @@ impl Geom for PointGeom {
                 linewidth_ch,
                 linewidth_scale,
                 0,
-                ctx.theme.plot.geom.point.stroke_width_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .stroke_width_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             )
         });
 
@@ -321,7 +336,12 @@ impl Geom for PointGeom {
                 size_ch,
                 size_scale,
                 i,
-                ctx.theme.plot.geom.point.size_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
             );
 
             // Glyph diameter: pt contribution + band contribution. band_px
@@ -350,7 +370,13 @@ impl Geom for PointGeom {
                         shape_ch,
                         shape_scale,
                         i,
-                        &ctx.theme.plot.geom.point.shape,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .point
+                            .shape
+                            .as_deref()
+                            .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
                     );
                     match ctx.shapes.get(shape_name.as_ref()) {
                         Some(s) => s,
@@ -383,7 +409,12 @@ impl Geom for PointGeom {
                     linewidth_ch,
                     linewidth_scale,
                     i,
-                    ctx.theme.plot.geom.point.stroke_width_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .stroke_width_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                 )
             });
             let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;
@@ -715,7 +746,10 @@ mod tests {
     #[test]
     fn glyph_shape_with_no_fill_emits_nothing() {
         // Stroke channel is ignored for glyph shapes; without a fill,
-        // nothing should be emitted.
+        // nothing should be emitted. Fill default cleared so the
+        // channel-or-nothing case is exercised.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
         let mut shapes = registry();
         shapes.insert("synthetic-glyph", synthetic_glyph_shape());
         let mut g = PointGeom::builder()
@@ -726,7 +760,7 @@ mod tests {
             .build();
         g.rebuild_diff_against_previous();
         let scales = no_scales();
-        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme);
         let mut scene = RecordingScene::default();
         g.draw(&mut scene, &c);
         assert!(
@@ -1008,6 +1042,9 @@ mod tests {
 
     #[test]
     fn draw_strokes_circle_when_stroke_bound() {
+        // Fill default cleared so the stroke-only case is exercised.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
         let g = PointGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -1017,7 +1054,10 @@ mod tests {
         let shapes = registry();
         let resolver = no_scales();
         let mut scene = RecordingScene::default();
-        g.draw(&mut scene, &ctx(panel, &shapes, &resolver));
+        g.draw(
+            &mut scene,
+            &ctx(panel, &shapes, &resolver).with_theme(&theme),
+        );
         let (fills, strokes) = count_ops(&scene.ops);
         assert_eq!(fills, 0);
         assert!(strokes >= 1);
@@ -1478,6 +1518,10 @@ mod tests {
 
     #[test]
     fn draw_neither_fill_nor_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
+        theme.plot.geom.point.stroke = None;
         let g = PointGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -1486,7 +1530,10 @@ mod tests {
         let shapes = registry();
         let resolver = no_scales();
         let mut scene = RecordingScene::default();
-        g.draw(&mut scene, &ctx(panel, &shapes, &resolver));
+        g.draw(
+            &mut scene,
+            &ctx(panel, &shapes, &resolver).with_theme(&theme),
+        );
         let (fills, strokes) = count_ops(&scene.ops);
         assert_eq!(fills, 0);
         assert_eq!(strokes, 0);

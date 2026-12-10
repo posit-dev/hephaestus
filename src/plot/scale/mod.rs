@@ -13,7 +13,9 @@
 //! directly.
 
 pub mod constructors;
+pub mod defaults;
 pub use constructors::*;
+pub use defaults::{effective_scales, ScaleDefaultsError};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

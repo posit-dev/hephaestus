@@ -192,7 +192,7 @@ fn draw_one_mark(
     mark: &MarkSlot,
     cache_slot: &mut RibbonSolveSlot,
 ) {
-    let theme = family.ribbon_theme(ctx.theme);
+    let theme = super::spline_family::shape_theme(ctx.theme);
     let RibbonSplineDrawCtx {
         orientation,
         x_col,
@@ -614,7 +614,12 @@ fn draw_one_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .point
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_a_pts,
             spec,
         );
@@ -624,7 +629,12 @@ fn draw_one_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.plot.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .point
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_b_pts,
             spec,
         );
@@ -1435,10 +1445,22 @@ mod tests {
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
         for family in FAMILIES {
-            let scene = draw_and_record_boxed(build_ribbon!(family, |b| b
+            // Colour defaults cleared: the channel-or-nothing semantic.
+            let mut theme = crate::plot::theme::Theme::default();
+            theme.plot.geom.polygon.fill = None;
+            theme.plot.geom.polygon.stroke = None;
+            let mut g = build_ribbon!(family, |b| b
                 .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
                 .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
-                .set("y2", Raw(0.2_f64))));
+                .set("y2", Raw(0.2_f64)));
+            g.rebuild_diff_against_previous();
+            let shapes = shapes();
+            let scales = DirectScaleResolver::new();
+            let mut scene = RecordingScene::default();
+            g.draw(
+                &mut scene,
+                &ctx(Rect::new(0.0, 0.0, 200.0, 200.0), &shapes, &scales).with_theme(&theme),
+            );
             assert!(scene.ops.is_empty(), "{family:?}: got {:?}", scene.ops);
         }
     }

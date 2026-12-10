@@ -260,7 +260,7 @@ fn draw_one_mark(
     cache_slots: &mut Vec<SolveSlot>,
 ) {
     let panel = ctx.panel_rect;
-    let theme = family.polygon_theme(ctx.theme);
+    let theme = super::spline_family::shape_theme(ctx.theme);
     let SplinePolygonDrawCtx {
         x_col,
         y_col,
@@ -422,8 +422,14 @@ fn draw_one_mark(
 
     let fallback_stroke = stroke_color.unwrap_or_else(|| Color::new([0.0, 0.0, 0.0, 1.0]));
     let stroke_space = channel_color_space(stroke_scale);
-    let linewidth_pt =
-        resolve_number_channel_or(linewidth_ch, linewidth_scale, i0, theme.linewidth_pt);
+    let linewidth_pt = resolve_number_channel_or(
+        linewidth_ch,
+        linewidth_scale,
+        i0,
+        theme
+            .linewidth_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+    );
 
     // ── Per-ring flattening. Each ring's control polygon is smoothed
     // into a closed spline and sampled in pixel space; the lap-closing
@@ -620,7 +626,12 @@ fn draw_one_mark(
                     scene,
                     ctx.shapes,
                     ctx.dpi,
-                    ctx.theme.plot.geom.marker_outline_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     &pts,
                     &ws,
                     &cs,

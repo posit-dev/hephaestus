@@ -1051,7 +1051,11 @@ pub(crate) fn paint_background_slot(
         return;
     }
     use crate::geometry::Shape as _;
-    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(&bg, dpi);
+    let radius_px = crate::plot::chrome::panel::rect_element_corner_radius_px(
+        &bg,
+        dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     // Fill and border are siblings under one part: "the plot background"
     // is one target, and a hover does not care which of the two
     // primitives it landed on.
@@ -1078,10 +1082,12 @@ pub(crate) fn paint_background_slot(
     crate::plot::chrome::panel::stroke_rect_sides_with_radius(
         scene,
         &crate::plot::chrome::panel::specified_border(&bg),
+        &theme.rect,
         &theme.palette,
         rect,
         radius_px,
         dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
     );
     scene.pop_pick_scope();
     scene.pop_pick_scope();
@@ -1455,8 +1461,8 @@ impl Plot {
         }
 
         // Title row + variants — styles come from the theme.
-        // `theme.text_align_to` picks the column span: `Plot`
-        // (default) uses the full `Slot::Title` anatomical span
+        // `theme.text_align_to` picks the column span: `Edge`
+        // uses the full `Slot::Title` anatomical span
         // (rows 3 / 4 / 14, cols PLOT_LEFT..=PLOT_RIGHT) so chrome
         // text spans the whole plot interior; `Panel` narrows the
         // span to just the panel column (`PANEL_COL`) so the title
@@ -1612,10 +1618,8 @@ impl Plot {
         use crate::plot::chrome::polar::{
             BleedAxis, BleedLabel, BleedLabelKind, BleedTitle, BleedTitleKind, PolarBleedMeasure,
         };
-        use crate::plot::theme::HAlign;
         use crate::scales::breaks::DEFAULT_BREAK_COUNT;
         use crate::scales::value::Value;
-        use crate::text::TextRun;
 
         // Polar projection's angle/sweep — needed to convert a
         // scale's break (as a `theta_frac`) into the math angle the
@@ -1648,7 +1652,6 @@ impl Plot {
                 root_pt,
                 &self.images,
             )
-            .text_style
         };
         let angular_label_style = axis_label_style(0);
         let radius_label_style = axis_label_style(1);
@@ -1688,9 +1691,17 @@ impl Plot {
                             continue;
                         }
                         let text = scale.format(&v);
-                        let run = TextRun::new(&text, label_style, dpi);
-                        let h = run.set_max_width(f32::INFINITY, HAlign::Start) as f64;
-                        let w = run.natural_width();
+                        // Shaped through the draw's pipeline — a
+                        // markdown label measures differently than a
+                        // plain run.
+                        let run = crate::plot::chrome::text::ChromeRun::shape(
+                            &text,
+                            &label_style.text_style,
+                            dpi,
+                            label_style.rich.as_ref(),
+                        );
+                        let h = run.line_box_height();
+                        let w = run.width();
                         max_label_w = max_label_w.max(w);
                         max_label_h = max_label_h.max(h);
                         labels.push(BleedLabel {
@@ -1717,9 +1728,14 @@ impl Plot {
                         }
                         let theta = polar.theta_for_frac(frac);
                         let text = scale.format(&v);
-                        let run = TextRun::new(&text, label_style, dpi);
-                        let h = run.set_max_width(f32::INFINITY, HAlign::Start) as f64;
-                        let w = run.natural_width();
+                        let run = crate::plot::chrome::text::ChromeRun::shape(
+                            &text,
+                            &label_style.text_style,
+                            dpi,
+                            label_style.rich.as_ref(),
+                        );
+                        let h = run.line_box_height();
+                        let w = run.width();
                         max_label_w = max_label_w.max(w);
                         max_label_h = max_label_h.max(h);
                         labels.push(BleedLabel {
@@ -1731,35 +1747,43 @@ impl Plot {
                 }
                 _ => unreachable!(),
             }
-            // Title contribution — only outer-angular titles bleed
-            // past the panel in v1. Radius axis titles sit between
-            // r_inner and r_outer (perpendicular to the spoke) so
-            // they don't push past the disk's outer ring; inner
-            // angular titles are unimplemented (see `draw_angular_axis`).
-            let title = axis.title_ref().and_then(|title_text| {
-                if matches!(
-                    axis.placement(),
-                    AxisPlacement::PolarAngular(PolarRing::Outer)
-                ) {
-                    let span = polar.theta_end() - polar.theta_start();
-                    let is_full_circle = (span.abs() - std::f64::consts::TAU).abs() < 1e-6;
-                    let theta_mid_math = if is_full_circle {
-                        std::f64::consts::FRAC_PI_2
-                    } else {
-                        (polar.theta_start() + polar.theta_end()) * 0.5
-                    };
-                    let label_max_px = max_label_w.max(max_label_h);
-                    Some(BleedTitle {
-                        text: title_text.to_string(),
-                        kind: BleedTitleKind::OuterAngular {
-                            direction: (theta_mid_math.cos(), -theta_mid_math.sin()),
-                            label_max_px,
-                        },
-                    })
-                } else {
-                    None
-                }
-            });
+            // Title contribution. Outer-angular titles curve past the
+            // label rail; radius titles offset perpendicular to the
+            // spoke and bleed past the panel when that perpendicular
+            // points outward. Inner angular titles point inward and
+            // are unimplemented (see `draw_angular_axis`).
+            let title = axis
+                .title_ref()
+                .and_then(|title_text| match axis.placement() {
+                    AxisPlacement::PolarAngular(PolarRing::Outer) => {
+                        let span = polar.theta_end() - polar.theta_start();
+                        let is_full_circle = (span.abs() - std::f64::consts::TAU).abs() < 1e-6;
+                        let theta_mid_math = if is_full_circle {
+                            std::f64::consts::FRAC_PI_2
+                        } else {
+                            (polar.theta_start() + polar.theta_end()) * 0.5
+                        };
+                        let label_max_px = max_label_w.max(max_label_h);
+                        Some(BleedTitle {
+                            text: title_text.to_string(),
+                            kind: BleedTitleKind::OuterAngular {
+                                direction: (theta_mid_math.cos(), -theta_mid_math.sin()),
+                                label_max_px,
+                            },
+                        })
+                    }
+                    AxisPlacement::PolarRadius { theta_frac } => {
+                        let theta = polar.theta_for_frac(theta_frac);
+                        Some(BleedTitle {
+                            text: title_text.to_string(),
+                            kind: BleedTitleKind::Radius {
+                                outward: (sign * theta.sin(), sign * theta.cos()),
+                                along: (theta.cos(), -theta.sin()),
+                            },
+                        })
+                    }
+                    _ => None,
+                });
             if !labels.is_empty() || title.is_some() {
                 axes.push(BleedAxis { labels, title });
             }
@@ -2162,6 +2186,7 @@ impl Plot {
                 rect,
                 &theme.palette,
                 root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
                 dpi,
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
@@ -2216,14 +2241,23 @@ impl Plot {
                 continue;
             }
             let Some(el) = resolved.title else { continue };
-            let style = text_style_from(&el, root_pt);
+            let style = text_style_from(
+                &el,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             let color = el
                 .color
                 .clone()
                 .or_else(|| text_defaults.color.clone())
                 .expect("text_concrete_defaults sets color");
             let brush = Brush::Solid(color.resolve(&theme.palette));
-            let outline = text_outline_from(&el, &theme.palette, dpi);
+            let outline = text_outline_from(
+                &el,
+                &theme.palette,
+                dpi,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             let angle = el
                 .angle
                 .or(text_defaults.angle)
@@ -2241,13 +2275,27 @@ impl Plot {
                         // panel by the title gap — the same margin
                         // `axis_title_cell` reserves.
                         let title_gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-                            resolved
-                                .title_gap
-                                .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+                            resolved.title_gap.resolve(
+                                crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+                                crate::plot::theme::LengthAnchors::from_theme(theme),
+                            ),
                             dpi,
                         );
                         let rect =
                             crate::plot::chrome::text::inset_title_rect(rect, side, title_gap_px);
+                        // The element margin insets the drawn block the
+                        // same amount `axis_title_cell` reserves.
+                        let (mt, mr, mb, ml) = margin.resolve(
+                            root_pt,
+                            crate::plot::theme::LengthAnchors::from_theme(theme),
+                        );
+                        let px = dpi / 72.0;
+                        let rect = Rect::new(
+                            rect.x0 + ml * px,
+                            rect.y0 + mt * px,
+                            (rect.x1 - mr * px).max(rect.x0 + ml * px),
+                            (rect.y1 - mb * px).max(rect.y0 + mt * px),
+                        );
                         scene.push_pick_scope(&crate::plot::pick::region_scope(slot));
                         scene.push_pick_scope(&crate::plot::pick::axis_scope(
                             axis.id(),
@@ -2315,29 +2363,47 @@ impl Plot {
                     // use the bbox height for strip thickness;
                     // length-axis sides use the bbox width.
                     // Size the inside strip from the same shaper the
-                    // draw pass will use, so a markdown title reserves
-                    // the room its blocks actually take.
+                    // draw pass will use — image registry included, so
+                    // a `![](…)` tag reserves the room its image takes —
+                    // wrapped at the panel-edge extent the draw wraps
+                    // against, so an over-long title reserves its lines.
+                    let (mt, mr, mb, ml) = margin.resolve(
+                        root_pt,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
+                    );
+                    let pt_to_px = dpi / 72.0;
+                    let along_px = match side {
+                        AxisSide::Left | AxisSide::Right => {
+                            (panel.y1 - panel.y0 - (mt + mb) * pt_to_px).max(0.0)
+                        }
+                        AxisSide::Top | AxisSide::Bottom => {
+                            (panel.x1 - panel.x0 - (ml + mr) * pt_to_px).max(0.0)
+                        }
+                    };
+                    let wrap_px =
+                        crate::plot::chrome::text::rotated_wrap_width(along_px, 0.0, theta);
                     let (text_w, text_h) = if markdown {
-                        let r = crate::text::rich::RichTextRun::new(
+                        let r = crate::text::rich::RichTextRun::new_with_images(
                             title,
                             &style,
                             color.resolve(&theme.palette),
                             &theme.rich_text,
                             &theme.palette,
                             dpi,
+                            &self.images,
                         );
-                        (r.natural_width(), r.natural_height())
+                        r.set_max_width(wrap_px as f32, agalma::style::HAlign::Start);
+                        (r.content_width(), r.current_height())
                     } else {
                         let r = TextRun::new(title, &style, dpi);
-                        (r.natural_width(), r.natural_height())
+                        r.set_max_width(wrap_px as f32, agalma::style::HAlign::Start);
+                        (r.content_width(), r.current_height())
                     };
                     let (rotated_w, rotated_h) = crate::plot::chrome::text::rotated_bbox(
                         text_w,
                         text_h,
                         theta.to_degrees() as f32,
                     );
-                    let (mt, mr, mb, ml) = margin.resolve(root_pt);
-                    let pt_to_px = dpi / 72.0;
                     // An inside title sits beyond the axis's own inside
                     // label rail — flush against the panel edge only when
                     // the rail draws outside or is blank.
@@ -2410,6 +2476,7 @@ impl Plot {
                         strip_rect,
                         &theme.palette,
                         root_pt,
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
                         dpi,
                         crate::pick::PickId::Skip,
                         Some(&theme.rich_text),
@@ -2426,7 +2493,7 @@ impl Plot {
 
 /// Pick the `(row, col, row_span, col_span)` placement for a plot-
 /// level text slot (Title / Subtitle / Caption) based on the
-/// theme's [`crate::plot::theme::AlignTo`] setting. `Plot` uses the
+/// theme's [`crate::plot::theme::AlignTo`] setting. `Edge` uses the
 /// canonical anatomical span (PLOT_LEFT..=PLOT_RIGHT); `Panel`
 /// narrows the column span to just the panel column so chrome text
 /// aligns against the panel rather than the full plot interior.
@@ -2436,7 +2503,7 @@ pub(crate) fn title_band_placement(
 ) -> (u16, u16, u16, u16) {
     let (row, col, rs, cs) = slot.placement();
     match align_to {
-        crate::plot::theme::AlignTo::Plot => (row, col, rs, cs),
+        crate::plot::theme::AlignTo::Edge => (row, col, rs, cs),
         crate::plot::theme::AlignTo::Panel => (row, crate::composition::PANEL_COL, rs, 1),
     }
 }
@@ -2546,15 +2613,18 @@ mod tests {
     #[test]
     fn text_style_from_propagates_full_font_spec() {
         use crate::plot::theme::{
-            FontFamily, FontFeature, FontSpec, FontStyle, FontVariation, FontWeight, FontWidth,
-            Length, TextElement,
+            FontFeature, FontSpec, FontStyle, FontVariation, FontWeight, FontWidth, Length,
+            TextElement,
         };
-        use crate::text::{FontFamilyEntry, FontStyleKind, GenericFamilyKind};
+        use crate::text::{FontFamilyEntry, GenericFamilyKind};
 
         let element = TextElement {
             size_pt: Some(Length::Abs(12.0)),
             font: FontSpec {
-                family: Some(FontFamily::Named(vec!["Helvetica".into(), "Arial".into()])),
+                family: Some(vec![
+                    FontFamilyEntry::Named("Helvetica".into()),
+                    FontFamilyEntry::Named("Arial".into()),
+                ]),
                 weight: Some(FontWeight::BOLD),
                 width: Some(FontWidth::Condensed),
                 style: Some(FontStyle::Oblique(12.0)),
@@ -2563,11 +2633,11 @@ mod tests {
             },
             ..TextElement::default()
         };
-        let style = text_style_from(&element, 10.0);
+        let style = text_style_from(&element, 10.0, crate::plot::theme::LengthAnchors::DEFAULT);
         assert!((style.size_pt - 12.0).abs() < 1e-3);
         assert_eq!(style.weight, 700);
         assert!((style.width - 0.75).abs() < 1e-6);
-        assert_eq!(style.style, FontStyleKind::Oblique(12.0));
+        assert_eq!(style.style, FontStyle::Oblique(12.0));
         assert_eq!(
             style.families,
             vec![
@@ -2586,17 +2656,17 @@ mod tests {
         let serif = TextElement {
             size_pt: Some(Length::Abs(11.0)),
             font: FontSpec {
-                family: Some(FontFamily::Serif),
+                family: Some(vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)]),
                 ..FontSpec::default()
             },
             ..TextElement::default()
         };
-        let s2 = text_style_from(&serif, 10.0);
+        let s2 = text_style_from(&serif, 10.0, crate::plot::theme::LengthAnchors::DEFAULT);
         assert_eq!(
             s2.families,
             vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)]
         );
-        assert_eq!(s2.style, FontStyleKind::Normal);
+        assert_eq!(s2.style, FontStyle::Normal);
     }
 
     #[test]
@@ -2608,15 +2678,15 @@ mod tests {
             ..TextElement::default()
         };
         assert_eq!(
-            text_style_from(&rel, 10.0).line_height,
-            LineHeight::Relative(1.4)
+            text_style_from(&rel, 10.0, crate::plot::theme::LengthAnchors::DEFAULT).line_height,
+            LineHeight::Mult(1.4)
         );
         let abs = TextElement {
             lineheight: Some(Length::Abs(14.0)),
             ..TextElement::default()
         };
         assert_eq!(
-            text_style_from(&abs, 10.0).line_height,
+            text_style_from(&abs, 10.0, crate::plot::theme::LengthAnchors::DEFAULT).line_height,
             LineHeight::Absolute(14.0)
         );
     }
@@ -2630,7 +2700,13 @@ mod tests {
             text_linewidth_pt: Some(Length::Abs(2.0)),
             ..TextElement::default()
         };
-        assert!(text_outline_from(&el, &Palette::default(), 96.0).is_none());
+        assert!(text_outline_from(
+            &el,
+            &Palette::default(),
+            96.0,
+            crate::plot::theme::LengthAnchors::DEFAULT
+        )
+        .is_none());
     }
 
     #[test]
@@ -2642,7 +2718,13 @@ mod tests {
             ..TextElement::default()
         };
         let palette = Palette::default();
-        let o = text_outline_from(&el, &palette, 144.0).expect("outline");
+        let o = text_outline_from(
+            &el,
+            &palette,
+            144.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
+        )
+        .expect("outline");
         // 2 pt at 144 dpi = 4 px.
         assert!((o.stroke.width - 4.0).abs() < 1e-9, "{}", o.stroke.width);
         assert!(o.brush.key_eq(&crate::brush::Brush::Solid(palette.accent)));
@@ -2658,7 +2740,13 @@ mod tests {
             text_linewidth_pt: Some(Length::Abs(0.0)),
             ..TextElement::default()
         };
-        assert!(text_outline_from(&el, &Palette::default(), 96.0).is_none());
+        assert!(text_outline_from(
+            &el,
+            &Palette::default(),
+            96.0,
+            crate::plot::theme::LengthAnchors::DEFAULT
+        )
+        .is_none());
     }
 
     /// Every recorded glyph run, split into (stroked, filled) passes in
@@ -2707,6 +2795,7 @@ mod tests {
             Rect::new(0.0, 0.0, 200.0, 40.0),
             &Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Id(7),
             None,
@@ -2779,6 +2868,7 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 40.0),
             &crate::plot::theme::Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Skip,
             Some(&sheet),
@@ -2819,6 +2909,7 @@ mod tests {
             Rect::new(0.0, 0.0, 400.0, 40.0),
             &crate::plot::theme::Palette::default(),
             11.0,
+            crate::plot::theme::LengthAnchors::DEFAULT,
             96.0,
             crate::pick::PickId::Skip,
             Some(&sheet),

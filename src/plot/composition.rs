@@ -24,6 +24,7 @@
 //! implicitly invalidate too. Per-plot and per-scale dirty bits are
 //! plumbed but not yet consumed; every render re-draws every plot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -298,8 +299,9 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
     use crate::composition::Slot;
     use crate::layout::{Cell, Extent, Inset};
     let root_pt = crate::plot::chrome::root_text_pt(theme);
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let margin_inset = {
-        let (mt, mr, mb, ml) = theme.margin.resolve(root_pt);
+        let (mt, mr, mb, ml) = theme.margin.resolve(root_pt, anchors);
         (mt != 0.0 || mr != 0.0 || mb != 0.0 || ml != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(mt))
@@ -309,7 +311,7 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
         })
     };
     let padding_inset = {
-        let (pt, pr, pb, pl) = theme.padding.resolve(root_pt);
+        let (pt, pr, pb, pl) = theme.padding.resolve(root_pt, anchors);
         (pt != 0.0 || pr != 0.0 || pb != 0.0 || pl != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(pt))
@@ -649,6 +651,7 @@ impl CompositionChrome {
                 rect,
                 &theme.palette,
                 root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
                 dpi,
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
@@ -674,12 +677,30 @@ impl CompositionChrome {
             // The same title gap the plot-level path and the slot
             // reservation apply.
             let title_gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-                resolved_axis
-                    .title_gap
-                    .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+                resolved_axis.title_gap.resolve(
+                    crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                ),
                 dpi,
             );
             let rect = crate::plot::chrome::text::inset_title_rect(rect, side, title_gap_px);
+            // The element margin insets the drawn block the same
+            // amount `axis_title_cell` reserves.
+            let (mt, mr, mb, ml) = el
+                .margin
+                .or(text_defaults.margin)
+                .expect("text_concrete_defaults sets margin")
+                .resolve(
+                    root_pt,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
+            let px = dpi / 72.0;
+            let rect = crate::geometry::Rect::new(
+                rect.x0 + ml * px,
+                rect.y0 + mt * px,
+                (rect.x1 - mr * px).max(rect.x0 + ml * px),
+                (rect.y1 - mb * px).max(rect.y0 + mt * px),
+            );
             let color = el
                 .color
                 .clone()
@@ -689,7 +710,11 @@ impl CompositionChrome {
                 .angle
                 .or(text_defaults.angle)
                 .expect("text_concrete_defaults sets angle");
-            let style = crate::plot::chrome::text::text_style_from(&el, root_pt);
+            let style = crate::plot::chrome::text::text_style_from(
+                &el,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             scene.push_pick_scope(&crate::plot::pick::region_scope(cartesian_axis_title_slot(
                 side,
             )));
@@ -712,8 +737,12 @@ impl CompositionChrome {
                 );
             } else {
                 let run = TextRun::new(title, &style, dpi);
-                let outline =
-                    crate::plot::chrome::text::text_outline_from(&el, &theme.palette, dpi);
+                let outline = crate::plot::chrome::text::text_outline_from(
+                    &el,
+                    &theme.palette,
+                    dpi,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
                 draw_axis_title(
                     scene,
                     &run,
@@ -784,6 +813,17 @@ pub enum ValidationIssue {
     /// — an id-targeted chrome call naming a mistyped or detached
     /// composition.
     UnknownChromeComposition { composition_id: String },
+    /// A plot binds a visual channel to a scale with no output range
+    /// that the composition theme's scale defaults cannot serve — the
+    /// next render would panic with the carried
+    /// [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError).
+    ScaleDefaults {
+        plot_id: String,
+        channel: String,
+        scale_name: String,
+        /// Why the theme default cannot serve the scale.
+        error: super::scale::ScaleDefaultsError,
+    },
 }
 
 // ─── PlotComposition ─────────────────────────────────────────────────────────
@@ -1415,6 +1455,37 @@ impl PlotComposition {
         &self.scales
     }
 
+    /// The registry the render phases see: `scales` with the
+    /// composition theme's default sequences materialized onto bound,
+    /// range-less scales. An associated function over the fields so
+    /// the returned borrow ties to `scales` alone — [`Self::render`]
+    /// keeps mutating its plots while holding it. Panics on a
+    /// [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError),
+    /// which is how a bound scale the theme cannot serve fails the
+    /// render.
+    fn effective_registry<'a>(
+        scales: &'a ScaleRegistry,
+        theme: &Theme,
+        bindings: Vec<(String, String)>,
+    ) -> Cow<'a, ScaleRegistry> {
+        super::scale::effective_scales(
+            scales,
+            bindings.iter().map(|(c, s)| (c.as_str(), s.as_str())),
+            theme,
+        )
+        .unwrap_or_else(|e| panic!("PlotComposition cannot render: {e}"))
+    }
+
+    /// Owned `(channel, scale_name)` pairs across every attached plot —
+    /// owned, so collecting them ends the borrow of the plots before
+    /// the effective registry's borrow of the scales begins.
+    fn union_bindings(&self) -> Vec<(String, String)> {
+        self.plots()
+            .flat_map(|(_, plot)| plot.bindings())
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect()
+    }
+
     /// Mutate a scale through a closure. Flags both the scale's dirty
     /// bit and every plot that binds to it, plus the global layout
     /// dirty bit.
@@ -1602,12 +1673,16 @@ impl PlotComposition {
     ///
     /// # Panics
     ///
-    /// On any [`CompositionError`], like [`Composition::solve`].
+    /// On any [`CompositionError`], like [`Composition::solve`]. Also
+    /// panics on a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError), like
+    /// [`Self::render`].
     pub fn natural_size(&self, dpi: f64) -> Size {
+        let bindings = self.union_bindings();
+        let registry = Self::effective_registry(&self.scales, &self.theme, bindings);
         let comp = self.template.rebuild(&RebuildCtx {
             plots: &self.plots,
             tables: &self.tables,
-            registry: &self.scales,
+            registry: &registry,
             dpi,
             theme: &self.theme,
             chrome: &self.chrome,
@@ -1641,7 +1716,25 @@ impl PlotComposition {
     /// show its cut edge lying half across that outline, and under them
     /// when they are not, since a mark meant to cross the boundary
     /// should read as continuous rather than sliced.
+    ///
+    /// Scale defaults come from the composition theme alone: a per-plot
+    /// [`theme_override`](Self::theme_override_at) restyles that plot's
+    /// chrome, but never re-defaults a shared scale, since a legend may
+    /// merge it across plots.
+    ///
+    /// # Panics
+    ///
+    /// On a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError): a scale bound to a visual
+    /// channel with no output range and no usable default sequence in
+    /// the theme fails the render rather than silently dropping rows.
     pub fn render(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
+        // The registry every phase sees: theme defaults materialized
+        // onto bound, range-less scales. Computed once per render so
+        // geoms, legends and tables agree.
+        let bindings = self.union_bindings();
+        let effective_registry = Self::effective_registry(&self.scales, &self.theme, bindings);
+        let registry = &*effective_registry;
+
         // Detect size/dpi change → layout invalidates implicitly.
         let size_or_dpi_changed = match (self.last_size, self.last_dpi) {
             (Some(s), Some(d)) => s.width != size.width || s.height != size.height || d != dpi,
@@ -1656,7 +1749,7 @@ impl PlotComposition {
             let comp = self.template.rebuild(&RebuildCtx {
                 plots: &self.plots,
                 tables: &self.tables,
-                registry: &self.scales,
+                registry,
                 dpi,
                 theme: &self.theme,
                 chrome: &self.chrome,
@@ -1727,7 +1820,7 @@ impl PlotComposition {
         // into a neighbouring panel don't get overpainted by that
         // neighbour's panel chrome in a later step.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_panel_chrome_into(scene, layout, &self.scales, dpi, effective);
+            plot.draw_panel_chrome_into(scene, layout, registry, dpi, effective);
         }
 
         // Phase 3: the frames of plots that don't clip. Their geoms
@@ -1735,7 +1828,7 @@ impl PlotComposition {
         // and strips go underneath and the mark stays continuous.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
             if !plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, &self.scales, dpi, effective);
+                plot.draw_frame_into(scene, layout, registry, dpi, effective);
             }
         }
 
@@ -1757,7 +1850,7 @@ impl PlotComposition {
             for plot in list.iter_mut() {
                 let effective = &plot_themes[theme_idx];
                 theme_idx += 1;
-                plot.draw_geoms_into(scene, layout, &self.scales, dpi, effective);
+                plot.draw_geoms_into(scene, layout, registry, dpi, effective);
             }
         }
 
@@ -1767,7 +1860,7 @@ impl PlotComposition {
         // the line that produced it.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
             if plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, &self.scales, dpi, effective);
+                plot.draw_frame_into(scene, layout, registry, dpi, effective);
             }
         }
 
@@ -1783,13 +1876,13 @@ impl PlotComposition {
                 Some(part) => Arc::new(self.theme.merge(part)),
                 None => Arc::clone(&self.theme),
             };
-            table.draw_into(scene, layout, &effective, &self.scales, dpi, &self.images);
+            table.draw_into(scene, layout, &effective, registry, dpi, &self.images);
         }
 
         // Phase 6: every plot's labels — legends, title / subtitle /
         // caption, axis titles. Over the data, always.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_labels_into(scene, layout, &self.scales, dpi, effective);
+            plot.draw_labels_into(scene, layout, registry, dpi, effective);
         }
         scene.pop_pick_scope();
 
@@ -1813,7 +1906,7 @@ impl PlotComposition {
                 comp_id,
                 scene,
                 layout,
-                &self.scales,
+                registry,
                 &self.shapes,
                 &self.images,
                 dpi,
@@ -1833,6 +1926,9 @@ impl PlotComposition {
     /// - Channels bound to scale names that don't exist in the registry.
     /// - Channels with `Colors` / `Numbers` / `Strings` expectations
     ///   bound to scales whose output range doesn't match.
+    /// - Bound scales with no output range that the theme's scale
+    ///   defaults cannot serve — the non-panicking preview of what
+    ///   [`Self::render`] would fail with.
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut out = Vec::new();
         for (plot_id, plot) in self.plots() {
@@ -1870,6 +1966,48 @@ impl PlotComposition {
                         }
                     }
                 }
+            }
+            // The per-plot scale-defaults pass: what the render's
+            // effective registry would materialize for this plot, or
+            // the first reason it cannot. One error per plot at most —
+            // the pass stops at the first unservable scale, as the
+            // render does.
+            if let Err(error) =
+                super::scale::effective_scales(&self.scales, plot.bindings(), &self.theme)
+            {
+                out.push(ValidationIssue::ScaleDefaults {
+                    plot_id: plot_id.to_string(),
+                    channel: error.channel().to_string(),
+                    scale_name: error.scale().to_string(),
+                    error,
+                });
+            }
+        }
+        // The one cross-plot case: two plots binding the same
+        // range-less scale to channels of different kinds. Per-plot
+        // passes can't see it; the union pass can. Reported against
+        // the plot that bound the conflicting channel.
+        let union = self.union_bindings();
+        if let Err(error) = super::scale::effective_scales(
+            &self.scales,
+            union.iter().map(|(c, s)| (c.as_str(), s.as_str())),
+            &self.theme,
+        ) {
+            let already = out.iter().any(|issue| {
+                matches!(issue, ValidationIssue::ScaleDefaults { scale_name, .. } if *scale_name == error.scale())
+            });
+            if !already {
+                let plot_id = self
+                    .plots()
+                    .find(|(_, plot)| plot.binding(error.channel()) == Some(error.scale()))
+                    .map(|(id, _)| id.to_string())
+                    .unwrap_or_default();
+                out.push(ValidationIssue::ScaleDefaults {
+                    plot_id,
+                    channel: error.channel().to_string(),
+                    scale_name: error.scale().to_string(),
+                    error,
+                });
             }
         }
         // A patch holding both plots and a table wires the plots and
@@ -2164,6 +2302,75 @@ mod tests {
         view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
     }
 
+    // ── Theme scale defaults ──
+
+    /// A two-category point plot whose `fill` channel is bound to the
+    /// range-less `"cat"` scale.
+    fn categorical_points() -> crate::plot::Plot {
+        let g = PointGeom::builder()
+            .set("x", vec![0.25_f64, 0.75])
+            .set("y", vec![0.5_f64, 0.5])
+            .set("fill", vec!["a", "b"])
+            .build();
+        let mut plot = crate::plot::Plot::new(&comp_two(), "a");
+        let _ = plot.add_geom(g);
+        plot.bind("fill", "cat")
+    }
+
+    /// The solid brush colors of every `Fill` op, in draw order.
+    fn fill_colors(scene: &crate::scene::recording::RecordingScene) -> Vec<crate::color::Color> {
+        scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::recording::Op::Fill {
+                    brush: crate::brush::Brush::Solid(c),
+                    ..
+                } => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_applies_theme_scale_defaults_to_a_range_less_scale() {
+        use crate::color::rgb;
+        use crate::plot::theme::ThemeColor;
+        use crate::scales::value::Value;
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            ThemeColor::Fixed(rgb(1.0, 0.0, 0.0)),
+            ThemeColor::Fixed(rgb(0.0, 0.0, 1.0)),
+        ]);
+        let mut view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .theme(theme);
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+
+        let colors = fill_colors(&scene);
+        assert!(
+            colors.contains(&rgb(1.0, 0.0, 0.0)) && colors.contains(&rgb(0.0, 0.0, 1.0)),
+            "the theme's default colors should reach the scene: {colors:?}"
+        );
+        // The authored registry keeps having no range.
+        assert!(view.scales().get("cat").unwrap().output_range().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "no output range")]
+    fn render_panics_when_no_default_serves_a_range_less_scale() {
+        use crate::scales::value::Value;
+
+        let mut view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points());
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+    }
+
     // ── Draw order ──
 
     /// Ops recorded by a one-plot view, plus the index of the geom's
@@ -2381,13 +2588,13 @@ mod tests {
     /// left margin moves the panel 40px right at 96 dpi.
     #[test]
     fn a_plots_margin_override_sizes_its_patch_band() {
-        use crate::plot::theme::{Length, Margin, ThemePart};
+        use crate::plot::theme::{Length, MarginPart, ThemePart};
 
         let panel_x0 = |margin: Option<f64>| -> f64 {
             let plot = crate::plot::Plot::new(&comp_two(), "a");
             let plot = match margin {
                 Some(m) => plot.theme_override(ThemePart {
-                    margin: Some(Margin::all(Length::Abs(m))),
+                    margin: Some(MarginPart::all(Length::Abs(m))),
                     ..Default::default()
                 }),
                 None => plot,
@@ -2464,6 +2671,9 @@ mod tests {
                 ax.label_location = Some(TitleLocation::Inside);
                 ax.title_location = Some(TitleLocation::Inside);
                 ax.tick_length = Some(Length::Abs(-2.75));
+                // Minors draw at their own signed length — pin them
+                // inward too, or their outward extent reserves a band.
+                ax.tick_length_minor = Some(Length::Abs(-1.375));
                 view.set_theme(theme);
             }
             let mut scene = crate::scene::recording::RecordingScene::default();
@@ -2510,6 +2720,166 @@ mod tests {
             glyph_near_bottom,
             "inside labels and title draw just within the panel (bottom edge {})",
             in_p.y1
+        );
+    }
+
+    /// A `Degrees(0)` title on a vertical side draws flat text, so the
+    /// slot must reserve the wrapped text width rather than one
+    /// rotated line height.
+    #[test]
+    fn axis_title_angle_drives_the_slot_reservation() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(
+                    Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Left))
+                        .title("Supercalifragilistic"),
+                );
+            });
+            if let Some(angle) = angle {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[1][0].title = Element::Set(TextElement {
+                    angle: Some(angle),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get("a", crate::composition::Slot::AxisLeftTitle)
+                .map(|r| r.x1 - r.x0)
+                .unwrap_or(0.0)
+        };
+
+        let rotated_w = build(None);
+        let flat_w = build(Some(Rotation::Degrees(0.0)));
+        assert!(
+            flat_w > rotated_w * 2.0,
+            "flat left title reserves the text width ({flat_w}), not a line height ({rotated_w})"
+        );
+    }
+
+    /// A `Degrees(90)` composition title draws rotated inside its
+    /// band, so the band reserves the rotated block's height — the
+    /// text's width — rather than one flat line.
+    #[test]
+    fn rotated_title_band_reserves_the_rotated_extent() {
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+            });
+            view.set_title("Supercalifragilistic");
+            if let Some(angle) = angle {
+                view.set_theme(Theme {
+                    title: Element::Set(TextElement {
+                        angle: Some(angle),
+                        ..TextElement::default()
+                    }),
+                    ..Theme::default()
+                });
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get(ROOT_COMPOSITION_ID, crate::composition::Slot::Title)
+                .map(|r| r.y1 - r.y0)
+                .unwrap_or(0.0)
+        };
+
+        let flat_h = build(None);
+        let rotated_h = build(Some(Rotation::Degrees(90.0)));
+        assert!(
+            rotated_h > flat_h * 3.0,
+            "a quarter-turned title reserves the text's width ({rotated_h}), not a line height ({flat_h})"
+        );
+    }
+
+    /// An outside axis title's element margin reserves space in the
+    /// slot band and insets the drawn block by the same amount.
+    /// (Built-in themes leave it zero — the title gap owns spacing.)
+    #[test]
+    fn outside_axis_title_margin_reserves_and_insets() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Length, MarginPart, TextElement};
+
+        let build = |margin: Option<MarginPart>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)).title("X"));
+            });
+            if let Some(margin) = margin {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[0][0].title = Element::Set(TextElement {
+                    margin: Some(margin),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            let band = l
+                .get("a", crate::composition::Slot::AxisBottomTitle)
+                .unwrap();
+            // The title's own glyphs, identified via the scope stack.
+            let min_glyph_x = scene
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(i, op)| {
+                    matches!(op, crate::scene::recording::Op::DrawGlyphs(_))
+                        && scene
+                            .scope_at(*i)
+                            .iter()
+                            .any(|s| s.kind() == "part" && s.name() == Some("axis_title"))
+                })
+                .filter_map(|(_, op)| match op {
+                    crate::scene::recording::Op::DrawGlyphs(run) => Some(
+                        run.glyphs
+                            .iter()
+                            .map(|g| g.x as f64)
+                            .fold(f64::INFINITY, f64::min),
+                    ),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            (band, min_glyph_x)
+        };
+
+        let six_px = 6.0 * 96.0 / 72.0;
+        let (band_zero, glyphs_zero) = build(None);
+        // Asymmetric: the centred title shifts by half the left
+        // margin, which is what the inset assertion reads.
+        let (band_margined, glyphs_margined) = build(Some(MarginPart::new(
+            Length::Abs(6.0),
+            Length::Abs(0.0),
+            Length::Abs(6.0),
+            Length::Abs(12.0),
+        )));
+        let reserve = (band_margined.y1 - band_margined.y0) - (band_zero.y1 - band_zero.y0);
+        assert!(
+            (reserve - 2.0 * six_px).abs() < 0.5,
+            "top + bottom margins grow the band ({reserve} vs {})",
+            2.0 * six_px
+        );
+        assert!(
+            glyphs_margined >= glyphs_zero + six_px - 0.5,
+            "the left margin insets the drawn title ({glyphs_zero} → {glyphs_margined})"
         );
     }
 
@@ -2989,6 +3359,113 @@ mod tests {
     }
 
     #[test]
+    fn validate_flags_an_unservable_scale_default() {
+        use crate::scales::value::Value;
+
+        // The panicking render case, reported instead: a range-less
+        // categorical scale, a default-less theme.
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points());
+        let issues = view.validate();
+        let scale_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| matches!(i, ValidationIssue::ScaleDefaults { .. }))
+            .collect();
+        assert_eq!(scale_issues.len(), 1);
+        match scale_issues[0] {
+            ValidationIssue::ScaleDefaults {
+                plot_id,
+                channel,
+                scale_name,
+                error,
+            } => {
+                assert_eq!(plot_id, "a");
+                assert_eq!(channel, "fill");
+                assert_eq!(scale_name, "cat");
+                assert!(matches!(
+                    error,
+                    crate::plot::scale::ScaleDefaultsError::MissingDefault { .. }
+                ));
+            }
+            other => panic!("unexpected issue: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_is_quiet_when_the_theme_serves_the_default() {
+        use crate::color::rgb;
+        use crate::plot::theme::ThemeColor;
+        use crate::scales::value::Value;
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            ThemeColor::Fixed(rgb(1.0, 0.0, 0.0)),
+            ThemeColor::Fixed(rgb(0.0, 0.0, 1.0)),
+        ]);
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .theme(theme);
+        assert!(view.validate().is_empty());
+    }
+
+    #[test]
+    fn validate_flags_a_cross_plot_channel_conflict_once() {
+        use crate::scales::value::Value;
+
+        // Plot "a" binds the scale to fill, plot "b" to shape — a
+        // conflict no per-plot pass can see. The theme serves both
+        // kinds, so only the conflict itself can fail.
+        let shape_points = {
+            let g = PointGeom::builder()
+                .set("x", vec![0.5_f64])
+                .set("y", vec![0.5_f64])
+                .set("shape", vec!["a"])
+                .build();
+            let mut plot = crate::plot::Plot::new(&comp_two(), "b");
+            let _ = plot.add_geom(g);
+            plot.bind("shape", "cat")
+        };
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            crate::plot::theme::ThemeColor::Accent,
+            crate::plot::theme::ThemeColor::Ink,
+        ]);
+        theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .with_plot(shape_points)
+            .theme(theme);
+        let issues = view.validate();
+        let conflicts: Vec<_> = issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    ValidationIssue::ScaleDefaults {
+                        error: crate::plot::scale::ScaleDefaultsError::ConflictingChannels { .. },
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(conflicts.len(), 1, "{issues:?}");
+        match conflicts[0] {
+            ValidationIssue::ScaleDefaults {
+                plot_id,
+                scale_name,
+                ..
+            } => {
+                assert_eq!(plot_id, "b");
+                assert_eq!(scale_name, "cat");
+            }
+            other => panic!("unexpected issue: {other:?}"),
+        }
+    }
+
+    #[test]
     fn validate_flags_output_type_mismatch() {
         // A "fill" binding (expects Colors) routed to a scale with
         // Numbers output should be flagged.
@@ -3165,9 +3642,12 @@ mod tests {
         let mut styled = view_nested().title_at("inner", "Facets").theme_override_at(
             "inner",
             ThemePart {
-                title: Some(Element::Set(TextElement {
-                    size_pt: Some(Length::Abs(48.0)),
-                    ..TextElement::default()
+                title: Some(Element::Set(crate::plot::theme::TextElementPart {
+                    value: TextElement {
+                        size_pt: Some(Length::Abs(48.0)),
+                        ..TextElement::default()
+                    },
+                    clears: Vec::new(),
                 })),
                 ..ThemePart::default()
             },

@@ -7,16 +7,18 @@ use super::flat::flatten_rich_run;
 use super::length::{pt, RichMargin};
 use super::run::*;
 use super::shape::*;
-use super::style::{RichTextStyleSheet, StyleDelta};
+use super::sheet::RichTextStyleSheet;
+use super::style::StyleDelta;
 use crate::brush::Brush;
 use crate::color::Color;
 use crate::geometry::Affine;
 use crate::layout::Measure;
 use crate::pick::PickId;
 use crate::scene::recording::{Op, RecordingScene};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::rich::anchor::RichAnchor;
 use crate::text::TextStyle;
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 fn palette() -> Palette {
     Palette::new(
@@ -105,10 +107,10 @@ fn per_span_text_stroke_emits_outline_pass() {
     sheet.set(
         "haloed",
         crate::text::rich::style::StyleDelta {
-            color: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            color: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
                 220, 30, 30, 255,
             ))),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            text_stroke: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
                 255, 255, 255, 255,
             ))),
             text_stroke_width: Some(pt(2.0)),
@@ -152,7 +154,7 @@ fn block_level_border_does_not_double_render_as_inline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -727,7 +729,7 @@ fn rtl_blockquote_paints_right_edge_bar() {
         "block_quote",
         crate::text::rich::style::StyleDelta {
             text_direction: Some(crate::text::rich::style::Direction::Rtl),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -763,7 +765,7 @@ fn ltr_blockquote_still_paints_left_edge_bar() {
     sheet.set(
         "block_quote",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -799,7 +801,7 @@ fn uniform_border_emits_single_boxed_stroke() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -840,7 +842,7 @@ fn adjacent_partial_borders_collapse_into_one_polyline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(2.0),
                 right: pt(0.0),
@@ -885,7 +887,7 @@ fn partial_borders_with_mismatched_widths_stay_separate() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(1.0),
                 right: pt(0.0),
@@ -929,7 +931,7 @@ fn dashed_border_carries_dash_pattern_through() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             border_type: Some(Arc::from(vec![
                 LinetypeStep::Dash(4.0),
@@ -1184,7 +1186,7 @@ fn base_style_font_features_reach_the_rich_shaper() {
     // width here too.
     let sheet = RichTextStyleSheet::new();
     let plain = TextStyle::new(20.0);
-    let small_caps = plain.clone().features([crate::text::FontFeatureSetting {
+    let small_caps = plain.clone().features([crate::text::FontFeature {
         tag: *b"smcp",
         value: 1,
     }]);
@@ -1245,7 +1247,7 @@ fn a_background_with_no_padding_still_blocks_margin_collapse() {
     sheet.set(
         "barrier",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::palette::ThemeColor::Accent),
             margin: Some(RichMargin::new(pt(20.0), pt(0.0), pt(20.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1290,7 +1292,7 @@ fn a_plain_string_measures_the_same_through_both_shapers() {
     // No sheet surgery: the built-in sheet leaves `base` empty, so
     // the line height on the style the caller passes is the one both
     // shapers use.
-    let style = base_style().line_height(crate::text::LineHeight::Relative(1.2));
+    let style = base_style().line_height(crate::text::LineHeight::Mult(1.2));
     let sheet = RichTextStyleSheet::new();
     let plain = crate::text::TextRun::new("Hello World", &style, 96.0);
     let rich = RichTextRun::new(
@@ -1330,7 +1332,7 @@ fn a_block_background_widens_the_ink_band() {
     sheet.set(
         "boxed",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::palette::ThemeColor::Accent),
             padding: Some(RichMargin::new(pt(12.0), pt(0.0), pt(12.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1564,11 +1566,12 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     use crate::geometry::Affine;
     use crate::pick::PickId;
     use crate::scene::recording::{Op, RecordingScene};
-    use crate::style_vocab::{FontStyleKind, Palette};
     use crate::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
     use crate::text::TextStyle;
+    use agalma::font::FontStyle;
+    use agalma::palette::Palette;
 
-    fn runs(source: &str) -> Vec<(String, u16, FontStyleKind)> {
+    fn runs(source: &str) -> Vec<(String, u16, FontStyle)> {
         let base = TextStyle::new(12.0);
         let sheet = RichTextStyleSheet::default();
         let palette = Palette::default();
@@ -1606,7 +1609,7 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     );
     assert!(
         got.iter()
-            .any(|(t, _, st)| t == "italic" && *st == FontStyleKind::Italic),
+            .any(|(t, _, st)| t == "italic" && *st == FontStyle::Italic),
         "the italic span reports italic: {got:?}"
     );
 
@@ -1641,7 +1644,7 @@ fn an_hr_still_stretches_to_the_surrounding_column() {
 
 #[test]
 fn a_contrast_span_color_flips_with_the_run_backdrop() {
-    use crate::style_vocab::ThemeColor;
+    use agalma::palette::ThemeColor;
     let mut sheet = RichTextStyleSheet::new();
     sheet.set(
         "flip",
@@ -1680,7 +1683,7 @@ fn a_contrast_span_color_flips_with_the_run_backdrop() {
 
 #[test]
 fn a_contrast_span_color_flips_with_its_own_background() {
-    use crate::style_vocab::ThemeColor;
+    use agalma::palette::ThemeColor;
     // The span's chip background — not the run's backdrop — is the
     // innermost thing behind its glyphs.
     let mut sheet = RichTextStyleSheet::new();
@@ -1728,7 +1731,7 @@ fn glyph_colors(scene: &RecordingScene) -> Vec<Color> {
 
 #[test]
 fn an_unset_color_flips_with_a_dark_span_background() {
-    use crate::style_vocab::ThemeColor;
+    use agalma::palette::ThemeColor;
     // No `color` on the span: the inherited base color re-resolves
     // against the chip, without the stylesheet opting in.
     let mut sheet = RichTextStyleSheet::new();
@@ -1766,7 +1769,7 @@ fn an_unset_color_flips_with_a_dark_span_background() {
 
 #[test]
 fn an_unset_color_flips_with_a_dark_block_background() {
-    use crate::style_vocab::ThemeColor;
+    use agalma::palette::ThemeColor;
     // A fenced div with a dark background flips its whole body.
     let mut sheet = RichTextStyleSheet::new();
     sheet.set(

@@ -51,13 +51,15 @@ use super::image::ObjectLayout;
 use super::parser::parse;
 use super::reduce::{reduce, BaselineRun, Block, BlockKind, InlineRun, LinkRun};
 use super::shape::shape_run;
-use super::style::{ResolvedStyle, RichTextStyleSheet};
+use super::sheet::RichTextStyleSheet;
+use super::style::ResolvedStyle;
 use super::wrap::EdgeSpacing;
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
 use crate::layout::{Measure, WidthHint};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::TextStyle;
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 // ─── Brush newtype ──────────────────────────────────────────────────────────
 
@@ -248,7 +250,7 @@ impl BlockLayout {
 
     /// The backdrop the block's glyph ink measures against: its own
     /// background over the boxes behind it, or those boxes directly.
-    pub(crate) fn glyph_backdrop(&self, palette: &crate::style_vocab::Palette) -> Color {
+    pub(crate) fn glyph_backdrop(&self, palette: &agalma::palette::Palette) -> Color {
         self.style.background.as_ref().map_or(self.backdrop, |bg| {
             bg.resolve_against(palette, self.backdrop)
         })
@@ -332,7 +334,7 @@ pub struct RichTextRun {
     /// re-resolve it against their own backdrop — a dark-backgrounded
     /// div flips its body text without the stylesheet opting in.
     /// `None` pins the base color to `base_brush` everywhere.
-    pub(crate) base_color: Option<crate::style_vocab::ThemeColor>,
+    pub(crate) base_color: Option<agalma::palette::ThemeColor>,
     /// DPI captured at construction.
     pub(crate) dpi: f64,
     /// The `(width, alignment)` the blocks are currently broken to.
@@ -427,13 +429,13 @@ impl RichTextRun {
     /// nothing sits between the text and that backdrop. Pass `None`
     /// to pin the base color to `base_brush` everywhere.
     ///
-    /// [`ThemeColor::Contrast`]: crate::style_vocab::ThemeColor::Contrast
+    /// [`ThemeColor::Contrast`]: agalma::palette::ThemeColor::Contrast
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_backdrop(
         source: &str,
         base_style: &TextStyle,
         base_brush: Color,
-        base_color: Option<crate::style_vocab::ThemeColor>,
+        base_color: Option<agalma::palette::ThemeColor>,
         sheet: &RichTextStyleSheet,
         palette: &Palette,
         backdrop: Option<Color>,
@@ -496,7 +498,7 @@ impl RichTextRun {
         source: &str,
         base_style: &TextStyle,
         base_brush: Color,
-        base_color: Option<crate::style_vocab::ThemeColor>,
+        base_color: Option<agalma::palette::ThemeColor>,
         sheet: &RichTextStyleSheet,
         palette: &Palette,
         backdrop: Option<Color>,

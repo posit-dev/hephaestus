@@ -14,7 +14,8 @@ use hephaestus::composition::{beside, Composition, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::theme::{
-    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, Theme, ThemeColor, ThemePart,
+    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, RectElementPart, Theme,
+    ThemeColor, ThemePart,
 };
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -184,6 +185,27 @@ fn default_theme_grids_stroke_in_paper() {
 }
 
 #[test]
+fn root_line_color_reaches_grids() {
+    // `theme.line` is the terminal parent of every line cascade: a
+    // root line colour set on a theme whose grid slot leaves `color`
+    // unset recolours the grid lines.
+    let mut theme = Theme::default();
+    let red = Color::from_rgba8(0xff, 0, 0, 255);
+    theme.line.color = Some(ThemeColor::Fixed(red));
+    theme.plot.panel_grid_major.all = Element::Set(hephaestus::plot::theme::LineElement {
+        // Width set, colour deliberately unset — the root supplies it.
+        linewidth_pt: Some(Length::Abs(1.0)),
+        ..hephaestus::plot::theme::LineElement::default()
+    });
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+    assert!(
+        any_stroke_with_color(&scene.ops, red, 1e-4),
+        "expected grid lines drawn in the root line colour"
+    );
+}
+
+#[test]
 fn default_axis_baseline_blank_emits_no_baseline_stroke() {
     // `axis_concrete_defaults().line = Element::Blank` — the axis
     // baseline must not be stroked. With the panel border also
@@ -240,11 +262,14 @@ fn theme_override_replaces_panel_background_fill() {
         .bind("y", "y")
         .theme_override(ThemePart {
             plot: Some(PlotThemePart {
-                panel_background: Some(Element::Set(RectElement {
-                    fill: Some(ThemeColor::Fixed(red)),
-                    color: None,
-                    linewidth_pt: Some(Length::Abs(0.0)),
-                    ..RectElement::default()
+                panel_background: Some(Element::Set(RectElementPart {
+                    value: RectElement {
+                        fill: Some(ThemeColor::Fixed(red)),
+                        color: None,
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..RectElement::default()
+                    },
+                    clears: Vec::new(),
                 })),
                 ..PlotThemePart::default()
             }),
@@ -652,6 +677,64 @@ fn polar_axis_title_outline_reaches_the_scene() {
         stroked_glyph_runs_with_color(&scene.ops, blue, 1e-4) > 0,
         "themed polar axis-title outline should emit stroked glyph runs"
     );
+}
+
+/// Blanked polar angular text must draw no tick labels — and must
+/// not fall back to an unstyled ink. Counts glyph runs recorded
+/// inside `axis_tick_label` scopes.
+#[test]
+fn blanked_polar_angular_text_draws_no_tick_labels() {
+    use hephaestus::plot::chrome::axis::PolarRing;
+    use hephaestus::plot::projection::{PolarProjection, Projection};
+
+    let build = |blank: bool| {
+        let mut theme = Theme::default();
+        if blank {
+            theme.plot.axis.all.text = Element::Blank;
+        }
+        let template = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut view = PlotComposition::new(&template)
+            .theme(theme)
+            .add_scale("theta", scale::continuous(0.0..=1.0))
+            .add_scale("r", scale::continuous(0.0..=1.0));
+        let dummy: Composition = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut p = Plot::new(&dummy, "p")
+            .bind("x", "theta")
+            .bind("y", "r")
+            .projection(Projection::Polar(PolarProjection::full_circle()));
+        p.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.25_f64, 0.75])
+                .set("y", vec![0.5_f64, 0.9])
+                .build(),
+        );
+        p.add_axis(Axis::rail(
+            "theta",
+            AxisPlacement::PolarAngular(PolarRing::Outer),
+        ));
+        p.add_axis(Axis::rail(
+            "r",
+            AxisPlacement::PolarRadius { theta_frac: 0.0 },
+        ));
+        view.attach_plot(p);
+        let mut scene = RecordingScene::default();
+        render_view(&mut view, &mut scene);
+        // Glyph runs whose scope stack names the tick-label part.
+        let mut runs = 0usize;
+        for (i, op) in scene.ops.iter().enumerate() {
+            if matches!(op, Op::DrawGlyphs(_))
+                && scene
+                    .scope_at(i)
+                    .iter()
+                    .any(|s| s.kind() == "part" && s.name() == Some("axis_tick_label"))
+            {
+                runs += 1;
+            }
+        }
+        runs
+    };
+    assert!(build(false) > 0, "the default theme draws angular labels");
+    assert_eq!(build(true), 0, "blanked angular text draws no labels");
 }
 
 #[test]

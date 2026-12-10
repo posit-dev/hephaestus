@@ -173,8 +173,14 @@ pub(crate) struct AxisMeasure {
     /// differs per side: an inside label rail reserves only the
     /// outward (positive) extent, an outside rail the magnitude.
     tick_length_px: f64,
+    /// Resolved minor tick length, px, same sign convention. Reserved
+    /// alongside the major length — either tier can be the longer one.
+    minor_tick_length_px: f64,
     /// Resolved gap between tick end and label near-edge, px.
     gap_px: f64,
+    /// False when the theme blanks the tick text: no labels draw, so
+    /// neither the label rail nor its gap reserves space.
+    draw_labels: bool,
     /// Which side of the baseline the label rail draws on. `Inside`
     /// labels sit within the panel and shrink the reservation to the
     /// outward tick extent.
@@ -187,40 +193,56 @@ impl AxisMeasure {
         // shapes the default-count set; a spacing target resolves at
         // draw. The reservation is still sound — a different break
         // count changes how many labels there are, not how big each
-        // is.
-        let breaks = scale.breaks(DEFAULT_BREAK_COUNT);
+        // is. Blank labels draw nothing, so they reserve nothing.
         let mut max_w: f64 = 0.0;
         let mut max_h: f64 = 0.0;
-        for v in &breaks {
-            if matches!(v, Value::Null) {
-                continue;
+        if chrome_style.draw_labels {
+            let breaks = scale.breaks(DEFAULT_BREAK_COUNT);
+            for v in &breaks {
+                if matches!(v, Value::Null) {
+                    continue;
+                }
+                let label = scale.format(v);
+                // Shaped through whichever pipeline the draw pass uses,
+                // so the reserved rail matches what lands in it.
+                let run = crate::plot::chrome::text::ChromeRun::shape(
+                    &label,
+                    &chrome_style.text_style,
+                    dpi,
+                    chrome_style.rich.as_ref(),
+                );
+                let h = run.line_box_height();
+                // Tick labels render unwrapped — the natural width is the
+                // actual draw width. `width_hint` returns the longest-
+                // unbreakable-cluster bound (one word), which undershoots
+                // multi-word labels and clips them at draw.
+                let w = run.width();
+                max_w = max_w.max(w);
+                max_h = max_h.max(h);
             }
-            let label = scale.format(v);
-            // Shaped through whichever pipeline the draw pass uses,
-            // so the reserved rail matches what lands in it.
-            let run = crate::plot::chrome::text::ChromeRun::shape(
-                &label,
-                &chrome_style.text_style,
-                dpi,
-                chrome_style.rich.as_ref(),
-            );
-            let h = run.line_box_height();
-            // Tick labels render unwrapped — the natural width is the
-            // actual draw width. `width_hint` returns the longest-
-            // unbreakable-cluster bound (one word), which undershoots
-            // multi-word labels and clips them at draw.
-            let w = run.width();
-            max_w = max_w.max(w);
-            max_h = max_h.max(h);
         }
         AxisMeasure {
             side,
             max_label_w_px: max_w,
             max_label_h_px: max_h,
             tick_length_px: chrome_style.tick_length_px,
+            minor_tick_length_px: chrome_style.minor_tick_length_px,
             gap_px: chrome_style.gap_px,
+            draw_labels: chrome_style.draw_labels,
             label_location: chrome_style.label_location,
         }
+    }
+
+    /// Outward tick extent, px: the longer of the major and minor
+    /// lengths, since either can overshoot the other.
+    fn outward_tick_px(&self) -> f64 {
+        self.tick_length_px.max(self.minor_tick_length_px).max(0.0)
+    }
+
+    /// Inward tick extent, px — sign-flipped lengths draw into the
+    /// panel, and again either tier can be the longer one.
+    fn inward_tick_px(&self) -> f64 {
+        (-self.tick_length_px.min(self.minor_tick_length_px)).max(0.0)
     }
 
     /// Thickness of the chrome the axis draws inside the panel edge,
@@ -228,11 +250,13 @@ impl AxisMeasure {
     /// inside, the gap and the label dimension along the axis's
     /// perpendicular. What an inside axis title must yield to.
     fn inside_rail_px(&self) -> f64 {
-        let mut rail = (-self.tick_length_px).max(0.0);
-        if matches!(
-            self.label_location,
-            crate::plot::theme::TitleLocation::Inside
-        ) {
+        let mut rail = self.inward_tick_px();
+        if self.draw_labels
+            && matches!(
+                self.label_location,
+                crate::plot::theme::TitleLocation::Inside
+            )
+        {
             let label_dim = if self.side.is_vertical() {
                 self.max_label_w_px
             } else {
@@ -253,9 +277,15 @@ impl AxisMeasure {
             self.label_location,
             crate::plot::theme::TitleLocation::Inside
         ) {
-            return self.tick_length_px.max(0.0);
+            return self.outward_tick_px();
         }
-        let tick_extent = self.tick_length_px.abs();
+        let tick_extent = self
+            .tick_length_px
+            .abs()
+            .max(self.minor_tick_length_px.abs());
+        if !self.draw_labels {
+            return tick_extent;
+        }
         let label_dim = if self.side.is_vertical() {
             self.max_label_w_px
         } else {
@@ -337,7 +367,10 @@ pub(crate) fn inside_title_inset(
         AxisMeasure::new(scale, side, dpi, &chrome_style).inside_rail_px()
     } else {
         // Labels are blank; only inward ticks reach inside the panel.
-        (-chrome_style.tick_length_px).max(0.0)
+        (-chrome_style
+            .tick_length_px
+            .min(chrome_style.minor_tick_length_px))
+        .max(0.0)
     };
     rail + chrome_style.title_gap_px
 }
@@ -619,6 +652,10 @@ mod tests {
             Some(crate::plot::theme::TitleLocation::Inside);
         t.plot.axis.by_channel_side[0][0].tick_length =
             Some(crate::plot::theme::Length::Abs(tick_length_pt));
+        // Minors draw at their own signed length — pin them to the
+        // majors' direction so the scenario is fully inward.
+        t.plot.axis.by_channel_side[0][0].tick_length_minor =
+            Some(crate::plot::theme::Length::Abs(tick_length_pt * 0.5));
         t
     }
 
@@ -664,6 +701,56 @@ mod tests {
         assert!(
             h_outward < h_outside,
             "dropping the label rail shrinks the reservation ({h_outward} vs {h_outside})"
+        );
+    }
+
+    /// Blanked tick text draws nothing, so the reservation collapses
+    /// to the outward tick extent — no label rail, no label gap.
+    #[test]
+    fn blank_labels_reserve_only_the_tick_extent() {
+        let s = scale::continuous(0.0..=100.0);
+        let dpi = dpi_96();
+        let mut t = Theme::default();
+        t.plot.axis.by_channel_side[0][0].text = crate::plot::theme::Element::Blank;
+        let h = measure(
+            &s,
+            AxisSide::Bottom,
+            dpi,
+            &t,
+            &crate::image_registry::no_images(),
+        )
+        .height_at(400.0, dpi);
+        let tick_px = crate::plot::theme::DEFAULT_TICK_LENGTH_PT * dpi / 72.0;
+        assert!(
+            (h - tick_px).abs() < 1e-9,
+            "blank text reserves just the outward tick ({h} vs {tick_px})"
+        );
+    }
+
+    /// Minor ticks draw at their own signed length, so the longer
+    /// tier drives the reservation — a minor longer than its major
+    /// needs its own extent reserved.
+    #[test]
+    fn longer_minors_reserve_their_own_extent() {
+        let s = scale::continuous(0.0..=100.0);
+        let dpi = dpi_96();
+        let mut t = Theme::default();
+        let ax = &mut t.plot.axis.by_channel_side[0][0];
+        // Blank the labels to isolate the tick term.
+        ax.text = crate::plot::theme::Element::Blank;
+        ax.tick_length_minor = Some(crate::plot::theme::Length::Abs(9.0));
+        let h = measure(
+            &s,
+            AxisSide::Bottom,
+            dpi,
+            &t,
+            &crate::image_registry::no_images(),
+        )
+        .height_at(400.0, dpi);
+        let minor_px = 9.0 * dpi / 72.0;
+        assert!(
+            (h - minor_px).abs() < 1e-9,
+            "the longer minor drives the reservation ({h} vs {minor_px})"
         );
     }
 

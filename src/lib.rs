@@ -38,7 +38,6 @@ pub use zygos as scales;
 pub mod scene;
 pub mod shape;
 pub mod stroke;
-pub mod style_vocab;
 
 #[cfg(feature = "png")]
 pub mod png;
@@ -63,6 +62,9 @@ pub mod text;
 // Curated re-exports: the types a caller touches writing a
 // hello-world against either API level. Anything more specialised is
 // reached through its own module path.
+pub use agalma::length::{Length, Margin, MarginPart};
+pub use agalma::palette::{Palette, PalettePart, ThemeColor};
+pub use agalma::style::{HAlign, VAlign};
 pub use blend::{BlendMode, Compose, Mix};
 pub use brush::{Brush, Sampling};
 pub use color::{lerp_color, rgb, rgb8, rgba, Color, ColorSpace};
@@ -84,7 +86,6 @@ pub use primitives::{
 pub use scene::{Font, Glyph, GlyphRun, SceneBuilder};
 pub use shape::{Shape, ShapeRegistry, ShapeStyle};
 pub use stroke::Stroke;
-pub use style_vocab::{HAlign, Length, Margin, Palette, ThemeColor, VAlign};
 
 pub use backend::{BackendError, Renderer};
 

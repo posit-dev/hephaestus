@@ -32,7 +32,9 @@ use crate::path::{Path, PathEl};
 use crate::scales::geometry::{Geometry, Polygon};
 use crate::scales::value::{DataColumn, Value};
 use crate::stroke::{Cap, Join, Stroke};
-use crate::style_vocab::{HAlign, Length, LinetypeStep, Margin, Palette, ThemeColor, VAlign};
+use agalma::length::{Length, LengthAnchor, Margin, MarginPart};
+use agalma::palette::{Palette, PalettePart, ThemeColor};
+use agalma::style::{HAlign, LinetypeStep, VAlign};
 
 // ─── Colour ──────────────────────────────────────────────────────────────────
 
@@ -61,6 +63,7 @@ impl_codec! {
     }
 
     record Palette { paper, ink, accent, named }
+    record PalettePart { paper, ink, accent, named }
 
     enum ThemeColor {
         0 => Fixed(color),
@@ -179,12 +182,20 @@ impl Decode for Stroke {
 // ─── Style vocabulary ────────────────────────────────────────────────────────
 
 impl_codec! {
+    enum LengthAnchor {
+        0 => TextSize,
+        1 => TextLineheight,
+        2 => LineWidth,
+    }
+
     enum Length {
         0 => Abs(pt),
         1 => Rel(factor),
+        2 => Anchored(anchor, factor),
     }
 
     struct Margin { top, right, bottom, left }
+    struct MarginPart { top, right, bottom, left }
 
     enum LinetypeStep {
         0 => Dash(pt),
@@ -879,6 +890,10 @@ mod tests {
     fn style_vocabulary_round_trips() {
         assert_roundtrip(Length::Abs(12.0));
         assert_roundtrip(Length::Rel(1.5));
+        assert_roundtrip(Length::Anchored(
+            agalma::length::LengthAnchor::TextLineheight,
+            0.5,
+        ));
         assert_roundtrip(Margin {
             top: Length::Abs(1.0),
             right: Length::Rel(2.0),

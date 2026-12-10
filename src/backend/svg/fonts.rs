@@ -15,7 +15,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::scene::Font;
-use crate::style_vocab::{FontSpec, FontStyleKind};
+use agalma::font::FontStyle;
+use agalma::text::FontRequest;
 
 /// One `@font-face` declaration's identity: CSS selects a face by
 /// family, weight, style *and* width.
@@ -74,7 +75,7 @@ pub(crate) struct FontRegistry {
 
 impl FontRegistry {
     /// Note that `spec` was drawn with `font`.
-    pub(crate) fn note(&mut self, spec: &FontSpec, font: &Font) {
+    pub(crate) fn note(&mut self, spec: &FontRequest, font: &Font) {
         // What a `@font-face` has to declare is the family of the face
         // that was actually *resolved*, not the one that was asked for:
         // a chain ending in a generic named nothing, and a named family
@@ -86,10 +87,7 @@ impl FontRegistry {
         let key = FaceKey {
             family,
             weight: spec.weight,
-            italic: matches!(
-                spec.style,
-                FontStyleKind::Italic | FontStyleKind::Oblique(_)
-            ),
+            italic: matches!(spec.style, FontStyle::Italic | FontStyle::Oblique(_)),
             width: spec.width,
         };
         let entry = self.faces.entry(key).or_default();
@@ -164,9 +162,9 @@ pub(crate) fn resolved_family(font: &Font) -> Option<String> {
 }
 
 /// The first explicitly named family in a chain.
-fn first_named(spec: &FontSpec) -> Option<String> {
+fn first_named(spec: &FontRequest) -> Option<String> {
     spec.families.iter().find_map(|f| match f {
-        crate::style_vocab::FontFamilyEntry::Named(n) => Some(n.clone()),
+        agalma::font::FontFamilyEntry::Named(n) => Some(n.clone()),
         _ => None,
     })
 }
@@ -315,11 +313,11 @@ mod tests {
         Font::new(crate::brush::Blob::new(std::sync::Arc::new(bytes)), 0)
     }
 
-    fn spec_of(family: &str, width: f32) -> FontSpec {
-        FontSpec {
-            families: vec![crate::style_vocab::FontFamilyEntry::Named(family.into())],
+    fn spec_of(family: &str, width: f32) -> FontRequest {
+        FontRequest {
+            families: vec![agalma::font::FontFamilyEntry::Named(family.into())],
             weight: 400,
-            style: FontStyleKind::Normal,
+            style: FontStyle::Normal,
             width,
             tracking: 0.0,
             size_pt: 12.0,

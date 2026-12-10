@@ -1,5 +1,5 @@
 //! Compares `theme.text_align_to`. Renders two side-by-side
-//! variants of the same plot — one with `AlignTo::Plot` (title spans
+//! variants of the same plot — one with `AlignTo::Edge` (title spans
 //! the full plot interior, centered relative to legend + axes +
 //! panel), one with `AlignTo::Panel` (title spans only the panel
 //! column, centered above the data area regardless of side chrome).
@@ -95,7 +95,7 @@ fn main() {
     // `Element::Set(...)`) preserves the existing 16pt-bold styling
     // from `Theme::default`.
     let mut theme = Theme {
-        text_align_to: AlignTo::Plot,
+        text_align_to: AlignTo::Edge,
         ..Theme::default()
     };
     if let Element::Set(t) = &mut theme.title {
@@ -108,7 +108,7 @@ fn main() {
         .theme(theme);
     view.attach_plot(make_plot(
         "a",
-        "AlignTo::Plot — title left-edge aligns to plot interior",
+        "AlignTo::Edge — title left-edge aligns to plot interior",
     ));
     // Second plot uses a per-plot theme override to flip to Panel.
     view.attach_plot(

@@ -36,10 +36,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use super::run::{RichTextRun, RichTextWidth};
-use super::style::RichTextStyleSheet;
+use super::sheet::RichTextStyleSheet;
 use crate::color::Color;
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::{FontFamilyEntry, TextStyle};
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 /// How many shaped runs one cache holds before the least recently used
 /// entries are dropped. A dense text geom draws a few hundred labels;
@@ -56,9 +57,43 @@ const PALETTE_CAPACITY: usize = 16;
 /// value on every thread, and never reused.
 static NEXT_PALETTE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Source of style-sheet ids, on the same never-reused policy as
+/// [`NEXT_PALETTE_ID`].
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     /// Interned palettes, most recently used last.
     static PALETTES: RefCell<Vec<(u64, Arc<Palette>)>> = const { RefCell::new(Vec::new()) };
+    /// Interned style sheets, most recently used last. Holding the
+    /// `Arc` keeps the address match sound, and matching by value is
+    /// what lets a per-render `Arc::make_mut` clone of the same
+    /// logical sheet hit the same runs.
+    static SHEETS: RefCell<Vec<(u64, Arc<RichTextStyleSheet>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The id and shared handle for `sheet`'s value, interned on first
+/// sight — [`intern_palette`] for style sheets, with the same
+/// soundness argument.
+fn intern_sheet(sheet: &Arc<RichTextStyleSheet>) -> (u64, Arc<RichTextStyleSheet>) {
+    SHEETS.with(|table| {
+        let mut table = table.borrow_mut();
+        let found = table
+            .iter()
+            .rposition(|(_, s)| Arc::ptr_eq(s, sheet))
+            .or_else(|| table.iter().rposition(|(_, s)| **s == **sheet));
+        if let Some(i) = found {
+            let entry = table.remove(i);
+            let out = (entry.0, Arc::clone(&entry.1));
+            table.push(entry);
+            return out;
+        }
+        let id = NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed);
+        if table.len() >= PALETTE_CAPACITY {
+            table.remove(0);
+        }
+        table.push((id, Arc::clone(sheet)));
+        (id, Arc::clone(sheet))
+    })
 }
 
 /// The id and shared handle for `palette`'s value, interning it on
@@ -106,10 +141,10 @@ pub struct RichKey {
     /// backgrounded span. `None` = pinned to `brush`. Two different
     /// `ThemeColor`s can share a brush yet flip differently inside a
     /// backgrounded block, so the key can't carry the brush alone.
-    base_color: Option<crate::style_vocab::ThemeColor>,
-    /// Pointer identity of the sheet the run resolved its selectors
+    base_color: Option<agalma::palette::ThemeColor>,
+    /// Interned id of the sheet the run resolved its selectors
     /// through.
-    sheet: usize,
+    sheet: u64,
     /// Interned id of the palette the run resolved its colors against.
     palette: u64,
     dpi: u64,
@@ -131,7 +166,7 @@ impl RichKey {
         style: &TextStyle,
         brush: Color,
         backdrop: Option<Color>,
-        base_color: Option<crate::style_vocab::ThemeColor>,
+        base_color: Option<agalma::palette::ThemeColor>,
         sheet: &Arc<RichTextStyleSheet>,
         palette: &Palette,
         dpi: f64,
@@ -145,7 +180,7 @@ impl RichKey {
             brush,
             backdrop,
             base_color,
-            sheet: Arc::as_ptr(sheet) as usize,
+            sheet: intern_sheet(sheet).0,
             palette: intern_palette(palette).0,
             dpi: dpi.to_bits(),
             // Quantized to whole pixels: a solver that converges on
@@ -202,8 +237,8 @@ impl RichKey {
 
 /// Hash a `ThemeColor` tree: variants by discriminant, floats by
 /// bits, boxes and names recursively.
-fn hash_theme_color(tc: &crate::style_vocab::ThemeColor, h: &mut DefaultHasher) {
-    use crate::style_vocab::ThemeColor::*;
+fn hash_theme_color(tc: &agalma::palette::ThemeColor, h: &mut DefaultHasher) {
+    use agalma::palette::ThemeColor::*;
     match tc {
         Fixed(c) => {
             0u8.hash(h);
@@ -466,7 +501,7 @@ mod tests {
         let sheet = Arc::new(RichTextStyleSheet::new());
         let stock = Palette::default();
         let mut releveled = Palette::default();
-        releveled.set_named("panel", crate::style_vocab::ThemeColor::Ink);
+        releveled.set_named("panel", agalma::palette::ThemeColor::Ink);
         cache.get_or_shape(key("hi", &sheet, &stock), || shape("hi", &sheet, &stock));
         cache.get_or_shape(key("hi", &sheet, &releveled), || {
             shape("hi", &sheet, &releveled)
@@ -493,10 +528,18 @@ mod tests {
         let cache = RichShapeCache::new();
         let palette = Palette::default();
         let a = Arc::new(RichTextStyleSheet::new());
-        let b = Arc::new(RichTextStyleSheet::new());
+        // Equal content behind another `Arc` hits the same entry —
+        // the sheet keys by value, not by pointer.
+        let a_clone = Arc::new(RichTextStyleSheet::new());
+        let mut b_sheet = RichTextStyleSheet::new();
+        b_sheet.set("strong", crate::text::rich::StyleDelta::empty());
+        let b = Arc::new(b_sheet);
         cache.get_or_shape(key("hi", &a, &palette), || shape("hi", &a, &palette));
+        cache.get_or_shape(key("hi", &a_clone, &palette), || {
+            panic!("an equal sheet must hit the cache")
+        });
         cache.get_or_shape(key("hi", &b, &palette), || shape("hi", &b, &palette));
-        assert_eq!(cache.len(), 2, "sheets are keyed by identity");
+        assert_eq!(cache.len(), 2, "sheets are keyed by content");
     }
 
     #[test]

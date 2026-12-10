@@ -11,13 +11,18 @@
 //! - `"text"` — the label string (required; data; strings).
 //! - `"size"` — font size in **pt** (optional; default 12pt). Converted
 //!   to px at draw via `dpi / 72`.
-//! - `"weight"` — CSS font weight 100..=900 (optional; default 400).
-//!   Common values: 400 (normal), 700 (bold). Non-integer values round
-//!   to the nearest 100.
-//! - `"italic"` — boolean (optional; default false). Channels can bind
+//! - `"weight"` — CSS font weight 100..=900 (optional). Common values:
+//!   400 (normal), 700 (bold). Non-integer values round to the nearest
+//!   100.
+//! - `"italic"` — boolean (optional). Channels can bind
 //!   a Boolean DataColumn or use scaled string outputs like
 //!   `"italic"` / `"normal"`.
-//! - `"family"` — font family name (optional; default system sans-serif).
+//! - `"family"` — font family name (optional).
+//!
+//! With no font channel bound, the row reads the theme's font map:
+//! `theme.plot.geom.text.font` cascaded per field over the root
+//! `theme.text.font` — family chain, weight, width, style and the
+//! OpenType axes — bottoming out at 400-weight system sans-serif.
 //! - `"anchor_x"` — horizontal anchor as a fraction of the label's
 //!   width in `[0, 1]` (optional; default 0.5). `0` = anchor at left
 //!   edge, `0.5` = centred, `1` = anchor at right edge.
@@ -113,22 +118,21 @@ use crate::color::Color;
 use crate::geometry::{Affine, Point, Rect};
 use crate::path::FillRule;
 use crate::plot::theme::HAlign;
-use crate::plot::value::Value;
 use crate::primitives::{rect as rect_path, rounded_rect};
 use crate::scene::SceneBuilder;
 use crate::stroke::{Cap, Join};
-use crate::style_vocab::ThemeColor;
 use crate::text::rich::{
     draw_rich_text, HAnchor, RichAnchor, RichKey, RichShapeCache, RichTextRun, RichTextStyleSheet,
     RichTextWidth, VAnchor,
 };
 use crate::text::{draw_text, TextRun, TextStyle};
+use agalma::palette::ThemeColor;
 
 use super::resolve::{
     band_width_at, draw_stroke_with_linetype, override_alpha, pt_to_px, resolve_angle_channel,
-    resolve_bool_channel_or, resolve_color_channel, resolve_color_choice, resolve_len_channel_or,
-    resolve_linetype_channel, resolve_number_channel, resolve_number_channel_or, resolve_pick_id,
-    PositionMap, ResolvedColor,
+    resolve_bool_channel_or, resolve_bool_or_italic_string, resolve_color_channel,
+    resolve_color_choice, resolve_len_channel_or, resolve_linetype_channel, resolve_number_channel,
+    resolve_number_channel_or, resolve_pick_id, PositionMap, ResolvedColor,
 };
 use super::rich::{panel_space_transform, OutlineSheets};
 use super::state::{
@@ -140,8 +144,12 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // Style defaults (size, weight, anchor, bg linewidth) live on
 // `theme.plot.geom.text` and are read via `ctx.theme.plot.geom.text.*`.
-fn default_fill() -> crate::color::Color {
-    crate::color::Color::new([0.0, 0.0, 0.0, 1.0])
+/// The fill floor when neither a `"fill"` channel nor the theme
+/// default resolves a colour: the palette's ink, matching the
+/// legend's text key — so the geom and its key agree, and
+/// `Theme::invert()` flips both.
+fn default_fill(ctx: &super::GeomContext) -> crate::color::Color {
+    ctx.theme.palette.ink
 }
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
@@ -463,6 +471,10 @@ impl Geom for TextGeom {
         // Prepared position scales: transform constants resolved once per draw.
         let x_pos = PositionMap::new(x_scale);
         let y_pos = PositionMap::new(y_scale);
+        // The archetype's font spec cascaded over the root text font:
+        // a field the geom theme leaves unpinned inherits the
+        // figure-wide face, weight, width, slant and OpenType axes.
+        let font_spec = ctx.theme.text.font.cascade(&ctx.theme.plot.geom.text.font);
         for i in 0..n {
             // ── Resolve text string. ──
             let text = match resolve_str_channel(text_ch, text_scale, i) {
@@ -489,14 +501,28 @@ impl Geom for TextGeom {
             }
 
             // ── Resolve font style. ──
-            let size_pt =
-                resolve_number_channel_or(size_ch, size_scale, i, ctx.theme.plot.geom.text.size_pt);
+            let size_pt = resolve_number_channel_or(
+                size_ch,
+                size_scale,
+                i,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_TEXT_GEOM_SIZE_PT),
+            );
             if !size_pt.is_finite() || size_pt <= 0.0 {
                 continue;
             }
             let weight = resolve_number_channel(weight_ch, weight_scale, i)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(ctx.theme.plot.geom.text.weight);
+                .unwrap_or_else(|| {
+                    font_spec
+                        .weight
+                        .map(|w| w.0)
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT)
+                });
             let italic = resolve_bool_or_italic_string(italic_ch, italic_scale, i);
             let family = resolve_str_channel(family_ch, family_scale, i);
             let tracking = resolve_number_channel_or(
@@ -518,13 +544,18 @@ impl Geom for TextGeom {
                 ctx.theme.plot.geom.text.strikethrough,
             );
 
-            // ── Build TextStyle. ──
-            let mut style = TextStyle::new(size_pt as f32)
-                .weight(weight)
-                .italic(italic)
-                .tracking(tracking as f32)
-                .underline(underline)
-                .strikethrough(strikethrough);
+            // ── Build TextStyle. The font spec goes on first, so the
+            //    channels — including an explicit upright `"italic" =
+            //    false — win over every themed axis. ──
+            let mut style =
+                crate::plot::theme::apply_font_spec(TextStyle::new(size_pt as f32), &font_spec)
+                    .weight(weight)
+                    .tracking(tracking as f32)
+                    .underline(underline)
+                    .strikethrough(strikethrough);
+            if let Some(italic) = italic {
+                style = style.italic(italic);
+            }
             if let Some(fam) = family {
                 style = style.family(fam);
             }
@@ -551,7 +582,7 @@ impl Geom for TextGeom {
                     fill_at(i),
                     resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
                 )
-                .unwrap_or_else(default_fill);
+                .unwrap_or_else(|| default_fill(ctx));
                 // The row's outline channels fold onto the sheet's
                 // root selector so every span inherits them; a span
                 // that sets its own `text_stroke` still wins.
@@ -565,7 +596,12 @@ impl Geom for TextGeom {
                         text_linewidth_scale,
                         i,
                         size_pt,
-                        ctx.theme.plot.geom.text.text_linewidth_pt,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .text
+                            .text_linewidth_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                     ),
                 );
                 // Wrap.
@@ -623,13 +659,23 @@ impl Geom for TextGeom {
                     anchor_x_ch,
                     anchor_x_scale,
                     i,
-                    ctx.theme.plot.geom.text.anchor_x,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text
+                        .anchor_x
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
                 );
                 let anchor_y = resolve_number_channel_or(
                     anchor_y_ch,
                     anchor_y_scale,
                     i,
-                    ctx.theme.plot.geom.text.anchor_y,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .text
+                        .anchor_y
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
                 );
                 let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
                 // Background rect (from `bg_*` channels — wraps the
@@ -700,7 +746,12 @@ impl Geom for TextGeom {
                                 bg_linewidth_ch,
                                 bg_linewidth_scale,
                                 i,
-                                ctx.theme.plot.geom.text.bg_linewidth_pt,
+                                ctx.theme
+                                    .plot
+                                    .geom
+                                    .text
+                                    .bg_linewidth_pt
+                                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                             );
                             let lw_px = pt_to_px(lw_pt, ctx.dpi);
                             if lw_px.is_finite() && lw_px > 0.0 {
@@ -720,7 +771,12 @@ impl Geom for TextGeom {
                                     xform,
                                     pick,
                                     ctx.shapes,
-                                    ctx.theme.plot.geom.marker_outline_pt,
+                                    ctx.theme
+                                        .plot
+                                        .geom
+                                        .point
+                                        .marker_outline_pt
+                                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                                     ctx.dpi,
                                 );
                             }
@@ -781,13 +837,23 @@ impl Geom for TextGeom {
                 anchor_x_ch,
                 anchor_x_scale,
                 i,
-                ctx.theme.plot.geom.text.anchor_x,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .anchor_x
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
             let anchor_y = resolve_number_channel_or(
                 anchor_y_ch,
                 anchor_y_scale,
                 i,
-                ctx.theme.plot.geom.text.anchor_y,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .anchor_y
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
             );
 
             // ── Fill colour. ──
@@ -795,7 +861,7 @@ impl Geom for TextGeom {
                 fill_at(i),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             )
-            .unwrap_or_else(default_fill);
+            .unwrap_or_else(|| default_fill(ctx));
 
             // ── Per-glyph outline. ──
             let text_stroke_color = stroke_at(i);
@@ -805,7 +871,12 @@ impl Geom for TextGeom {
                 text_linewidth_scale,
                 i,
                 size_pt,
-                ctx.theme.plot.geom.text.text_linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text
+                    .text_linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
 
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
@@ -903,7 +974,12 @@ impl Geom for TextGeom {
                             bg_linewidth_ch,
                             bg_linewidth_scale,
                             i,
-                            ctx.theme.plot.geom.text.bg_linewidth_pt,
+                            ctx.theme
+                                .plot
+                                .geom
+                                .text
+                                .bg_linewidth_pt
+                                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                         );
                         let lw_px = pt_to_px(lw_pt, ctx.dpi);
                         if lw_px.is_finite() && lw_px > 0.0 {
@@ -923,7 +999,12 @@ impl Geom for TextGeom {
                                 xform,
                                 pick,
                                 ctx.shapes,
-                                ctx.theme.plot.geom.marker_outline_pt,
+                                ctx.theme
+                                    .plot
+                                    .geom
+                                    .point
+                                    .marker_outline_pt
+                                    .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                                 ctx.dpi,
                             );
                         }
@@ -1004,31 +1085,6 @@ fn resolve_justify_channel(
     }
 }
 
-/// Resolve `"italic"` as either a `Value::Bool` or a string ("italic" /
-/// "normal"). Anything else → `false`.
-fn resolve_bool_or_italic_string(
-    channel: Option<&Channel>,
-    scale: Option<&crate::plot::scale::Scale>,
-    i: usize,
-) -> bool {
-    let (raw, bypass) = match channel {
-        None => return false,
-        Some(Channel::Constant(v)) => (v.clone(), false),
-        Some(Channel::Data(col)) => (col.get(i), false),
-        Some(Channel::RawConstant(v)) => (v.clone(), true),
-        Some(Channel::RawData(col)) => (col.get(i), true),
-    };
-    let mapped = match (bypass, scale) {
-        (true, _) | (false, None) => raw,
-        (false, Some(s)) => s.map(&raw),
-    };
-    match mapped {
-        Value::Bool(b) => b,
-        Value::String(s) => matches!(&*s, "italic" | "oblique"),
-        _ => false,
-    }
-}
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1039,6 +1095,7 @@ mod tests {
     use crate::geometry::Rect;
     use crate::plot::geom::DirectScaleResolver;
     use crate::plot::scale;
+    use crate::plot::value::Value;
     use crate::scene::recording::{Op, RecordingScene};
 
     fn shapes() -> crate::shape::ShapeRegistry {
@@ -1134,6 +1191,119 @@ mod tests {
         assert!(glyph_count(&scene) >= 3, "got {}", glyph_count(&scene));
     }
 
+    /// The font the shaper was asked for, from the first recorded run.
+    fn first_font_request(scene: &RecordingScene) -> crate::text::FontRequest {
+        scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::DrawGlyphs(run) => run.source.as_ref().map(|s| s.font.clone()),
+                _ => None,
+            })
+            .expect("a glyph run with a text source")
+    }
+
+    #[test]
+    fn themed_font_map_reaches_the_shaped_run() {
+        use crate::plot::theme::{FontFamilyEntry, FontSpec, FontStyle, FontWeight, FontWidth};
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.text.font = FontSpec {
+            family: Some(vec![FontFamilyEntry::Named("Test Serif".into())]),
+            weight: Some(FontWeight(600)),
+            width: Some(FontWidth::Condensed),
+            style: Some(FontStyle::Italic),
+            ..FontSpec::default()
+        };
+        let g = TextGeom::builder()
+            .set("x", vec![0.5_f64])
+            .set("y", vec![0.5_f64])
+            .set("text", vec!["hi"])
+            .set("fill", red())
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales).with_theme(&theme),
+        );
+        let font = first_font_request(&scene);
+        assert_eq!(font.weight, 600);
+        assert!(
+            matches!(font.families.first(), Some(FontFamilyEntry::Named(n)) if n == "Test Serif"),
+            "got {:?}",
+            font.families
+        );
+        assert_eq!(font.style, FontStyle::Italic);
+        assert!((font.width - 0.75).abs() < 1e-6, "got {}", font.width);
+    }
+
+    #[test]
+    fn root_text_font_fills_fields_the_geom_theme_leaves_unpinned() {
+        use crate::plot::theme::{FontFamilyEntry, FontSpec};
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.text.font = FontSpec {
+            family: Some(vec![FontFamilyEntry::Named("Figure Face".into())]),
+            ..FontSpec::default()
+        };
+        let g = TextGeom::builder()
+            .set("x", vec![0.5_f64])
+            .set("y", vec![0.5_f64])
+            .set("text", vec!["hi"])
+            .set("fill", red())
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales).with_theme(&theme),
+        );
+        let font = first_font_request(&scene);
+        assert!(
+            matches!(font.families.first(), Some(FontFamilyEntry::Named(n)) if n == "Figure Face"),
+            "got {:?}",
+            font.families
+        );
+    }
+
+    #[test]
+    fn font_channels_win_over_the_theme() {
+        use crate::plot::theme::{FontFamilyEntry, FontSpec, FontStyle, FontWeight};
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.text.font = FontSpec {
+            family: Some(vec![FontFamilyEntry::Named("Themed".into())]),
+            weight: Some(FontWeight(600)),
+            style: Some(FontStyle::Italic),
+            ..FontSpec::default()
+        };
+        let g = TextGeom::builder()
+            .set("x", vec![0.5_f64])
+            .set("y", vec![0.5_f64])
+            .set("text", vec!["hi"])
+            .set("fill", red())
+            .set("family", "Channel Face")
+            .set("weight", 300.0_f64)
+            // An explicit upright beats the themed slant.
+            .set("italic", false)
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales).with_theme(&theme),
+        );
+        let font = first_font_request(&scene);
+        assert_eq!(font.weight, 300);
+        assert!(
+            matches!(font.families.first(), Some(FontFamilyEntry::Named(n)) if n == "Channel Face"),
+            "got {:?}",
+            font.families
+        );
+        assert_eq!(font.style, FontStyle::Normal);
+    }
+
     #[test]
     fn nonfinite_position_skips_row() {
         let g = TextGeom::builder()
@@ -1154,7 +1324,7 @@ mod tests {
     }
 
     #[test]
-    fn default_fill_is_black_when_unbound() {
+    fn default_fill_is_palette_ink_when_unbound() {
         let g = TextGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -1167,7 +1337,8 @@ mod tests {
             &mut scene,
             &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales),
         );
-        // Should produce glyphs (no fill needed; we default to black).
+        // Should produce glyphs (no fill needed; the palette's ink
+        // is the floor).
         assert!(glyph_count(&scene) >= 1);
     }
 

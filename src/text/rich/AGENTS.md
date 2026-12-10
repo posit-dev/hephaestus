@@ -13,7 +13,9 @@ Four stages, each in its own file, each consuming the previous stage's output an
 3. **`shape.rs`** — `BuiltRuns` → `RichTextRun`. One `parley::Layout<RichBrush>` per top-level *leaf* block, shaped at its effective content width; container blocks contribute insets, spacing chains and list markers to the leaves inside them. `wrap.rs::stack_blocks` then positions the leaves vertically. Color resolution is backdrop-aware: a `ThemeColor::Contrast` on a span resolves against the innermost background between the span and the run's backdrop (the span's chip background, then enclosing block backgrounds outermost-in, then the caller-supplied `backdrop`, defaulting to the palette's `paper`). The base color can also arrive in palette terms (`base_color`): spans and blocks **without** an explicit `color` re-resolve it against their own backdrop — a dark div or chip flips its inherited text with no stylesheet opt-in (the shaper pushes a brush only when the re-resolution actually differs, so no parley run splits in the common case). Both backdrop and base color are stored on the run (and the per-block backdrop and default brush on each `BlockLayout`), re-used verbatim by `wrap.rs` re-shapes and by `draw.rs`'s span-chip / outline resolution — and both are part of the `RichShapeCache` key, so two rows sharing a source but differing in `bg_fill` can't collide on a stale entry.
 4. **`draw.rs`** / **`border.rs`** — a positioned `RichTextRun` → `SceneBuilder` calls: block paints first, then list markers, then glyph runs with their span chrome and decorations.
 
-Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `length.rs` (the measurement vocabulary), `style.rs` (`StyleDelta` / `ResolvedStyle` / `RichTextStyleSheet` / `css_color`), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
+The style vocabulary the cascade resolves lives in `agalma` alongside the theme tree — `rich::length`'s four-way `LengthSpec` model, `rich::style`'s `StyleDelta` / `ResolvedStyle`, `rich::sheet`'s `RichTextStyleSheet`, and `css::css_color` — re-exported here as `rich::length` / `rich::style` / `rich::sheet` and flat `css_color`.
+
+Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
 
 ## Flattening: what survives leaving the box
 
@@ -61,15 +63,15 @@ The band those last two describe is the union of the glyph ink — first line's 
 
 **Nothing under `src/text/` may import from `src/plot/`.** The text layer is the low-level surface; the plot layer builds on it. Shared styling vocabulary lives at the crate root:
 
-- `crate::style_vocab` — `Length`, `Margin`, `Palette`, `ThemeColor`, `HAlign`, `VAlign`.
+- `agalma::style` — `Length`, `Margin`, `Palette`, `ThemeColor`, `HAlign`, `VAlign`.
 - `crate::linetype` — the linetype pattern vocabulary and its arc-length renderer (block borders express their dashes as linetypes).
 - `crate::shape::ShapeRegistry::shared_builtins()` — the process-wide built-in shape registry that marker-bearing borders stamp from.
 
-`plot::theme` re-exports every `style_vocab` item, so plot-side code keeps addressing them through the theme. The gate is `grep -rn "crate::plot" src/text/` — only doc links may match.
+`plot::theme` re-exports every `agalma::style` item, so plot-side code keeps addressing them through the theme. The gate is `grep -rn "crate::plot" src/text/` — only doc links may match.
 
 ## The length model
 
-Marquee's four-way model, in `length.rs`. Every measurement on a `StyleDelta` is a `LengthSpec`:
+Marquee's four-way model, in `agalma::rich::length`. Every measurement on a `StyleDelta` is a `LengthSpec`:
 
 - `Pt(v)` — absolute points.
 - `Relative(m)` — `m ×` **the parent element's value of the same field**. Multipliers compound down the tree, so a `Relative(2.25)` heading inside a `Relative(0.9)` div is `2.25 × 0.9 ×` base.
@@ -80,7 +82,7 @@ Marquee's four-way model, in `length.rs`. Every measurement on a `StyleDelta` is
 
 **Tracking is the one measurement outside this vocabulary.** `StyleDelta::tracking` is a bare `f32` in 1/1000 em rather than a `LengthSpec`, because that is marquee's unit and there is no useful absolute reading of it — letter spacing that doesn't follow the em is a bug, not a feature. `TextStyle::tracking` uses the same unit, so `ResolvedStyle::from_base` copies it rather than converting, and `shape.rs` expands it against each element's own resolved size: a heading at `Relative(2.25)` tracks 2.25× as wide as the body around it.
 
-**Do not extend `style_vocab::Length` for this.** Its two-variant `resolve(parent_pt)` is the plot theme's contract, and the theme cascade depends on that shape.
+**Do not extend agalma's `style::Length` for this.** Its `resolve(parent_pt, anchors)` is the plot theme's contract — `Abs` / `Rel` for the cascade, `Anchored` for the theme's root references — and rich text keeps its own four-way `LengthSpec` rather than growing cases there. A theme `Anchored` length crossing into the rich path concretizes against the default anchors, the only context shaping has.
 
 ## Inheritance: one deliberate divergence
 
@@ -216,8 +218,8 @@ measured off the glyphs alone would clip a picture taller than its line.
 ## Cross-references
 
 - `src/text/AGENTS.md` — the plain-text surface this layers alongside; `shape_common.rs` holds what the two share.
-- `src/AGENTS.md` — crate architecture, including `style_vocab` and `linetype`.
+- `src/AGENTS.md` — crate architecture, including `linetype`.
 - `src/plot/plot.rs` — `draw_text_element_in_rect` and `measure_for_element` route chrome slots through this module when a `TextElement` opts into markdown.
 - `src/plot/geom/text.rs` — `TextGeom`'s `"markdown"` channel.
 - `src/plot/chrome/text.rs` — `ChromeRun` / `RichChrome`, the unwrapped-chrome path and its cache.
-- `src/plot/theme/AGENTS.md` — `Theme::rich_text` is the default sheet every markdown-enabled slot resolves through.
+- agalma's `src/theme/AGENTS.md` — `Theme::rich_text` is the default sheet every markdown-enabled slot resolves through.

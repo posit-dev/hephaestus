@@ -30,19 +30,87 @@ pub(crate) fn text_cell_for_element(
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) -> Cell {
     use crate::plot::theme::text_concrete_defaults;
-    let style = text_style_from(el, parent_pt);
-    let run = measure_for_element(s, el, &style, dpi, theme, images);
+    let style = text_style_from(
+        el,
+        parent_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
+    // A `Degrees` angle rotates the drawn block inside its band
+    // (`draw_text_element_in_rect`), so the band reserves the rotated
+    // bounding box rather than the flat run's. `Along` / `Across`
+    // resolve flat here — these slots have no baseline context.
+    let angle = el
+        .angle
+        .or(text_concrete_defaults().angle)
+        .expect("text_concrete_defaults sets angle");
+    let run: Box<dyn crate::layout::Measure> = match angle {
+        crate::plot::theme::Rotation::Degrees(d) if d.abs() > 1e-9 => {
+            let theta = (d as f64).to_radians();
+            let (sin, cos) = (theta.sin().abs(), theta.cos().abs());
+            // Natural dims from the concrete run — the boxed
+            // `Measure` doesn't expose them.
+            let (w, h) = if matches!(el.markdown, Some(true)) {
+                let color = el
+                    .color
+                    .clone()
+                    .or_else(|| text_concrete_defaults().color.clone())
+                    .expect("color default");
+                let rich = crate::text::rich::RichTextRun::new_with_images(
+                    s,
+                    &style,
+                    color.resolve(&theme.palette),
+                    &theme.rich_text,
+                    &theme.palette,
+                    dpi,
+                    images,
+                );
+                (rich.natural_width(), rich.natural_height())
+            } else {
+                let plain = crate::text::TextRun::new(s, &style, dpi);
+                (plain.natural_width(), plain.natural_height())
+            };
+            Box::new(RotatedBlockMeasure {
+                rot_h: w * sin + h * cos,
+            })
+        }
+        _ => measure_for_element(s, el, &style, dpi, theme, images),
+    };
     let margin = el
         .margin
         .or(text_concrete_defaults().margin)
         .expect("text_concrete_defaults sets margin");
-    let (mt, mr, mb, ml) = margin.resolve(parent_pt);
+    let (mt, mr, mb, ml) = margin.resolve(
+        parent_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     let pt_to_px = dpi / 72.0;
     let margins_px = (mt * pt_to_px, mr * pt_to_px, mb * pt_to_px, ml * pt_to_px);
     if margins_px.0 == 0.0 && margins_px.1 == 0.0 && margins_px.2 == 0.0 && margins_px.3 == 0.0 {
         Cell::measured_boxed(run)
     } else {
         Cell::measured(crate::text::WithMargin::new(run, margins_px))
+    }
+}
+
+/// Measure for a text band whose content draws rotated: the band's
+/// thickness is the rotated block's bounding-box height. Width is
+/// solver-given (these bands span a full track), so the measure
+/// constrains nothing horizontally.
+struct RotatedBlockMeasure {
+    rot_h: f64,
+}
+
+impl crate::layout::Measure for RotatedBlockMeasure {
+    fn width_hint(&self, _dpi: f64) -> crate::layout::WidthHint {
+        crate::layout::WidthHint::Min(0.0)
+    }
+
+    fn height_at(&self, _width: f64, _dpi: f64) -> f64 {
+        self.rot_h
+    }
+
+    fn width_at(&self, _height: f64, _dpi: f64) -> f64 {
+        0.0
     }
 }
 
@@ -89,15 +157,13 @@ pub(crate) fn measure_for_element(
 pub(crate) fn text_style_from(
     el: &crate::plot::theme::TextElement,
     parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> crate::text::TextStyle {
-    use crate::plot::theme::{text_concrete_defaults, FontFamily, FontStyle, FontWidth, Length};
-    use crate::text::{
-        FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting,
-        GenericFamilyKind, LineHeight,
-    };
+    use crate::plot::theme::{text_concrete_defaults, Length};
+    use crate::text::LineHeight;
     let defaults = text_concrete_defaults();
     let size_len = el.size_pt.or(defaults.size_pt).expect("size_pt default");
-    let size = size_len.resolve(parent_pt) as f32;
+    let size = size_len.resolve(parent_pt, anchors) as f32;
     let mut style = crate::text::TextStyle::new(size);
     // Line height: `Length::Rel(m)` → font-size multiplier; `Abs(pt)`
     // → absolute pt. Preserves the resolved-vs-relative semantics
@@ -107,8 +173,11 @@ pub(crate) fn text_style_from(
         .or(defaults.lineheight)
         .expect("lineheight default");
     style = style.line_height(match lineheight {
-        Length::Rel(mult) => LineHeight::Relative(mult as f32),
+        Length::Rel(mult) => LineHeight::Mult(mult as f32),
         Length::Abs(pt) => LineHeight::Absolute(pt as f32),
+        // An anchored lineheight is a fixed pt value at draw time,
+        // not a multiple of the shaped size.
+        Length::Anchored(a, m) => LineHeight::Absolute((anchors.get(a) * m) as f32),
     });
     let tracking = el.tracking.or(defaults.tracking).expect("tracking default");
     // The shaper takes 1/1000 em: `Rel(m)` is m em already, and an
@@ -117,6 +186,8 @@ pub(crate) fn text_style_from(
         Length::Rel(mult) => mult * 1000.0,
         Length::Abs(pt) if size > 0.0 => pt / size as f64 * 1000.0,
         Length::Abs(_) => 0.0,
+        Length::Anchored(a, m) if size > 0.0 => anchors.get(a) * m / size as f64 * 1000.0,
+        Length::Anchored(..) => 0.0,
     };
     style = style.tracking(tracking_per_mille as f32);
     let underline = el
@@ -129,70 +200,7 @@ pub(crate) fn text_style_from(
         .or(defaults.strikethrough)
         .expect("strikethrough default");
     style = style.strikethrough(strikethrough);
-    if let Some(weight) = el.font.weight {
-        style = style.weight(weight.0);
-    }
-    if let Some(width) = el.font.width {
-        style = style.width(match width {
-            FontWidth::UltraCondensed => 0.5,
-            FontWidth::ExtraCondensed => 0.625,
-            FontWidth::Condensed => 0.75,
-            FontWidth::SemiCondensed => 0.875,
-            FontWidth::Normal => 1.0,
-            FontWidth::SemiExpanded => 1.125,
-            FontWidth::Expanded => 1.25,
-            FontWidth::ExtraExpanded => 1.5,
-            FontWidth::UltraExpanded => 2.0,
-        });
-    }
-    style = style.style(match el.font.style {
-        Some(FontStyle::Italic) => FontStyleKind::Italic,
-        Some(FontStyle::Oblique(angle)) => FontStyleKind::Oblique(angle),
-        Some(FontStyle::Normal) | None => FontStyleKind::Normal,
-    });
-    if let Some(family) = &el.font.family {
-        let entries: Vec<FontFamilyEntry> = match family {
-            FontFamily::Named(names) => names
-                .iter()
-                .map(|n| FontFamilyEntry::Named(n.clone()))
-                .collect(),
-            FontFamily::Serif => vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)],
-            FontFamily::SansSerif => vec![FontFamilyEntry::Generic(GenericFamilyKind::SansSerif)],
-            FontFamily::Mono => vec![FontFamilyEntry::Generic(GenericFamilyKind::Mono)],
-            FontFamily::Cursive => vec![FontFamilyEntry::Generic(GenericFamilyKind::Cursive)],
-            FontFamily::Fantasy => vec![FontFamilyEntry::Generic(GenericFamilyKind::Fantasy)],
-            FontFamily::SystemUi => vec![FontFamilyEntry::Generic(GenericFamilyKind::SystemUi)],
-        };
-        style = style.families(entries);
-    }
-    if !el.font.features.is_empty() {
-        let features: Vec<FontFeatureSetting> = el
-            .font
-            .features
-            .iter()
-            .map(|f| FontFeatureSetting {
-                tag: f.tag,
-                // Theme stores feature values as u32 to accommodate any
-                // future encoding; parley uses u16, which covers every
-                // OpenType feature value in practice.
-                value: f.value.min(u16::MAX as u32) as u16,
-            })
-            .collect();
-        style = style.features(features);
-    }
-    if !el.font.variations.is_empty() {
-        let variations: Vec<FontVariationSetting> = el
-            .font
-            .variations
-            .iter()
-            .map(|v| FontVariationSetting {
-                tag: v.tag,
-                value: v.value,
-            })
-            .collect();
-        style = style.variations(variations);
-    }
-    style
+    crate::plot::theme::apply_font_spec(style, &el.font)
 }
 
 /// A resolved per-glyph outline for chrome text — palette and dpi
@@ -217,12 +225,13 @@ pub(crate) fn text_outline_from(
     el: &crate::plot::theme::TextElement,
     palette: &crate::plot::theme::Palette,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextOutline> {
-    text_outline_from_impl(el, palette, None, dpi)
+    text_outline_from_impl(el, palette, None, dpi, anchors)
 }
 
 /// [`text_outline_from`] with the backdrop a
-/// [`ThemeColor::Contrast`](crate::style_vocab::ThemeColor::Contrast)
+/// [`ThemeColor::Contrast`](crate::plot::theme::ThemeColor::Contrast)
 /// stroke measures itself against — the fill behind the text, when the
 /// caller knows it.
 pub(crate) fn text_outline_from_against(
@@ -230,8 +239,9 @@ pub(crate) fn text_outline_from_against(
     palette: &crate::plot::theme::Palette,
     bg: crate::color::Color,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextOutline> {
-    text_outline_from_impl(el, palette, Some(bg), dpi)
+    text_outline_from_impl(el, palette, Some(bg), dpi, anchors)
 }
 
 fn text_outline_from_impl(
@@ -239,6 +249,7 @@ fn text_outline_from_impl(
     palette: &crate::plot::theme::Palette,
     bg: Option<crate::color::Color>,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextOutline> {
     let stroke_color = el.text_stroke.as_ref()?;
     let color = match bg {
@@ -249,7 +260,7 @@ fn text_outline_from_impl(
         .text_linewidth_pt
         .or_else(|| crate::plot::theme::text_concrete_defaults().text_linewidth_pt)
         .expect("text_concrete_defaults sets text_linewidth_pt")
-        .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
+        .resolve(crate::plot::theme::DEFAULT_LINEWIDTH_PT, anchors);
     let width_px = width_pt * dpi / 72.0;
     if !width_px.is_finite() || width_px <= 0.0 {
         return None;
@@ -334,7 +345,7 @@ pub(crate) struct RichChrome {
     /// The element's color before resolution: backgrounded spans and
     /// blocks without a `color` of their own re-resolve it against
     /// their own backdrop. Part of the cache key.
-    pub(crate) base_color: Option<crate::style_vocab::ThemeColor>,
+    pub(crate) base_color: Option<agalma::palette::ThemeColor>,
     /// Register the slot's image tags resolve against. Shared rather
     /// than borrowed so a resolved context can be stored — an axis
     /// keeps one for the whole of its draw.
@@ -359,7 +370,7 @@ pub(crate) fn rich_chrome_for(
 }
 
 /// [`rich_chrome_for`] with the backdrop a
-/// [`ThemeColor::Contrast`](crate::style_vocab::ThemeColor::Contrast)
+/// [`ThemeColor::Contrast`](agalma::palette::ThemeColor::Contrast)
 /// fill, outline, or stylesheet span measures itself against — the
 /// fill behind the text, when the caller knows it.
 pub(crate) fn rich_chrome_for_against(
@@ -388,13 +399,14 @@ fn rich_chrome_for_impl(
         .clone()
         .or_else(|| text_concrete_defaults().color.clone())
         .expect("text_concrete_defaults sets color");
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let fill = match bg {
         Some(bg) => color_tc.resolve_against(&theme.palette, bg),
         None => color_tc.resolve(&theme.palette),
     };
     let outline = match bg {
-        Some(bg) => text_outline_from_against(el, &theme.palette, bg, dpi),
-        None => text_outline_from(el, &theme.palette, dpi),
+        Some(bg) => text_outline_from_against(el, &theme.palette, bg, dpi, anchors),
+        None => text_outline_from(el, &theme.palette, dpi, anchors),
     };
     let sheet = match (&el.text_stroke, outline) {
         (Some(stroke_color), Some(o)) => {
@@ -449,7 +461,7 @@ pub(crate) fn chrome_rich_run(
     rc: &RichChrome,
     dpi: f64,
     width: crate::text::rich::RichTextWidth,
-    align: crate::style_vocab::HAlign,
+    align: agalma::style::HAlign,
 ) -> std::rc::Rc<crate::text::rich::RichTextRun> {
     use crate::text::rich::{RichKey, RichTextRun, RichTextWidth};
     let key = RichKey::new(
@@ -691,46 +703,96 @@ pub(crate) fn axis_title_cell(
     let Some(el) = resolved.title else {
         return Cell::empty();
     };
-    let style = text_style_from(&el, root_pt);
+    let style = text_style_from(
+        &el,
+        root_pt,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     let run = measure_for_element(title, &el, &style, dpi, theme, images);
     let gap_px = crate::plot::chrome::linear_axis::pt_to_px(
-        resolved
-            .title_gap
-            .resolve(crate::plot::chrome::linear_axis::TITLE_GAP_PT),
+        resolved.title_gap.resolve(
+            crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
         dpi,
     );
-    let measured: Box<dyn crate::layout::Measure> = if side.is_vertical() {
-        Box::new(RotatedAxisTitleMeasure {
-            rotated_w: run.height_at(f64::INFINITY, dpi),
-        })
-    } else {
-        run
+    // The element's own margin reserves alongside the title gap — the
+    // draw insets by both.
+    let (mt, mr, mb, ml) = el
+        .margin
+        .or(crate::plot::theme::text_concrete_defaults().margin)
+        .expect("text margin default")
+        .resolve(
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
+    let px = dpi / 72.0;
+    let (gt, gr, gb, gl) = title_gap_margins(side, gap_px);
+    let margins_px = (gt + mt * px, gr + mr * px, gb + mb * px, gl + ml * px);
+    // Resolve the draw's rotation: `Along` / `Across` read the side's
+    // baseline (0° on Top / Bottom, ±90° on the vertical sides);
+    // `Degrees` is absolute. Flat titles measure as themselves;
+    // anything rotated draws unconstrained and contributes its
+    // rotated bounding box along the slot's primary axis.
+    let baseline_deg: f32 = match side {
+        AxisSide::Top | AxisSide::Bottom => 0.0,
+        AxisSide::Left => -90.0,
+        AxisSide::Right => 90.0,
     };
-    Cell::measured(crate::text::WithMargin::new(
-        measured,
-        title_gap_margins(side, gap_px),
-    ))
+    let angle = el
+        .angle
+        .or(crate::plot::theme::text_concrete_defaults().angle)
+        .expect("text_concrete_defaults sets angle");
+    let theta = (angle.resolve(baseline_deg) as f64).to_radians();
+    let measured: Box<dyn crate::layout::Measure> = if theta.abs() < 1e-9 {
+        run
+    } else {
+        let (sin, cos) = (theta.sin().abs(), theta.cos().abs());
+        let natural_w = run.width_at(f64::INFINITY, dpi);
+        let natural_h = run.height_at(f64::INFINITY, dpi);
+        Box::new(AngledAxisTitleMeasure {
+            rot_w: natural_w * cos + natural_h * sin,
+            rot_h: natural_w * sin + natural_h * cos,
+            vertical_slot: side.is_vertical(),
+        })
+    };
+    Cell::measured(crate::text::WithMargin::new(measured, margins_px))
 }
 
-/// Measure for an axis title rotated 90° onto a vertical chrome
-/// column. The slot's horizontal contribution is the font's line
-/// height (post-rotation width); the vertical extent is panel-driven,
-/// so the cell reports no row contribution.
-struct RotatedAxisTitleMeasure {
-    rotated_w: f64,
+/// Measure for an axis title drawn rotated into its slot. The draw
+/// lays the run out unconstrained and rotates it about the slot
+/// centre, so the reservation is the rotated bounding box: its width
+/// on a vertical side's column, its height on a horizontal side's
+/// row. The cross axis is panel-driven and contributes nothing.
+struct AngledAxisTitleMeasure {
+    rot_w: f64,
+    rot_h: f64,
+    vertical_slot: bool,
 }
 
-impl crate::layout::Measure for RotatedAxisTitleMeasure {
+impl crate::layout::Measure for AngledAxisTitleMeasure {
     fn width_hint(&self, _dpi: f64) -> crate::layout::WidthHint {
-        crate::layout::WidthHint::Min(self.rotated_w)
+        if self.vertical_slot {
+            crate::layout::WidthHint::Min(self.rot_w)
+        } else {
+            crate::layout::WidthHint::Min(0.0)
+        }
     }
 
     fn height_at(&self, _width: f64, _dpi: f64) -> f64 {
-        0.0
+        if self.vertical_slot {
+            0.0
+        } else {
+            self.rot_h
+        }
     }
 
     fn width_at(&self, _height: f64, _dpi: f64) -> f64 {
-        self.rotated_w
+        if self.vertical_slot {
+            self.rot_w
+        } else {
+            0.0
+        }
     }
 }
 
@@ -767,6 +829,7 @@ pub(crate) fn draw_text_element_in_rect(
     rect: Rect,
     palette: &crate::plot::theme::Palette,
     parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
     dpi: f64,
     pick_id: crate::pick::PickId,
     // `Some` routes through [`crate::text::rich::draw_rich_text`]
@@ -789,7 +852,7 @@ pub(crate) fn draw_text_element_in_rect(
     let defaults = text_concrete_defaults();
     // Inset by margin (pt → px).
     let margin = el.margin.or(defaults.margin).expect("margin default");
-    let (mt, mr, mb, ml) = margin.resolve(parent_pt);
+    let (mt, mr, mb, ml) = margin.resolve(parent_pt, anchors);
     let pt_to_px = dpi / 72.0;
     let inset = Rect::new(
         rect.x0 + ml * pt_to_px,
@@ -797,14 +860,14 @@ pub(crate) fn draw_text_element_in_rect(
         (rect.x1 - mr * pt_to_px).max(rect.x0 + ml * pt_to_px),
         (rect.y1 - mb * pt_to_px).max(rect.y0 + mt * pt_to_px),
     );
-    let style = text_style_from(el, parent_pt);
+    let style = text_style_from(el, parent_pt, anchors);
     let color = el
         .color
         .clone()
         .or_else(|| defaults.color.clone())
         .expect("color default");
     let brush = Brush::Solid(color.resolve(palette));
-    let outline = text_outline_from(el, palette, dpi);
+    let outline = text_outline_from(el, palette, dpi, anchors);
 
     // ── Markdown branch. ──
     //
@@ -1005,8 +1068,13 @@ pub(crate) fn draw_axis_title(
     if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
-        draw_text_outline_pass(scene, outline, run, rect.x0, rect.y0, Affine::IDENTITY);
-        draw_text(scene, run, rect.x0, rect.y0, brush, Affine::IDENTITY, pid);
+        // The reservation holds ink height, so back out the first
+        // line's half-leading — the visible top lands flush with the
+        // slot edge, the same compensation `draw_text_element_in_rect`
+        // applies.
+        let y = rect.y0 - run.first_line_ascender_offset();
+        draw_text_outline_pass(scene, outline, run, rect.x0, y, Affine::IDENTITY);
+        draw_text(scene, run, rect.x0, y, brush, Affine::IDENTITY, pid);
     } else {
         // Lay out unconstrained so the run stays single-line; the
         // surrounding slot drives how much the rotated text can grow.
@@ -1057,11 +1125,14 @@ pub(crate) fn draw_axis_title_markdown(
     if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
+        // Ink-height reservation — back the empty top band out, as
+        // the plain path does with the ascender offset.
+        let y = rect.y0 - run.ink_top_offset();
         draw_rich_text(
             scene,
             &run,
             rect.x0,
-            rect.y0,
+            y,
             RichAnchor {
                 h: HAnchor::Left,
                 v: VAnchor::Top,

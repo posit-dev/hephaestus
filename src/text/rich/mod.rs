@@ -58,17 +58,21 @@ pub mod cache;
 pub mod draw;
 pub mod flat;
 mod image;
-pub mod length;
 pub mod parser;
 pub mod reduce;
 pub mod run;
 mod shape;
-pub mod style;
 mod wrap;
+
+// The style-sheet and length vocabulary lives in `agalma` alongside
+// the theme tree; re-exported as modules so `rich::style` /
+// `rich::length` keep naming them.
+pub use agalma::rich::{length, sheet, style};
 
 #[cfg(test)]
 mod tests;
 
+pub use agalma::css::css_color;
 pub use anchor::{AnchorOffsets, HAnchor, LayoutBounds, RichAnchor, VAnchor};
 pub use block::{BlockBorder, BlockPaint};
 pub use cache::{RichKey, RichShapeCache};
@@ -80,4 +84,5 @@ pub use length::{
 pub use parser::{parse, RichEvent, Selector};
 pub use reduce::{reduce, BaselineRun, Block, BlockKind, BuiltRuns, InlineObject, InlineRun};
 pub use run::{RichBrush, RichTextRun, RichTextWidth};
-pub use style::{css_color, Direction, ResolvedStyle, RichTextStyleSheet, StyleDelta};
+pub use sheet::{RichTextSheetBase, RichTextSheetPart, RichTextStyleSheet};
+pub use style::{Direction, ResolvedStyle, StyleDelta};

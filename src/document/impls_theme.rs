@@ -25,25 +25,32 @@ use super::codec::{Decode, Reader};
 use super::codec::{Encode, Writer};
 #[cfg(feature = "document-read")]
 use super::DocumentError;
-use crate::brush::Sampling;
-use crate::plot::geom::ImageFit;
-use crate::plot::theme::legend::Direction as LegendDirection;
 use crate::plot::theme::{
-    AlignTo, Alternating, AxisTheme, BarTheme, Element, FontFamily, FontFeature, FontSpec,
-    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
-    LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
-    PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
-    TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
-    TextElement, TextFitDefaults, Theme, ThemePart, TitleLocation,
+    AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFeature, FontSpec,
+    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, KeyTheme, LegendTheme,
+    LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme, PlotThemePart,
+    PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided, TableCellTheme,
+    TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults, TextElement, TextFontClear,
+    Theme, ThemePart, TitleLocation,
+};
+use crate::plot::theme::{
+    AlphaScaleDefaults, AlphaScaleDefaultsPart, ColorScaleDefaults, ColorScaleDefaultsPart,
+    LinetypeScaleDefaults, LinetypeScaleDefaultsPart, LinewidthScaleDefaults,
+    LinewidthScaleDefaultsPart, ScaleDefaults, ScaleDefaultsPart, ShapeScaleDefaults,
+    ShapeScaleDefaultsPart, SizeScaleDefaults, SizeScaleDefaultsPart,
+};
+use crate::plot::theme::{
+    AxisThemePart, BarThemePart, GeomThemePart, KeyThemePart, LegendThemePart, LineDefaultsPart,
+    LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart, RectElementClear,
+    RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart, TableHeadingPart,
+    TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
 };
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
-    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextStyleSheet, StyleDelta, StyleField,
+    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextSheetBase, RichTextSheetPart,
+    RichTextStyleSheet, StyleDelta, StyleField,
 };
-use crate::text::{
-    FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting, GenericFamilyKind,
-    LineHeight, TextStyle,
-};
+use crate::text::{FontFamilyEntry, GenericFamilyKind, LineHeight, TextStyle};
 
 // ─── Cascade wrappers ────────────────────────────────────────────────────────
 
@@ -62,16 +69,6 @@ impl_codec! {
 // ─── Fonts ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum FontFamily {
-        0 => Named(names),
-        1 => Serif,
-        2 => SansSerif,
-        3 => Mono,
-        4 => Cursive,
-        5 => Fantasy,
-        6 => SystemUi,
-    }
-
     newtype FontWeight;
 
     enum FontWidth {
@@ -102,7 +99,7 @@ impl_codec! {
 impl_codec! {
     enum AlignTo {
         0 => Panel,
-        1 => Plot,
+        1 => Edge,
     }
 
     enum Rotation {
@@ -168,7 +165,7 @@ impl_codec! {
 // ─── Legend ──────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum LegendDirection {
+    enum Direction {
         0 => Auto,
         1 => Horizontal,
         2 => Vertical,
@@ -236,26 +233,21 @@ impl_codec! {
 // ─── Geom defaults ───────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum ImageFit {
-        0 => Stretch,
-        1 => Contain,
-        2 => Cover,
-    }
-
-    enum Sampling {
-        0 => Nearest,
-        1 => Bilinear,
-    }
-
-    record ImageDefaults { anchor_x, anchor_y, fit, sampling, opacity }
-
-    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt }
+    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
     record LineDefaults { stroke, linewidth_pt, cap, join }
     record ShapeDefaults { fill, stroke, linewidth_pt, cap, join }
 
+    enum TextFontClear {
+        0 => Font,
+        1 => Family,
+        2 => Weight,
+        3 => Width,
+        4 => Style,
+    }
+
     record TextDefaults {
         size_pt,
-        weight,
+        font,
         fill,
         anchor_x,
         anchor_y,
@@ -270,46 +262,7 @@ impl_codec! {
         markdown,
     }
 
-    record TextFitDefaults {
-        min_font_pt,
-        max_font_pt,
-        weight,
-        fill,
-        bg_fill,
-        bg_stroke,
-        bg_linewidth_pt,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-
-    record GeomTheme {
-        point,
-        line,
-        segment,
-        polygon,
-        rect,
-        ellipse,
-        wedge,
-        bspline,
-        ribbon,
-        ribbon_bspline,
-        text,
-        text_fit,
-        text_path,
-        image,
-        marker_outline_pt,
-        s9,
-        ribbon_s9,
-        catmull_rom,
-        ribbon_catmull_rom,
-        polygon_bspline,
-        polygon_s9,
-        polygon_catmull_rom,
-    }
+    record GeomTheme { point, line, polygon, text }
 }
 
 // ─── Text styles ─────────────────────────────────────────────────────────────
@@ -329,17 +282,8 @@ impl_codec! {
         1 => Generic(kind),
     }
 
-    enum FontStyleKind {
-        0 => Normal,
-        1 => Italic,
-        2 => Oblique(degrees),
-    }
-
-    struct FontFeatureSetting { tag, value }
-    struct FontVariationSetting { tag, value }
-
     enum LineHeight {
-        0 => Relative(factor),
+        0 => Mult(factor),
         1 => Absolute(pt),
     }
 
@@ -516,6 +460,23 @@ impl Decode for std::sync::Arc<RichTextStyleSheet> {
 // ─── Theme ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
+    // ── Scale defaults: the sequences a range-less scale falls back to ──
+
+    record ColorScaleDefaults { discrete, continuous }
+    record ColorScaleDefaultsPart { discrete, continuous }
+    record ShapeScaleDefaults { discrete, continuous }
+    record ShapeScaleDefaultsPart { discrete, continuous }
+    record LinetypeScaleDefaults { discrete, continuous }
+    record LinetypeScaleDefaultsPart { discrete, continuous }
+    record AlphaScaleDefaults { discrete, continuous }
+    record AlphaScaleDefaultsPart { discrete, continuous }
+    record SizeScaleDefaults { discrete, continuous }
+    record SizeScaleDefaultsPart { discrete, continuous }
+    record LinewidthScaleDefaults { discrete, continuous }
+    record LinewidthScaleDefaultsPart { discrete, continuous }
+    record ScaleDefaults { color, shape, linetype, alpha, size, linewidth }
+    record ScaleDefaultsPart { color, shape, linetype, alpha, size, linewidth }
+
     record PlotTheme {
         panel_background,
         panel_border,
@@ -531,6 +492,104 @@ impl_codec! {
         strip_padding,
         geom,
     }
+
+    // ── Theme parts: the sparse mirrors a `ThemePart` carries ──
+
+    enum TextElementClear {
+        0 => Font,
+        1 => FontFamily,
+        2 => FontWeight,
+        3 => FontWidth,
+        4 => FontStyle,
+        5 => Color,
+        6 => Size,
+        7 => Align,
+        8 => Valign,
+        9 => Angle,
+        10 => Lineheight,
+        11 => Tracking,
+        12 => Underline,
+        13 => Strikethrough,
+        14 => Margin,
+        15 => TextStroke,
+        16 => TextLinewidth,
+        17 => Markdown,
+    }
+
+    enum LineElementClear {
+        0 => Color,
+        1 => Width,
+        2 => Linetype,
+        3 => Style,
+        4 => Cap,
+        5 => Join,
+    }
+
+    enum RectElementClear {
+        0 => Fill,
+        1 => Color,
+        2 => Width,
+        3 => Linetype,
+        4 => Style,
+        5 => CornerRadius,
+    }
+
+    record TextElementPart { value, clears }
+    record LineElementPart { value, clears }
+    record RectElementPart { value, clears }
+
+    record AxisThemePart {
+        title,
+        text,
+        line,
+        ticks,
+        ticks_minor,
+        tick_length,
+        tick_length_minor,
+        tick_gap,
+        title_gap,
+        title_location,
+        label_location,
+    }
+    record PerAxisPart { all, by_channel, by_channel_side }
+
+    record KeyThemePart { frame, width, height, spacing }
+    record BarThemePart { length, width, frame }
+    record LegendThemePart { background, title, margin, padding, direction, axis, key, bar }
+
+    record PointDefaultsPart { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
+    record LineDefaultsPart { stroke, linewidth_pt, cap, join }
+    record ShapeDefaultsPart { fill, stroke, linewidth_pt, cap, join }
+    record TextDefaultsPart {
+        size_pt,
+        font,
+        font_clear,
+        fill,
+        anchor_x,
+        anchor_y,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
+    record GeomThemePart { point, line, polygon, text }
+
+    record TableCellThemePart { text, background, padding }
+    record TableHeadingPart { all, spanner, column_label, stub_head }
+    record RegionRulesPart { horizontal, vertical, frame }
+    record TableRulesPart { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
+
+    enum RichTextSheetBase {
+        0 => Inherit,
+        1 => Default,
+        2 => Empty,
+    }
+    record RichTextSheetPart { base, entries }
 
     record PlotThemePart {
         panel_background,
@@ -548,40 +607,181 @@ impl_codec! {
         geom,
     }
 
-    record Theme {
-        palette,
-        text,
-        line,
-        rect,
-        title,
-        subtitle,
-        caption,
-        text_align_to,
-        background,
-        margin,
-        padding,
-        plot,
-        table,
-        locale,
-        rich_text,
-    }
+}
 
-    record ThemePart {
-        palette,
-        text,
-        line,
-        rect,
-        title,
-        subtitle,
-        caption,
-        text_align_to,
-        background,
-        margin,
-        padding,
-        plot,
-        table,
-        locale,
-        rich_text,
+// `Theme` / `ThemePart` are hand-rolled rather than `record`: their
+// decode guards the trailing `scales` on the record's declared end,
+// the way `AxisTheme`'s once did for `label_location` — a document
+// written before scale defaults existed must still read, and the macro
+// form has no way to express an absent tail.
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &Theme) {
+        let Theme {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
+    }
+};
+
+#[cfg(feature = "document-write")]
+impl Encode for Theme {
+    fn encode(&self, w: &mut Writer) {
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for Theme {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(Theme {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // A document written before `scales` existed ends the
+                // record here; its scales fall back as they always did.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    ScaleDefaults::default()
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "Theme")?;
+        Ok(out)
+    }
+}
+
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &ThemePart) {
+        let ThemePart {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
+    }
+};
+
+#[cfg(feature = "document-write")]
+impl Encode for ThemePart {
+    fn encode(&self, w: &mut Writer) {
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for ThemePart {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(ThemePart {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // As on `Theme`: absent means no override.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    None
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "ThemePart")?;
+        Ok(out)
     }
 }
 
@@ -590,7 +790,8 @@ mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use crate::style_vocab::{HAlign, Length, Margin, VAlign};
+    use agalma::length::{Length, MarginPart};
+    use agalma::style::{HAlign, VAlign};
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -635,18 +836,17 @@ mod tests {
             angle: Some(Rotation::Degrees(0.0)),
             underline: Some(true),
             markdown: Some(true),
-            margin: Some(Margin::all(Length::Abs(4.0))),
+            margin: Some(MarginPart::all(Length::Abs(4.0))),
             ..TextElement::default()
         });
         theme.plot.panel_border = Element::Blank;
         theme.plot.legend_variants.insert(
             "compact".to_string(),
             LegendTheme {
-                direction: LegendDirection::Horizontal,
                 ..LegendTheme::default()
             },
         );
-        theme.plot.geom.point.shape = std::sync::Arc::from("diamond");
+        theme.plot.geom.point.shape = Some(std::sync::Arc::from("diamond"));
         theme.locale = crate::scales::locale::Locale::DE_DE;
         theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
 
@@ -662,7 +862,7 @@ mod tests {
                 ..PlotThemePart::default()
             }),
             table: Some(TableThemePart {
-                cell_padding: Some(Margin::all(Length::Abs(6.0))),
+                cell_padding: Some(MarginPart::all(Length::Abs(6.0))),
                 valign: Some(VAlign::Middle),
                 ..TableThemePart::default()
             }),
@@ -674,6 +874,50 @@ mod tests {
     #[test]
     fn an_empty_theme_part_round_trips() {
         assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+    }
+
+    #[test]
+    fn a_theme_with_scale_defaults_round_trips() {
+        use crate::plot::theme::{
+            ColorScaleDefaultsPart, ScaleDefaultsPart, ShapeScaleDefaultsPart,
+        };
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            agalma::palette::ThemeColor::Accent,
+            agalma::palette::ThemeColor::named("panel"),
+        ]);
+        theme.scales.color.continuous = Some(vec![
+            agalma::palette::ThemeColor::Paper,
+            agalma::palette::ThemeColor::Ink,
+        ]);
+        theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+        theme.scales.linetype.discrete =
+            Some(vec![agalma::style::solid(), agalma::style::dashed()]);
+        theme.scales.alpha.continuous = Some(vec![0.2, 1.0]);
+        theme.scales.size.discrete = Some(vec![Length::Abs(3.0), Length::Rel(0.5)]);
+        theme.scales.linewidth.continuous = Some(vec![
+            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 1.0),
+            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 2.5),
+        ]);
+        assert_eq!(roundtrip(&theme), theme);
+
+        // The sparse mirror exercises the tri-state: keep, clear, replace.
+        let part = ThemePart {
+            scales: Some(ScaleDefaultsPart {
+                color: Some(ColorScaleDefaultsPart {
+                    discrete: Some(None),
+                    continuous: Some(Some(vec![agalma::palette::ThemeColor::Ink])),
+                }),
+                shape: Some(ShapeScaleDefaultsPart {
+                    discrete: Some(Some(vec!["triangle".into()])),
+                    continuous: None,
+                }),
+                ..ScaleDefaultsPart::default()
+            }),
+            ..ThemePart::default()
+        };
+        assert_eq!(roundtrip(&part), part);
     }
 
     #[test]
@@ -703,7 +947,10 @@ mod tests {
     #[test]
     fn font_descriptors_round_trip() {
         assert_roundtrip(FontSpec {
-            family: Some(FontFamily::Named(vec!["Inter".into(), "Helvetica".into()])),
+            family: Some(vec![
+                FontFamilyEntry::Named("Inter".into()),
+                FontFamilyEntry::Named("Helvetica".into()),
+            ]),
             weight: Some(FontWeight(600)),
             width: Some(FontWidth::SemiCondensed),
             style: Some(FontStyle::Oblique(12.5)),
@@ -716,15 +963,15 @@ mod tests {
                 value: 600.0,
             }],
         });
-        for f in [
-            FontFamily::Serif,
-            FontFamily::SansSerif,
-            FontFamily::Mono,
-            FontFamily::Cursive,
-            FontFamily::Fantasy,
-            FontFamily::SystemUi,
+        for kind in [
+            GenericFamilyKind::Serif,
+            GenericFamilyKind::SansSerif,
+            GenericFamilyKind::Mono,
+            GenericFamilyKind::Cursive,
+            GenericFamilyKind::Fantasy,
+            GenericFamilyKind::SystemUi,
         ] {
-            assert_roundtrip(f);
+            assert_roundtrip(FontFamilyEntry::Generic(kind));
         }
     }
 
@@ -738,16 +985,16 @@ mod tests {
             ],
             weight: 700,
             width: 0.875,
-            style: FontStyleKind::Italic,
+            style: FontStyle::Italic,
             line_height: LineHeight::Absolute(14.0),
             tracking: 0.25,
             underline: true,
             strikethrough: false,
-            features: vec![FontFeatureSetting {
+            features: vec![FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }],
-            variations: vec![FontVariationSetting {
+            variations: vec![FontVariation {
                 tag: *b"slnt",
                 value: -8.0,
             }],
@@ -806,14 +1053,14 @@ mod tests {
             italic: Some(true),
             width: Some(0.9),
             size: Some(LengthSpec::Em(1.5)),
-            color: Some(crate::style_vocab::ThemeColor::Accent),
+            color: Some(agalma::palette::ThemeColor::Accent),
             tracking: Some(20.0),
             underline: Some(false),
             strikethrough: Some(true),
             baseline: Some(LengthSpec::Rem(0.3)),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Ink),
+            text_stroke: Some(agalma::palette::ThemeColor::Ink),
             text_stroke_width: Some(LengthSpec::Pt(0.5)),
-            features: Some(vec![FontFeatureSetting {
+            features: Some(vec![FontFeature {
                 tag: *b"kern",
                 value: 1,
             }]),
@@ -834,8 +1081,8 @@ mod tests {
                 bottom: LengthSpec::Pt(0.0),
                 left: LengthSpec::Pt(0.0),
             }),
-            background: Some(crate::style_vocab::ThemeColor::Paper),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            background: Some(agalma::palette::ThemeColor::Paper),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: LengthSpec::Pt(1.0),
                 right: LengthSpec::Pt(1.0),

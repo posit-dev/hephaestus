@@ -9,16 +9,17 @@
 //! over parley's brush parameter.
 
 use parley::{
-    FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, GlyphRun, StyleProperty,
+    FontFamily, FontFamilyName, FontStyle as ParleyFontStyle, FontWeight, GenericFamily, GlyphRun,
+    StyleProperty,
 };
 
-use super::{FontFamilyEntry, FontStyleKind, GenericFamilyKind, LineHeight, TextStyle};
+use super::{FontFamilyEntry, FontStyle, GenericFamilyKind, LineHeight, TextStyle};
 use crate::brush::Brush;
 use crate::geometry::Affine;
 use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::scene::{Glyph, SceneBuilder};
-use crate::style_vocab::FontSpec;
+use agalma::text::FontRequest;
 
 /// Push every property `style` dictates onto `builder` as a default.
 ///
@@ -40,13 +41,13 @@ pub(crate) fn push_style_defaults<B: parley::style::Brush>(
         style.width,
     )));
     let parley_style = match style.style {
-        FontStyleKind::Normal => FontStyle::Normal,
-        FontStyleKind::Italic => FontStyle::Italic,
-        FontStyleKind::Oblique(angle) => FontStyle::Oblique(Some(angle)),
+        FontStyle::Normal => ParleyFontStyle::Normal,
+        FontStyle::Italic => ParleyFontStyle::Italic,
+        FontStyle::Oblique(angle) => ParleyFontStyle::Oblique(Some(angle)),
     };
     builder.push_default(StyleProperty::FontStyle(parley_style));
     let line_height = match style.line_height {
-        LineHeight::Relative(mult) => parley::LineHeight::FontSizeRelative(mult),
+        LineHeight::Mult(mult) => parley::LineHeight::FontSizeRelative(mult),
         LineHeight::Absolute(pt) => parley::LineHeight::Absolute((pt as f64 * dpi / 72.0) as f32),
     };
     builder.push_default(StyleProperty::LineHeight(line_height));
@@ -105,10 +106,18 @@ pub(crate) fn push_style_defaults<B: parley::style::Brush>(
 }
 
 /// Translate our feature settings into parley's.
-pub(crate) fn parley_features(features: &[super::FontFeatureSetting]) -> Vec<parley::FontFeature> {
+pub(crate) fn parley_features(features: &[super::FontFeature]) -> Vec<parley::FontFeature> {
     features
         .iter()
-        .map(|f| parley::FontFeature::new(parley::setting::Tag::from_bytes(f.tag), f.value))
+        .map(|f| {
+            // Feature values are u32 in the vocabulary to accommodate
+            // any future encoding; parley uses u16, which covers every
+            // OpenType feature value in practice.
+            parley::FontFeature::new(
+                parley::setting::Tag::from_bytes(f.tag),
+                f.value.min(u16::MAX as u32) as u16,
+            )
+        })
         .collect()
 }
 
@@ -144,8 +153,8 @@ pub(crate) fn generic_family_from_str(s: &str) -> Option<GenericFamily> {
 /// `name` table, which the shaper does not surface, and a fallback chain
 /// means the face may not be the one named first anyway. CSS
 /// `font-family` means the request, so that is what travels.
-pub(crate) fn font_spec_of(style: &TextStyle) -> FontSpec {
-    FontSpec {
+pub(crate) fn font_spec_of(style: &TextStyle) -> FontRequest {
+    FontRequest {
         families: style.families.clone(),
         weight: style.weight,
         style: style.style,
@@ -365,7 +374,7 @@ pub(crate) fn emit_decoration_rect<S: SceneBuilder + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text::FontFeatureSetting;
+    use crate::text::FontFeature;
     use parley::{FontWidth, PositionedLayoutItem};
 
     const TEXT: &str = "Ag";
@@ -415,21 +424,21 @@ mod tests {
         let style = TextStyle::new(12.0)
             .weight(700)
             .width(0.75)
-            .style(FontStyleKind::Italic);
+            .style(FontStyle::Italic);
         let layout = layout_for(&style, 96.0);
         let attrs = *first_run(&layout).font_attrs();
         assert_eq!(attrs.weight, parley::FontWeight::new(700.0));
         assert_eq!(attrs.width, FontWidth::from_ratio(0.75));
-        assert_eq!(attrs.style, FontStyle::Italic);
+        assert_eq!(attrs.style, ParleyFontStyle::Italic);
     }
 
     #[test]
     fn oblique_carries_its_slant_angle() {
-        let style = TextStyle::new(12.0).style(FontStyleKind::Oblique(14.0));
+        let style = TextStyle::new(12.0).style(FontStyle::Oblique(14.0));
         let layout = layout_for(&style, 96.0);
         assert_eq!(
             first_run(&layout).font_attrs().style,
-            FontStyle::Oblique(Some(14.0))
+            ParleyFontStyle::Oblique(Some(14.0))
         );
     }
 
@@ -439,7 +448,7 @@ mod tests {
         let attrs = *first_run(&layout).font_attrs();
         assert_eq!(attrs.weight, parley::FontWeight::new(400.0));
         assert_eq!(attrs.width, FontWidth::from_ratio(1.0));
-        assert_eq!(attrs.style, FontStyle::Normal);
+        assert_eq!(attrs.style, ParleyFontStyle::Normal);
     }
 
     #[test]
@@ -453,12 +462,12 @@ mod tests {
     #[test]
     fn relative_line_height_scales_with_the_multiplier() {
         let single = layout_for(
-            &TextStyle::new(12.0).line_height(LineHeight::Relative(1.0)),
+            &TextStyle::new(12.0).line_height(LineHeight::Mult(1.0)),
             96.0,
         )
         .height();
         let doubled = layout_for(
-            &TextStyle::new(12.0).line_height(LineHeight::Relative(2.0)),
+            &TextStyle::new(12.0).line_height(LineHeight::Mult(2.0)),
             96.0,
         )
         .height();
@@ -591,11 +600,11 @@ mod tests {
     #[test]
     fn feature_settings_keep_their_tag_and_value() {
         let out = parley_features(&[
-            FontFeatureSetting {
+            FontFeature {
                 tag: *b"liga",
                 value: 0,
             },
-            FontFeatureSetting {
+            FontFeature {
                 tag: *b"ss01",
                 value: 1,
             },

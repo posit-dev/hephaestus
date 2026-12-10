@@ -42,7 +42,11 @@ pub(crate) const MAGIC: &[u8; 8] = b"HEPHPLOT";
 /// row-group separator included. Alongside those: `LinetypeStep` values
 /// in line-width units, the ancillary `brsh` chunk with the `Brush`
 /// values and columns that index it, and the spacing `BreakTarget`
-/// variants.
+/// variants. Theme margins and palette overrides are sparse here:
+/// `TextElement.margin`, `TableCellTheme.padding`, the `TableThemePart`
+/// padding fields and `ThemePart.margin` / `padding` encode as
+/// `MarginPart` (four optional sides), and `ThemePart.palette` encodes
+/// as the additive `PalettePart`.
 pub(crate) const VERSION_MAJOR: u16 = 3;
 
 /// Incremented for additive changes — a trailing field on a record, a

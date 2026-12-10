@@ -66,13 +66,23 @@ pub(super) fn swatch_dim_for(
 ) -> (f64, f64) {
     match kind {
         LegendKey::Point => {
-            let size_px = pt_to_px(peak.size_pt.unwrap_or(geom.point.size_pt), dpi);
+            let size_px = pt_to_px(
+                peak.size_pt
+                    .or(geom.point.size_pt)
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
+                dpi,
+            );
             let shape = peak.shape.as_deref().and_then(|name| shapes.get(name));
             let (half_w, half_h) = rotate_half_extents(shape_half_extents(shape), peak.angle);
             // The outline straddles the path, so it adds half its
             // width on each side of the marker's own bbox.
             let outline = match point_paints(peak, geom, shape).1 {
-                true => pt_to_px(peak.linewidth_pt.unwrap_or(geom.point.stroke_width_pt), dpi),
+                true => pt_to_px(
+                    peak.linewidth_pt
+                        .or(geom.point.stroke_width_pt)
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    dpi,
+                ),
                 false => 0.0,
             };
             (
@@ -81,7 +91,10 @@ pub(super) fn swatch_dim_for(
             )
         }
         LegendKey::Line => {
-            let lw_pt = peak.linewidth_pt.unwrap_or(geom.line.linewidth_pt);
+            let lw_pt = peak
+                .linewidth_pt
+                .or(geom.line.linewidth_pt)
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
             let lw = pt_to_px(lw_pt, dpi);
             let cap_body = match peak.cap.unwrap_or(geom.line.cap) {
                 Cap::Butt => 0.0,
@@ -97,20 +110,40 @@ pub(super) fn swatch_dim_for(
                 true => cap_body.max(lw * 2.0),
                 false => cap_body,
             };
-            (body + markers, lw.max(h_start).max(h_end))
+            // A marker-bearing linetype stamps shapes along the line
+            // at the stroke's own width, and the theme's marker
+            // outline straddles them — reserve the straddle.
+            let linetype_outline = match &peak.linetype {
+                Some(pattern) if !crate::linetype::is_marker_free(pattern) => pt_to_px(
+                    geom.point
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+                    dpi,
+                ),
+                _ => 0.0,
+            };
+            (
+                body + markers,
+                lw.max(h_start).max(h_end) + linetype_outline,
+            )
         }
         LegendKey::Rect => {
             // The border is inset to sit inside the cell, so the cell
             // only has to be wide enough to hold it.
             let lw = match rect_paints(peak, geom).1 {
-                true => pt_to_px(peak.linewidth_pt.unwrap_or(geom.rect.linewidth_pt), dpi),
+                true => pt_to_px(
+                    peak.linewidth_pt
+                        .or(geom.polygon.linewidth_pt)
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    dpi,
+                ),
                 false => 0.0,
             };
             (lw, lw)
         }
         LegendKey::Text => {
             let rich = text_key_rich(peak, theme, geom, dpi, images);
-            let Some(run) = text_key_run(peak, dpi, geom, rich.as_ref()) else {
+            let Some(run) = text_key_run(peak, dpi, theme, rich.as_ref()) else {
                 return (0.0, 0.0);
             };
             // The inked box — ascender top to descender bottom — is
@@ -121,8 +154,11 @@ pub(super) fn swatch_dim_for(
             // its width on each side of the text box.
             let outline = match text_paints_outline(peak, geom) {
                 true => pt_to_px(
-                    peak.text_linewidth_pt
-                        .unwrap_or(geom.text.text_linewidth_pt),
+                    peak.text_linewidth_pt.unwrap_or(
+                        geom.text
+                            .text_linewidth_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                    ),
                     dpi,
                 ),
                 false => 0.0,
@@ -138,10 +174,14 @@ pub(super) fn swatch_dim_for(
 fn text_key_run(
     resolved: &ResolvedKey,
     dpi: f64,
-    geom: &crate::plot::theme::GeomTheme,
+    theme: &crate::plot::theme::Theme,
     rich: Option<&RichChrome>,
 ) -> Option<ChromeRun> {
-    let size_pt = resolved.size_pt.unwrap_or(geom.text.size_pt);
+    let geom = &theme.plot.geom;
+    let size_pt = resolved
+        .size_pt
+        .or(geom.text.size_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_TEXT_GEOM_SIZE_PT);
     if !size_pt.is_finite() || size_pt <= 0.0 {
         return None;
     }
@@ -149,12 +189,22 @@ fn text_key_run(
     if text.is_empty() {
         return None;
     }
-    let mut style = TextStyle::new(size_pt as f32)
-        .weight(resolved.weight.unwrap_or(geom.text.weight))
-        .italic(resolved.italic.unwrap_or(false))
+    // The same font map the text geoms read: the archetype's spec
+    // over the root text font, with the key's own aesthetics winning.
+    let font_spec = theme.text.font.cascade(&geom.text.font);
+    let mut style = crate::plot::theme::apply_font_spec(TextStyle::new(size_pt as f32), &font_spec)
+        .weight(
+            resolved
+                .weight
+                .or_else(|| font_spec.weight.map(|w| w.0))
+                .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
+        )
         .tracking(resolved.tracking.unwrap_or(geom.text.tracking) as f32)
         .underline(resolved.underline.unwrap_or(geom.text.underline))
         .strikethrough(resolved.strikethrough.unwrap_or(geom.text.strikethrough));
+    if let Some(italic) = resolved.italic {
+        style = style.italic(italic);
+    }
     if let Some(family) = resolved.family.as_deref() {
         style = style.family(family);
     }
@@ -278,8 +328,8 @@ fn key_stroke(resolved: &ResolvedKey, width_px: f64, cap: Cap, join: Join, dpi: 
 /// them up; a key carrying neither falls back on the border so the row
 /// isn't visually empty.
 fn rect_paints(resolved: &ResolvedKey, geom: &crate::plot::theme::GeomTheme) -> (bool, bool) {
-    let fill = resolved.fill.is_some() || geom.rect.fill.is_some();
-    let stroke = resolved.stroke.is_some() || geom.rect.stroke.is_some();
+    let fill = resolved.fill.is_some() || geom.polygon.fill.is_some();
+    let stroke = resolved.stroke.is_some() || geom.polygon.stroke.is_some();
     (fill, stroke || !fill)
 }
 
@@ -294,14 +344,19 @@ fn point_paints(
 ) -> (bool, bool) {
     let mut fill = resolved.fill.is_some() || geom.point.fill.is_some();
     let mut stroke = resolved.stroke.is_some() || geom.point.stroke.is_some();
+    // A stroke-only shape has no fill subpaths, so a fill — from the
+    // aesthetic or from a theme default — draws nothing on it; paint
+    // its outline instead, or the key goes blank.
+    if let Some(ShapeKind::Paths {
+        style: ShapeStyle::Stroke,
+        ..
+    }) = shape.map(|s| s.kind())
+    {
+        stroke = true;
+        fill = false;
+    }
     if !fill && !stroke {
-        match shape.map(|s| s.kind()) {
-            Some(ShapeKind::Paths {
-                style: ShapeStyle::Stroke,
-                ..
-            }) => stroke = true,
-            _ => fill = true,
-        }
+        fill = true;
     }
     (fill, stroke)
 }
@@ -350,7 +405,10 @@ fn render_point(
     geom: &crate::plot::theme::GeomTheme,
     palette: &crate::plot::theme::Palette,
 ) {
-    let size_pt = resolved.size_pt.unwrap_or(geom.point.size_pt);
+    let size_pt = resolved
+        .size_pt
+        .or(geom.point.size_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT);
     let size_px = pt_to_px(size_pt, dpi);
     // A degenerate size collapses the marker to nothing; bail before
     // it can divide the stroke width. Matches `PointGeom`'s guard.
@@ -400,7 +458,10 @@ fn render_point(
     let fill_color = fill.map(|c| Brush::Solid(with_opacity(c, resolved.fill_opacity)));
     let stroke_brush = stroke_color.map(|c| Brush::Solid(with_opacity(c, resolved.stroke_opacity)));
     let stroke_width_px = pt_to_px(
-        resolved.linewidth_pt.unwrap_or(geom.point.stroke_width_pt),
+        resolved
+            .linewidth_pt
+            .or(geom.point.stroke_width_pt)
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
         dpi,
     );
     // Path-backed shapes draw under `Affine::scale(size_px)`, so the
@@ -541,7 +602,10 @@ fn render_line(
         }),
         resolved.stroke_opacity,
     );
-    let lw_pt = resolved.linewidth_pt.unwrap_or(geom.line.linewidth_pt);
+    let lw_pt = resolved
+        .linewidth_pt
+        .or(geom.line.linewidth_pt)
+        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
     let lw_px = pt_to_px(lw_pt, dpi);
     let cap = resolved.cap.unwrap_or(geom.line.cap);
     let join = resolved.join.unwrap_or(geom.line.join);
@@ -578,7 +642,16 @@ fn render_line(
         xform: Affine::IDENTITY,
         corner_rounding: None,
     };
-    draw_curve_outline(scene, shapes, dpi, geom.marker_outline_pt, &[p0, p1], &spec);
+    draw_curve_outline(
+        scene,
+        shapes,
+        dpi,
+        geom.point
+            .marker_outline_pt
+            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+        &[p0, p1],
+        &spec,
+    );
 }
 
 /// Translate a key's endpoint-marker aesthetics into the geoms'
@@ -610,7 +683,7 @@ fn render_rect(
     if paints_fill {
         let color = resolved
             .fill
-            .or_else(|| geom.rect.fill.as_ref().map(|c| c.resolve(palette)))
+            .or_else(|| geom.polygon.fill.as_ref().map(|c| c.resolve(palette)))
             .unwrap_or(palette.ink);
         scene.fill(
             FillRule::NonZero,
@@ -628,11 +701,14 @@ fn render_rect(
         let color = with_opacity(
             resolved
                 .stroke
-                .or_else(|| geom.rect.stroke.as_ref().map(|c| c.resolve(palette)))
+                .or_else(|| geom.polygon.stroke.as_ref().map(|c| c.resolve(palette)))
                 .unwrap_or(palette.ink),
             resolved.stroke_opacity,
         );
-        let lw_pt = resolved.linewidth_pt.unwrap_or(geom.rect.linewidth_pt);
+        let lw_pt = resolved
+            .linewidth_pt
+            .or(geom.polygon.linewidth_pt)
+            .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT);
         let lw = pt_to_px(lw_pt, dpi);
         let inset = (lw * 0.5)
             .min((cell.x1 - cell.x0) * 0.5)
@@ -640,8 +716,8 @@ fn render_rect(
         let stroke = key_stroke(
             resolved,
             lw,
-            resolved.cap.unwrap_or(geom.rect.cap),
-            resolved.join.unwrap_or(geom.rect.join),
+            resolved.cap.unwrap_or(geom.polygon.cap),
+            resolved.join.unwrap_or(geom.polygon.join),
             dpi,
         );
         scene.stroke(
@@ -737,9 +813,11 @@ fn text_key_outline(
         .or_else(|| geom.text.text_stroke.as_ref().map(|c| c.resolve(palette)))
         .unwrap_or(palette.ink);
     let width_px = pt_to_px(
-        resolved
-            .text_linewidth_pt
-            .unwrap_or(geom.text.text_linewidth_pt),
+        resolved.text_linewidth_pt.unwrap_or(
+            geom.text
+                .text_linewidth_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+        ),
         dpi,
     );
     match width_px.is_finite() && width_px > 0.0 {
@@ -760,7 +838,7 @@ fn render_text(
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) {
     let rich = text_key_rich(resolved, theme, geom, dpi, images);
-    let Some(run) = text_key_run(resolved, dpi, geom, rich.as_ref()) else {
+    let Some(run) = text_key_run(resolved, dpi, theme, rich.as_ref()) else {
         return;
     };
     let centre = Point::new(
@@ -892,6 +970,41 @@ mod tests {
         );
     }
 
+    /// A marker-bearing linetype stamps shapes along the key's line
+    /// with the theme's marker outline straddling them — the swatch
+    /// reserves the straddle so the stamps can't overflow the cell.
+    #[test]
+    fn linetype_marker_stamps_reserve_their_outline() {
+        let mut theme = Theme::default();
+        theme.plot.geom.point.marker_outline_pt = Some(4.0);
+        let shapes = ShapeRegistry::with_builtins();
+        let marked = ResolvedKey {
+            linetype: Some(crate::linetype::pattern([
+                crate::linetype::marker("circle"),
+                crate::linetype::gap(3.0),
+            ])),
+            ..Default::default()
+        };
+        let dim = |key: &ResolvedKey| {
+            swatch_dim_for(
+                LegendKey::Line,
+                key,
+                DPI,
+                &theme.plot.geom,
+                &shapes,
+                &theme,
+                &crate::image_registry::no_images(),
+            )
+        };
+        let solid_h = dim(&ResolvedKey::default()).1;
+        let marked_h = dim(&marked).1;
+        let outline_px = pt_to_px(4.0, DPI);
+        assert!(
+            (marked_h - solid_h - outline_px).abs() < 1e-9,
+            "the marker outline adds to the swatch height ({solid_h} → {marked_h})"
+        );
+    }
+
     #[test]
     fn stroke_style_shape_falls_back_on_the_stroke_channel() {
         // `plus` has no fill subpaths, so an ink fill would leave the
@@ -1018,12 +1131,16 @@ mod tests {
                 && painted.y1 <= c.y1 + 1e-9,
             "rect key border painted {painted:?} outside its cell {c:?}"
         );
-        assert_eq!(stroke.join, theme.plot.geom.rect.join);
+        assert_eq!(stroke.join, theme.plot.geom.polygon.join);
     }
 
     #[test]
     fn line_and_rect_cells_grow_with_the_linewidth() {
-        let theme = Theme::default();
+        // No fill default: the stroke-only swatch is the case where
+        // the cell has to grow to the linewidth rather than fill the
+        // key cell.
+        let mut theme = Theme::default();
+        theme.plot.geom.polygon.fill = None;
         let shapes = ShapeRegistry::with_builtins();
         let key = ResolvedKey {
             linewidth_pt: Some(20.0),
@@ -1549,7 +1666,7 @@ mod tests {
         let theme = Theme::default();
         let key = text_key(10.0);
         let scene = render_text_key(&key, &theme);
-        let run = text_key_run(&key, DPI, &theme.plot.geom, None).expect("a shaped run");
+        let run = text_key_run(&key, DPI, &theme, None).expect("a shaped run");
         let c = cell();
         let expected_x = (c.x0 + c.x1) * 0.5 - run.width() * 0.5;
         let glyph = glyph_runs(&scene)[0].glyphs[0];

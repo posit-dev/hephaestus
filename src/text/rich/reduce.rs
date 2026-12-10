@@ -18,10 +18,12 @@
 
 use std::ops::Range;
 
+use super::css_color;
 use super::length::pt;
 use super::parser::{RichEvent, Selector};
-use super::style::{css_color, ResolvedStyle, RichTextStyleSheet, StyleDelta};
-use crate::style_vocab::ThemeColor;
+use super::sheet::RichTextStyleSheet;
+use super::style::{ResolvedStyle, StyleDelta};
+use agalma::palette::ThemeColor;
 
 // ─── Output types ──────────────────────────────────────────────────────────
 

@@ -23,9 +23,10 @@ use super::style::ResolvedStyle;
 use super::wrap::{stack_blocks, EdgeSpacing};
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
-use crate::style_vocab::{HAlign, Palette, ThemeColor};
 use crate::text::shape_common::{generic_family_from_str, parley_features, push_style_defaults};
 use crate::text::TextStyle;
+use agalma::palette::{Palette, ThemeColor};
+use agalma::style::HAlign;
 
 /// Distance between a list-item marker and the item's content edge,
 /// as a fraction of the item's em. Matches marquee.
@@ -601,7 +602,7 @@ pub(crate) fn push_base_defaults(
 /// is the innermost color behind the span's glyphs — what a
 /// [`ThemeColor::Contrast`] measures itself against.
 ///
-/// [`ThemeColor::Contrast`]: crate::style_vocab::ThemeColor::Contrast
+/// [`ThemeColor::Contrast`]: agalma::palette::ThemeColor::Contrast
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_style_range(
     builder: &mut parley::RangedBuilder<'_, RichBrush>,

@@ -10,7 +10,7 @@ use crate::geometry::Affine;
 use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
-use crate::style_vocab::FontSpec;
+use agalma::text::FontRequest;
 
 pub mod recording;
 
@@ -263,7 +263,7 @@ pub struct TextSource<'a> {
     pub text: &'a str,
     /// How the face was asked for. [`GlyphRun::font`] is what it
     /// resolved to.
-    pub font: &'a FontSpec,
+    pub font: &'a FontRequest,
     /// Total advance along the flow axis. What an SVG `textLength`
     /// states, and the only width claim we can make that does not
     /// assume the reader resolves the same face we did.
