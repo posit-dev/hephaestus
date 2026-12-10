@@ -24,7 +24,7 @@ use crate::geometry::Rect;
 use super::length::swap_lr;
 use super::run::{BlockLayout, RichTextRun};
 use crate::color::Color;
-use crate::style_vocab::{Palette, ThemeColor};
+use agalma::style::{Palette, ThemeColor};
 
 /// A drawing instruction for one block-level box. Emitted by
 /// `compute_block_paints` in outer-first order.
@@ -221,11 +221,11 @@ fn border_for(
 mod tests {
     use super::*;
     use crate::color::Color;
-    use crate::style_vocab::ThemeColor;
     use crate::text::rich::length::{pt, RichMargin};
     use crate::text::rich::style::StyleDelta;
     use crate::text::rich::{RichTextRun, RichTextStyleSheet};
     use crate::text::TextStyle;
+    use agalma::style::ThemeColor;
 
     fn palette() -> Palette {
         Palette::new(

@@ -134,19 +134,11 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
 // ─── Fit and sampling vocabularies ───────────────────────────────────────────
 
 /// How an image whose aspect ratio differs from its target box is scaled
-/// into it.
-///
-/// Also the type of [`ImageDefaults::fit`](crate::plot::theme::ImageDefaults::fit),
-/// which is what a row with no `"fit"` channel resolves to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageFit {
-    /// Fill the box on both axes, distorting the image.
-    Stretch,
-    /// Scale uniformly until the image fits inside the box.
-    Contain,
-    /// Scale uniformly until the image fills the box, clipping the overflow.
-    Cover,
-}
+/// into it. Also the type of
+/// [`ImageDefaults::fit`](crate::plot::theme::ImageDefaults::fit),
+/// which is what a row with no `"fit"` channel resolves to. Defined in
+/// `agalma` with the theme tree, re-exported here.
+pub use agalma::theme::ImageFit;
 
 /// The `"fit"` channel's string vocabulary. `None` for a name outside it,
 /// which falls back to the theme default — how `"cap"` and `"join"` treat

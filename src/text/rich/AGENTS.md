@@ -13,7 +13,9 @@ Four stages, each in its own file, each consuming the previous stage's output an
 3. **`shape.rs`** — `BuiltRuns` → `RichTextRun`. One `parley::Layout<RichBrush>` per top-level *leaf* block, shaped at its effective content width; container blocks contribute insets, spacing chains and list markers to the leaves inside them. `wrap.rs::stack_blocks` then positions the leaves vertically.
 4. **`draw.rs`** / **`border.rs`** — a positioned `RichTextRun` → `SceneBuilder` calls: block paints first, then list markers, then glyph runs with their span chrome and decorations.
 
-Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `length.rs` (the measurement vocabulary), `style.rs` (`StyleDelta` / `ResolvedStyle` / `RichTextStyleSheet` / `css_color`), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
+The style vocabulary the cascade resolves — `length.rs`'s four-way `LengthSpec` model and `style.rs`'s `StyleDelta` / `ResolvedStyle` / `RichTextStyleSheet` / `css_color` — lives in `agalma::rich` alongside the theme tree, re-exported here as `rich::length` / `rich::style`.
+
+Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
 
 ## Flattening: what survives leaving the box
 
@@ -61,15 +63,15 @@ The band those last two describe is the union of the glyph ink — first line's 
 
 **Nothing under `src/text/` may import from `src/plot/`.** The text layer is the low-level surface; the plot layer builds on it. Shared styling vocabulary lives at the crate root:
 
-- `crate::style_vocab` — `Length`, `Margin`, `Palette`, `ThemeColor`, `HAlign`, `VAlign`.
+- `agalma::style` — `Length`, `Margin`, `Palette`, `ThemeColor`, `HAlign`, `VAlign`.
 - `crate::linetype` — the linetype pattern vocabulary and its arc-length renderer (block borders express their dashes as linetypes).
 - `crate::shape::ShapeRegistry::shared_builtins()` — the process-wide built-in shape registry that marker-bearing borders stamp from.
 
-`plot::theme` re-exports every `style_vocab` item, so plot-side code keeps addressing them through the theme. The gate is `grep -rn "crate::plot" src/text/` — only doc links may match.
+`plot::theme` re-exports every `agalma::style` item, so plot-side code keeps addressing them through the theme. The gate is `grep -rn "crate::plot" src/text/` — only doc links may match.
 
 ## The length model
 
-Marquee's four-way model, in `length.rs`. Every measurement on a `StyleDelta` is a `LengthSpec`:
+Marquee's four-way model, in `agalma::rich::length`. Every measurement on a `StyleDelta` is a `LengthSpec`:
 
 - `Pt(v)` — absolute points.
 - `Relative(m)` — `m ×` **the parent element's value of the same field**. Multipliers compound down the tree, so a `Relative(2.25)` heading inside a `Relative(0.9)` div is `2.25 × 0.9 ×` base.
@@ -80,7 +82,7 @@ Marquee's four-way model, in `length.rs`. Every measurement on a `StyleDelta` is
 
 **Tracking is the one measurement outside this vocabulary.** `StyleDelta::tracking` is a bare `f32` in 1/1000 em rather than a `LengthSpec`, because that is marquee's unit and there is no useful absolute reading of it — letter spacing that doesn't follow the em is a bug, not a feature. `TextStyle::tracking` uses the same unit, so `ResolvedStyle::from_base` copies it rather than converting, and `shape.rs` expands it against each element's own resolved size: a heading at `Relative(2.25)` tracks 2.25× as wide as the body around it.
 
-**Do not extend `style_vocab::Length` for this.** Its `resolve(parent_pt, anchors)` is the plot theme's contract — `Abs` / `Rel` for the cascade, `Anchored` for the theme's root references — and rich text keeps its own four-way `LengthSpec` rather than growing cases there. A theme `Anchored` length crossing into the rich path concretizes against the default anchors, the only context shaping has.
+**Do not extend agalma's `style::Length` for this.** Its `resolve(parent_pt, anchors)` is the plot theme's contract — `Abs` / `Rel` for the cascade, `Anchored` for the theme's root references — and rich text keeps its own four-way `LengthSpec` rather than growing cases there. A theme `Anchored` length crossing into the rich path concretizes against the default anchors, the only context shaping has.
 
 ## Inheritance: one deliberate divergence
 
@@ -216,8 +218,8 @@ measured off the glyphs alone would clip a picture taller than its line.
 ## Cross-references
 
 - `src/text/AGENTS.md` — the plain-text surface this layers alongside; `shape_common.rs` holds what the two share.
-- `src/AGENTS.md` — crate architecture, including `style_vocab` and `linetype`.
+- `src/AGENTS.md` — crate architecture, including `linetype`.
 - `src/plot/plot.rs` — `draw_text_element_in_rect` and `measure_for_element` route chrome slots through this module when a `TextElement` opts into markdown.
 - `src/plot/geom/text.rs` — `TextGeom`'s `"markdown"` channel.
 - `src/plot/chrome/text.rs` — `ChromeRun` / `RichChrome`, the unwrapped-chrome path and its cache.
-- `src/plot/theme/AGENTS.md` — `Theme::rich_text` is the default sheet every markdown-enabled slot resolves through.
+- agalma's `src/theme/AGENTS.md` — `Theme::rich_text` is the default sheet every markdown-enabled slot resolves through.

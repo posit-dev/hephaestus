@@ -296,7 +296,7 @@ impl StripRun {
                 r.set_max_width(px as f32, HAlign::Start);
             }
             StripRun::Rich(r) => {
-                r.set_max_width(px as f32, crate::style_vocab::HAlign::Start);
+                r.set_max_width(px as f32, agalma::style::HAlign::Start);
             }
         }
     }

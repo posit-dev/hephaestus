@@ -58,13 +58,16 @@ pub mod cache;
 pub mod draw;
 pub mod flat;
 mod image;
-pub mod length;
 pub mod parser;
 pub mod reduce;
 pub mod run;
 mod shape;
-pub mod style;
 mod wrap;
+
+// The style-sheet and length vocabulary lives in `agalma` alongside
+// the theme tree; re-exported as modules so `rich::style` /
+// `rich::length` keep naming them.
+pub use agalma::rich::{length, style};
 
 #[cfg(test)]
 mod tests;

@@ -1213,4 +1213,31 @@ mod tests {
         );
         assert_eq!(glyph_run_count(&scene), majors.len());
     }
+
+    #[test]
+    fn themed_grid_dash_pattern_reaches_stroke() {
+        // theme.plot.panel_grid_major with a dashed linetype produces a
+        // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
+        // proving linetype actually wires through to the renderer.
+        use crate::plot::theme::{Length, LengthAnchors, LineElement};
+        use agalma::style::LinetypeStep;
+        use std::sync::Arc;
+
+        let element = LineElement {
+            linewidth_pt: Some(Length::Abs(1.0)),
+            linetype: Some(Arc::from([LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)])),
+            ..LineElement::default()
+        };
+        let stroke = stroke_from_line_element(
+            &element,
+            &LineElement::default(),
+            96.0,
+            LengthAnchors::DEFAULT,
+        );
+        assert!(
+            !stroke.dash_pattern.is_empty(),
+            "dashed LineElement must produce a non-empty stroke dash pattern"
+        );
+        assert_eq!(stroke.dash_pattern.len(), 2);
+    }
 }

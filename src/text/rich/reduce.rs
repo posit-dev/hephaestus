@@ -21,7 +21,7 @@ use std::ops::Range;
 use super::length::pt;
 use super::parser::{RichEvent, Selector};
 use super::style::{css_color, ResolvedStyle, RichTextStyleSheet, StyleDelta};
-use crate::style_vocab::ThemeColor;
+use agalma::style::ThemeColor;
 
 // ─── Output types ──────────────────────────────────────────────────────────
 

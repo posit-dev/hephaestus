@@ -10,7 +10,7 @@ use crate::geometry::Affine;
 use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
-use crate::style_vocab::FontSpec;
+use agalma::style::FontSpec;
 
 pub mod recording;
 

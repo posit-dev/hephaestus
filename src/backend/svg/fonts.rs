@@ -15,7 +15,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use crate::scene::Font;
-use crate::style_vocab::{FontSpec, FontStyleKind};
+use agalma::style::{FontSpec, FontStyleKind};
 
 /// One `@font-face` declaration's identity: CSS selects a face by
 /// family, weight, style *and* width.
@@ -166,7 +166,7 @@ pub(crate) fn resolved_family(font: &Font) -> Option<String> {
 /// The first explicitly named family in a chain.
 fn first_named(spec: &FontSpec) -> Option<String> {
     spec.families.iter().find_map(|f| match f {
-        crate::style_vocab::FontFamilyEntry::Named(n) => Some(n.clone()),
+        agalma::style::FontFamilyEntry::Named(n) => Some(n.clone()),
         _ => None,
     })
 }
@@ -317,7 +317,7 @@ mod tests {
 
     fn spec_of(family: &str, width: f32) -> FontSpec {
         FontSpec {
-            families: vec![crate::style_vocab::FontFamilyEntry::Named(family.into())],
+            families: vec![agalma::style::FontFamilyEntry::Named(family.into())],
             weight: 400,
             style: FontStyleKind::Normal,
             width,

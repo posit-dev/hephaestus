@@ -25,6 +25,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agalma"
+version = "0.1.0"
+dependencies = [
+ "kurbo",
+ "serde_yaml",
+ "zygos",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1010,6 +1019,7 @@ dependencies = [
 name = "hephaestus"
 version = "0.5.2"
 dependencies = [
+ "agalma",
  "bytemuck",
  "clipper2-rust",
  "directories",
@@ -1026,7 +1036,6 @@ dependencies = [
  "png",
  "pollster",
  "pulldown-cmark",
- "serde_yaml",
  "skrifa 0.44.0",
  "thiserror 2.0.18",
  "tiff",

@@ -150,10 +150,10 @@ document-read = []
 document-write = []
 document = ["document-read", "document-write"]
 # Hand-authorable YAML themes: parse a theme file into a `Theme`, resolving
-# `extends` chains and the additive palette merge, per `docs/theme-yaml.md`.
-# `serde_yaml` does the YAML parsing; the color / length / margin
-# micro-grammars are hand-written on top.
-theme-yaml = ["dep:serde_yaml"]
+# `extends` chains and the additive palette merge, per
+# `docs/theme-yaml.md`. The loader / exporter lives in `agalma`;
+# this gate forwards to it.
+theme-yaml = ["agalma/yaml"]
 # Placeholders for future backends — wired through cargo but not implemented yet.
 blend2d = []
 # Vector output: implements `SceneBuilder` and emits SVG text rather
@@ -194,6 +194,10 @@ thiserror = "2"
 # `hephaestus::scales` and `hephaestus::color`; the `geom-*` and datetime
 # feature gates above forward to it.
 zygos = "0.5"
+# Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
+# font-description types), re-exported through `style_vocab`. The theme
+# tree itself moves here as the extraction proceeds.
+agalma = { version = "0.1", path = "../agalma" }
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -263,9 +267,6 @@ skrifa = { version = "0.44", optional = true, default-features = false, features
 pulldown-cmark = { version = "0.13", default-features = false }
 clipper2-rust = "1.1"
 
-# YAML theme files — feature-gated; pulled in by `theme-yaml`.
-serde_yaml = { version = "0.9", optional = true }
-
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.
 ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
 directories = { version = "5", optional = true }
@@ -300,12 +301,6 @@ required-features = ["vello", "png"]
 [[example]]
 name = "svg_export"
 required-features = ["svg", "vello", "png"]
-
-# A built-in theme as YAML — the exporter's canonical layout, for
-# review against the fixture.
-[[example]]
-name = "theme_export"
-required-features = ["theme-yaml"]
 
 # A table beside a plot, as both SVG and PNG — `svg` for the vector half.
 [[example]]

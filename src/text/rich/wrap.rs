@@ -9,7 +9,7 @@ use parley::AlignmentOptions;
 use super::image::slice_object_layouts;
 use super::run::{BlockLayout, RichTextRun};
 use super::shape::{hal_to_alignment, shape_block_layout, slice_block};
-use crate::style_vocab::HAlign;
+use agalma::style::HAlign;
 
 // ─── Vertical spacing ───────────────────────────────────────────────────────
 

@@ -35,7 +35,7 @@ use crate::backend::href::safe_href;
 use crate::geometry::Affine;
 use crate::pick::PickId;
 use crate::scene::{GlyphRun, TextGroup};
-use crate::style_vocab::{
+use agalma::style::{
     FontFamilyEntry, FontFeatureSetting, FontSpec, FontStyleKind, FontVariationSetting,
     GenericFamilyKind,
 };

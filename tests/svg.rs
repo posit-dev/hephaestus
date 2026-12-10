@@ -16,9 +16,10 @@ use hephaestus::path::{FillRule, Path};
 use hephaestus::pick::{PickId, PickScope};
 use hephaestus::scene::SceneBuilder;
 use hephaestus::stroke::Stroke;
-use hephaestus::style_vocab::{FontFeatureSetting, FontVariationSetting, HAlign, Palette};
 use hephaestus::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
 use hephaestus::text::{draw_text, TextRun, TextStyle};
+use hephaestus::text::{FontFeatureSetting, FontVariationSetting};
+use hephaestus::{HAlign, Palette};
 
 const W: f64 = 320.0;
 const H: f64 = 200.0;

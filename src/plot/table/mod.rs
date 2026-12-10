@@ -2073,65 +2073,24 @@ impl Table {
 
 /// What a cell is, structurally. Decides which theme layer styles it
 /// and which pick part it reports — a column label is a `ColumnLabel`
-/// cell, not "whatever is in row 0".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TableCellKind {
-    /// The table's title.
-    Title,
-    /// The table's subtitle.
-    Subtitle,
-    /// The table's caption.
-    Caption,
-    /// A label spanning several columns, grouping them under one
-    /// heading.
-    Spanner,
-    /// A column's heading label.
-    ColumnLabel,
-    /// The stub's own header cell — the corner cell above the stub
-    /// columns.
-    StubHead,
-    /// A row-label cell in a stub column.
-    Stub {
-        /// 0-based body row ordinal.
-        row: usize,
-    },
-    /// A data value.
-    Body {
-        /// 0-based body row ordinal.
-        row: usize,
-    },
-    /// A group label spanning the body's width — typically placed by
-    /// the caller on its own row heading the group. The row-group rule
-    /// doesn't follow the label: it claims the boundaries between rows
-    /// tagged with different groups (see [`Table::row_group`]).
-    RowGroup,
-    /// A group label in a stub column, rowspanned over the group's
-    /// rows. Styled through the same `row_group` theme layer as a
-    /// full-width [`RowGroup`](Self::RowGroup), but it belongs to the stub's rule
-    /// region, so the stub's verticals pass between it and the
-    /// neighbouring stub columns.
-    StubRowGroup,
-    /// A summary value. Summary cells form their own rule region, so
-    /// the summary frame boxes each contiguous run wherever the
-    /// caller places it.
-    Summary {
-        /// 0-based summary row ordinal.
-        row: usize,
-    },
-    /// A grand summary value. Its own rule region boxes each run with
-    /// the theme's grand-summary frame — a double rule in the gt
-    /// look.
-    GrandSummary {
-        /// 0-based grand summary row ordinal.
-        row: usize,
-    },
-    /// A footnote.
-    Footnote,
+/// cell, not "whatever is in row 0". Defined in `agalma` with the
+/// table theme, re-exported here.
+pub use agalma::theme::TableCellKind;
+
+/// Pick reporting for [`TableCellKind`]. The kind enum lives in
+/// `agalma`, which cannot name [`PlotPart`], so the mapping rides on
+/// an extension trait.
+pub(crate) trait TableCellKindPick {
+    /// The pick part this cell reports.
+    fn part(&self) -> PlotPart;
+    /// The pick item ordinal for body, stub, summary and grand summary
+    /// cells — the 0-based row ordinal within its section. Heading,
+    /// row-group and free-text cells carry no item.
+    fn item(&self) -> Option<u32>;
 }
 
-impl TableCellKind {
-    /// The pick part this cell reports.
-    pub(crate) fn part(&self) -> PlotPart {
+impl TableCellKindPick for TableCellKind {
+    fn part(&self) -> PlotPart {
         match self {
             TableCellKind::Title => PlotPart::TableTitle,
             TableCellKind::Subtitle => PlotPart::TableSubtitle,
@@ -2148,10 +2107,7 @@ impl TableCellKind {
         }
     }
 
-    /// The pick item ordinal for body, stub, summary and grand summary
-    /// cells — the 0-based row ordinal within its section. Heading,
-    /// row-group and free-text cells carry no item.
-    pub(crate) fn item(&self) -> Option<u32> {
+    fn item(&self) -> Option<u32> {
         match self {
             TableCellKind::Stub { row }
             | TableCellKind::Body { row }

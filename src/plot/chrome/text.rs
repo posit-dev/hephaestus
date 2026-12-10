@@ -466,7 +466,7 @@ pub(crate) fn chrome_rich_run(
     rc: &RichChrome,
     dpi: f64,
     width: crate::text::rich::RichTextWidth,
-    align: crate::style_vocab::HAlign,
+    align: agalma::style::HAlign,
 ) -> std::rc::Rc<crate::text::rich::RichTextRun> {
     use crate::text::rich::{RichKey, RichTextRun, RichTextWidth};
     let key = RichKey::new(

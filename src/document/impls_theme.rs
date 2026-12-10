@@ -747,7 +747,7 @@ mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use crate::style_vocab::{HAlign, Length, MarginPart, VAlign};
+    use agalma::style::{HAlign, Length, MarginPart, VAlign};
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -962,12 +962,12 @@ mod tests {
             italic: Some(true),
             width: Some(0.9),
             size: Some(LengthSpec::Em(1.5)),
-            color: Some(crate::style_vocab::ThemeColor::Accent),
+            color: Some(agalma::style::ThemeColor::Accent),
             tracking: Some(20.0),
             underline: Some(false),
             strikethrough: Some(true),
             baseline: Some(LengthSpec::Rem(0.3)),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Ink),
+            text_stroke: Some(agalma::style::ThemeColor::Ink),
             text_stroke_width: Some(LengthSpec::Pt(0.5)),
             features: Some(vec![FontFeatureSetting {
                 tag: *b"kern",
@@ -990,8 +990,8 @@ mod tests {
                 bottom: LengthSpec::Pt(0.0),
                 left: LengthSpec::Pt(0.0),
             }),
-            background: Some(crate::style_vocab::ThemeColor::Paper),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            background: Some(agalma::style::ThemeColor::Paper),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: LengthSpec::Pt(1.0),
                 right: LengthSpec::Pt(1.0),

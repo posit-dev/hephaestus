@@ -14,9 +14,9 @@ use crate::geometry::Affine;
 use crate::layout::Measure;
 use crate::pick::PickId;
 use crate::scene::recording::{Op, RecordingScene};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::rich::anchor::RichAnchor;
 use crate::text::TextStyle;
+use agalma::style::{HAlign, Palette};
 
 fn palette() -> Palette {
     Palette::new(
@@ -105,10 +105,10 @@ fn per_span_text_stroke_emits_outline_pass() {
     sheet.set(
         "haloed",
         crate::text::rich::style::StyleDelta {
-            color: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            color: Some(agalma::style::ThemeColor::Fixed(Color::from_rgba8(
                 220, 30, 30, 255,
             ))),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            text_stroke: Some(agalma::style::ThemeColor::Fixed(Color::from_rgba8(
                 255, 255, 255, 255,
             ))),
             text_stroke_width: Some(pt(2.0)),
@@ -152,7 +152,7 @@ fn block_level_border_does_not_double_render_as_inline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -727,7 +727,7 @@ fn rtl_blockquote_paints_right_edge_bar() {
         "block_quote",
         crate::text::rich::style::StyleDelta {
             text_direction: Some(crate::text::rich::style::Direction::Rtl),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -763,7 +763,7 @@ fn ltr_blockquote_still_paints_left_edge_bar() {
     sheet.set(
         "block_quote",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -799,7 +799,7 @@ fn uniform_border_emits_single_boxed_stroke() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -840,7 +840,7 @@ fn adjacent_partial_borders_collapse_into_one_polyline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(2.0),
                 right: pt(0.0),
@@ -885,7 +885,7 @@ fn partial_borders_with_mismatched_widths_stay_separate() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(1.0),
                 right: pt(0.0),
@@ -929,7 +929,7 @@ fn dashed_border_carries_dash_pattern_through() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::style::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             border_type: Some(Arc::from(vec![
                 LinetypeStep::Dash(4.0),
@@ -1245,7 +1245,7 @@ fn a_background_with_no_padding_still_blocks_margin_collapse() {
     sheet.set(
         "barrier",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::style::ThemeColor::Accent),
             margin: Some(RichMargin::new(pt(20.0), pt(0.0), pt(20.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1330,7 +1330,7 @@ fn a_block_background_widens_the_ink_band() {
     sheet.set(
         "boxed",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::style::ThemeColor::Accent),
             padding: Some(RichMargin::new(pt(12.0), pt(0.0), pt(12.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1564,9 +1564,9 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     use crate::geometry::Affine;
     use crate::pick::PickId;
     use crate::scene::recording::{Op, RecordingScene};
-    use crate::style_vocab::{FontStyleKind, Palette};
     use crate::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
     use crate::text::TextStyle;
+    use agalma::style::{FontStyleKind, Palette};
 
     fn runs(source: &str) -> Vec<(String, u16, FontStyleKind)> {
         let base = TextStyle::new(12.0);

@@ -55,7 +55,7 @@ The cap is a **safety valve, not a correctness guarantee** — rotated wrapped t
 
 ## Conventions
 
-- **`Extent` is the layout measurement; `style_vocab::Length` is the typographic one.** They are different vocabularies — `Extent` resolves to pixels against a dpi and can reference another grid's track; `Length` is a pt value that may be relative to a parent font size. The names are distinct so `hephaestus::Length` can mean the one users write in themes.
+- **`Extent` is the layout measurement; `agalma::style::Length` is the typographic one.** They are different vocabularies — `Extent` resolves to pixels against a dpi and can reference another grid's track; `Length` is a pt value that may be relative to a parent font size. The names are distinct so `hephaestus::Length` can mean the one users write in themes.
 - **`Extent`, `Track`, `Inset` are `Clone` but not `Copy`** because of the `Box`es in `Min`/`Max`. The solver pattern-matches by reference and uses `Option::as_ref()` on `Inset` fields.
 - **Constructors `px` / `mm` / `cm` / `inch` / `pt` / `percent`** produce a `Sum`. `Extent::min` / `Extent::max` produce `Min` / `Max`. `Extent::track_of` / `Extent::tracks_of` produce `TrackOf`.
 - **Arithmetic** (`+`, `-`, unary `-`, `*f64`, `/f64`) reduces field-wise on `Sum + Sum`; addition **distributes** through `Min` / `Max` exactly (`min(a, b) + c = min(a+c, b+c)`); negation and negative-scalar multiplication flip `Min` ↔ `Max`. `TrackOf` is opaque to arithmetic — it composes with `Min` / `Max` transparently but `+ / - / *` on a tree containing `TrackOf` panics. Use `tracks_of(..., span)` to express a multi-track sum.

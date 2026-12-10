@@ -19,8 +19,8 @@ use crate::color::Color;
 use crate::geometry::Affine;
 use crate::pick::PickId;
 use crate::scene::{Decorations, Font, GlyphRun, Rule, SceneBuilder, TextGroup, TextSource};
-use crate::style_vocab::{FontFamilyEntry, FontSpec, FontStyleKind, Palette};
 use crate::text::shape_common::{emit_decoration_rect, glyphs_of_run, DecorationRect};
+use agalma::style::{FontFamilyEntry, FontSpec, FontStyleKind, Palette};
 
 // ─── Draw ───────────────────────────────────────────────────────────────────
 

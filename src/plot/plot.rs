@@ -2392,11 +2392,11 @@ impl Plot {
                             dpi,
                             &self.images,
                         );
-                        r.set_max_width(wrap_px as f32, crate::style_vocab::HAlign::Start);
+                        r.set_max_width(wrap_px as f32, agalma::style::HAlign::Start);
                         (r.content_width(), r.current_height())
                     } else {
                         let r = TextRun::new(title, &style, dpi);
-                        r.set_max_width(wrap_px as f32, crate::style_vocab::HAlign::Start);
+                        r.set_max_width(wrap_px as f32, agalma::style::HAlign::Start);
                         (r.content_width(), r.current_height())
                     };
                     let (rotated_w, rotated_h) = crate::plot::chrome::text::rotated_bbox(

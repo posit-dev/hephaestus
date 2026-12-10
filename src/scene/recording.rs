@@ -12,7 +12,7 @@ use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
 use crate::stroke::Stroke;
-use crate::style_vocab::FontSpec;
+use agalma::style::FontSpec;
 
 /// One captured draw operation.
 #[derive(Debug, Clone)]

@@ -18,7 +18,7 @@ use crate::geometry::Affine;
 use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::scene::{Glyph, SceneBuilder};
-use crate::style_vocab::FontSpec;
+use agalma::style::FontSpec;
 
 /// Push every property `style` dictates onto `builder` as a default.
 ///

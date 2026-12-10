@@ -1177,7 +1177,7 @@ fn to_unicode_maps_a_glyph_back_to_its_character() {
 
 #[test]
 fn a_variable_font_instance_embeds_its_own_outlines() {
-    use hephaestus::style_vocab::FontVariationSetting;
+    use hephaestus::text::FontVariationSetting;
     let mut s = scene();
     for weight in [300.0f32, 800.0] {
         let style = TextStyle::new(12.0)
@@ -1246,7 +1246,7 @@ fn rich(source: &str, config: PdfConfig) -> PdfScene {
         &TextStyle::new(12.0).family("Inter"),
         Color::BLACK,
         &RichTextStyleSheet::default(),
-        &hephaestus::style_vocab::Palette::default(),
+        &hephaestus::Palette::default(),
         96.0,
     );
     draw_rich_text(

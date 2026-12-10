@@ -56,8 +56,8 @@ use super::wrap::EdgeSpacing;
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
 use crate::layout::{Measure, WidthHint};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::TextStyle;
+use agalma::style::{HAlign, Palette};
 
 // ─── Brush newtype ──────────────────────────────────────────────────────────
 

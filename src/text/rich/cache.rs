@@ -38,8 +38,8 @@ use std::sync::Arc;
 use super::run::{RichTextRun, RichTextWidth};
 use super::style::RichTextStyleSheet;
 use crate::color::Color;
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::{FontFamilyEntry, TextStyle};
+use agalma::style::{HAlign, Palette};
 
 /// How many shaped runs one cache holds before the least recently used
 /// entries are dropped. A dense text geom draws a few hundred labels;
@@ -405,7 +405,7 @@ mod tests {
         let sheet = Arc::new(RichTextStyleSheet::new());
         let stock = Palette::default();
         let mut releveled = Palette::default();
-        releveled.set_named("panel", crate::style_vocab::ThemeColor::Ink);
+        releveled.set_named("panel", agalma::style::ThemeColor::Ink);
         cache.get_or_shape(key("hi", &sheet, &stock), || shape("hi", &sheet, &stock));
         cache.get_or_shape(key("hi", &sheet, &releveled), || {
             shape("hi", &sheet, &releveled)
