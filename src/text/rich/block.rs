@@ -82,7 +82,11 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
 
     // Containers come first, outermost → innermost, so a leaf's
     // background lands on top of its enclosing container's. `shape`
-    // already sorted `run.containers` outer-first.
+    // already sorted `run.containers` outer-first. The running
+    // backdrop tracks the same stack so a background that depends
+    // on it (a `ThemeColor::Contrast`) measures against what it
+    // actually covers.
+    let mut backdrop = run.backdrop.unwrap_or(palette.paper);
     for container in &run.containers {
         if !has_paint(&container.style.background, &container.style.border_color) {
             continue;
@@ -128,7 +132,10 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             .style
             .background
             .as_ref()
-            .map(|c| c.resolve(palette));
+            .map(|c| c.resolve_against(palette, backdrop));
+        if let Some(c) = bg {
+            backdrop = c;
+        }
         let border = border_for(
             &container.style.border_color,
             container.style.border_width_pt,
@@ -156,7 +163,10 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             continue;
         }
         let outer_rect = bl.outer_rect();
-        let bg = d.background.as_ref().map(|c| c.resolve(palette));
+        let bg = d
+            .background
+            .as_ref()
+            .map(|c| c.resolve_against(palette, bl.backdrop));
         let border = border_for(
             &d.border_color,
             d.border_width_pt,

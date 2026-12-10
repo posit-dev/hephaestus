@@ -196,13 +196,63 @@ fn resolve_value<'a>(
 }
 
 /// Resolve a color channel. Returns `None` when unset or when the
-/// resolved value isn't a color. Used for `"fill"` / `"stroke"`.
+/// resolved value isn't a color — a [`Value::Contrast`] included, so
+/// on a geom without a backdrop it drops to the theme fallback. Geoms
+/// that know what sits behind their marks use
+/// [`resolve_color_choice`] instead. Used for `"fill"` / `"stroke"`.
 pub(crate) fn resolve_color_channel(
     channel: Option<&Channel>,
     scale: Option<&Scale>,
     i: usize,
 ) -> Option<Color> {
     resolve_value(channel, scale, i)?.as_color()
+}
+
+/// A resolved color channel's offer: one concrete color, or a choice
+/// between two that the backdrop settles. A [`Value::Contrast`] — raw
+/// channels only; a scale never outputs one — surfaces as
+/// [`Self::Choice`], everything else resolves exactly as
+/// [`resolve_color_channel`] reports it.
+pub(crate) enum ResolvedColor {
+    /// A concrete color, ready to paint.
+    Concrete(Color),
+    /// Two candidates; [`Self::pick`] chooses the one contrasting more
+    /// strongly with the given backdrop.
+    Choice(Color, Color),
+}
+
+impl ResolvedColor {
+    /// The concrete color, picking by backdrop when the channel
+    /// offered a choice. `bg = None` takes the first candidate — the
+    /// documented fallback for a choice whose consumer has no backdrop
+    /// to measure against.
+    pub(crate) fn pick(self, bg: Option<Color>) -> Color {
+        match self {
+            ResolvedColor::Concrete(c) => c,
+            ResolvedColor::Choice(a, b) => match bg {
+                Some(bg) => crate::color::best_contrast(bg, a, b),
+                None => a,
+            },
+        }
+    }
+}
+
+/// Resolve a color channel to a [`ResolvedColor`], surfacing a
+/// [`Value::Contrast`] as a backdrop-dependent choice. Returns `None`
+/// when unset or when the resolved value is neither a color nor a
+/// well-formed choice (both candidates colors).
+pub(crate) fn resolve_color_choice(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<ResolvedColor> {
+    let value = resolve_value(channel, scale, i)?;
+    if let Some(c) = value.as_color() {
+        return Some(ResolvedColor::Concrete(c));
+    }
+    value
+        .as_color_choice()
+        .map(|(a, b)| ResolvedColor::Choice(a, b))
 }
 
 /// The space a color channel's gradient interpolates through: the bound
@@ -626,6 +676,65 @@ pub(crate) fn apply_per_row_offsets(
         let dy_pt = if lo == hi {
             row_y(row_for_ctrl[lo])
         } else {
+            let a = row_y(row_for_ctrl[lo]);
+            let b = row_y(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        samples[idx].x += pt_to_px(dx_pt, dpi);
+        samples[idx].y -= pt_to_px(dy_pt, dpi);
+    }
+}
+
+/// Bracket a lap position `u ∈ [0, n]` between control rows,
+/// wrapping: the lap-closing sample at exactly `u = n` lands on row
+/// 0, and a sample in the final segment brackets the last control
+/// row and row 0. Returns `(lo, hi, t)` — indices into the control
+/// rows and the lerp fraction between them.
+pub(crate) fn bracket_wrapped(u: f64, n_rows: usize) -> (usize, usize, f64) {
+    debug_assert!(n_rows > 0);
+    let u_wrapped = u.rem_euclid(n_rows as f64);
+    let lo = u_wrapped.floor() as usize % n_rows;
+    let hi = (lo + 1) % n_rows;
+    let t = u_wrapped - u_wrapped.floor();
+    (lo, hi, t)
+}
+
+/// The closed-ring counterpart of [`apply_per_row_offsets`]: sample
+/// parameters run one lap, `u ∈ [0, n]`, and the bracketing rows wrap
+/// — a sample in the final segment lerps from the last control row
+/// back to row 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_per_row_offsets_wrapped(
+    samples: &mut [Point],
+    us: &[f64],
+    row_for_ctrl: &[usize],
+    x_offset_ch: Option<&Channel>,
+    x_offset_scale: Option<&Scale>,
+    y_offset_ch: Option<&Channel>,
+    y_offset_scale: Option<&Scale>,
+    dpi: f64,
+) {
+    if x_offset_ch.is_none() && y_offset_ch.is_none() {
+        return;
+    }
+    let n_rows = row_for_ctrl.len();
+    if n_rows == 0 {
+        return;
+    }
+    let row_x = |row: usize| -> f64 {
+        resolve_number_channel(x_offset_ch, x_offset_scale, row).unwrap_or(0.0)
+    };
+    let row_y = |row: usize| -> f64 {
+        resolve_number_channel(y_offset_ch, y_offset_scale, row).unwrap_or(0.0)
+    };
+    for (idx, &u) in us.iter().enumerate().take(samples.len()) {
+        let (lo, hi, t) = bracket_wrapped(u, n_rows);
+        let dx_pt = {
+            let a = row_x(row_for_ctrl[lo]);
+            let b = row_x(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        let dy_pt = {
             let a = row_y(row_for_ctrl[lo]);
             let b = row_y(row_for_ctrl[hi]);
             a + t * (b - a)

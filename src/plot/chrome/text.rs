@@ -255,7 +255,35 @@ pub(crate) fn text_outline_from(
     dpi: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) -> Option<TextOutline> {
-    let color = el.text_stroke.as_ref()?.resolve(palette);
+    text_outline_from_impl(el, palette, None, dpi, anchors)
+}
+
+/// [`text_outline_from`] with the backdrop a
+/// [`ThemeColor::Contrast`](crate::plot::theme::ThemeColor::Contrast)
+/// stroke measures itself against — the fill behind the text, when the
+/// caller knows it.
+pub(crate) fn text_outline_from_against(
+    el: &crate::plot::theme::TextElement,
+    palette: &crate::plot::theme::Palette,
+    bg: crate::color::Color,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Option<TextOutline> {
+    text_outline_from_impl(el, palette, Some(bg), dpi, anchors)
+}
+
+fn text_outline_from_impl(
+    el: &crate::plot::theme::TextElement,
+    palette: &crate::plot::theme::Palette,
+    bg: Option<crate::color::Color>,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Option<TextOutline> {
+    let stroke_color = el.text_stroke.as_ref()?;
+    let color = match bg {
+        Some(bg) => stroke_color.resolve_against(palette, bg),
+        None => stroke_color.resolve(palette),
+    };
     let width_pt = el
         .text_linewidth_pt
         .or_else(|| crate::plot::theme::text_concrete_defaults().text_linewidth_pt)
@@ -338,6 +366,14 @@ pub(crate) struct RichChrome {
     pub(crate) palette: std::sync::Arc<crate::plot::theme::Palette>,
     /// Fill the base style paints with.
     pub(crate) fill: crate::color::Color,
+    /// The backdrop `fill` was measured against, handed to the shaper
+    /// so stylesheet spans carrying a `ThemeColor::Contrast` measure
+    /// against the same color. Part of the cache key.
+    pub(crate) backdrop: Option<crate::color::Color>,
+    /// The element's color before resolution: backgrounded spans and
+    /// blocks without a `color` of their own re-resolve it against
+    /// their own backdrop. Part of the cache key.
+    pub(crate) base_color: Option<agalma::palette::ThemeColor>,
     /// Register the slot's image tags resolve against. Shared rather
     /// than borrowed so a resolved context can be stored — an axis
     /// keeps one for the whole of its draw.
@@ -358,25 +394,49 @@ pub(crate) fn rich_chrome_for(
     dpi: f64,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) -> Option<RichChrome> {
+    rich_chrome_for_impl(el, theme, None, dpi, images)
+}
+
+/// [`rich_chrome_for`] with the backdrop a
+/// [`ThemeColor::Contrast`](agalma::palette::ThemeColor::Contrast)
+/// fill, outline, or stylesheet span measures itself against — the
+/// fill behind the text, when the caller knows it.
+pub(crate) fn rich_chrome_for_against(
+    el: &crate::plot::theme::TextElement,
+    theme: &crate::plot::theme::Theme,
+    bg: crate::color::Color,
+    dpi: f64,
+    images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+) -> Option<RichChrome> {
+    rich_chrome_for_impl(el, theme, Some(bg), dpi, images)
+}
+
+fn rich_chrome_for_impl(
+    el: &crate::plot::theme::TextElement,
+    theme: &crate::plot::theme::Theme,
+    bg: Option<crate::color::Color>,
+    dpi: f64,
+    images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+) -> Option<RichChrome> {
     use crate::plot::theme::text_concrete_defaults;
     if !matches!(el.markdown, Some(true)) {
         return None;
     }
-    let fill = el
+    let color_tc = el
         .color
         .clone()
         .or_else(|| text_concrete_defaults().color.clone())
-        .expect("text_concrete_defaults sets color")
-        .resolve(&theme.palette);
-    let sheet = match (
-        &el.text_stroke,
-        text_outline_from(
-            el,
-            &theme.palette,
-            dpi,
-            crate::plot::theme::LengthAnchors::from_theme(theme),
-        ),
-    ) {
+        .expect("text_concrete_defaults sets color");
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+    let fill = match bg {
+        Some(bg) => color_tc.resolve_against(&theme.palette, bg),
+        None => color_tc.resolve(&theme.palette),
+    };
+    let outline = match bg {
+        Some(bg) => text_outline_from_against(el, &theme.palette, bg, dpi, anchors),
+        None => text_outline_from(el, &theme.palette, dpi, anchors),
+    };
+    let sheet = match (&el.text_stroke, outline) {
         (Some(stroke_color), Some(o)) => {
             let mut s = (*theme.rich_text).clone();
             let base = s.get("base").cloned().unwrap_or_default();
@@ -396,6 +456,8 @@ pub(crate) fn rich_chrome_for(
         sheet,
         palette: crate::text::rich::RichKey::shared_palette(&theme.palette),
         fill,
+        backdrop: bg,
+        base_color: Some(color_tc),
         images: std::sync::Arc::clone(images),
     })
 }
@@ -434,6 +496,8 @@ pub(crate) fn chrome_rich_run(
         text,
         style,
         rc.fill,
+        rc.backdrop,
+        rc.base_color.clone(),
         &rc.sheet,
         &rc.palette,
         dpi,
@@ -443,13 +507,16 @@ pub(crate) fn chrome_rich_run(
     );
     CHROME_RICH_CACHE.with(|cache| {
         cache.get_or_shape(key, || {
-            let run = RichTextRun::new_with_images(
+            let run = RichTextRun::new_with_backdrop(
                 text,
                 style,
                 rc.fill,
+                rc.base_color.clone(),
                 &rc.sheet,
                 &rc.palette,
+                rc.backdrop,
                 dpi,
+                RichTextWidth::Natural,
                 &rc.images,
             );
             if let RichTextWidth::Fixed(w) = width {
@@ -479,6 +546,8 @@ impl ChromeRun {
             text,
             style,
             rc.fill,
+            rc.backdrop,
+            rc.base_color.clone(),
             &rc.sheet,
             &rc.palette,
             dpi,
@@ -488,13 +557,16 @@ impl ChromeRun {
         );
         let run = CHROME_RICH_CACHE.with(|cache| {
             cache.get_or_shape(key, || {
-                RichTextRun::new_with_images(
+                RichTextRun::new_with_backdrop(
                     text,
                     style,
                     rc.fill,
+                    rc.base_color.clone(),
                     &rc.sheet,
                     &rc.palette,
+                    rc.backdrop,
                     dpi,
+                    RichTextWidth::Natural,
                     &rc.images,
                 )
             })

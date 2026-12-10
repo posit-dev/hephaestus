@@ -21,7 +21,7 @@ use crate::pick::PickId;
 use crate::scene::{Decorations, Font, GlyphRun, Rule, SceneBuilder, TextGroup, TextSource};
 use crate::text::shape_common::{emit_decoration_rect, glyphs_of_run, DecorationRect};
 use agalma::font::{FontFamilyEntry, FontStyle};
-use agalma::palette::Palette;
+use agalma::palette::{Palette, ThemeColor};
 use agalma::text::FontRequest;
 
 // ─── Draw ───────────────────────────────────────────────────────────────────
@@ -95,7 +95,9 @@ pub fn draw_rich_text(
                     &bl.source_inlines,
                     &bl.objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -121,7 +123,9 @@ pub fn draw_rich_text(
                     &bl.continuation_inlines,
                     &bl.continuation_objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -152,7 +156,9 @@ pub fn draw_rich_text(
                     &bl.source_inlines,
                     &bl.objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -235,6 +241,8 @@ fn emit_line_glyphs(
     objects: &[ObjectLayout],
     palette: &Palette,
     base_brush: Color,
+    base_color: Option<&ThemeColor>,
+    backdrop: Color,
     dpi: f64,
     offsets: super::anchor::AnchorOffsets,
     final_transform: Affine,
@@ -312,17 +320,33 @@ fn emit_line_glyphs(
         // are the InlineRuns whose decorations we can actually emit.
         // Falls back to any overlapping InlineRun with matching brush
         // so plain (colour-only) spans still resolve for the fill pass.
+        // The innermost color behind a span's glyphs: its own chip
+        // background, or the block's backdrop — the same resolution
+        // the shape pass used, so the brush comparison below agrees
+        // with the brush parley baked into the GlyphRun.
+        let span_backdrop = |r: &InlineRun| -> Color {
+            r.style
+                .background
+                .as_ref()
+                .map_or(backdrop, |bg| bg.resolve_against(palette, backdrop))
+        };
         let brush_matches = |r: &&InlineRun| -> bool {
             let overlaps = r.range.start < run_range.end && r.range.end > run_range.start;
             if !overlaps {
                 return false;
             }
+            // Mirror of the shape pass: an unset color inherits the
+            // block brush, re-resolved against the span's own chip.
+            let inherited = match (base_color, &r.style.background) {
+                (Some(tc), Some(_)) => tc.resolve_against(palette, span_backdrop(r)),
+                _ => base_brush,
+            };
             let effective = r
                 .style
                 .color
                 .as_ref()
-                .map(|c| c.resolve(palette))
-                .unwrap_or(base_brush);
+                .map(|c| c.resolve_against(palette, span_backdrop(r)))
+                .unwrap_or(inherited);
             effective == gr_brush
         };
         let has_decoration = |r: &&InlineRun| -> bool {
@@ -387,7 +411,7 @@ fn emit_line_glyphs(
                         crate::primitives::rect(rect)
                     };
                     if let Some(bg) = &d.background {
-                        let c = bg.resolve(palette);
+                        let c = bg.resolve_against(palette, backdrop);
                         scene.fill(
                             crate::path::FillRule::NonZero,
                             final_transform,
@@ -489,7 +513,7 @@ fn emit_line_glyphs(
                 return None;
             }
             Some((
-                Brush::Solid(color.resolve(palette)),
+                Brush::Solid(color.resolve_against(palette, span_backdrop(inl))),
                 crate::stroke::Stroke::new(w_px as f64),
             ))
         });
@@ -617,6 +641,8 @@ fn emit_marker(
             &[],
             palette,
             base_brush,
+            None,
+            bl.glyph_backdrop(palette),
             dpi,
             offsets,
             final_transform,

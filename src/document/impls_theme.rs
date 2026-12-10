@@ -316,6 +316,13 @@ impl_codec! {
         text_path,
         image,
         marker_outline_pt,
+        s9,
+        ribbon_s9,
+        catmull_rom,
+        ribbon_catmull_rom,
+        polygon_bspline,
+        polygon_s9,
+        polygon_catmull_rom,
     }
 }
 
@@ -675,6 +682,13 @@ impl_codec! {
         text_path,
         image,
         marker_outline_pt,
+        s9,
+        ribbon_s9,
+        catmull_rom,
+        ribbon_catmull_rom,
+        polygon_bspline,
+        polygon_s9,
+        polygon_catmull_rom,
     }
 
     record TableCellThemePart { text, background, padding }

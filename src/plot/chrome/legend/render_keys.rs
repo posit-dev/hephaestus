@@ -766,6 +766,8 @@ fn text_key_rich(
         sheet,
         palette: crate::text::rich::RichKey::shared_palette(palette),
         fill,
+        backdrop: None,
+        base_color: None,
         images: Arc::clone(images),
     })
 }

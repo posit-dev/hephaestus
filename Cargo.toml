@@ -193,11 +193,11 @@ thiserror = "2"
 # algorithms, and colorspace-aware interpolation. Re-exported as
 # `hephaestus::scales` and `hephaestus::color`; the `geom-*` and datetime
 # feature gates above forward to it.
-zygos = "0.5"
+zygos = "0.5.1"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
-# font-description types), re-exported through `style_vocab`. The theme
-# tree itself moves here as the extraction proceeds.
-agalma = "0.1"
+# font-description types) and the theme tree, re-exported through
+# `plot::theme` and `text::rich`.
+agalma = { version = "0.1", path = "../agalma" }
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -489,6 +489,18 @@ name = "ribbon_bspline"
 required-features = ["vello", "png"]
 
 [[example]]
+name = "catmull_rom"
+required-features = ["vello", "png"]
+
+[[example]]
+name = "s9"
+required-features = ["vello", "png"]
+
+[[example]]
+name = "polygon_spline"
+required-features = ["vello", "png"]
+
+[[example]]
 name = "chord_diagram"
 required-features = ["vello", "png"]
 
@@ -748,3 +760,4 @@ required-features = ["document", "svg"]
 [[example]]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
+

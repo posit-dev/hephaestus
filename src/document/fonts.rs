@@ -431,6 +431,8 @@ fn collect_cell_aesthetic_families(
                 Some(scale) => scale.map(v),
                 None => continue,
             },
+            // A themed binding is a color; it can't name a font.
+            CellAesthetic::Themed(_) => continue,
         };
         let Some(family) = mapped.as_str() else {
             continue;

@@ -983,6 +983,151 @@ fn a_scaled_fill_maps_the_value_through_the_registry() {
 }
 
 #[test]
+fn the_default_text_color_flips_with_the_cell_fill() {
+    use TableCellKind::*;
+    // No theme edit, no per-cell binding: the concrete default text
+    // color is the ink/paper contrast, measured against the cell fill.
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary").cells([
+        cell(Body { row: 0 }, 0, 0, "light").fixed(
+            TableCellAesthetic::Fill,
+            hephaestus::color::rgb(1.0, 1.0, 1.0),
+        ),
+        cell(Body { row: 1 }, 1, 0, "dark").fixed(
+            TableCellAesthetic::Fill,
+            hephaestus::color::rgb(0.0, 0.0, 0.0),
+        ),
+    ]);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 500, 300);
+    let colors: Vec<hephaestus::color::Color> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) => match &run.brush {
+                hephaestus::brush::Brush::Solid(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            hephaestus::color::rgb(0.0, 0.0, 0.0),
+            hephaestus::color::rgb(1.0, 1.0, 1.0)
+        ],
+        "ink on the white cell, paper on the black one"
+    );
+}
+
+#[test]
+fn a_contrast_text_color_flips_with_the_scaled_fill() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary").cells([
+        cell(Body { row: 0 }, 0, 0, "light").scaled(TableCellAesthetic::Fill, 0.0_f64, "shade"),
+        cell(Body { row: 1 }, 1, 0, "dark").scaled(TableCellAesthetic::Fill, 10.0_f64, "shade"),
+    ]);
+    let mut view = PlotComposition::new(&comp())
+        .add_scale(
+            "shade",
+            hephaestus::plot::scale::continuous(0.0..=10.0).range_colors([
+                hephaestus::color::rgb(1.0, 1.0, 1.0),
+                hephaestus::color::rgb(0.0, 0.0, 0.0),
+            ]),
+        )
+        .with_table(table);
+    view.update_theme(|theme| {
+        theme.table.body.all.text = Element::Set(hephaestus::plot::theme::TextElement {
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
+            ..Default::default()
+        });
+    });
+    let ops = draw_calls(&mut view, 500, 300);
+    let colors: Vec<hephaestus::color::Color> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) => match &run.brush {
+                hephaestus::brush::Brush::Solid(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            hephaestus::color::rgb(0.0, 0.0, 0.0),
+            hephaestus::color::rgb(1.0, 1.0, 1.0)
+        ],
+        "ink on the white cell, paper on the black one"
+    );
+}
+
+#[test]
+fn a_themed_binding_carries_a_contrast_color_per_cell() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary").cells([
+        cell(Body { row: 0 }, 0, 0, "dark")
+            .fixed(
+                TableCellAesthetic::Fill,
+                hephaestus::color::rgb(0.0, 0.0, 0.0),
+            )
+            .themed(
+                TableCellAesthetic::Color,
+                ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper),
+            ),
+        cell(Body { row: 1 }, 1, 0, "light")
+            .fixed(
+                TableCellAesthetic::Fill,
+                hephaestus::color::rgb(1.0, 1.0, 1.0),
+            )
+            .themed(
+                TableCellAesthetic::Color,
+                ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper),
+            ),
+    ]);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 500, 300);
+    let colors: Vec<hephaestus::color::Color> = ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::DrawGlyphs(run) => match &run.brush {
+                hephaestus::brush::Brush::Solid(c) => Some(*c),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        colors,
+        vec![
+            hephaestus::color::rgb(1.0, 1.0, 1.0),
+            hephaestus::color::rgb(0.0, 0.0, 0.0)
+        ],
+        "paper text on the black cell, ink on the white one"
+    );
+}
+
+#[test]
+fn a_themed_binding_on_a_non_color_aesthetic_applies_nothing() {
+    use TableCellKind::*;
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let table = Table::new(&comp(), "summary").cells([cell(Body { row: 0 }, 0, 0, "plain")
+        .themed(TableCellAesthetic::TextSize, ThemeColor::Accent)]);
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    let ops = draw_calls(&mut view, 500, 300);
+    // The cell still renders its text, at the theme's default size —
+    // the misplaced binding contributes nothing rather than erroring.
+    let runs = ops
+        .iter()
+        .filter(|op| matches!(op, Op::DrawGlyphs(_)))
+        .count();
+    assert_eq!(runs, 1);
+}
+
+#[test]
 fn a_scaled_color_recolors_the_cells_text() {
     use TableCellKind::*;
     let comp = || beside(Patch::new("summary"), Patch::new("spare"));

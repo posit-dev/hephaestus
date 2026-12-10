@@ -27,8 +27,6 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 [[package]]
 name = "agalma"
 version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf3ccbaccfc3ac48967b2880cd9dfd9213a9942726a1418f2637e4850bf1af67"
 dependencies = [
  "kurbo",
  "serde_yaml",
@@ -4183,9 +4181,9 @@ dependencies = [
 
 [[package]]
 name = "zygos"
-version = "0.5.0"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "97e2e0b6594104cfe267f438c9c4e49974e2d0110fbbe492067f6b9293e2da80"
+checksum = "5e88a4ed2edf616c37ec8ed9b7e07d7a151b723892e7512e75ebcfa339a11439"
 dependencies = [
  "chrono",
  "jiff",

@@ -179,7 +179,10 @@ impl PolygonGeom {
 
 /// Bucket rows first by mark (key value), then within each mark bucket
 /// by ring value. Order is first-appearance order at both levels.
-fn build_marks_from_columns(keys: &DataColumn, ring_ch: Option<&Channel>) -> Vec<PolygonMarkSlot> {
+pub(crate) fn build_marks_from_columns(
+    keys: &DataColumn,
+    ring_ch: Option<&Channel>,
+) -> Vec<PolygonMarkSlot> {
     let ring_data = match ring_ch {
         Some(Channel::Data(col)) | Some(Channel::RawData(col)) => Some(col),
         _ => None, // unset OR constant → all rows in one ring

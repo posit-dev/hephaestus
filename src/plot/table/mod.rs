@@ -66,7 +66,8 @@ use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::plot::chrome::root_text_pt;
 use crate::plot::chrome::text::{
-    chrome_rich_run, rich_chrome_for, text_outline_from, text_style_from, RichChrome,
+    chrome_rich_run, rich_chrome_for, rich_chrome_for_against, text_outline_from,
+    text_outline_from_against, text_style_from, RichChrome,
 };
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
@@ -2162,6 +2163,14 @@ pub enum CellAesthetic {
     /// ties it to the text — one cell can carry a row-mate's value, or
     /// every cell of a row the same one.
     Scaled(Value, String),
+    /// A palette-relative [`ThemeColor`] set directly — the one binding
+    /// that can carry a [`ThemeColor::Contrast`], so a cell's text (or
+    /// fill) can pick its color against the cell's own backdrop. A
+    /// contrast on `Fill` itself resolves against the palette's
+    /// `paper` — the cell's own fill is the deepest backdrop the
+    /// resolution knows about. Only the color aesthetics take a themed
+    /// binding; one set on any other aesthetic contributes nothing.
+    Themed(ThemeColor),
 }
 
 /// Resolve a family name to a one-entry [`FontFamilyEntry`] chain:
@@ -2360,11 +2369,25 @@ impl TableCell {
         self
     }
 
+    /// Set one of the cell's color aesthetics to a palette-relative
+    /// [`ThemeColor`]. The contrast-driven case:
+    /// `.themed(TableCellAesthetic::Color, ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper))`
+    /// keeps the cell's text legible over its own — possibly scaled —
+    /// fill. A themed binding on a non-color aesthetic applies
+    /// nothing, the same as a wrongly-shaped value.
+    pub fn themed(mut self, aesthetic: TableCellAesthetic, color: ThemeColor) -> Self {
+        self.aesthetics
+            .push((aesthetic, CellAesthetic::Themed(color)));
+        self
+    }
+
     /// The cell's aesthetics as one [`TableCellTheme`] layer: fixed
-    /// values as given, scaled ones mapped through the registry. A
-    /// scaled binding whose scale name isn't registered — or any
-    /// binding whose value has the wrong shape for the aesthetic —
-    /// contributes nothing, the same as an unresolvable geom channel.
+    /// values as given, scaled ones mapped through the registry,
+    /// themed ones straight into their color slot. A scaled binding
+    /// whose scale name isn't registered — or any binding whose value
+    /// has the wrong shape for the aesthetic, a themed binding on a
+    /// non-color aesthetic included — contributes nothing, the same
+    /// as an unresolvable geom channel.
     fn aesthetics_override(
         &self,
         registry: &crate::plot::scale::ScaleRegistry,
@@ -2376,12 +2399,39 @@ impl TableCell {
         let mut background = RectElement::default();
         let mut any = false;
         for (aesthetic, cell_value) in &self.aesthetics {
+            // A themed binding speaks palette colors directly, so it
+            // bypasses the `Value` machinery — and only the color
+            // aesthetics have a `ThemeColor` slot to receive it.
+            if let CellAesthetic::Themed(tc) = cell_value {
+                let applied = match aesthetic {
+                    TableCellAesthetic::Fill => {
+                        background.fill = Some(tc.clone());
+                        true
+                    }
+                    TableCellAesthetic::BorderColor => {
+                        background.color = Some(tc.clone());
+                        true
+                    }
+                    TableCellAesthetic::Color => {
+                        text.color = Some(tc.clone());
+                        true
+                    }
+                    TableCellAesthetic::TextOutlineColor => {
+                        text.text_stroke = Some(tc.clone());
+                        true
+                    }
+                    _ => false,
+                };
+                any |= applied;
+                continue;
+            }
             let mapped = match cell_value {
                 CellAesthetic::Fixed(v) => v.clone(),
                 CellAesthetic::Scaled(v, name) => match registry.get(name) {
                     Some(scale) => scale.map(v),
                     None => continue,
                 },
+                CellAesthetic::Themed(_) => unreachable!("handled above"),
             };
             let applied = match aesthetic {
                 TableCellAesthetic::Fill => mapped.as_color().map(|c| {
@@ -2538,24 +2588,35 @@ impl TableCell {
             .or(el.align)
             .expect("text_concrete_defaults sets align");
         let valign = el.valign.expect("text_concrete_defaults sets valign");
-        let style = text_style_from(
-            &el,
-            root_pt,
-            crate::plot::theme::LengthAnchors::from_theme(theme),
-        );
-        let color = el
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let style = text_style_from(&el, root_pt, anchors);
+        // The fill the draw pass paints under this cell, cascaded the
+        // same way — the backdrop a `Contrast` text color or outline
+        // measures itself against. A cell without a fill measures
+        // against the palette's `paper`, whatever actually sits behind
+        // it.
+        let fill_color = background.as_ref().and_then(|bg| {
+            bg.cascade(&rect_concrete_defaults())
+                .fill
+                .map(|f| f.resolve(&theme.palette))
+        });
+        let color_tc = el
             .color
             .clone()
             .or_else(|| text_concrete_defaults().color.clone())
-            .expect("text_concrete_defaults sets color")
-            .resolve(&theme.palette);
-        let outline = text_outline_from(
-            &el,
-            &theme.palette,
-            dpi,
-            crate::plot::theme::LengthAnchors::from_theme(theme),
-        );
-        let rich = rich_chrome_for(&el, theme, dpi, images);
+            .expect("text_concrete_defaults sets color");
+        let color = match fill_color {
+            Some(bg) => color_tc.resolve_against(&theme.palette, bg),
+            None => color_tc.resolve(&theme.palette),
+        };
+        let outline = match fill_color {
+            Some(bg) => text_outline_from_against(&el, &theme.palette, bg, dpi, anchors),
+            None => text_outline_from(&el, &theme.palette, dpi, anchors),
+        };
+        let rich = match fill_color {
+            Some(bg) => rich_chrome_for_against(&el, theme, bg, dpi, images),
+            None => rich_chrome_for(&el, theme, dpi, images),
+        };
         StyledCell {
             kind: self.kind,
             row: self.row,

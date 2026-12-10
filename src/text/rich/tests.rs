@@ -1641,3 +1641,165 @@ fn an_hr_still_stretches_to_the_surrounding_column() {
     let text = make("word");
     assert_eq!(with_text.natural_width(), text.natural_width());
 }
+
+#[test]
+fn a_contrast_span_color_flips_with_the_run_backdrop() {
+    use agalma::palette::ThemeColor;
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "flip",
+        StyleDelta {
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
+            ..StyleDelta::empty()
+        },
+    );
+    let shape_with = |backdrop: Color| {
+        RichTextRun::new_with_backdrop(
+            "{.flip word}",
+            &base_style(),
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &sheet,
+            &palette(),
+            Some(backdrop),
+            96.0,
+            super::run::RichTextWidth::Natural,
+            crate::image_registry::ImageRegistry::shared_empty(),
+        )
+    };
+    let ink_on_white = glyph_colors(&draw(&shape_with(Color::from_rgba8(255, 255, 255, 255))));
+    let paper_on_black = glyph_colors(&draw(&shape_with(Color::from_rgba8(0, 0, 0, 255))));
+    assert_eq!(
+        ink_on_white,
+        vec![Color::from_rgba8(0, 0, 0, 255)],
+        "ink against a white backdrop"
+    );
+    assert_eq!(
+        paper_on_black,
+        vec![Color::from_rgba8(255, 255, 255, 255)],
+        "paper against a black backdrop"
+    );
+}
+
+#[test]
+fn a_contrast_span_color_flips_with_its_own_background() {
+    use agalma::palette::ThemeColor;
+    // The span's chip background — not the run's backdrop — is the
+    // innermost thing behind its glyphs.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        StyleDelta {
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new_with_backdrop(
+        "{.chip word}",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        None,
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    assert_eq!(
+        glyph_colors(&draw(&run)),
+        vec![Color::from_rgba8(255, 255, 255, 255)],
+        "paper on the black chip, over a white run backdrop"
+    );
+}
+
+/// Every solid brush the glyph runs paint with, deduplicated.
+fn glyph_colors(scene: &RecordingScene) -> Vec<Color> {
+    let mut colors: Vec<Color> = Vec::new();
+    for op in &scene.ops {
+        if let Op::DrawGlyphs(gr) = op {
+            if let Brush::Solid(c) = &gr.brush {
+                if !colors.contains(c) {
+                    colors.push(*c);
+                }
+            }
+        }
+    }
+    colors
+}
+
+#[test]
+fn an_unset_color_flips_with_a_dark_span_background() {
+    use agalma::palette::ThemeColor;
+    // No `color` on the span: the inherited base color re-resolves
+    // against the chip, without the stylesheet opting in.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        StyleDelta {
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let base_color = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+    let run = RichTextRun::new_with_backdrop(
+        "{.chip word} plain",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        Some(base_color),
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    let mut colors = glyph_colors(&draw(&run));
+    colors.sort_by(|a, b| a.components[0].partial_cmp(&b.components[0]).unwrap());
+    assert_eq!(
+        colors,
+        vec![
+            Color::from_rgba8(0, 0, 0, 255),
+            Color::from_rgba8(255, 255, 255, 255)
+        ],
+        "paper on the black chip, ink for the plain text"
+    );
+}
+
+#[test]
+fn an_unset_color_flips_with_a_dark_block_background() {
+    use agalma::palette::ThemeColor;
+    // A fenced div with a dark background flips its whole body.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "darkbox",
+        StyleDelta {
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let base_color = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+    let run = RichTextRun::new_with_backdrop(
+        ":::darkbox\ninside\n:::\n\noutside",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        Some(base_color),
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    let mut colors = glyph_colors(&draw(&run));
+    colors.sort_by(|a, b| a.components[0].partial_cmp(&b.components[0]).unwrap());
+    assert_eq!(
+        colors,
+        vec![
+            Color::from_rgba8(0, 0, 0, 255),
+            Color::from_rgba8(255, 255, 255, 255)
+        ],
+        "paper inside the dark div, ink outside it"
+    );
+}

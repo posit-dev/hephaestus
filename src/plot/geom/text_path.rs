@@ -633,6 +633,8 @@ impl Geom for TextPathGeom {
                     &text,
                     &style,
                     fill_color,
+                    None,
+                    None,
                     rich_sheet,
                     &ctx.theme.palette,
                     ctx.dpi,
