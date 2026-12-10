@@ -721,7 +721,7 @@ fn draw_gradient_bar(
         // rect-key default a discrete key would use, so a colorbar
         // never paints a colour the palette doesn't own.
         let fallback = || {
-            geom.rect
+            geom.polygon
                 .fill
                 .as_ref()
                 .map(|c| c.resolve(palette))

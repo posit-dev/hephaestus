@@ -292,7 +292,7 @@ fn draw_one_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let Some(mut spec) = resolve_outline_spec(
         ctx,
-        family.curve_theme(ctx.theme).into(),
+        super::spline_family::curve_theme(ctx.theme).into(),
         &outline_ch,
         &outline_sc,
         fill,
@@ -475,6 +475,7 @@ fn draw_one_mark(
                 ctx.theme
                     .plot
                     .geom
+                    .point
                     .marker_outline_pt
                     .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             );
@@ -493,6 +494,7 @@ fn draw_one_mark(
         ctx.theme
             .plot
             .geom
+            .point
             .marker_outline_pt
             .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
         &sample_points,

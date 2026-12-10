@@ -76,7 +76,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.plot.geom.rect`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.polygon`.
 
 /// Default band offset for `"x"`: `-0.5` so the left edge sits at the
 /// band's left side on discrete x scales. No effect on continuous scales.
@@ -251,7 +251,7 @@ impl Geom for RectGeom {
             .theme
             .plot
             .geom
-            .rect
+            .polygon
             .fill
             .as_ref()
             .map(|tc| tc.resolve(&ctx.theme.palette));
@@ -259,16 +259,17 @@ impl Geom for RectGeom {
             .theme
             .plot
             .geom
-            .rect
+            .polygon
             .stroke
             .as_ref()
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let fixed_linetype = (!channel_varies_per_row(linetype_ch))
             .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
         let fixed_cap = (!channel_varies_per_row(cap_ch))
-            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.rect.cap));
-        let fixed_join = (!channel_varies_per_row(join_ch))
-            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.rect.join));
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.polygon.cap));
+        let fixed_join = (!channel_varies_per_row(join_ch)).then(|| {
+            resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.polygon.join)
+        });
 
         // Prepared position scales: transform constants resolved once per draw.
         let x_pos = PositionMap::new(x_scale);
@@ -370,7 +371,7 @@ impl Geom for RectGeom {
                 ctx.theme
                     .plot
                     .geom
-                    .rect
+                    .polygon
                     .linewidth_pt
                     .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
@@ -384,10 +385,10 @@ impl Geom for RectGeom {
             let dash_offset_pt =
                 resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
             let cap = fixed_cap.unwrap_or_else(|| {
-                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.rect.cap)
+                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.polygon.cap)
             });
             let join = fixed_join.unwrap_or_else(|| {
-                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.rect.join)
+                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.polygon.join)
             });
 
             // ── Build the path. ──
@@ -476,6 +477,7 @@ impl Geom for RectGeom {
                     ctx.theme
                         .plot
                         .geom
+                        .point
                         .marker_outline_pt
                         .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     ctx.dpi,
@@ -822,8 +824,8 @@ mod tests {
     fn no_fill_no_stroke_emits_nothing() {
         // Colour defaults cleared: the channel-or-nothing semantic.
         let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.rect.fill = None;
-        theme.plot.geom.rect.stroke = None;
+        theme.plot.geom.polygon.fill = None;
+        theme.plot.geom.polygon.stroke = None;
         let g = RectGeom::builder()
             .set("x", vec![0.1_f64])
             .set("y", vec![0.1_f64])

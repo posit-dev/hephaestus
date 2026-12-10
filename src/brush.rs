@@ -43,7 +43,13 @@ pub fn bind_pattern(pattern: &FillPattern, foreground: &Brush, background: &Brus
 }
 
 /// Image sampling mode used when an image brush is scaled or rotated.
-/// Restricted to the intersection of Vello and Blend2D capabilities;
-/// defined in `agalma` (the theme's image defaults name it) and
-/// re-exported here.
-pub use agalma::style::Sampling;
+/// Restricted to the intersection of rasterizer capabilities — Vello
+/// and Blend2D both implement exactly these two modes natively
+/// (peniko itself exposes Low/Medium/High).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sampling {
+    /// Nearest-neighbour sampling — crisp pixels, no filtering.
+    Nearest,
+    /// Bilinear filtering.
+    Bilinear,
+}

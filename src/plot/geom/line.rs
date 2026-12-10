@@ -751,6 +751,7 @@ fn draw_one_mark(
                         ctx.theme
                             .plot
                             .geom
+                            .point
                             .marker_outline_pt
                             .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     );
@@ -790,6 +791,7 @@ fn draw_one_mark(
                     ctx.theme
                         .plot
                         .geom
+                        .point
                         .marker_outline_pt
                         .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     pts,

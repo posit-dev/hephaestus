@@ -473,6 +473,7 @@ pub(crate) fn draw_polygon_fill_and_stroke(
             ctx.theme
                 .plot
                 .geom
+                .point
                 .marker_outline_pt
                 .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             ctx.dpi,

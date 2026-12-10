@@ -192,7 +192,7 @@ fn draw_one_mark(
     mark: &MarkSlot,
     cache_slot: &mut RibbonSolveSlot,
 ) {
-    let theme = family.ribbon_theme(ctx.theme);
+    let theme = super::spline_family::shape_theme(ctx.theme);
     let RibbonSplineDrawCtx {
         orientation,
         x_col,
@@ -617,6 +617,7 @@ fn draw_one_mark(
             ctx.theme
                 .plot
                 .geom
+                .point
                 .marker_outline_pt
                 .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_a_pts,
@@ -631,6 +632,7 @@ fn draw_one_mark(
             ctx.theme
                 .plot
                 .geom
+                .point
                 .marker_outline_pt
                 .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_b_pts,
@@ -1445,13 +1447,8 @@ mod tests {
         for family in FAMILIES {
             // Colour defaults cleared: the channel-or-nothing semantic.
             let mut theme = crate::plot::theme::Theme::default();
-            let defaults = match family {
-                SplineFamily::BSpline => &mut theme.plot.geom.ribbon_bspline,
-                SplineFamily::S9 => &mut theme.plot.geom.ribbon_s9,
-                SplineFamily::CatmullRom => &mut theme.plot.geom.ribbon_catmull_rom,
-            };
-            defaults.fill = None;
-            defaults.stroke = None;
+            theme.plot.geom.polygon.fill = None;
+            theme.plot.geom.polygon.stroke = None;
             let mut g = build_ribbon!(family, |b| b
                 .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
                 .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))

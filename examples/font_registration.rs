@@ -125,9 +125,8 @@ fn apply_family_to_theme(theme: &mut hephaestus::plot::theme::Theme, family: &st
     theme.text.font.family = Some(vec![hephaestus::text::FontFamilyEntry::Named(
         family.to_string(),
     )]);
-    // Geom defaults — text geoms read theme.plot.geom.text.family on the
-    // hot path through scales; this example sets the family directly
-    // on each geom too, so the global theme update is a belt-and-
-    // braces redundancy that also covers axis / legend / title text.
-    let _ = hephaestus::plot::theme::FontSpec::default();
+    // The root text element reaches every text slot — geoms read it
+    // through the font map's cascade, chrome directly — so setting the
+    // family here covers the whole figure; the example also sets it
+    // directly on each geom as a belt-and-braces redundancy.
 }

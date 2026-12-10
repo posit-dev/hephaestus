@@ -46,7 +46,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.plot.geom.segment`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.line`.
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
@@ -232,17 +232,16 @@ impl Geom for SegmentGeom {
             .theme
             .plot
             .geom
-            .segment
+            .line
             .stroke
             .as_ref()
             .map(|tc| tc.resolve(&ctx.theme.palette));
         let fixed_linetype = (!channel_varies_per_row(linetype_ch))
             .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
         let fixed_cap = (!channel_varies_per_row(cap_ch))
-            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.segment.cap));
-        let fixed_join = (!channel_varies_per_row(join_ch)).then(|| {
-            resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.segment.join)
-        });
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.line.cap));
+        let fixed_join = (!channel_varies_per_row(join_ch))
+            .then(|| resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.line.join));
         let fixed_start_name = (!channel_varies_per_row(start_marker_ch)).then(|| {
             resolve_str_channel_or(start_marker_ch, start_marker_scale, 0, "").into_owned()
         });
@@ -310,7 +309,7 @@ impl Geom for SegmentGeom {
                 ctx.theme
                     .plot
                     .geom
-                    .segment
+                    .line
                     .linewidth_pt
                     .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
@@ -325,10 +324,10 @@ impl Geom for SegmentGeom {
             let dash_offset_pt =
                 resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
             let cap = fixed_cap.unwrap_or_else(|| {
-                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.segment.cap)
+                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.line.cap)
             });
             let join = fixed_join.unwrap_or_else(|| {
-                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.segment.join)
+                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.line.join)
             });
 
             // Endpoint-marker constants. Resolved BEFORE the clip
@@ -493,6 +492,7 @@ impl Geom for SegmentGeom {
                 ctx.theme
                     .plot
                     .geom
+                    .point
                     .marker_outline_pt
                     .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                 ctx.dpi,
@@ -668,7 +668,7 @@ mod tests {
     fn no_stroke_emits_nothing() {
         // Stroke default cleared: the channel-or-nothing semantic.
         let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.segment.stroke = None;
+        theme.plot.geom.line.stroke = None;
         let g = SegmentGeom::builder()
             .set("x", vec![0.1_f64])
             .set("y", vec![0.1_f64])

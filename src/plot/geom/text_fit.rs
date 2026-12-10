@@ -23,7 +23,9 @@
 //!   band-fraction offsets. All default to `0.0`.
 //! - `"text"` — string content (required).
 //! - `"family"`, `"weight"`, `"italic"` — font style (no `"size"`
-//!   channel; the geom computes it).
+//!   channel; the geom computes it). Unbound rows read the theme's
+//!   font map (`theme.plot.geom.text.font` over `theme.text.font`),
+//!   as `TextGeom` does.
 //! - `"tracking"` — letter spacing in 1/1000 em (`20.0` = `0.02 em`),
 //!   so it stays proportional as the fit scales the text.
 //! - `"underline"`, `"strikethrough"` — booleans.
@@ -31,7 +33,7 @@
 //!   thickness in pt, drawn behind the fill. A relative linewidth
 //!   (`rel(f)`) multiplies the maximum font size (the fitted size is
 //!   unknown until after the fit).
-//! - `"markdown"` — boolean; defaults to `theme.plot.geom.text_fit.markdown`.
+//! - `"markdown"` — boolean; defaults to `theme.plot.geom.text.markdown`.
 //!   When true the label is read as marquee-flavoured markdown and
 //!   shaped through
 //!   [`crate::text::rich`], and the fit measures that layout — block
@@ -83,7 +85,6 @@ use crate::geometry::{Affine, Point, Rect};
 use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::plot::theme::HAlign;
-use crate::plot::value::Value;
 use crate::primitives::{rect as rect_path, rounded_rect};
 use crate::scene::SceneBuilder;
 use crate::stroke::{Cap, Join, Stroke};
@@ -95,8 +96,9 @@ use crate::text::{draw_text, TextRun, TextStyle};
 
 use super::resolve::{
     override_alpha, pt_to_px, resolve_angle_channel, resolve_bool_channel_or,
-    resolve_color_channel, resolve_color_channel_or_theme, resolve_len_channel_or,
-    resolve_number_channel, resolve_number_channel_or, resolve_pick_id, PositionMap,
+    resolve_bool_or_italic_string, resolve_color_channel, resolve_color_channel_or_theme,
+    resolve_len_channel_or, resolve_number_channel, resolve_number_channel_or, resolve_pick_id,
+    PositionMap,
 };
 use super::rich::{panel_space_transform, OutlineSheets};
 use super::state::{
@@ -106,8 +108,13 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (min/max font, weight, bg linewidth) live on
-// `theme.plot.geom.text_fit` and are read via `ctx.theme.plot.geom.text_fit.*`.
+// Style defaults shared with the other text marks (font map, fill, bg
+// linewidth, markdown) live on `theme.plot.geom.text`, the text archetype.
+// The fit bounds are this geom's own search window, so they stay constants.
+/// Lower bound of the fit search when no `"min_font"` channel is bound.
+const DEFAULT_MIN_FONT_PT: f64 = 6.0;
+/// Upper bound of the fit search when no `"max_font"` channel is bound.
+const DEFAULT_MAX_FONT_PT: f64 = 96.0;
 /// Binary-search iteration count. At `[6, 96]` bounds the final font
 /// size is within `(96 - 6) / 2^4 ≈ 5.6` pt of optimum — fine for
 /// fitting visible text. Tighter bounds via `min_font_size` /
@@ -462,12 +469,17 @@ impl Geom for TextFitGeom {
         let angle_ch = channels.get("angle");
         let pick_id_ch = channels.get("pick_id");
 
+        // The archetype's font spec cascaded over the root text font:
+        // a field the geom theme leaves unpinned inherits the
+        // figure-wide face, weight, width, slant and OpenType axes.
+        let font_spec = ctx.theme.text.font.cascade(&ctx.theme.plot.geom.text.font);
+
         // Loop-invariant theme colour fallbacks.
         let fill_theme = ctx
             .theme
             .plot
             .geom
-            .text_fit
+            .text
             .fill
             .as_ref()
             .map(|tc| tc.resolve(&ctx.theme.palette));
@@ -475,7 +487,7 @@ impl Geom for TextFitGeom {
             .theme
             .plot
             .geom
-            .text_fit
+            .text
             .text_stroke
             .as_ref()
             .map(|tc| tc.resolve(&ctx.theme.palette));
@@ -543,59 +555,39 @@ impl Geom for TextFitGeom {
             // ── Font style (size will be computed by the fit). ──
             let weight = resolve_number_channel(weight_ch, weight_scale, i)
                 .map(|w| (w.round() as i64).clamp(1, 1000) as u16)
-                .unwrap_or(
-                    ctx.theme
-                        .plot
-                        .geom
-                        .text_fit
+                .unwrap_or_else(|| {
+                    font_spec
                         .weight
-                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT),
-                );
+                        .map(|w| w.0)
+                        .unwrap_or(crate::plot::theme::DEFAULT_GEOM_FONT_WEIGHT)
+                });
             let italic = resolve_bool_or_italic_string(italic_ch, italic_scale, i);
             let family = resolve_str_channel(family_ch, family_scale, i);
             let tracking = resolve_number_channel_or(
                 tracking_ch,
                 tracking_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.tracking,
+                ctx.theme.plot.geom.text.tracking,
             ) as f32;
             let underline = resolve_bool_channel_or(
                 underline_ch,
                 underline_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.underline,
+                ctx.theme.plot.geom.text.underline,
             );
             let strikethrough = resolve_bool_channel_or(
                 strikethrough_ch,
                 strikethrough_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.strikethrough,
+                ctx.theme.plot.geom.text.strikethrough,
             );
 
-            let min_pt = resolve_number_channel_or(
-                min_font_ch,
-                min_font_scale,
-                i,
-                ctx.theme
-                    .plot
-                    .geom
-                    .text_fit
-                    .min_font_pt
-                    .unwrap_or(crate::plot::theme::DEFAULT_MIN_FONT_PT),
-            )
-            .max(0.5);
-            let max_pt = resolve_number_channel_or(
-                max_font_ch,
-                max_font_scale,
-                i,
-                ctx.theme
-                    .plot
-                    .geom
-                    .text_fit
-                    .max_font_pt
-                    .unwrap_or(crate::plot::theme::DEFAULT_MAX_FONT_PT),
-            )
-            .max(min_pt);
+            let min_pt =
+                resolve_number_channel_or(min_font_ch, min_font_scale, i, DEFAULT_MIN_FONT_PT)
+                    .max(0.5);
+            let max_pt =
+                resolve_number_channel_or(max_font_ch, max_font_scale, i, DEFAULT_MAX_FONT_PT)
+                    .max(min_pt);
             let min_pt_f32 = min_pt as f32;
             let max_pt_f32 = max_pt as f32;
 
@@ -612,7 +604,7 @@ impl Geom for TextFitGeom {
                 markdown_ch,
                 markdown_scale,
                 i,
-                ctx.theme.plot.geom.text_fit.markdown,
+                ctx.theme.plot.geom.text.markdown,
             );
             let fill_color = override_alpha(
                 resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
@@ -635,7 +627,7 @@ impl Geom for TextFitGeom {
                 ctx.theme
                     .plot
                     .geom
-                    .text_fit
+                    .text
                     .text_linewidth_pt
                     .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
@@ -646,14 +638,20 @@ impl Geom for TextFitGeom {
                 Arc::clone(rich_sheet)
             };
 
-            // ── Binary-search the font size. ──
+            // ── Binary-search the font size. The font spec goes on
+            //    first, so the channels — including an explicit
+            //    upright `"italic" = false` — win over every themed
+            //    axis. ──
             let make_style = |size_pt: f32| {
-                let mut s = TextStyle::new(size_pt)
-                    .weight(weight)
-                    .italic(italic)
-                    .tracking(tracking)
-                    .underline(underline)
-                    .strikethrough(strikethrough);
+                let mut s =
+                    crate::plot::theme::apply_font_spec(TextStyle::new(size_pt), &font_spec)
+                        .weight(weight)
+                        .tracking(tracking)
+                        .underline(underline)
+                        .strikethrough(strikethrough);
+                if let Some(italic) = italic {
+                    s = s.italic(italic);
+                }
                 if let Some(f) = &family {
                     s = s.family(f);
                 }
@@ -831,7 +829,7 @@ impl Geom for TextFitGeom {
                             ctx.theme
                                 .plot
                                 .geom
-                                .text_fit
+                                .text
                                 .bg_linewidth_pt
                                 .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
                         );
@@ -911,29 +909,6 @@ fn resolve_str_channel(
     mapped.as_str().map(str::to_owned)
 }
 
-fn resolve_bool_or_italic_string(
-    channel: Option<&Channel>,
-    scale: Option<&crate::plot::scale::Scale>,
-    i: usize,
-) -> bool {
-    let (raw, bypass) = match channel {
-        None => return false,
-        Some(Channel::Constant(v)) => (v.clone(), false),
-        Some(Channel::Data(col)) => (col.get(i), false),
-        Some(Channel::RawConstant(v)) => (v.clone(), true),
-        Some(Channel::RawData(col)) => (col.get(i), true),
-    };
-    let mapped = match (bypass, scale) {
-        (true, _) | (false, None) => raw,
-        (false, Some(s)) => s.map(&raw),
-    };
-    match mapped {
-        Value::Bool(b) => b,
-        Value::String(s) => matches!(&*s, "italic" | "oblique"),
-        _ => false,
-    }
-}
-
 fn resolve_justify_x(
     channel: Option<&Channel>,
     scale: Option<&crate::plot::scale::Scale>,
@@ -978,6 +953,7 @@ mod tests {
     use super::*;
     use crate::color::Color;
     use crate::plot::geom::DirectScaleResolver;
+    use crate::plot::value::Value;
     use crate::scene::recording::{Op, RecordingScene};
 
     fn shapes() -> crate::shape::ShapeRegistry {
@@ -1326,7 +1302,7 @@ mod tests {
         assert_eq!(glyph_count(&plain), 6);
 
         let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.text_fit.markdown = true;
+        theme.plot.geom.text.markdown = true;
         let mut rich = RecordingScene::default();
         g.draw(
             &mut rich,

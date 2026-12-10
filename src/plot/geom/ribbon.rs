@@ -483,7 +483,7 @@ fn draw_one_ribbon_mark(
             ctx.theme
                 .plot
                 .geom
-                .ribbon
+                .polygon
                 .fill
                 .as_ref()
                 .map(|tc| tc.resolve(&ctx.theme.palette)),
@@ -493,7 +493,7 @@ fn draw_one_ribbon_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let outline_a_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.plot.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.polygon).into(),
         &outline_a_ch,
         &outline_a_scales,
         ChannelBind::default(),
@@ -502,7 +502,7 @@ fn draw_one_ribbon_mark(
     );
     let outline_b_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.plot.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.polygon).into(),
         &outline_b_ch,
         &outline_b_scales,
         ChannelBind::default(),
@@ -809,6 +809,7 @@ fn draw_one_ribbon_mark(
             ctx.theme
                 .plot
                 .geom
+                .point
                 .marker_outline_pt
                 .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_a_pts,
@@ -823,6 +824,7 @@ fn draw_one_ribbon_mark(
             ctx.theme
                 .plot
                 .geom
+                .point
                 .marker_outline_pt
                 .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_b_pts,
@@ -1608,7 +1610,7 @@ mod tests {
         // two stroke ops (one per curve). Fill default cleared so the
         // count is marker stamps only.
         let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.ribbon.fill = None;
+        theme.plot.geom.polygon.fill = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
@@ -1661,8 +1663,8 @@ mod tests {
     fn no_fill_no_stroke_emits_nothing() {
         // Colour defaults cleared: the channel-or-nothing semantic.
         let mut theme = crate::plot::theme::Theme::default();
-        theme.plot.geom.ribbon.fill = None;
-        theme.plot.geom.ribbon.stroke = None;
+        theme.plot.geom.polygon.fill = None;
+        theme.plot.geom.polygon.stroke = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))

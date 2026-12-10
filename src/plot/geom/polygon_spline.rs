@@ -260,7 +260,7 @@ fn draw_one_mark(
     cache_slots: &mut Vec<SolveSlot>,
 ) {
     let panel = ctx.panel_rect;
-    let theme = family.polygon_theme(ctx.theme);
+    let theme = super::spline_family::shape_theme(ctx.theme);
     let SplinePolygonDrawCtx {
         x_col,
         y_col,
@@ -629,6 +629,7 @@ fn draw_one_mark(
                     ctx.theme
                         .plot
                         .geom
+                        .point
                         .marker_outline_pt
                         .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     &pts,

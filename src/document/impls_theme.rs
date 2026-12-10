@@ -25,15 +25,13 @@ use super::codec::{Decode, Reader};
 use super::codec::{Encode, Writer};
 #[cfg(feature = "document-read")]
 use super::DocumentError;
-use crate::brush::Sampling;
-use crate::plot::geom::ImageFit;
 use crate::plot::theme::{
     AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFeature, FontSpec,
-    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
-    LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
-    PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
-    TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
-    TextElement, TextFitDefaults, TextPathDefaults, Theme, ThemePart, TitleLocation,
+    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, KeyTheme, LegendTheme,
+    LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme, PlotThemePart,
+    PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided, TableCellTheme,
+    TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults, TextElement, TextFontClear,
+    Theme, ThemePart, TitleLocation,
 };
 use crate::plot::theme::{
     AlphaScaleDefaults, AlphaScaleDefaultsPart, ColorScaleDefaults, ColorScaleDefaultsPart,
@@ -42,11 +40,10 @@ use crate::plot::theme::{
     ShapeScaleDefaultsPart, SizeScaleDefaults, SizeScaleDefaultsPart,
 };
 use crate::plot::theme::{
-    AxisThemePart, BarThemePart, GeomThemePart, ImageDefaultsPart, KeyThemePart, LegendThemePart,
-    LineDefaultsPart, LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart,
-    RectElementClear, RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart,
-    TableHeadingPart, TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
-    TextFitDefaultsPart, TextPathDefaultsPart,
+    AxisThemePart, BarThemePart, GeomThemePart, KeyThemePart, LegendThemePart, LineDefaultsPart,
+    LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart, RectElementClear,
+    RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart, TableHeadingPart,
+    TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
 };
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
@@ -236,26 +233,21 @@ impl_codec! {
 // ─── Geom defaults ───────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum ImageFit {
-        0 => Stretch,
-        1 => Contain,
-        2 => Cover,
-    }
-
-    enum Sampling {
-        0 => Nearest,
-        1 => Bilinear,
-    }
-
-    record ImageDefaults { anchor_x, anchor_y, fit, sampling, opacity }
-
-    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt }
+    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
     record LineDefaults { stroke, linewidth_pt, cap, join }
     record ShapeDefaults { fill, stroke, linewidth_pt, cap, join }
 
+    enum TextFontClear {
+        0 => Font,
+        1 => Family,
+        2 => Weight,
+        3 => Width,
+        4 => Style,
+    }
+
     record TextDefaults {
         size_pt,
-        weight,
+        font,
         fill,
         anchor_x,
         anchor_y,
@@ -270,60 +262,7 @@ impl_codec! {
         markdown,
     }
 
-    record TextPathDefaults {
-        size_pt,
-        weight,
-        fill,
-        anchor_x,
-        anchor_y,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-
-    record TextFitDefaults {
-        min_font_pt,
-        max_font_pt,
-        weight,
-        fill,
-        bg_fill,
-        bg_stroke,
-        bg_linewidth_pt,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-
-    record GeomTheme {
-        point,
-        line,
-        segment,
-        polygon,
-        rect,
-        ellipse,
-        wedge,
-        bspline,
-        ribbon,
-        ribbon_bspline,
-        text,
-        text_fit,
-        text_path,
-        image,
-        marker_outline_pt,
-        s9,
-        ribbon_s9,
-        catmull_rom,
-        ribbon_catmull_rom,
-        polygon_bspline,
-        polygon_s9,
-        polygon_catmull_rom,
-    }
+    record GeomTheme { point, line, polygon, text }
 }
 
 // ─── Text styles ─────────────────────────────────────────────────────────────
@@ -618,12 +557,13 @@ impl_codec! {
     record BarThemePart { length, width, frame }
     record LegendThemePart { background, title, margin, padding, direction, axis, key, bar }
 
-    record PointDefaultsPart { size_pt, shape, fill, stroke, stroke_width_pt }
+    record PointDefaultsPart { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
     record LineDefaultsPart { stroke, linewidth_pt, cap, join }
     record ShapeDefaultsPart { fill, stroke, linewidth_pt, cap, join }
     record TextDefaultsPart {
         size_pt,
-        weight,
+        font,
+        font_clear,
         fill,
         anchor_x,
         anchor_y,
@@ -637,59 +577,7 @@ impl_codec! {
         text_linewidth_pt,
         markdown,
     }
-    record TextPathDefaultsPart {
-        size_pt,
-        weight,
-        fill,
-        anchor_x,
-        anchor_y,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-    record TextFitDefaultsPart {
-        min_font_pt,
-        max_font_pt,
-        weight,
-        fill,
-        bg_fill,
-        bg_stroke,
-        bg_linewidth_pt,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-    record ImageDefaultsPart { anchor_x, anchor_y, fit, sampling, opacity }
-    record GeomThemePart {
-        point,
-        line,
-        segment,
-        polygon,
-        rect,
-        ellipse,
-        wedge,
-        bspline,
-        ribbon,
-        ribbon_bspline,
-        text,
-        text_fit,
-        text_path,
-        image,
-        marker_outline_pt,
-        s9,
-        ribbon_s9,
-        catmull_rom,
-        ribbon_catmull_rom,
-        polygon_bspline,
-        polygon_s9,
-        polygon_catmull_rom,
-    }
+    record GeomThemePart { point, line, polygon, text }
 
     record TableCellThemePart { text, background, padding }
     record TableHeadingPart { all, spanner, column_label, stub_head }

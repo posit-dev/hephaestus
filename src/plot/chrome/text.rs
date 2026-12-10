@@ -159,7 +159,7 @@ pub(crate) fn text_style_from(
     parent_pt: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) -> crate::text::TextStyle {
-    use crate::plot::theme::{text_concrete_defaults, FontWidth, Length};
+    use crate::plot::theme::{text_concrete_defaults, Length};
     use crate::text::LineHeight;
     let defaults = text_concrete_defaults();
     let size_len = el.size_pt.or(defaults.size_pt).expect("size_pt default");
@@ -200,35 +200,7 @@ pub(crate) fn text_style_from(
         .or(defaults.strikethrough)
         .expect("strikethrough default");
     style = style.strikethrough(strikethrough);
-    if let Some(weight) = el.font.weight {
-        style = style.weight(weight.0);
-    }
-    if let Some(width) = el.font.width {
-        style = style.width(match width {
-            FontWidth::UltraCondensed => 0.5,
-            FontWidth::ExtraCondensed => 0.625,
-            FontWidth::Condensed => 0.75,
-            FontWidth::SemiCondensed => 0.875,
-            FontWidth::Normal => 1.0,
-            FontWidth::SemiExpanded => 1.125,
-            FontWidth::Expanded => 1.25,
-            FontWidth::ExtraExpanded => 1.5,
-            FontWidth::UltraExpanded => 2.0,
-        });
-    }
-    if let Some(font_style) = el.font.style {
-        style = style.style(font_style);
-    }
-    if let Some(family) = &el.font.family {
-        style = style.families(family.clone());
-    }
-    if !el.font.features.is_empty() {
-        style = style.features(el.font.features.clone());
-    }
-    if !el.font.variations.is_empty() {
-        style = style.variations(el.font.variations.clone());
-    }
-    style
+    crate::plot::theme::apply_font_spec(style, &el.font)
 }
 
 /// A resolved per-glyph outline for chrome text — palette and dpi

@@ -843,6 +843,7 @@ fn draw_one_polygon_mark(
                         ctx.theme
                             .plot
                             .geom
+                            .point
                             .marker_outline_pt
                             .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                         ctx.dpi,
@@ -939,6 +940,7 @@ fn draw_one_polygon_mark(
                         ctx.theme
                             .plot
                             .geom
+                            .point
                             .marker_outline_pt
                             .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                         &closed_pts,
