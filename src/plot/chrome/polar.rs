@@ -96,9 +96,16 @@ pub fn draw_radius_axis(
                 });
             // Projecting the label's bbox onto the tick direction picks
             // whichever axis the label is offset along. Equivalent to the
-            // cartesian title placement past the longest label.
+            // cartesian title placement past the longest label. An
+            // inside or blanked rail draws no labels outward, so the
+            // title clears nothing but the baseline.
             let (tx, ty) = tick_direction;
-            let label_extent = max_label_w * tx.abs() + max_label_h * ty.abs();
+            let label_extent = match style.label_location {
+                crate::plot::theme::TitleLocation::Outside if style.draw_labels => {
+                    max_label_w * tx.abs() + max_label_h * ty.abs()
+                }
+                _ => 0.0,
+            };
             draw_radius_title(
                 scene,
                 panel,
@@ -108,8 +115,7 @@ pub fn draw_radius_axis(
                 title_text,
                 title_el,
                 &theme.palette,
-                style.tick_length_px,
-                style.gap_px,
+                crate::plot::chrome::linear_axis::label_rail_standoff_px(&style).max(0.0),
                 style.title_gap_px,
                 dpi,
                 crate::plot::chrome::root_text_pt(theme),
@@ -258,43 +264,52 @@ pub fn draw_angular_axis(
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
-        let anchor = Point::new(
-            tick_end.x + label_gap_px * rx,
-            tick_end.y + label_gap_px * ry,
-        );
-        let text = scale.format(v);
-        scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
-        scene.push_pick_scope(&item);
-        draw_axis_label(
-            scene,
-            &text,
-            &style,
-            &chrome_style.text_brush,
-            chrome_style.text_outline.as_ref(),
-            chrome_style.rich.as_ref(),
-            AxisLabelAt {
-                anchor,
-                direction: (rx, ry),
-            },
-            dpi,
-        );
-        scene.pop_pick_scope();
-        scene.pop_pick_scope();
+        // Blank tick text draws no labels — and the fallback ink the
+        // style carries for that case must never reach the scene.
+        if chrome_style.draw_labels {
+            let anchor = Point::new(
+                tick_end.x + label_gap_px * rx,
+                tick_end.y + label_gap_px * ry,
+            );
+            let text = scale.format(v);
+            scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
+            scene.push_pick_scope(&item);
+            draw_axis_label(
+                scene,
+                &text,
+                &style,
+                &chrome_style.text_brush,
+                chrome_style.text_outline.as_ref(),
+                chrome_style.rich.as_ref(),
+                AxisLabelAt {
+                    anchor,
+                    direction: (rx, ry),
+                },
+                dpi,
+            );
+            scene.pop_pick_scope();
+            scene.pop_pick_scope();
+        }
     }
 
     if let Some(title_text) = title {
         if let Some(title_el) = resolved.title.as_ref() {
             // Largest label height — used to push the title beyond
-            // the angular tick labels.
-            let (max_label_w, max_label_h) = scale
-                .breaks(DEFAULT_BREAK_COUNT)
-                .iter()
-                .filter(|v| !matches!(v, Value::Null))
-                .fold((0.0_f64, 0.0_f64), |(mw, mh), v| {
-                    let label = scale.format(v);
-                    let run = ChromeRun::shape(&label, &style, dpi, chrome_style.rich.as_ref());
-                    (mw.max(run.width()), mh.max(run.line_box_height()))
-                });
+            // the angular tick labels. Blank text draws no labels, so
+            // the rail's extent is zero.
+            let (max_label_w, max_label_h) = if chrome_style.draw_labels {
+                scale
+                    .breaks(DEFAULT_BREAK_COUNT)
+                    .iter()
+                    .filter(|v| !matches!(v, Value::Null))
+                    .fold((0.0_f64, 0.0_f64), |(mw, mh), v| {
+                        let label = scale.format(v);
+                        let run = ChromeRun::shape(&label, &style, dpi, chrome_style.rich.as_ref());
+                        (mw.max(run.width()), mh.max(run.line_box_height()))
+                    })
+            } else {
+                (0.0, 0.0)
+            };
             let label_max = max_label_w.max(max_label_h);
             // Outer ring titles sit further out past the label rail;
             // inner ring titles sit further in (toward the centre).
@@ -450,6 +465,9 @@ pub(crate) fn compute_polar_bleed(
     // anchor itself sits `anchor_offset * (dx, dy)` past the polar
     // boundary in the (raw, non-quantised) tick direction.
     //
+    // The largest Radius label dims per axis feed the radius title's
+    // standoff — the same projection the draw applies.
+    //
     // The conservative bleed past a cardinal panel edge assumes the
     // label's anchor sits on the matching bbox edge — over-reserves by
     // up to (1 - n) * scaled_bbox px for labels whose anchor lies
@@ -461,8 +479,13 @@ pub(crate) fn compute_polar_bleed(
     // contribution to reserve space for the near-cardinal labels.
     const CARDINAL_EPS: f64 = 0.05;
     for axis in axes {
+        let mut radius_label_max = (0.0_f64, 0.0_f64);
         for label in &axis.labels {
             let label_style = title_style_for(&label.kind);
+            // Blank tick text draws no labels, so it reserves none.
+            if !label_style.draw_labels {
+                continue;
+            }
             let run = ChromeRun::shape(
                 &label.text,
                 &label_style.text_style,
@@ -475,8 +498,14 @@ pub(crate) fn compute_polar_bleed(
             // cluster bound `width_hint` reports.
             let w = run.width();
             let anchor_offset = match label.kind {
-                BleedLabelKind::OuterAngular | BleedLabelKind::Radius => {
-                    label_style.tick_length_px + label_style.gap_px
+                // The angular draw anchors at signed tick + gap along
+                // the radial direction.
+                BleedLabelKind::OuterAngular => label_style.tick_length_px + label_style.gap_px,
+                // Radius labels go through the shared linear-axis
+                // rail: tick magnitude, and `Inside` flips the rail
+                // inward — the same standoff the draw computes.
+                BleedLabelKind::Radius => {
+                    crate::plot::chrome::linear_axis::label_rail_standoff_px(label_style)
                 }
                 BleedLabelKind::InnerAngular => continue,
             };
@@ -510,6 +539,10 @@ pub(crate) fn compute_polar_bleed(
             let b_top = -dy * anchor_offset + (1.0 - dy_q) * h * 0.5;
             if b_top > 0.0 {
                 bleed.top_px = bleed.top_px.max(b_top);
+            }
+            if matches!(label.kind, BleedLabelKind::Radius) {
+                radius_label_max.0 = radius_label_max.0.max(w);
+                radius_label_max.1 = radius_label_max.1.max(h);
             }
         }
         if let Some(title) = &axis.title {
@@ -567,6 +600,61 @@ pub(crate) fn compute_polar_bleed(
                         bleed.right_px = bleed.right_px.max(tangential);
                     }
                 }
+                BleedTitleKind::Radius { outward, along } => {
+                    // Radius title — offset perpendicular to the spoke
+                    // past the label rail, centred at the spoke's
+                    // midpoint. `Blank` short-circuits like the draw.
+                    let Some(title_text_style) = angular_title_text_style(
+                        &theme.resolved_axis(1, 0),
+                        crate::plot::chrome::root_text_pt(theme),
+                        crate::plot::theme::LengthAnchors::from_theme(theme),
+                    ) else {
+                        continue;
+                    };
+                    let run = TextRun::new(&title.text, &title_text_style, dpi);
+                    let title_h = run.set_max_width(f32::INFINITY, HAlign::Start) as f64;
+                    let title_w = run.natural_width();
+                    // Far edge of the title past the polar boundary,
+                    // along the outward perpendicular. Mirrors
+                    // `draw_radius_title`: the rail standoff (clamped
+                    // at the baseline — an inside rail doesn't push
+                    // the title out), the label rail's outward extent,
+                    // the title gap, and the title's own thickness.
+                    let standoff =
+                        crate::plot::chrome::linear_axis::label_rail_standoff_px(&radial_style)
+                            .max(0.0);
+                    let label_extent = match radial_style.label_location {
+                        crate::plot::theme::TitleLocation::Inside => 0.0,
+                        crate::plot::theme::TitleLocation::Outside => {
+                            radius_label_max.0 * outward.0.abs()
+                                + radius_label_max.1 * outward.1.abs()
+                        }
+                    };
+                    let perp_far = standoff + label_extent + radial_style.title_gap_px + title_h;
+                    let (tx, ty) = outward;
+                    if tx > 0.0 {
+                        bleed.right_px = bleed.right_px.max(tx * perp_far);
+                    }
+                    if tx < 0.0 {
+                        bleed.left_px = bleed.left_px.max(-tx * perp_far);
+                    }
+                    if ty > 0.0 {
+                        bleed.bottom_px = bleed.bottom_px.max(ty * perp_far);
+                    }
+                    if ty < 0.0 {
+                        bleed.top_px = bleed.top_px.max(-ty * perp_far);
+                    }
+                    // The title's endpoints lean ±title_w/2 along the
+                    // spoke. Conservative, mirroring the angular arm.
+                    let tangential = title_w * 0.5;
+                    if along.0.abs() > along.1.abs() {
+                        bleed.top_px = bleed.top_px.max(tangential);
+                        bleed.bottom_px = bleed.bottom_px.max(tangential);
+                    } else {
+                        bleed.left_px = bleed.left_px.max(tangential);
+                        bleed.right_px = bleed.right_px.max(tangential);
+                    }
+                }
             }
         }
     }
@@ -577,8 +665,8 @@ pub(crate) fn compute_polar_bleed(
 pub(crate) struct BleedAxis {
     pub labels: Vec<BleedLabel>,
     /// Title contribution to the bleed, if the axis has one. Drives
-    /// the title-past-the-label-rail reservation; only outer angular
-    /// titles bleed past the panel in v1.
+    /// the title-past-the-label-rail reservation; inner angular
+    /// titles point inward and never bleed.
     pub title: Option<BleedTitle>,
 }
 
@@ -602,6 +690,15 @@ pub(crate) enum BleedTitleKind {
         /// uses in [`draw_angular_axis`].
         label_max_px: f64,
     },
+    /// Radius axis title — runs along the spoke at its midpoint,
+    /// offset perpendicular past the label rail.
+    Radius {
+        /// Tick direction the title offsets along — the outward
+        /// normal of the swept region at the spoke.
+        outward: (f64, f64),
+        /// Spoke direction the title's length runs along.
+        along: (f64, f64),
+    },
 }
 
 /// One label's contribution to the bleed.
@@ -611,6 +708,7 @@ pub(crate) enum BleedTitleKind {
 /// `draw_axis_label` uses): a radius label at a horizontal bottom
 /// spoke has direction `(0, 1)`, pushing the entire label below the
 /// anchor.
+#[derive(Clone)]
 pub(crate) struct BleedLabel {
     pub text: String,
     pub kind: BleedLabelKind,
@@ -655,10 +753,10 @@ fn radius_axis_tick_direction(polar: &PolarProjection, theta_frac: f64) -> (f64,
 // for the text-along-path layout.
 const ANGULAR_TITLE_ARC_SEGMENTS: usize = 32;
 
-/// Build a `TextStyle` for the angular axis title from a
-/// `ResolvedAxis`. `None` when the title element is `Blank` — both
-/// the bleed measure and the draw site short-circuit instead of
-/// reserving / drawing nothing.
+/// Build a `TextStyle` for a polar axis title from a `ResolvedAxis`.
+/// `None` when the title element is `Blank` — both the bleed measure
+/// and the draw site short-circuit instead of reserving / drawing
+/// nothing.
 fn angular_title_text_style(
     resolved: &crate::plot::theme::ResolvedAxis,
     root_pt: f64,
@@ -679,7 +777,9 @@ fn angular_title_text_style(
 ///
 /// `label_extent_px` is the projected extent of the outermost tick
 /// label onto the tick direction — it pushes the title past the
-/// label rail.
+/// label rail. `rail_standoff_px` is the label rail's own outward
+/// standoff from the spoke, clamped at zero: the magnitude of the
+/// tick plus the gap, never a signed (possibly inward) tick length.
 #[allow(clippy::too_many_arguments)]
 fn draw_radius_title(
     scene: &mut dyn SceneBuilder,
@@ -690,8 +790,7 @@ fn draw_radius_title(
     title: &str,
     title_el: &crate::plot::theme::TextElement,
     palette: &crate::plot::theme::Palette,
-    tick_px: f64,
-    label_gap_px: f64,
+    rail_standoff_px: f64,
     title_gap_px: f64,
     dpi: f64,
     root_pt: f64,
@@ -721,10 +820,10 @@ fn draw_radius_title(
     let baseline_ref = glyphs[0].y as f64;
 
     // Perpendicular distance from the spoke to the title's bbox
-    // centre: tick + label_gap + label extent + title_gap clears the
+    // centre: rail standoff + label extent + title_gap clears the
     // label rail; the extra title_h / 2 puts the title's near edge
     // at exactly title_gap past the labels.
-    let perp_distance = tick_px + label_gap_px + label_extent_px + title_gap_px + title_h * 0.5;
+    let perp_distance = rail_standoff_px + label_extent_px + title_gap_px + title_h * 0.5;
 
     // Midpoint of the visible spoke segment, offset perpendicular by
     // `perp_distance` along the tick direction.
@@ -1046,6 +1145,132 @@ mod tests {
              whole={}, first word={}",
             whole.right_px,
             first_word.right_px
+        );
+    }
+
+    fn radius_label_east(text: &str) -> BleedAxis {
+        BleedAxis {
+            labels: vec![BleedLabel {
+                text: text.to_string(),
+                kind: BleedLabelKind::Radius,
+                // Outward normal pointing due east.
+                direction: (1.0, 0.0),
+            }],
+            title: None,
+        }
+    }
+
+    fn radius_theme(tick_pt: f64, location: crate::plot::theme::TitleLocation) -> Theme {
+        let mut t = Theme::default();
+        let ax = &mut t.plot.axis.by_channel_side[1][0];
+        ax.tick_length = Some(crate::plot::theme::Length::Abs(tick_pt));
+        ax.label_location = Some(location);
+        t
+    }
+
+    /// The draw holds an Outside rail at the tick *magnitude* — a
+    /// negative (inward-growing) tick doesn't shrink the reservation.
+    #[test]
+    fn radius_bleed_uses_the_tick_magnitude() {
+        let outward = compute_polar_bleed(
+            &[radius_label_east("42")],
+            DPI,
+            &radius_theme(6.0, crate::plot::theme::TitleLocation::Outside),
+            &crate::image_registry::no_images(),
+        );
+        let inward = compute_polar_bleed(
+            &[radius_label_east("42")],
+            DPI,
+            &radius_theme(-6.0, crate::plot::theme::TitleLocation::Outside),
+            &crate::image_registry::no_images(),
+        );
+        assert_eq!(
+            outward.right_px, inward.right_px,
+            "an inward tick keeps the Outside rail's standoff"
+        );
+    }
+
+    /// `Inside` mirrors the rail across the baseline, so the outward
+    /// bleed shrinks to the label's own overhang.
+    #[test]
+    fn radius_bleed_mirrors_inside_labels() {
+        let outside = compute_polar_bleed(
+            &[radius_label_east("42")],
+            DPI,
+            &radius_theme(6.0, crate::plot::theme::TitleLocation::Outside),
+            &crate::image_registry::no_images(),
+        );
+        let inside = compute_polar_bleed(
+            &[radius_label_east("42")],
+            DPI,
+            &radius_theme(6.0, crate::plot::theme::TitleLocation::Inside),
+            &crate::image_registry::no_images(),
+        );
+        assert!(
+            inside.right_px < outside.right_px,
+            "inside labels pull the rail inward ({} vs {})",
+            inside.right_px,
+            outside.right_px
+        );
+    }
+
+    /// Blank radius text draws no labels, so it reserves none.
+    #[test]
+    fn blank_radius_text_reserves_no_label_bleed() {
+        let mut t = radius_theme(6.0, crate::plot::theme::TitleLocation::Outside);
+        t.plot.axis.by_channel_side[1][0].text = crate::plot::theme::Element::Blank;
+        let bleed = compute_polar_bleed(
+            &[radius_label_east("42")],
+            DPI,
+            &t,
+            &crate::image_registry::no_images(),
+        );
+        assert_eq!(bleed.right_px, 0.0);
+        assert_eq!(bleed.top_px, 0.0);
+        assert_eq!(bleed.bottom_px, 0.0);
+        assert_eq!(bleed.left_px, 0.0);
+    }
+
+    /// A radius axis title offsets perpendicular past the label rail
+    /// — that perpendicular is a bleed the reservation has to carry.
+    #[test]
+    fn radius_title_bleeds_along_the_outward_perpendicular() {
+        let theme = Theme::default();
+        let labels = vec![BleedLabel {
+            text: "42".to_string(),
+            kind: BleedLabelKind::Radius,
+            direction: (1.0, 0.0),
+        }];
+        let axis = BleedAxis {
+            labels: labels.clone(),
+            title: Some(BleedTitle {
+                text: "Radius".to_string(),
+                kind: BleedTitleKind::Radius {
+                    outward: (1.0, 0.0),
+                    along: (0.0, 1.0),
+                },
+            }),
+        };
+        let with_title = compute_polar_bleed(
+            std::slice::from_ref(&axis),
+            DPI,
+            &theme,
+            &crate::image_registry::no_images(),
+        );
+        let titleless = compute_polar_bleed(
+            &[BleedAxis {
+                labels,
+                title: None,
+            }],
+            DPI,
+            &theme,
+            &crate::image_registry::no_images(),
+        );
+        assert!(
+            with_title.right_px > titleless.right_px,
+            "the title pushes the right bleed past the label rail ({} vs {})",
+            with_title.right_px,
+            titleless.right_px
         );
     }
 }

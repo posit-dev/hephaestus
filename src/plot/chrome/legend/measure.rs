@@ -19,12 +19,14 @@ use crate::scales::chrome::LegendSide;
 use crate::scales::value::Value;
 use crate::shape::ShapeRegistry;
 
-use super::colorbar::{bin_edges, bin_midpoints};
+use super::colorbar::{
+    bin_edges, bin_midpoints, colorbar_majors, colorbar_majors_remap_equal, open_end_trim,
+};
 use super::layout::{
     build_discrete_stack_layout, DiscreteStackLayout, LabelMeasure, SwatchCellMeasure,
 };
 use super::render_keys::swatch_dim_for;
-use super::spec::{resolve_key, Legend, LegendBody};
+use super::spec::{resolve_key, BinSpacing, Legend, LegendBody};
 use super::{cardinal_side, legend_text_elements};
 
 /// Everything the layout solver needs to reserve a slot for one
@@ -38,9 +40,9 @@ pub(crate) struct LegendMeasure {
     /// Pre-solved geometry for whichever body the legend carries —
     /// the draw pass reads its own variant back out.
     pub(super) body: BodyMeasure,
-    /// Shaped label dims, max across breaks.
-    max_label_w_px: f64,
-    max_label_h_px: f64,
+    /// Shaped label dims, max across the body's drawn label set.
+    pub(super) max_label_w_px: f64,
+    pub(super) max_label_h_px: f64,
     pub(super) title_w_px: f64,
     pub(super) title_h_px: f64,
     /// Number of non-null breaks the domain scale produces.
@@ -48,8 +50,10 @@ pub(crate) struct LegendMeasure {
     // ── Layout sizes resolved from the LegendTheme at construction
     // so the `Measure` trait impl can use them without needing
     // `&LegendTheme` at width_hint/height_at call time.
-    /// Inner padding in px (uniform — uses `lt.padding.left`).
-    pub(super) padding_px: f64,
+    /// Inner padding in px, `[top, right, bottom, left]` — the
+    /// reservation includes all four sides and the renderer insets
+    /// by them per edge.
+    pub(super) padding_px: [f64; 4],
     /// Outer margin in px, `[top, right, bottom, left]` — the slot
     /// reservation includes it and the renderer insets by it.
     pub(super) margin_px: [f64; 4],
@@ -152,30 +156,7 @@ impl LegendMeasure {
         let breaks = domain
             .map(|s| s.breaks(DEFAULT_BREAK_COUNT))
             .unwrap_or_default();
-
-        let mut entry_count = 0usize;
-        let mut max_label_w: f64 = 0.0;
-        let mut max_label_h: f64 = 0.0;
-        for v in &breaks {
-            if matches!(v, Value::Null) {
-                continue;
-            }
-            entry_count += 1;
-            // Blank labels render nothing → no reserved label box.
-            let Some(label_style) = label_style.as_ref() else {
-                continue;
-            };
-            let label = domain.map(|s| s.format(v)).unwrap_or_default();
-            let run = ChromeRun::shape(&label, label_style, dpi, label_rich.as_ref());
-            let h = run.line_box_height();
-            // Labels render unwrapped, so the slot needs the full
-            // single-line width — `width_hint` returns the
-            // longest-unbreakable-cluster bound (one word), which
-            // undershoots multi-word labels and clips them at draw.
-            let w = run.width();
-            max_label_w = max_label_w.max(w);
-            max_label_h = max_label_h.max(h);
-        }
+        let entry_count = breaks.iter().filter(|v| !matches!(v, Value::Null)).count();
 
         // Resolve LegendTheme layout sizes the construction step needs
         // as px. `swatch_label_gap_px` is pulled forward of the body
@@ -184,7 +165,13 @@ impl LegendMeasure {
         // chrome uses — spacings against the root text size, tick
         // metrics against their bottom-of-cascade constants — so a
         // themed `1.5x` measures what it draws.
-        let padding_px = pt_to_px(lt.padding.left.resolve(anchors.text_size_pt, anchors), dpi);
+        let padding_px = [
+            lt.padding.top,
+            lt.padding.right,
+            lt.padding.bottom,
+            lt.padding.left,
+        ]
+        .map(|l| pt_to_px(l.resolve(anchors.text_size_pt, anchors), dpi));
         let margin_px = [
             lt.margin.top,
             lt.margin.right,
@@ -331,6 +318,56 @@ impl LegendMeasure {
             },
         };
 
+        // The label set the draw pass paints, per body. Discrete
+        // stacks format every non-null break. A colorbar's rail picks
+        // its majors from the bar's resolved length — a
+        // `breaks(DEFAULT_BREAK_COUNT)` sample can be a different set
+        // with different extents — so measure shapes the rail's own
+        // list, derived through the same helpers the draw calls.
+        let label_texts: Vec<String> = match &legend.body {
+            LegendBody::Colorbar(_) => match domain {
+                Some(domain) => {
+                    let bar_len_pt = lt
+                        .bar
+                        .length
+                        .unwrap_or(crate::plot::theme::DEFAULT_BAR_LENGTH)
+                        .resolve(anchors.text_lineheight_pt, anchors);
+                    let majors = colorbar_majors(domain, bar_len_pt);
+                    let majors = if legend.bin_spacing == BinSpacing::Equal {
+                        colorbar_majors_remap_equal(&majors)
+                    } else {
+                        majors
+                    };
+                    open_end_trim(&majors, legend.open_lower, legend.open_upper)
+                        .iter()
+                        .map(|t| t.label.clone())
+                        .collect()
+                }
+                None => Vec::new(),
+            },
+            _ => breaks
+                .iter()
+                .filter(|v| !matches!(v, Value::Null))
+                .map(|v| domain.map(|s| s.format(v)).unwrap_or_default())
+                .collect(),
+        };
+        let mut max_label_w: f64 = 0.0;
+        let mut max_label_h: f64 = 0.0;
+        // Blank labels render nothing → no reserved label box.
+        if let Some(label_style) = label_style.as_ref() {
+            for text in &label_texts {
+                let run = ChromeRun::shape(text, label_style, dpi, label_rich.as_ref());
+                let h = run.line_box_height();
+                // Labels render unwrapped, so the slot needs the full
+                // single-line width — `width_hint` returns the
+                // longest-unbreakable-cluster bound (one word), which
+                // undershoots multi-word labels and clips them at draw.
+                let w = run.width();
+                max_label_w = max_label_w.max(w);
+                max_label_h = max_label_h.max(h);
+            }
+        }
+
         let (title_w_px, title_h_px) = match (&legend.title, title_style.as_ref()) {
             (Some(text), Some(style)) if !text.is_empty() => {
                 let run = ChromeRun::shape(text, style, dpi, title_rich.as_ref());
@@ -397,7 +434,8 @@ impl LegendMeasure {
     /// magnitude — sign flips draw direction but the slot fits the
     /// tick either way.
     fn content_dims_px(&self, dpi: f64) -> (f64, f64) {
-        let padding = self.padding_px;
+        let [pad_t, pad_r, pad_b, pad_l] = self.padding_px;
+        let (pad_w, pad_h) = (pad_l + pad_r, pad_t + pad_b);
         let title_gap = if self.title_h_px > 0.0 {
             self.row_gap_px
         } else {
@@ -423,8 +461,8 @@ impl LegendMeasure {
             // the entries rect with the title stacked above, however
             // the entries themselves are arranged.
             (BodyMeasure::Stack { layout, .. }, _) => (
-                layout.entries_w_px.max(self.title_w_px) + 2.0 * padding,
-                self.title_h_px + title_gap + layout.entries_h_px + 2.0 * padding,
+                layout.entries_w_px.max(self.title_w_px) + pad_w,
+                self.title_h_px + title_gap + layout.entries_h_px + pad_h,
             ),
             (BodyMeasure::BinnedStack { row_cells_px, .. }, false) => {
                 // Vertical bar: thickness = max of row widths; length
@@ -434,8 +472,8 @@ impl LegendMeasure {
                 let bar_len: f64 = row_cells_px.iter().map(|(_, h)| *h).sum();
                 let w = thickness + tick_px + label_gap_axis + self.max_label_w_px;
                 (
-                    w.max(self.title_w_px) + 2.0 * padding,
-                    self.title_h_px + title_gap + bar_len + 2.0 * padding,
+                    w.max(self.title_w_px) + pad_w,
+                    self.title_h_px + title_gap + bar_len + pad_h,
                 )
             }
             (BodyMeasure::BinnedStack { row_cells_px, .. }, true) => {
@@ -444,14 +482,14 @@ impl LegendMeasure {
                 let thickness = row_cells_px.iter().map(|(_, h)| *h).fold(0.0_f64, f64::max);
                 let bar_len: f64 = row_cells_px.iter().map(|(w, _)| *w).sum();
                 (
-                    bar_len.max(self.title_w_px) + 2.0 * padding,
+                    bar_len.max(self.title_w_px) + pad_w,
                     self.title_h_px
                         + title_gap
                         + thickness
                         + tick_px
                         + label_gap_axis
                         + self.max_label_h_px
-                        + 2.0 * padding,
+                        + pad_h,
                 )
             }
             (
@@ -464,8 +502,8 @@ impl LegendMeasure {
             ) => {
                 let w = thickness + tick_px + label_gap_axis + self.max_label_w_px;
                 (
-                    w.max(self.title_w_px) + 2.0 * padding,
-                    self.title_h_px + title_gap + length + 2.0 * padding,
+                    w.max(self.title_w_px) + pad_w,
+                    self.title_h_px + title_gap + length + pad_h,
                 )
             }
             (
@@ -476,14 +514,14 @@ impl LegendMeasure {
                 },
                 true,
             ) => (
-                length.max(self.title_w_px) + 2.0 * padding,
+                length.max(self.title_w_px) + pad_w,
                 self.title_h_px
                     + title_gap
                     + thickness
                     + tick_px
                     + label_gap_axis
                     + self.max_label_h_px
-                    + 2.0 * padding,
+                    + pad_h,
             ),
         }
     }
@@ -502,6 +540,21 @@ impl LegendMeasure {
             }
         };
         body_dim + self.legend_gap_px + margin_primary
+    }
+
+    /// Content-box extent along the side's primary axis —
+    /// [`Self::primary_dim_px`] without the panel gap or outer margin.
+    /// The draw pass lays its block out in a rect already shrunk by
+    /// both, so this is the extent it anchors against.
+    pub(super) fn content_primary_px(&self, dpi: f64) -> f64 {
+        let (w, h) = self.content_dims_px(dpi);
+        match self.side {
+            LegendSide::Right | LegendSide::Left => w,
+            LegendSide::Top | LegendSide::Bottom => h,
+            LegendSide::InPanel { .. } => {
+                unreachable!("LegendMeasure stores cardinal side, never InPanel")
+            }
+        }
     }
 
     /// Cross-axis dim: height for Right/Left, width for Top/Bottom.
@@ -658,6 +711,76 @@ mod tests {
         );
         reg
     }
+    /// Every side of `LegendTheme.padding` counts — a right-only
+    /// padding widens the reservation just as a left-only one does.
+    #[test]
+    fn padding_counts_all_four_sides() {
+        use crate::plot::theme::{Length, Margin};
+        let reg = build_registry();
+        let pad = |t: f64, r: f64, b: f64, l: f64| {
+            Margin::new(
+                Length::Abs(t),
+                Length::Abs(r),
+                Length::Abs(b),
+                Length::Abs(l),
+            )
+        };
+        // Width reservation: a Right-side legend's column.
+        let width_with = |padding: Margin| {
+            let legend = Legend::new("category_color")
+                .side(LegendSide::Right)
+                .key(LegendKeySpec::rect().scaled("fill", "category_color"));
+            let mut theme = default_theme();
+            theme.plot.legend.padding = padding;
+            match legend_measure(
+                &legend,
+                &reg,
+                &shape_reg(),
+                &crate::image_registry::no_images(),
+                dpi_96(),
+                &theme,
+            )
+            .width_hint(dpi_96())
+            {
+                WidthHint::Min(w) => w,
+                _ => 0.0,
+            }
+        };
+        // Height reservation: a Bottom-side legend's row.
+        let height_with = |padding: Margin| {
+            let legend = Legend::new("category_color")
+                .side(LegendSide::Bottom)
+                .key(LegendKeySpec::rect().scaled("fill", "category_color"));
+            let mut theme = default_theme();
+            theme.plot.legend.padding = padding;
+            legend_measure(
+                &legend,
+                &reg,
+                &shape_reg(),
+                &crate::image_registry::no_images(),
+                dpi_96(),
+                &theme,
+            )
+            .height_at(400.0, dpi_96())
+        };
+        let six_px = 6.0 * dpi_96() / 72.0;
+        let three_px = 3.0 * dpi_96() / 72.0;
+        let w_zero = width_with(Margin::ZERO);
+        assert!(
+            (width_with(pad(0.0, 0.0, 0.0, 6.0)) - w_zero - six_px).abs() < 1e-9,
+            "left pads the width"
+        );
+        assert!(
+            (width_with(pad(0.0, 6.0, 0.0, 0.0)) - w_zero - six_px).abs() < 1e-9,
+            "right pads the width too"
+        );
+        let h_zero = height_with(Margin::ZERO);
+        assert!(
+            (height_with(pad(0.0, 0.0, 3.0, 0.0)) - h_zero - three_px).abs() < 1e-9,
+            "bottom pads the height"
+        );
+    }
+
     #[test]
     fn direction_vertical_overrides_bottom_side_flow() {
         // A Bottom-side legend defaults to one horizontal row of
@@ -927,7 +1050,7 @@ mod tests {
             dpi_96(),
         );
         // No title, so the reserved cross extent is bar + padding only.
-        let expected = (n_bins as f64) * key_h_floor + 2.0 * m.padding_px;
+        let expected = (n_bins as f64) * key_h_floor + m.padding_px[0] + m.padding_px[2];
         assert!(
             (m.cross_dim_px(dpi_96()) - expected).abs() < 1e-9,
             "reserved {} should equal {n_bins} bins + padding {}",

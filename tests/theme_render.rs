@@ -679,6 +679,64 @@ fn polar_axis_title_outline_reaches_the_scene() {
     );
 }
 
+/// Blanked polar angular text must draw no tick labels — and must
+/// not fall back to an unstyled ink. Counts glyph runs recorded
+/// inside `axis_tick_label` scopes.
+#[test]
+fn blanked_polar_angular_text_draws_no_tick_labels() {
+    use hephaestus::plot::chrome::axis::PolarRing;
+    use hephaestus::plot::projection::{PolarProjection, Projection};
+
+    let build = |blank: bool| {
+        let mut theme = Theme::default();
+        if blank {
+            theme.plot.axis.all.text = Element::Blank;
+        }
+        let template = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut view = PlotComposition::new(&template)
+            .theme(theme)
+            .add_scale("theta", scale::continuous(0.0..=1.0))
+            .add_scale("r", scale::continuous(0.0..=1.0));
+        let dummy: Composition = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut p = Plot::new(&dummy, "p")
+            .bind("x", "theta")
+            .bind("y", "r")
+            .projection(Projection::Polar(PolarProjection::full_circle()));
+        p.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.25_f64, 0.75])
+                .set("y", vec![0.5_f64, 0.9])
+                .build(),
+        );
+        p.add_axis(Axis::rail(
+            "theta",
+            AxisPlacement::PolarAngular(PolarRing::Outer),
+        ));
+        p.add_axis(Axis::rail(
+            "r",
+            AxisPlacement::PolarRadius { theta_frac: 0.0 },
+        ));
+        view.attach_plot(p);
+        let mut scene = RecordingScene::default();
+        render_view(&mut view, &mut scene);
+        // Glyph runs whose scope stack names the tick-label part.
+        let mut runs = 0usize;
+        for (i, op) in scene.ops.iter().enumerate() {
+            if matches!(op, Op::DrawGlyphs(_))
+                && scene
+                    .scope_at(i)
+                    .iter()
+                    .any(|s| s.kind() == "part" && s.name() == Some("axis_tick_label"))
+            {
+                runs += 1;
+            }
+        }
+        runs
+    };
+    assert!(build(false) > 0, "the default theme draws angular labels");
+    assert_eq!(build(true), 0, "blanked angular text draws no labels");
+}
+
 #[test]
 fn per_side_panel_border_draws_only_the_set_sides() {
     // A panel border with only top (2pt) and bottom (4pt) set draws

@@ -35,7 +35,46 @@ pub(crate) fn text_cell_for_element(
         parent_pt,
         crate::plot::theme::LengthAnchors::from_theme(theme),
     );
-    let run = measure_for_element(s, el, &style, dpi, theme, images);
+    // A `Degrees` angle rotates the drawn block inside its band
+    // (`draw_text_element_in_rect`), so the band reserves the rotated
+    // bounding box rather than the flat run's. `Along` / `Across`
+    // resolve flat here — these slots have no baseline context.
+    let angle = el
+        .angle
+        .or(text_concrete_defaults().angle)
+        .expect("text_concrete_defaults sets angle");
+    let run: Box<dyn crate::layout::Measure> = match angle {
+        crate::plot::theme::Rotation::Degrees(d) if d.abs() > 1e-9 => {
+            let theta = (d as f64).to_radians();
+            let (sin, cos) = (theta.sin().abs(), theta.cos().abs());
+            // Natural dims from the concrete run — the boxed
+            // `Measure` doesn't expose them.
+            let (w, h) = if matches!(el.markdown, Some(true)) {
+                let color = el
+                    .color
+                    .clone()
+                    .or_else(|| text_concrete_defaults().color.clone())
+                    .expect("color default");
+                let rich = crate::text::rich::RichTextRun::new_with_images(
+                    s,
+                    &style,
+                    color.resolve(&theme.palette),
+                    &theme.rich_text,
+                    &theme.palette,
+                    dpi,
+                    images,
+                );
+                (rich.natural_width(), rich.natural_height())
+            } else {
+                let plain = crate::text::TextRun::new(s, &style, dpi);
+                (plain.natural_width(), plain.natural_height())
+            };
+            Box::new(RotatedBlockMeasure {
+                rot_h: w * sin + h * cos,
+            })
+        }
+        _ => measure_for_element(s, el, &style, dpi, theme, images),
+    };
     let margin = el
         .margin
         .or(text_concrete_defaults().margin)
@@ -50,6 +89,28 @@ pub(crate) fn text_cell_for_element(
         Cell::measured_boxed(run)
     } else {
         Cell::measured(crate::text::WithMargin::new(run, margins_px))
+    }
+}
+
+/// Measure for a text band whose content draws rotated: the band's
+/// thickness is the rotated block's bounding-box height. Width is
+/// solver-given (these bands span a full track), so the measure
+/// constrains nothing horizontally.
+struct RotatedBlockMeasure {
+    rot_h: f64,
+}
+
+impl crate::layout::Measure for RotatedBlockMeasure {
+    fn width_hint(&self, _dpi: f64) -> crate::layout::WidthHint {
+        crate::layout::WidthHint::Min(0.0)
+    }
+
+    fn height_at(&self, _width: f64, _dpi: f64) -> f64 {
+        self.rot_h
+    }
+
+    fn width_at(&self, _height: f64, _dpi: f64) -> f64 {
+        0.0
     }
 }
 
@@ -650,38 +711,83 @@ pub(crate) fn axis_title_cell(
         ),
         dpi,
     );
-    let measured: Box<dyn crate::layout::Measure> = if side.is_vertical() {
-        Box::new(RotatedAxisTitleMeasure {
-            rotated_w: run.height_at(f64::INFINITY, dpi),
-        })
-    } else {
-        run
+    // The element's own margin reserves alongside the title gap — the
+    // draw insets by both.
+    let (mt, mr, mb, ml) = el
+        .margin
+        .or(crate::plot::theme::text_concrete_defaults().margin)
+        .expect("text margin default")
+        .resolve(
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        );
+    let px = dpi / 72.0;
+    let (gt, gr, gb, gl) = title_gap_margins(side, gap_px);
+    let margins_px = (gt + mt * px, gr + mr * px, gb + mb * px, gl + ml * px);
+    // Resolve the draw's rotation: `Along` / `Across` read the side's
+    // baseline (0° on Top / Bottom, ±90° on the vertical sides);
+    // `Degrees` is absolute. Flat titles measure as themselves;
+    // anything rotated draws unconstrained and contributes its
+    // rotated bounding box along the slot's primary axis.
+    let baseline_deg: f32 = match side {
+        AxisSide::Top | AxisSide::Bottom => 0.0,
+        AxisSide::Left => -90.0,
+        AxisSide::Right => 90.0,
     };
-    Cell::measured(crate::text::WithMargin::new(
-        measured,
-        title_gap_margins(side, gap_px),
-    ))
+    let angle = el
+        .angle
+        .or(crate::plot::theme::text_concrete_defaults().angle)
+        .expect("text_concrete_defaults sets angle");
+    let theta = (angle.resolve(baseline_deg) as f64).to_radians();
+    let measured: Box<dyn crate::layout::Measure> = if theta.abs() < 1e-9 {
+        run
+    } else {
+        let (sin, cos) = (theta.sin().abs(), theta.cos().abs());
+        let natural_w = run.width_at(f64::INFINITY, dpi);
+        let natural_h = run.height_at(f64::INFINITY, dpi);
+        Box::new(AngledAxisTitleMeasure {
+            rot_w: natural_w * cos + natural_h * sin,
+            rot_h: natural_w * sin + natural_h * cos,
+            vertical_slot: side.is_vertical(),
+        })
+    };
+    Cell::measured(crate::text::WithMargin::new(measured, margins_px))
 }
 
-/// Measure for an axis title rotated 90° onto a vertical chrome
-/// column. The slot's horizontal contribution is the font's line
-/// height (post-rotation width); the vertical extent is panel-driven,
-/// so the cell reports no row contribution.
-struct RotatedAxisTitleMeasure {
-    rotated_w: f64,
+/// Measure for an axis title drawn rotated into its slot. The draw
+/// lays the run out unconstrained and rotates it about the slot
+/// centre, so the reservation is the rotated bounding box: its width
+/// on a vertical side's column, its height on a horizontal side's
+/// row. The cross axis is panel-driven and contributes nothing.
+struct AngledAxisTitleMeasure {
+    rot_w: f64,
+    rot_h: f64,
+    vertical_slot: bool,
 }
 
-impl crate::layout::Measure for RotatedAxisTitleMeasure {
+impl crate::layout::Measure for AngledAxisTitleMeasure {
     fn width_hint(&self, _dpi: f64) -> crate::layout::WidthHint {
-        crate::layout::WidthHint::Min(self.rotated_w)
+        if self.vertical_slot {
+            crate::layout::WidthHint::Min(self.rot_w)
+        } else {
+            crate::layout::WidthHint::Min(0.0)
+        }
     }
 
     fn height_at(&self, _width: f64, _dpi: f64) -> f64 {
-        0.0
+        if self.vertical_slot {
+            0.0
+        } else {
+            self.rot_h
+        }
     }
 
     fn width_at(&self, _height: f64, _dpi: f64) -> f64 {
-        self.rotated_w
+        if self.vertical_slot {
+            self.rot_w
+        } else {
+            0.0
+        }
     }
 }
 
@@ -957,8 +1063,13 @@ pub(crate) fn draw_axis_title(
     if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
-        draw_text_outline_pass(scene, outline, run, rect.x0, rect.y0, Affine::IDENTITY);
-        draw_text(scene, run, rect.x0, rect.y0, brush, Affine::IDENTITY, pid);
+        // The reservation holds ink height, so back out the first
+        // line's half-leading — the visible top lands flush with the
+        // slot edge, the same compensation `draw_text_element_in_rect`
+        // applies.
+        let y = rect.y0 - run.first_line_ascender_offset();
+        draw_text_outline_pass(scene, outline, run, rect.x0, y, Affine::IDENTITY);
+        draw_text(scene, run, rect.x0, y, brush, Affine::IDENTITY, pid);
     } else {
         // Lay out unconstrained so the run stays single-line; the
         // surrounding slot drives how much the rotated text can grow.
@@ -1009,11 +1120,14 @@ pub(crate) fn draw_axis_title_markdown(
     if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
+        // Ink-height reservation — back the empty top band out, as
+        // the plain path does with the ascender offset.
+        let y = rect.y0 - run.ink_top_offset();
         draw_rich_text(
             scene,
             &run,
             rect.x0,
-            rect.y0,
+            y,
             RichAnchor {
                 h: HAnchor::Left,
                 v: VAnchor::Top,

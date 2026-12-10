@@ -199,7 +199,10 @@ pub fn legend_stack_natural_size(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) -> (f64, f64) {
-    let gap_px = legend_gap_px(theme, dpi);
+    // In-panel legends anchor to the panel rect directly — the
+    // panel-facing slot gap belongs to the cardinal slot machinery
+    // and would inflate the anchored box with a strip nothing draws
+    // into.
     let measures: Vec<LegendMeasure> = legends
         .iter()
         .map(|l| {
@@ -212,7 +215,7 @@ pub fn legend_stack_natural_size(
                 theme.plot.legend_for(l.theme_variant.as_deref()),
                 theme,
                 &theme.plot.geom,
-                gap_px,
+                0.0,
                 crate::plot::chrome::root_text_pt(theme),
             )
         })
@@ -344,6 +347,14 @@ pub fn render_legend_stack(
         .iter()
         .enumerate()
         .map(|(i, l)| {
+            // The panel gap reserves a strip of a cardinal legend's
+            // slot; an in-panel legend has no slot, so its measures
+            // carry no gap.
+            let panel_gap_px = if matches!(l.side, LegendSide::InPanel { .. }) {
+                0.0
+            } else {
+                panel_gap_px
+            };
             (
                 i,
                 LegendMeasure::new(
@@ -686,6 +697,27 @@ pub(super) fn paint_rect_frame(
     }
 }
 
+/// Resolve a RectElement's corner radius to px through the same
+/// chain `paint_rect_frame` draws with — cascade over the root rect,
+/// then the concrete defaults. Consumers that need the radius rather
+/// than the path (a gradient's clip corners) resolve through here so
+/// the two agree.
+pub(super) fn rect_corner_radius_px(
+    frame: &crate::plot::theme::RectElement,
+    root: &crate::plot::theme::RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> f64 {
+    use crate::plot::theme::rect_concrete_defaults;
+    let frame = frame.cascade(root);
+    let defaults = rect_concrete_defaults();
+    frame
+        .corner_radius
+        .or(defaults.corner_radius)
+        .map(|l| (l.resolve(0.0, anchors) * dpi / 72.0).max(0.0))
+        .unwrap_or(0.0)
+}
+
 /// Resolve `el.corner_radius` to px and build either a sharp or
 /// rounded-rect path. Shared by every RectElement paint site in the
 /// legend renderer so corner_radius behaves consistently across the
@@ -766,7 +798,7 @@ fn render_stack_body(
         _ => return,
     };
 
-    let padding = measure.padding_px;
+    let [pad_t, pad_r, pad_b, pad_l] = measure.padding_px;
     let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
@@ -787,12 +819,12 @@ fn render_stack_body(
     let block_w = layout.entries_w_px.max(measure.title_w_px);
     let block_h = measure.title_h_px + title_gap + layout.entries_h_px;
     let title_x = match side {
-        LegendSide::Left => slot_rect.x1 - padding - block_w,
-        _ => slot_rect.x0 + padding,
+        LegendSide::Left => slot_rect.x1 - pad_r - block_w,
+        _ => slot_rect.x0 + pad_l,
     };
     let title_y = match side {
-        LegendSide::Top => slot_rect.y1 - padding - block_h,
-        _ => slot_rect.y0 + padding,
+        LegendSide::Top => slot_rect.y1 - pad_b - block_h,
+        _ => slot_rect.y0 + pad_t,
     };
     let entries_x = title_x;
     let entries_y = title_y + measure.title_h_px + title_gap;

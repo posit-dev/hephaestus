@@ -59,13 +59,18 @@ fn resolved_background(theme: &Theme, side: AxisSide) -> Option<RectElement> {
         .map(|el| el.cascade(&theme.rect))
 }
 
-/// Look up the strip text element for `side`. `Blank` surfaces as
-/// `None`. The result is the already-cascaded element; callers fall
-/// through to [`text_concrete_defaults`] for any remaining `None`
-/// fields.
+/// Look up the strip text element for `side`, cascaded over the
+/// theme's root text so a figure-wide font, colour or `markdown`
+/// switch reaches strip labels like every other text slot. `Blank`
+/// surfaces as `None`. Callers fall through to
+/// [`text_concrete_defaults`] for any remaining `None` fields.
 fn resolved_text(theme: &Theme, side: AxisSide) -> Option<TextElement> {
     let (ch, side_idx) = axis_side_to_channel_side(side);
-    theme.plot.strip_text.resolve(ch, side_idx).cloned()
+    theme
+        .plot
+        .strip_text
+        .resolve(ch, side_idx)
+        .map(|el| el.cascade(&theme.text))
 }
 
 /// Resolve `theme.plot.strip_padding` to a `(top, right, bottom, left)`
@@ -178,11 +183,23 @@ impl StripMeasure {
             StripRun::Plain(TextRun::new(text, &style, dpi))
         };
         let angle = text_el.angle.or(defaults.angle).expect("angle default");
+        // Ink-aware centering shifts the draw's padding along the
+        // text's descender direction (see `padding_with_ink_offset`) —
+        // apply the same shift here so the reserved interior is the
+        // one the draw shapes into. Same plain-run probe the draw
+        // uses, markdown labels included.
+        let ink_offset_px = {
+            let probe = TextRun::new(text, &style, dpi);
+            let _ = probe.set_max_width(f32::INFINITY, HAlign::Start);
+            probe.baseline_offset() - probe.cap_height() * 0.5 - probe.natural_height() * 0.5
+        };
+        let (pt, pr, pb, pl) =
+            padding_with_ink_offset(side, ink_offset_px, (pt_top, pt_right, pt_bottom, pt_left));
         Some(Self {
             side,
             run,
             angle_deg: angle.resolve(baseline_deg(side)),
-            inset_px: (pt_top + mt, pt_right + mr, pt_bottom + mb, pt_left + ml),
+            inset_px: (pt + mt, pr + mr, pb + mb, pl + ml),
         })
     }
 
@@ -197,7 +214,18 @@ impl StripMeasure {
             (top + bottom, left + right)
         };
         let interior = (along_px - along_inset).max(0.0);
-        let wrap_px = self.wrap_width(interior);
+        let rel = ((self.angle_deg - baseline_deg(self.side)) as f64).to_radians();
+        let (sin_rel, cos_rel) = (rel.sin().abs(), rel.cos().abs());
+        // First pass: the text breaks against the strip's length
+        // projected onto its advance direction. Text running across
+        // the strip gets `f64::INFINITY`: the only extent it could
+        // break against is the thickness this measure is deciding, so
+        // it lays out on one line and the thickness grows to fit it.
+        let wrap_px = if cos_rel < 1e-3 {
+            f64::INFINITY
+        } else {
+            interior * cos_rel
+        };
         self.run.set_max_width(wrap_px);
         let (rotated_w, rotated_h) = rotated_bbox(
             self.run.content_width(),
@@ -209,22 +237,35 @@ impl StripMeasure {
         } else {
             rotated_w
         };
-        text_dim_px + cross_inset
-    }
-
-    /// Extent the text has to break against, given `along_px` of
-    /// interior along the strip's long axis. Text running across the
-    /// strip gets `f64::INFINITY`: the only extent it could break
-    /// against is the thickness this measure is deciding, so it lays
-    /// out on one line and the thickness grows to fit it.
-    fn wrap_width(&self, along_px: f64) -> f64 {
-        let rel = ((self.angle_deg - baseline_deg(self.side)) as f64).to_radians();
-        let cos = rel.cos().abs();
-        if cos < 1e-3 {
-            f64::INFINITY
-        } else {
-            along_px * cos
+        // Near the cardinals the strip's thickness doesn't feed the
+        // wrap width, so one pass is exact. Diagonal labels wrap
+        // against the interior's full projection — thickness included
+        // (`rotated_wrap_width`, the draw's formula) — so re-wrap
+        // with the measured thickness for a matching line count.
+        if sin_rel < 1e-3 || cos_rel < 1e-3 {
+            return text_dim_px + cross_inset;
         }
+        let theta = (self.angle_deg as f64).to_radians();
+        let (rect_w, rect_h) = if self.side.is_horizontal() {
+            (interior, text_dim_px)
+        } else {
+            (text_dim_px, interior)
+        };
+        self.run
+            .set_max_width(crate::plot::chrome::text::rotated_wrap_width(
+                rect_w, rect_h, theta,
+            ));
+        let (rotated_w, rotated_h) = rotated_bbox(
+            self.run.content_width(),
+            self.run.current_height(),
+            self.angle_deg,
+        );
+        let text_dim_px = if self.side.is_horizontal() {
+            rotated_h
+        } else {
+            rotated_w
+        };
+        text_dim_px + cross_inset
     }
 
     /// True when the label carries a break opportunity. A single
@@ -526,9 +567,12 @@ fn paint_strip_background(
             PickId::Skip,
         );
     }
+    // A border exists only where the element sets both width and
+    // color — the same rule the panel border applies; without it a
+    // strip that sets only one of the two draws a 1pt ink outline.
     crate::plot::chrome::panel::stroke_rect_element_sides(
         scene,
-        bg,
+        &crate::plot::chrome::panel::specified_border(bg),
         &theme.rect,
         &theme.palette,
         area,
@@ -617,8 +661,11 @@ mod tests {
         let m = measure(LONG, AxisSide::Top, &theme);
         let one_line = m.height_at(2000.0, DPI);
         let wrapped = m.height_at(220.0, DPI);
+        // Two wrapped lines cost one ink-shift allowance less than
+        // twice the single-line thickness — the shift is paid once,
+        // not per line.
         assert!(
-            wrapped >= 2.0 * one_line - 0.5,
+            wrapped >= 2.0 * one_line - 1.5,
             "a label wrapping to several lines must reserve them: \
              one_line={one_line}, wrapped={wrapped}"
         );
@@ -652,6 +699,162 @@ mod tests {
                 "line baseline {y} falls outside the reserved strip {rect:?}"
             );
         }
+    }
+
+    /// A diagonal label wraps against the interior's full rotated
+    /// projection — thickness included — so the reservation has to
+    /// come from the same formula the draw uses, not just the
+    /// advance-axis projection.
+    #[test]
+    fn diagonal_strip_reserves_the_draws_wrapped_block() {
+        use crate::plot::theme::{Element, Rotation, TextElement};
+        let mut theme = unpadded_theme();
+        theme.plot.strip_text.all = Element::Set(TextElement {
+            angle: Some(Rotation::Degrees(30.0)),
+            ..TextElement::default()
+        });
+        let m = measure(LONG, AxisSide::Top, &theme);
+        let width = 260.0;
+        let thickness = m.height_at(width, DPI);
+
+        // Simulate the draw: wrap the same label at the interior's
+        // rotated projection and rotate the resulting block back.
+        let text_el = resolved_text(&theme, AxisSide::Top).expect("strip text set");
+        let root_pt = crate::plot::chrome::root_text_pt(&theme);
+        let style = text_style_from(
+            &text_el,
+            root_pt,
+            crate::plot::theme::LengthAnchors::from_theme(&theme),
+        );
+        let theta = 30.0_f64.to_radians();
+        let (top, right, bottom, left) = m.inset_px;
+        let interior_w = width - (left + right);
+        let interior_h = thickness - (top + bottom);
+        let run = TextRun::new(LONG, &style, DPI);
+        run.set_max_width(
+            crate::plot::chrome::text::rotated_wrap_width(interior_w, interior_h, theta) as f32,
+            HAlign::Start,
+        );
+        let (_, block_h) = rotated_bbox(run.content_width(), run.current_height(), 30.0);
+        assert!(
+            block_h <= interior_h + 0.5,
+            "the drawn block ({block_h}) must fit the reserved interior ({interior_h})"
+        );
+        assert!(
+            run.current_height() > run.natural_height() + 0.5,
+            "the label should wrap at {width}px — the test only exercises drift when it does"
+        );
+    }
+
+    /// `Across` text on a padding-free strip: the ink-offset shift
+    /// moves padding off the block axis entirely, and the reservation
+    /// has to carry it — otherwise the draw's wrap width comes out
+    /// just under the natural advance and a one-line label wraps.
+    #[test]
+    fn across_label_on_an_unpadded_strip_does_not_wrap() {
+        use crate::plot::theme::{Element, Rotation, TextElement};
+        let mut theme = unpadded_theme();
+        theme.plot.strip_text.all = Element::Set(TextElement {
+            angle: Some(Rotation::Across),
+            ..TextElement::default()
+        });
+        let m = measure("Two words", AxisSide::Top, &theme);
+        let rect = Rect::new(0.0, 0.0, 400.0, m.height_at(400.0, DPI));
+        let mut scene = RecordingScene::default();
+        draw_strip(
+            &mut scene,
+            "Two words",
+            rect,
+            AxisSide::Top,
+            &theme,
+            DPI,
+            &crate::image_registry::no_images(),
+        );
+        assert_eq!(
+            baselines(&scene).len(),
+            1,
+            "the reserved thickness must leave the draw its full wrap width"
+        );
+    }
+
+    /// Strip text cascades over the root text element, so the
+    /// figure-wide markdown switch reaches strip labels like every
+    /// other text slot.
+    #[test]
+    fn strip_text_inherits_the_root_markdown_switch() {
+        let glyph_count = |theme: &Theme| {
+            let mut scene = RecordingScene::default();
+            draw_strip(
+                &mut scene,
+                "**A**",
+                Rect::new(0.0, 0.0, 120.0, 24.0),
+                AxisSide::Top,
+                theme,
+                DPI,
+                &crate::image_registry::no_images(),
+            );
+            scene
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    Op::DrawGlyphs(run) => Some(run.glyphs.len()),
+                    _ => None,
+                })
+                .sum::<usize>()
+        };
+        let mut md_theme = Theme::default();
+        md_theme.text.markdown = Some(true);
+        let plain = glyph_count(&Theme::default());
+        let markdown = glyph_count(&md_theme);
+        assert_eq!(
+            plain - markdown,
+            4,
+            "the markdown label drops four asterisks (plain {plain}, markdown {markdown})"
+        );
+    }
+
+    /// A strip border exists only where the element sets both its
+    /// color and its width — a color alone must not conjure the 1pt
+    /// ink fallback outline.
+    #[test]
+    fn strip_border_requires_both_width_and_color() {
+        use crate::plot::theme::{Element, RectElement, ThemeColor};
+        let border_theme = |linewidth: Option<crate::plot::theme::Length>| {
+            let mut t = Theme::default();
+            t.plot.strip_background.all = Element::Set(RectElement {
+                fill: Some(ThemeColor::Paper),
+                color: Some(ThemeColor::Ink),
+                linewidth_pt: linewidth,
+                ..RectElement::default()
+            });
+            t
+        };
+        let stroke_count = |theme: &Theme| {
+            let mut scene = RecordingScene::default();
+            draw_strip(
+                &mut scene,
+                "A",
+                Rect::new(0.0, 0.0, 120.0, 24.0),
+                AxisSide::Top,
+                theme,
+                DPI,
+                &crate::image_registry::no_images(),
+            );
+            scene
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::Stroke { .. }))
+                .count()
+        };
+        assert_eq!(
+            stroke_count(&border_theme(None)),
+            0,
+            "a color without a width draws no border"
+        );
+        assert!(
+            stroke_count(&border_theme(Some(crate::plot::theme::Length::Abs(1.0)))) > 0,
+            "a color with a width draws the border"
+        );
     }
 
     #[test]
@@ -781,8 +984,10 @@ mod tests {
         let m = measure(LONG, AxisSide::Left, &theme);
         let tall = m.width_at(2000.0, DPI);
         let short = m.width_at(220.0, DPI);
+        // The ink-shift allowance is paid once, not per line — see
+        // `top_strip_thickness_follows_the_line_count`.
         assert!(
-            short >= 2.0 * tall - 0.5,
+            short >= 2.0 * tall - 1.5,
             "a vertical strip wraps against the panel's height: \
              tall={tall}, short={short}"
         );

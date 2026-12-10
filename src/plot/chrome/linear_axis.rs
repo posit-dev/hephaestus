@@ -428,6 +428,23 @@ fn bisect_keep(boxes: &[LabelBox], fracs: &[f64]) -> Vec<bool> {
     keep
 }
 
+/// Signed standoff of the label rail's anchor from the baseline, px,
+/// positive outward along the tick direction. `Outside` labels hold
+/// the full tick magnitude off the baseline even when the tick itself
+/// grows inward; `Inside` mirrors the rail across the baseline —
+/// beyond the inward tick end when the tick points inward, else a
+/// bare gap — yielding a negative (inward) standoff. Shared by the
+/// draw's [`label_anchor`] and the polar bleed reservation so both
+/// place the rail by the same rule.
+pub(crate) fn label_rail_standoff_px(style: &AxisChromeStyle) -> f64 {
+    match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => style.tick_length_px.abs() + style.gap_px,
+        crate::plot::theme::TitleLocation::Inside => {
+            -((-style.tick_length_px).max(0.0) + style.gap_px)
+        }
+    }
+}
+
 /// Where the label at `pos` sits: the anchor its near edge aligns to,
 /// and the direction the label extends into, as a unit vector.
 ///
@@ -442,21 +459,15 @@ fn label_anchor(
     style: &AxisChromeStyle,
 ) -> (Point, (f64, f64)) {
     let (tx, ty) = tick_direction;
+    let standoff = label_rail_standoff_px(style);
     // Unit vector from the baseline toward the label rail. Outside,
     // that is the tick direction; inside, its mirror.
-    let (dir_x, dir_y) = match style.label_location {
-        crate::plot::theme::TitleLocation::Outside => (tx, ty),
-        crate::plot::theme::TitleLocation::Inside => (-tx, -ty),
+    let sign = match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => 1.0,
+        crate::plot::theme::TitleLocation::Inside => -1.0,
     };
-    // Tick extent toward the rail. Outside, the label holds the full
-    // tick magnitude off the baseline even when the tick itself grows
-    // inward — the rail keeps its usual standoff. Inside, only an
-    // inward (negative) tick pushes the label further in.
-    let extent = match style.label_location {
-        crate::plot::theme::TitleLocation::Outside => style.tick_length_px.abs(),
-        crate::plot::theme::TitleLocation::Inside => (-style.tick_length_px).max(0.0),
-    };
-    let offset = extent + style.gap_px;
+    let offset = standoff.abs();
+    let (dir_x, dir_y) = (sign * tx, sign * ty);
     (
         Point::new(pos.x + offset * dir_x, pos.y + offset * dir_y),
         (dir_x, dir_y),

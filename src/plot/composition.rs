@@ -683,6 +683,23 @@ impl CompositionChrome {
                 dpi,
             );
             let rect = crate::plot::chrome::text::inset_title_rect(rect, side, title_gap_px);
+            // The element margin insets the drawn block the same
+            // amount `axis_title_cell` reserves.
+            let (mt, mr, mb, ml) = el
+                .margin
+                .or(text_defaults.margin)
+                .expect("text_concrete_defaults sets margin")
+                .resolve(
+                    root_pt,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
+            let px = dpi / 72.0;
+            let rect = crate::geometry::Rect::new(
+                rect.x0 + ml * px,
+                rect.y0 + mt * px,
+                (rect.x1 - mr * px).max(rect.x0 + ml * px),
+                (rect.y1 - mb * px).max(rect.y0 + mt * px),
+            );
             let color = el
                 .color
                 .clone()
@@ -2475,6 +2492,9 @@ mod tests {
                 ax.label_location = Some(TitleLocation::Inside);
                 ax.title_location = Some(TitleLocation::Inside);
                 ax.tick_length = Some(Length::Abs(-2.75));
+                // Minors draw at their own signed length — pin them
+                // inward too, or their outward extent reserves a band.
+                ax.tick_length_minor = Some(Length::Abs(-1.375));
                 view.set_theme(theme);
             }
             let mut scene = crate::scene::recording::RecordingScene::default();
@@ -2521,6 +2541,166 @@ mod tests {
             glyph_near_bottom,
             "inside labels and title draw just within the panel (bottom edge {})",
             in_p.y1
+        );
+    }
+
+    /// A `Degrees(0)` title on a vertical side draws flat text, so the
+    /// slot must reserve the wrapped text width rather than one
+    /// rotated line height.
+    #[test]
+    fn axis_title_angle_drives_the_slot_reservation() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(
+                    Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Left))
+                        .title("Supercalifragilistic"),
+                );
+            });
+            if let Some(angle) = angle {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[1][0].title = Element::Set(TextElement {
+                    angle: Some(angle),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get("a", crate::composition::Slot::AxisLeftTitle)
+                .map(|r| r.x1 - r.x0)
+                .unwrap_or(0.0)
+        };
+
+        let rotated_w = build(None);
+        let flat_w = build(Some(Rotation::Degrees(0.0)));
+        assert!(
+            flat_w > rotated_w * 2.0,
+            "flat left title reserves the text width ({flat_w}), not a line height ({rotated_w})"
+        );
+    }
+
+    /// A `Degrees(90)` composition title draws rotated inside its
+    /// band, so the band reserves the rotated block's height — the
+    /// text's width — rather than one flat line.
+    #[test]
+    fn rotated_title_band_reserves_the_rotated_extent() {
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+            });
+            view.set_title("Supercalifragilistic");
+            if let Some(angle) = angle {
+                view.set_theme(Theme {
+                    title: Element::Set(TextElement {
+                        angle: Some(angle),
+                        ..TextElement::default()
+                    }),
+                    ..Theme::default()
+                });
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get(ROOT_COMPOSITION_ID, crate::composition::Slot::Title)
+                .map(|r| r.y1 - r.y0)
+                .unwrap_or(0.0)
+        };
+
+        let flat_h = build(None);
+        let rotated_h = build(Some(Rotation::Degrees(90.0)));
+        assert!(
+            rotated_h > flat_h * 3.0,
+            "a quarter-turned title reserves the text's width ({rotated_h}), not a line height ({flat_h})"
+        );
+    }
+
+    /// An outside axis title's element margin reserves space in the
+    /// slot band and insets the drawn block by the same amount.
+    /// (Built-in themes leave it zero — the title gap owns spacing.)
+    #[test]
+    fn outside_axis_title_margin_reserves_and_insets() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Length, MarginPart, TextElement};
+
+        let build = |margin: Option<MarginPart>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)).title("X"));
+            });
+            if let Some(margin) = margin {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[0][0].title = Element::Set(TextElement {
+                    margin: Some(margin),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            let band = l
+                .get("a", crate::composition::Slot::AxisBottomTitle)
+                .unwrap();
+            // The title's own glyphs, identified via the scope stack.
+            let min_glyph_x = scene
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(i, op)| {
+                    matches!(op, crate::scene::recording::Op::DrawGlyphs(_))
+                        && scene
+                            .scope_at(*i)
+                            .iter()
+                            .any(|s| s.kind() == "part" && s.name() == Some("axis_title"))
+                })
+                .filter_map(|(_, op)| match op {
+                    crate::scene::recording::Op::DrawGlyphs(run) => Some(
+                        run.glyphs
+                            .iter()
+                            .map(|g| g.x as f64)
+                            .fold(f64::INFINITY, f64::min),
+                    ),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            (band, min_glyph_x)
+        };
+
+        let six_px = 6.0 * 96.0 / 72.0;
+        let (band_zero, glyphs_zero) = build(None);
+        // Asymmetric: the centred title shifts by half the left
+        // margin, which is what the inset assertion reads.
+        let (band_margined, glyphs_margined) = build(Some(MarginPart::new(
+            Length::Abs(6.0),
+            Length::Abs(0.0),
+            Length::Abs(6.0),
+            Length::Abs(12.0),
+        )));
+        let reserve = (band_margined.y1 - band_margined.y0) - (band_zero.y1 - band_zero.y0);
+        assert!(
+            (reserve - 2.0 * six_px).abs() < 0.5,
+            "top + bottom margins grow the band ({reserve} vs {})",
+            2.0 * six_px
+        );
+        assert!(
+            glyphs_margined >= glyphs_zero + six_px - 0.5,
+            "the left margin insets the drawn title ({glyphs_zero} → {glyphs_margined})"
         );
     }
 

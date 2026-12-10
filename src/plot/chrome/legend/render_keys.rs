@@ -110,7 +110,21 @@ pub(super) fn swatch_dim_for(
                 true => cap_body.max(lw * 2.0),
                 false => cap_body,
             };
-            (body + markers, lw.max(h_start).max(h_end))
+            // A marker-bearing linetype stamps shapes along the line
+            // at the stroke's own width, and the theme's marker
+            // outline straddles them — reserve the straddle.
+            let linetype_outline = match &peak.linetype {
+                Some(pattern) if !crate::linetype::is_marker_free(pattern) => pt_to_px(
+                    geom.marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+                    dpi,
+                ),
+                _ => 0.0,
+            };
+            (
+                body + markers,
+                lw.max(h_start).max(h_end) + linetype_outline,
+            )
         }
         LegendKey::Rect => {
             // The border is inset to sit inside the cell, so the cell
@@ -943,6 +957,41 @@ mod tests {
                 .iter()
                 .any(|op| matches!(op, Op::Fill { .. } | Op::Stroke { .. })),
             "a shape key with no colour aesthetic should still paint"
+        );
+    }
+
+    /// A marker-bearing linetype stamps shapes along the key's line
+    /// with the theme's marker outline straddling them — the swatch
+    /// reserves the straddle so the stamps can't overflow the cell.
+    #[test]
+    fn linetype_marker_stamps_reserve_their_outline() {
+        let mut theme = Theme::default();
+        theme.plot.geom.marker_outline_pt = Some(4.0);
+        let shapes = ShapeRegistry::with_builtins();
+        let marked = ResolvedKey {
+            linetype: Some(crate::linetype::pattern([
+                crate::linetype::marker("circle"),
+                crate::linetype::gap(3.0),
+            ])),
+            ..Default::default()
+        };
+        let dim = |key: &ResolvedKey| {
+            swatch_dim_for(
+                LegendKey::Line,
+                key,
+                DPI,
+                &theme.plot.geom,
+                &shapes,
+                &theme,
+                &crate::image_registry::no_images(),
+            )
+        };
+        let solid_h = dim(&ResolvedKey::default()).1;
+        let marked_h = dim(&marked).1;
+        let outline_px = pt_to_px(4.0, DPI);
+        assert!(
+            (marked_h - solid_h - outline_px).abs() < 1e-9,
+            "the marker outline adds to the swatch height ({solid_h} → {marked_h})"
         );
     }
 

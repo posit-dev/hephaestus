@@ -32,27 +32,31 @@ use super::spec::{
 };
 use super::{cardinal_side, legend_text_styles, paint_rect_frame};
 
-/// Compute the title's `(x, y)` baseline against the slot rect for a
-/// cardinal-side legend body. `block_h` is the legend's total primary
-/// extent (so `Top` legends can anchor their title at the bottom of
-/// the slot); `anchor_width` is whatever the body uses as its primary
-/// reference (row width for stack legends, swatch dim for binned
-/// stacks, bar thickness for colorbars).
+/// Compute the title's `(x, y)` baseline against the draw rect for a
+/// cardinal-side legend body. `block_h` is the legend's content
+/// primary extent — padding included, panel gap and outer margin
+/// excluded, since the draw rect has already been shrunk by both (so
+/// `Top` legends can anchor their title at the bottom of the block);
+/// `anchor_width` is whatever the body uses as its primary reference
+/// (row width for stack legends, swatch dim for binned stacks, bar
+/// thickness for colorbars). `padding` is the theme's inner padding
+/// as `[top, right, bottom, left]`.
 fn title_anchor(
     side: LegendSide,
     slot_rect: Rect,
-    padding: f64,
+    padding: [f64; 4],
     block_h: f64,
     title_w_px: f64,
     anchor_width: f64,
 ) -> (f64, f64) {
+    let [pad_t, pad_r, _, pad_l] = padding;
     let y = match side {
-        LegendSide::Top => slot_rect.y1 - block_h + padding,
-        _ => slot_rect.y0 + padding,
+        LegendSide::Top => slot_rect.y1 - block_h + pad_t,
+        _ => slot_rect.y0 + pad_t,
     };
     let x = match side {
-        LegendSide::Left => slot_rect.x1 - padding - title_w_px.max(anchor_width),
-        _ => slot_rect.x0 + padding,
+        LegendSide::Left => slot_rect.x1 - pad_r - title_w_px.max(anchor_width),
+        _ => slot_rect.x0 + pad_l,
     };
     (x, y)
 }
@@ -165,12 +169,15 @@ pub(super) fn render_binned_stack_body(
     let span = max - min;
 
     let padding = measure.padding_px;
+    let [_, pad_r, pad_b, pad_l] = padding;
     let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
         0.0
     };
-    let block_h = measure.primary_dim_px(dpi);
+    // Content extent only — the draw rect is already shrunk by the
+    // panel gap and the outer margin.
+    let block_h = measure.content_primary_px(dpi);
     let n_bins = midpoints.len();
     // For binned legends the bar's bins touch each other. Vertical
     // legends use each row's height for the bin along-extent and
@@ -214,27 +221,27 @@ pub(super) fn render_binned_stack_body(
     // along the slot's cross direction; short axis = bar_thickness.
     let bar_rect = match side {
         LegendSide::Right => Rect::new(
-            slot_rect.x0 + padding,
+            slot_rect.x0 + pad_l,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x0 + padding + bar_thickness,
+            slot_rect.x0 + pad_l + bar_thickness,
             title_y + measure.title_h_px + title_gap + bar_len,
         ),
         LegendSide::Left => Rect::new(
-            slot_rect.x1 - padding - bar_thickness,
+            slot_rect.x1 - pad_r - bar_thickness,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x1 - padding,
+            slot_rect.x1 - pad_r,
             title_y + measure.title_h_px + title_gap + bar_len,
         ),
         LegendSide::Top => Rect::new(
-            slot_rect.x0 + padding,
-            slot_rect.y1 - padding - bar_thickness,
-            slot_rect.x0 + padding + bar_len,
-            slot_rect.y1 - padding,
+            slot_rect.x0 + pad_l,
+            slot_rect.y1 - pad_b - bar_thickness,
+            slot_rect.x0 + pad_l + bar_len,
+            slot_rect.y1 - pad_b,
         ),
         LegendSide::Bottom => Rect::new(
-            slot_rect.x0 + padding,
+            slot_rect.x0 + pad_l,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x0 + padding + bar_len,
+            slot_rect.x0 + pad_l + bar_len,
             title_y + measure.title_h_px + title_gap + bar_thickness,
         ),
         LegendSide::InPanel { .. } => unreachable!("cardinal_side flattens InPanel"),
@@ -371,22 +378,26 @@ pub(super) fn render_colorbar_body(
         None => return,
     };
     let side = super::geometry_side(cardinal_side(legend.side), measure.horizontal);
-    let (bar_thickness_px, samples) = match measure.body {
+    let (bar_thickness_px, bar_length_px, samples) = match measure.body {
         BodyMeasure::Colorbar {
             bar_thickness_px,
+            bar_length_px,
             samples,
             ..
-        } => (bar_thickness_px, samples),
+        } => (bar_thickness_px, bar_length_px, samples),
         _ => return,
     };
 
     let padding = measure.padding_px;
+    let [_, pad_r, pad_b, pad_l] = padding;
     let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
         0.0
     };
-    let block_h = measure.primary_dim_px(dpi);
+    // The draw rect arrives already shrunk by the panel gap and the
+    // outer margin, so the block anchor is the content extent only.
+    let block_h = measure.content_primary_px(dpi);
 
     // Anchor the colorbar block to the panel-facing slot edge.
     let (title_x, title_y) = title_anchor(
@@ -411,38 +422,33 @@ pub(super) fn render_colorbar_body(
         );
     }
 
-    // The bar's body rect. Long axis lies along the slot's cross
-    // direction; short axis is `bar_thickness_px`.
-    let cross_dim_px = measure.cross_dim_px(dpi);
+    // The bar's body rect. Long axis is the measure's resolved
+    // `BarTheme.length` along the bar's flow direction — `side` here
+    // is the geometry side, so Right/Left run vertically and
+    // Top/Bottom horizontally regardless of the placement side.
     let bar_rect = match side {
         LegendSide::Right => Rect::new(
-            slot_rect.x0 + padding,
+            slot_rect.x0 + pad_l,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x0 + padding + bar_thickness_px,
-            title_y
-                + measure.title_h_px
-                + title_gap
-                + (cross_dim_px - 2.0 * padding - measure.title_h_px - title_gap),
+            slot_rect.x0 + pad_l + bar_thickness_px,
+            title_y + measure.title_h_px + title_gap + bar_length_px,
         ),
         LegendSide::Left => Rect::new(
-            slot_rect.x1 - padding - bar_thickness_px,
+            slot_rect.x1 - pad_r - bar_thickness_px,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x1 - padding,
-            title_y
-                + measure.title_h_px
-                + title_gap
-                + (cross_dim_px - 2.0 * padding - measure.title_h_px - title_gap),
+            slot_rect.x1 - pad_r,
+            title_y + measure.title_h_px + title_gap + bar_length_px,
         ),
         LegendSide::Top => Rect::new(
-            slot_rect.x0 + padding,
-            slot_rect.y1 - padding - bar_thickness_px,
-            slot_rect.x0 + padding + (cross_dim_px - 2.0 * padding),
-            slot_rect.y1 - padding,
+            slot_rect.x0 + pad_l,
+            slot_rect.y1 - pad_b - bar_thickness_px,
+            slot_rect.x0 + pad_l + bar_length_px,
+            slot_rect.y1 - pad_b,
         ),
         LegendSide::Bottom => Rect::new(
-            slot_rect.x0 + padding,
+            slot_rect.x0 + pad_l,
             title_y + measure.title_h_px + title_gap,
-            slot_rect.x0 + padding + (cross_dim_px - 2.0 * padding),
+            slot_rect.x0 + pad_l + bar_length_px,
             title_y + measure.title_h_px + title_gap + bar_thickness_px,
         ),
         LegendSide::InPanel { .. } => unreachable!("cardinal_side flattens InPanel"),
@@ -452,12 +458,11 @@ pub(super) fn render_colorbar_body(
     // gradient stops let the background show through; the stroke
     // paints last so the border sits on top of the gradient. Frame
     // semantics mirror KeyTheme.frame exactly.
-    use crate::plot::theme::rect_concrete_defaults;
-    let rect_defaults = rect_concrete_defaults();
     let frame = lt.bar.frame.as_set();
+    // Same cascade `paint_rect_frame` draws with, so the gradient's
+    // clip corners land exactly under the frame's.
     let bar_radius_px = frame
-        .and_then(|f| f.corner_radius.or(rect_defaults.corner_radius))
-        .map(|l| (l.resolve(0.0, anchors) * dpi / 72.0).max(0.0))
+        .map(|f| super::rect_corner_radius_px(f, &theme.rect, dpi, anchors))
         .unwrap_or(0.0);
     if let Some(frame_el) = frame {
         paint_rect_frame(
@@ -541,7 +546,7 @@ pub(super) fn render_colorbar_body(
 /// is in [`BinSpacing::Equal`] mode so the tick rail's labels still
 /// report the underlying break values but their positions line up
 /// with the equal-width bin / colour blocks.
-fn colorbar_majors_remap_equal(majors: &[AxisTick]) -> Vec<AxisTick> {
+pub(super) fn colorbar_majors_remap_equal(majors: &[AxisTick]) -> Vec<AxisTick> {
     let n = majors.len();
     if n <= 1 {
         return majors
@@ -573,7 +578,11 @@ fn colorbar_majors_remap_equal(majors: &[AxisTick]) -> Vec<AxisTick> {
 /// Trimming shifts positions but not identities: each surviving tick keeps
 /// the `break_index` it arrived with, so an open-ended colorbar still
 /// reports the break a tick actually came from.
-fn open_end_trim(majors: &[AxisTick], open_lower: bool, open_upper: bool) -> &[AxisTick] {
+pub(super) fn open_end_trim(
+    majors: &[AxisTick],
+    open_lower: bool,
+    open_upper: bool,
+) -> &[AxisTick] {
     let start = if open_lower && !majors.is_empty() {
         1
     } else {
@@ -604,7 +613,10 @@ fn bar_long_edge_pt(bar: Rect, dpi: f64) -> f64 {
     crate::plot::chrome::linear_axis::px_to_pt((bar.y1 - bar.y0).max(bar.x1 - bar.x0), dpi)
 }
 
-fn colorbar_majors(domain: &crate::plot::scale::Scale, axis_len_pt: f64) -> Vec<AxisTick> {
+pub(super) fn colorbar_majors(
+    domain: &crate::plot::scale::Scale,
+    axis_len_pt: f64,
+) -> Vec<AxisTick> {
     let (min, max) = match domain.input_range() {
         Some(crate::scales::input::InputRange::Continuous { min, max }) => (*min, *max),
         _ => return Vec::new(),
@@ -813,7 +825,288 @@ fn draw_gradient_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::color::rgb;
+    use crate::plot::chrome::legend::{legend_stack_natural_size, render_legend};
+    use crate::plot::scale;
+    use crate::plot::theme::{Direction, Length, Margin, Theme};
+    use crate::scene::recording::{Op, RecordingScene};
     use std::sync::Arc;
+
+    fn dpi_96() -> f64 {
+        96.0
+    }
+
+    fn ramp_registry() -> ScaleRegistry {
+        let mut reg = ScaleRegistry::new();
+        reg.insert(
+            "ramp",
+            scale::continuous(0.0..=100.0).range_colors([rgb(1.0, 1.0, 0.0), rgb(0.0, 0.0, 1.0)]),
+        );
+        reg
+    }
+
+    /// Bounding box of the gradient bar's fill op — the one gradient a
+    /// colorbar render emits.
+    fn gradient_bar_bbox(scene: &RecordingScene) -> Rect {
+        scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::Fill {
+                    brush: crate::brush::Brush::Gradient(_),
+                    path,
+                    ..
+                } => Some(path.bounding_box()),
+                _ => None,
+            })
+            .expect("a colorbar render emits one gradient bar")
+    }
+
+    fn render_colorbar(
+        legend: &Legend,
+        reg: &ScaleRegistry,
+        theme: &Theme,
+        slot: Rect,
+    ) -> RecordingScene {
+        let mut scene = RecordingScene::default();
+        render_legend(
+            legend,
+            reg,
+            &ShapeRegistry::with_builtins(),
+            &crate::image_registry::no_images(),
+            slot,
+            &mut scene,
+            dpi_96(),
+            theme,
+        );
+        scene
+    }
+
+    /// The bar's long edge is the theme's resolved `BarTheme.length`
+    /// along the flow direction, whichever side the legend sits on —
+    /// a `Direction` override must not let the slot's cross axis size
+    /// the bar instead.
+    #[test]
+    fn colorbar_bar_length_follows_flow_direction_not_slot_side() {
+        let reg = ramp_registry();
+        let dpi = dpi_96();
+        let bar_pt = 90.0;
+        let expected_px = bar_pt * dpi / 72.0;
+        let mut theme = Theme::default();
+        theme.plot.legend.bar.length = Some(Length::Abs(bar_pt));
+        let sides = [
+            LegendSide::Right,
+            LegendSide::Left,
+            LegendSide::Top,
+            LegendSide::Bottom,
+        ];
+        let cases = [(Direction::Horizontal, true), (Direction::Vertical, false)];
+        for side in sides {
+            for (direction, flow_horizontal) in cases {
+                let mut t = theme.clone();
+                t.plot.legend.direction = direction;
+                let legend = Legend::colorbar("ramp").side(side);
+                let scene = render_colorbar(&legend, &reg, &t, Rect::new(0.0, 0.0, 400.0, 400.0));
+                let bbox = gradient_bar_bbox(&scene);
+                let (w, h) = (bbox.x1 - bbox.x0, bbox.y1 - bbox.y0);
+                let long = if flow_horizontal { w } else { h };
+                assert!(
+                    (long - expected_px).abs() < 1e-6,
+                    "{side:?}/{direction:?}: long edge {long} != resolved bar length {expected_px} (bbox {bbox:?})"
+                );
+            }
+        }
+    }
+
+    /// A Top-side colorbar's block hugs the panel-facing edge of its
+    /// margin-and-gap-shrunk draw rect: the bar's far edge lands at
+    /// `slot.y1 - legend_gap - margin.bottom - padding`. Anchoring
+    /// against the full primary reservation (gap + margins included)
+    /// lifts the whole block off that edge.
+    #[test]
+    fn top_side_colorbar_block_hugs_the_panel_facing_edge() {
+        let reg = ramp_registry();
+        let dpi = dpi_96();
+        let mut t = Theme::default();
+        t.plot.legend.margin = Margin::new(
+            Length::Abs(6.0),
+            Length::Abs(0.0),
+            Length::Abs(8.0),
+            Length::Abs(0.0),
+        );
+        let slot = Rect::new(0.0, 0.0, 400.0, 80.0);
+        let legend = Legend::colorbar("ramp")
+            .side(LegendSide::Top)
+            .title("Value");
+        let measure = LegendMeasure::new(
+            &legend,
+            &reg,
+            &ShapeRegistry::with_builtins(),
+            &crate::image_registry::no_images(),
+            dpi,
+            &t.plot.legend,
+            &t,
+            &t.plot.geom,
+            super::super::legend_gap_px(&t, dpi),
+            crate::plot::chrome::root_text_pt(&t),
+        );
+        let gap_px = super::super::legend_gap_px(&t, dpi);
+        let margin_bottom_px = measure.margin_px[2];
+        let scene = render_colorbar(&legend, &reg, &t, slot);
+        let bbox = gradient_bar_bbox(&scene);
+        let expected_y1 = slot.y1 - gap_px - margin_bottom_px - measure.padding_px[2];
+        assert!(
+            (bbox.y1 - expected_y1).abs() < 1e-6,
+            "bar bottom {} should hug the content edge {expected_y1}",
+            bbox.y1
+        );
+        // The title sits above the bar, inside the block.
+        let title_max_y = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawGlyphs(run) => Some(
+                    run.glyphs
+                        .iter()
+                        .map(|g| g.y as f64)
+                        .fold(0.0_f64, f64::max),
+                ),
+                _ => None,
+            })
+            .next()
+            .expect("a titled colorbar draws its title first");
+        assert!(
+            title_max_y <= bbox.y0 + 1e-6,
+            "title glyphs (max y {title_max_y}) must sit above the bar (y0 {})",
+            bbox.y0
+        );
+    }
+
+    /// An in-panel legend's natural size is its content size — the
+    /// cardinal slot's panel gap must not inflate the anchored box.
+    #[test]
+    fn in_panel_natural_size_excludes_the_panel_gap() {
+        let reg = {
+            let mut reg = ScaleRegistry::new();
+            reg.insert(
+                "category_color",
+                scale::discrete([Value::String(Arc::from("A")), Value::String(Arc::from("B"))])
+                    .range_colors([rgb(1.0, 0.0, 0.0), rgb(0.0, 1.0, 0.0)]),
+            );
+            reg
+        };
+        let theme = Theme::default();
+        let shapes = ShapeRegistry::with_builtins();
+        let in_panel = Legend::new("category_color")
+            .side(LegendSide::InPanel {
+                anchor: crate::scales::chrome::Anchor::TopRight,
+                inset_pt: 6.0,
+            })
+            .key(LegendKeySpec::point().scaled("fill", "category_color"));
+        let on_right = Legend::new("category_color")
+            .side(LegendSide::Right)
+            .key(LegendKeySpec::point().scaled("fill", "category_color"));
+        let (w_in, _) = legend_stack_natural_size(
+            &[&in_panel],
+            &reg,
+            &shapes,
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &theme,
+        );
+        let gap_px = super::super::legend_gap_px(&theme, dpi_96());
+        let right_measure = LegendMeasure::new(
+            &on_right,
+            &reg,
+            &shapes,
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &theme.plot.legend,
+            &theme,
+            &theme.plot.geom,
+            gap_px,
+            crate::plot::chrome::root_text_pt(&theme),
+        );
+        let w_right = right_measure.primary_dim_px(dpi_96());
+        assert!(
+            (w_right - w_in - gap_px).abs() < 1e-6,
+            "in-panel width {w_in} should be the slot width {w_right} minus the panel gap {gap_px}"
+        );
+    }
+
+    /// Open-ended colorbars reserve labels for the trimmed rail set,
+    /// not the full break list — "100" is the widest label here and
+    /// `open_upper` drops it.
+    #[test]
+    fn colorbar_measure_reserves_the_trimmed_label_set() {
+        let reg = ramp_registry();
+        let theme = Theme::default();
+        let shapes = ShapeRegistry::with_builtins();
+        let build = |open: bool| {
+            let legend = if open {
+                Legend::colorbar("ramp").open_upper()
+            } else {
+                Legend::colorbar("ramp")
+            };
+            LegendMeasure::new(
+                &legend,
+                &reg,
+                &shapes,
+                &crate::image_registry::no_images(),
+                dpi_96(),
+                &theme.plot.legend,
+                &theme,
+                &theme.plot.geom,
+                0.0,
+                crate::plot::chrome::root_text_pt(&theme),
+            )
+        };
+        let full = build(false);
+        let trimmed = build(true);
+        assert!(
+            trimmed.max_label_w_px < full.max_label_w_px,
+            "open_upper drops the widest label: trimmed {} should be narrower than full {}",
+            trimmed.max_label_w_px,
+            full.max_label_w_px
+        );
+    }
+
+    /// The gradient's clip corners resolve through the same root-rect
+    /// cascade the frame's stroke does — a corner radius set only on
+    /// the theme's root rect rounds both.
+    #[test]
+    fn bar_clip_radius_cascades_over_the_root_rect() {
+        let reg = ramp_registry();
+        let mut t = Theme::default();
+        t.rect.corner_radius = Some(Length::Abs(6.0));
+        // A frame with a fill but no opinion about corner radius.
+        t.plot.legend.bar.frame =
+            crate::plot::theme::Element::Set(crate::plot::theme::RectElement {
+                fill: Some(crate::plot::theme::ThemeColor::Paper),
+                ..Default::default()
+            });
+        let legend = Legend::colorbar("ramp").side(LegendSide::Right);
+        let scene = render_colorbar(&legend, &reg, &t, Rect::new(0.0, 0.0, 400.0, 400.0));
+        let rounded = scene.ops.iter().any(|op| match op {
+            Op::Fill {
+                brush: crate::brush::Brush::Gradient(_),
+                path,
+                ..
+            } => path.elements().iter().any(|el| {
+                !matches!(
+                    el,
+                    crate::path::PathEl::MoveTo(_)
+                        | crate::path::PathEl::LineTo(_)
+                        | crate::path::PathEl::ClosePath
+                )
+            }),
+            _ => false,
+        });
+        assert!(
+            rounded,
+            "a root-rect corner radius must round the gradient's clip"
+        );
+    }
 
     #[test]
     fn bin_edges_drops_nulls_and_non_numeric_breaks() {
