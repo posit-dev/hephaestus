@@ -71,10 +71,10 @@ use crate::plot::chrome::text::{
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
 use crate::plot::theme::{
-    rect_concrete_defaults, text_concrete_defaults, Element, FontFamily, FontStyle, FontWeight,
-    FontWidth, FrameSide, HAlign, InteriorOrientation, Length, RectElement, ResolvedTableCells,
-    RulePosition, RuleRegion, TableCellTheme, TableTheme, TextElement, Theme, ThemeColor,
-    ThemePart, VAlign,
+    rect_concrete_defaults, text_concrete_defaults, Element, FontFamilyEntry, FontStyle,
+    FontWeight, FontWidth, FrameSide, GenericFamilyKind, HAlign, InteriorOrientation, Length,
+    RectElement, ResolvedTableCells, RulePosition, RuleRegion, TableCellTheme, TableTheme,
+    TextElement, Theme, ThemeColor, ThemePart, VAlign,
 };
 use crate::scales::Value;
 use crate::scene::SceneBuilder;
@@ -2164,18 +2164,23 @@ pub enum CellAesthetic {
     Scaled(Value, String),
 }
 
-/// Resolve a family name to a [`FontFamily`]: the CSS generic names
-/// map to generic families, anything else is a named family.
-fn parse_font_family(s: &str) -> FontFamily {
-    match s.to_ascii_lowercase().as_str() {
-        "serif" => FontFamily::Serif,
-        "sans-serif" | "sans" => FontFamily::SansSerif,
-        "monospace" | "mono" => FontFamily::Mono,
-        "cursive" => FontFamily::Cursive,
-        "fantasy" => FontFamily::Fantasy,
-        "system-ui" => FontFamily::SystemUi,
-        _ => FontFamily::Named(vec![s.to_string()]),
-    }
+/// Resolve a family name to a one-entry [`FontFamilyEntry`] chain:
+/// the CSS generic names map to generic families, anything else is a
+/// named family.
+fn parse_font_family(s: &str) -> Vec<FontFamilyEntry> {
+    let generic = match s.to_ascii_lowercase().as_str() {
+        "serif" => Some(GenericFamilyKind::Serif),
+        "sans-serif" | "sans" => Some(GenericFamilyKind::SansSerif),
+        "monospace" | "mono" => Some(GenericFamilyKind::Mono),
+        "cursive" => Some(GenericFamilyKind::Cursive),
+        "fantasy" => Some(GenericFamilyKind::Fantasy),
+        "system-ui" => Some(GenericFamilyKind::SystemUi),
+        _ => None,
+    };
+    vec![match generic {
+        Some(kind) => FontFamilyEntry::Generic(kind),
+        None => FontFamilyEntry::Named(s.to_string()),
+    }]
 }
 
 /// Kebab-case font-width name → [`FontWidth`].

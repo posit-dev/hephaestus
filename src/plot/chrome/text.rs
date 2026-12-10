@@ -159,11 +159,8 @@ pub(crate) fn text_style_from(
     parent_pt: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) -> crate::text::TextStyle {
-    use crate::plot::theme::{text_concrete_defaults, FontFamily, FontStyle, FontWidth, Length};
-    use crate::text::{
-        FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting,
-        GenericFamilyKind, LineHeight,
-    };
+    use crate::plot::theme::{text_concrete_defaults, FontWidth, Length};
+    use crate::text::LineHeight;
     let defaults = text_concrete_defaults();
     let size_len = el.size_pt.or(defaults.size_pt).expect("size_pt default");
     let size = size_len.resolve(parent_pt, anchors) as f32;
@@ -176,7 +173,7 @@ pub(crate) fn text_style_from(
         .or(defaults.lineheight)
         .expect("lineheight default");
     style = style.line_height(match lineheight {
-        Length::Rel(mult) => LineHeight::Relative(mult as f32),
+        Length::Rel(mult) => LineHeight::Mult(mult as f32),
         Length::Abs(pt) => LineHeight::Absolute(pt as f32),
         // An anchored lineheight is a fixed pt value at draw time,
         // not a multiple of the shaped size.
@@ -219,53 +216,17 @@ pub(crate) fn text_style_from(
             FontWidth::UltraExpanded => 2.0,
         });
     }
-    style = style.style(match el.font.style {
-        Some(FontStyle::Italic) => FontStyleKind::Italic,
-        Some(FontStyle::Oblique(angle)) => FontStyleKind::Oblique(angle),
-        Some(FontStyle::Normal) | None => FontStyleKind::Normal,
-    });
+    if let Some(font_style) = el.font.style {
+        style = style.style(font_style);
+    }
     if let Some(family) = &el.font.family {
-        let entries: Vec<FontFamilyEntry> = match family {
-            FontFamily::Named(names) => names
-                .iter()
-                .map(|n| FontFamilyEntry::Named(n.clone()))
-                .collect(),
-            FontFamily::Chain(entries) => entries.clone(),
-            FontFamily::Serif => vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)],
-            FontFamily::SansSerif => vec![FontFamilyEntry::Generic(GenericFamilyKind::SansSerif)],
-            FontFamily::Mono => vec![FontFamilyEntry::Generic(GenericFamilyKind::Mono)],
-            FontFamily::Cursive => vec![FontFamilyEntry::Generic(GenericFamilyKind::Cursive)],
-            FontFamily::Fantasy => vec![FontFamilyEntry::Generic(GenericFamilyKind::Fantasy)],
-            FontFamily::SystemUi => vec![FontFamilyEntry::Generic(GenericFamilyKind::SystemUi)],
-        };
-        style = style.families(entries);
+        style = style.families(family.clone());
     }
     if !el.font.features.is_empty() {
-        let features: Vec<FontFeatureSetting> = el
-            .font
-            .features
-            .iter()
-            .map(|f| FontFeatureSetting {
-                tag: f.tag,
-                // Theme stores feature values as u32 to accommodate any
-                // future encoding; parley uses u16, which covers every
-                // OpenType feature value in practice.
-                value: f.value.min(u16::MAX as u32) as u16,
-            })
-            .collect();
-        style = style.features(features);
+        style = style.features(el.font.features.clone());
     }
     if !el.font.variations.is_empty() {
-        let variations: Vec<FontVariationSetting> = el
-            .font
-            .variations
-            .iter()
-            .map(|v| FontVariationSetting {
-                tag: v.tag,
-                value: v.value,
-            })
-            .collect();
-        style = style.variations(variations);
+        style = style.variations(el.font.variations.clone());
     }
     style
 }

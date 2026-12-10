@@ -13,7 +13,7 @@ Four stages, each in its own file, each consuming the previous stage's output an
 3. **`shape.rs`** — `BuiltRuns` → `RichTextRun`. One `parley::Layout<RichBrush>` per top-level *leaf* block, shaped at its effective content width; container blocks contribute insets, spacing chains and list markers to the leaves inside them. `wrap.rs::stack_blocks` then positions the leaves vertically.
 4. **`draw.rs`** / **`border.rs`** — a positioned `RichTextRun` → `SceneBuilder` calls: block paints first, then list markers, then glyph runs with their span chrome and decorations.
 
-The style vocabulary the cascade resolves — `length.rs`'s four-way `LengthSpec` model and `style.rs`'s `StyleDelta` / `ResolvedStyle` / `RichTextStyleSheet` / `css_color` — lives in `agalma::rich` alongside the theme tree, re-exported here as `rich::length` / `rich::style`.
+The style vocabulary the cascade resolves lives in `agalma` alongside the theme tree — `rich::length`'s four-way `LengthSpec` model, `rich::style`'s `StyleDelta` / `ResolvedStyle`, `rich::sheet`'s `RichTextStyleSheet`, and `css::css_color` — re-exported here as `rich::length` / `rich::style` / `rich::sheet` and flat `css_color`.
 
 Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
 

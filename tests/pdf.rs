@@ -1177,12 +1177,12 @@ fn to_unicode_maps_a_glyph_back_to_its_character() {
 
 #[test]
 fn a_variable_font_instance_embeds_its_own_outlines() {
-    use hephaestus::text::FontVariationSetting;
+    use hephaestus::text::FontVariation;
     let mut s = scene();
     for weight in [300.0f32, 800.0] {
         let style = TextStyle::new(12.0)
             .family("Inter")
-            .variations(vec![FontVariationSetting {
+            .variations(vec![FontVariation {
                 tag: *b"wght",
                 value: weight,
             }]);

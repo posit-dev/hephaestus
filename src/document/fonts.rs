@@ -33,9 +33,11 @@ use super::DocumentError;
 
 use super::codec::impl_codec;
 #[cfg(feature = "document-write")]
-use crate::plot::theme::{FontFamily, Theme};
+use crate::plot::theme::Theme;
 #[cfg(feature = "document-write")]
 use crate::plot::PlotComposition;
+#[cfg(feature = "document-write")]
+use crate::text::FontFamilyEntry;
 use crate::text::GenericFamilyKind;
 
 /// One embedded font face.
@@ -367,41 +369,18 @@ fn collect_table_theme_families(
 
 #[cfg(feature = "document-write")]
 fn collect_font_spec(
-    family: &Option<FontFamily>,
+    family: &Option<Vec<FontFamilyEntry>>,
     named: &mut BTreeSet<String>,
     generic: &mut Vec<GenericFamilyKind>,
 ) {
-    match family {
-        Some(FontFamily::Named(names)) => named.extend(names.iter().cloned()),
-        Some(FontFamily::Chain(entries)) => {
-            for entry in entries {
-                match entry {
-                    crate::text::FontFamilyEntry::Named(name) => {
-                        named.insert(name.clone());
-                    }
-                    crate::text::FontFamilyEntry::Generic(kind) => push_generic(generic, *kind),
-                }
+    let Some(entries) = family else { return };
+    for entry in entries {
+        match entry {
+            FontFamilyEntry::Named(name) => {
+                named.insert(name.clone());
             }
+            FontFamilyEntry::Generic(kind) => push_generic(generic, *kind),
         }
-        Some(FontFamily::Serif) => {
-            push_generic(generic, GenericFamilyKind::Serif);
-        }
-        Some(FontFamily::SansSerif) => {
-            push_generic(generic, GenericFamilyKind::SansSerif);
-        }
-        Some(FontFamily::Mono) => {
-            push_generic(generic, GenericFamilyKind::Mono);
-        }
-        Some(FontFamily::Cursive) => {
-            push_generic(generic, GenericFamilyKind::Cursive);
-        }
-        Some(FontFamily::Fantasy) => {
-            push_generic(generic, GenericFamilyKind::Fantasy);
-        }
-        Some(FontFamily::SystemUi) => {
-            push_generic(generic, GenericFamilyKind::SystemUi);
-        }
-        None => {}
     }
 }
 
@@ -552,7 +531,7 @@ mod tests {
             text: Some(TextElementPart {
                 value: TextElement {
                     font: FontSpec {
-                        family: Some(FontFamily::Named(vec!["Override Sans".into()])),
+                        family: Some(vec![FontFamilyEntry::Named("Override Sans".into())]),
                         ..Default::default()
                     },
                     ..Default::default()

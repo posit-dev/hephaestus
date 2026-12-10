@@ -62,9 +62,9 @@ pub mod text;
 // Curated re-exports: the types a caller touches writing a
 // hello-world against either API level. Anything more specialised is
 // reached through its own module path.
-pub use agalma::style::{
-    HAlign, Length, Margin, MarginPart, Palette, PalettePart, ThemeColor, VAlign,
-};
+pub use agalma::length::{Length, Margin, MarginPart};
+pub use agalma::palette::{Palette, PalettePart, ThemeColor};
+pub use agalma::style::{HAlign, VAlign};
 pub use blend::{BlendMode, Compose, Mix};
 pub use brush::{Brush, Sampling};
 pub use color::{lerp_color, rgb, rgb8, rgba, Color, ColorSpace};

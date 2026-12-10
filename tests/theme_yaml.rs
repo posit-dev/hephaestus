@@ -19,7 +19,7 @@ palette:
     .unwrap();
     assert_eq!(
         theme.palette.ink,
-        agalma::style::Color::from_rgba8(0x11, 0x11, 0x11, 255)
+        agalma::palette::Color::from_rgba8(0x11, 0x11, 0x11, 255)
     );
 }
 

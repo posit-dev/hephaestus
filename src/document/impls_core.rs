@@ -32,10 +32,9 @@ use crate::path::{Path, PathEl};
 use crate::scales::geometry::{Geometry, Polygon};
 use crate::scales::value::{DataColumn, Value};
 use crate::stroke::{Cap, Join, Stroke};
-use agalma::style::{
-    HAlign, Length, LengthAnchor, LinetypeStep, Margin, MarginPart, Palette, PalettePart,
-    ThemeColor, VAlign,
-};
+use agalma::length::{Length, LengthAnchor, Margin, MarginPart};
+use agalma::palette::{Palette, PalettePart, ThemeColor};
+use agalma::style::{HAlign, LinetypeStep, VAlign};
 
 // ─── Colour ──────────────────────────────────────────────────────────────────
 
@@ -868,7 +867,7 @@ mod tests {
         assert_roundtrip(Length::Abs(12.0));
         assert_roundtrip(Length::Rel(1.5));
         assert_roundtrip(Length::Anchored(
-            agalma::style::LengthAnchor::TextLineheight,
+            agalma::length::LengthAnchor::TextLineheight,
             0.5,
         ));
         assert_roundtrip(Margin {

@@ -2613,15 +2613,18 @@ mod tests {
     #[test]
     fn text_style_from_propagates_full_font_spec() {
         use crate::plot::theme::{
-            FontFamily, FontFeature, FontSpec, FontStyle, FontVariation, FontWeight, FontWidth,
-            Length, TextElement,
+            FontFeature, FontSpec, FontStyle, FontVariation, FontWeight, FontWidth, Length,
+            TextElement,
         };
-        use crate::text::{FontFamilyEntry, FontStyleKind, GenericFamilyKind};
+        use crate::text::{FontFamilyEntry, GenericFamilyKind};
 
         let element = TextElement {
             size_pt: Some(Length::Abs(12.0)),
             font: FontSpec {
-                family: Some(FontFamily::Named(vec!["Helvetica".into(), "Arial".into()])),
+                family: Some(vec![
+                    FontFamilyEntry::Named("Helvetica".into()),
+                    FontFamilyEntry::Named("Arial".into()),
+                ]),
                 weight: Some(FontWeight::BOLD),
                 width: Some(FontWidth::Condensed),
                 style: Some(FontStyle::Oblique(12.0)),
@@ -2634,7 +2637,7 @@ mod tests {
         assert!((style.size_pt - 12.0).abs() < 1e-3);
         assert_eq!(style.weight, 700);
         assert!((style.width - 0.75).abs() < 1e-6);
-        assert_eq!(style.style, FontStyleKind::Oblique(12.0));
+        assert_eq!(style.style, FontStyle::Oblique(12.0));
         assert_eq!(
             style.families,
             vec![
@@ -2653,7 +2656,7 @@ mod tests {
         let serif = TextElement {
             size_pt: Some(Length::Abs(11.0)),
             font: FontSpec {
-                family: Some(FontFamily::Serif),
+                family: Some(vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)]),
                 ..FontSpec::default()
             },
             ..TextElement::default()
@@ -2663,7 +2666,7 @@ mod tests {
             s2.families,
             vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)]
         );
-        assert_eq!(s2.style, FontStyleKind::Normal);
+        assert_eq!(s2.style, FontStyle::Normal);
     }
 
     #[test]
@@ -2676,7 +2679,7 @@ mod tests {
         };
         assert_eq!(
             text_style_from(&rel, 10.0, crate::plot::theme::LengthAnchors::DEFAULT).line_height,
-            LineHeight::Relative(1.4)
+            LineHeight::Mult(1.4)
         );
         let abs = TextElement {
             lineheight: Some(Length::Abs(14.0)),

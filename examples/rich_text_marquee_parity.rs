@@ -22,7 +22,7 @@ use hephaestus::text::rich::{
     draw_rich_text, pt, relative, Direction, RichAnchor, RichMargin, RichTextRun,
     RichTextStyleSheet, RichTextWidth, StyleDelta,
 };
-use hephaestus::text::{FontFeatureSetting, TextStyle};
+use hephaestus::text::{FontFeature, TextStyle};
 use hephaestus::{Renderer, SceneBuilder};
 use std::sync::Arc;
 
@@ -184,7 +184,7 @@ fn main() {
     sheet.set(
         "smcp",
         StyleDelta {
-            features: Some(vec![FontFeatureSetting {
+            features: Some(vec![FontFeature {
                 tag: *b"smcp",
                 value: 1,
             }]),
@@ -194,7 +194,7 @@ fn main() {
     sheet.set(
         "tnum",
         StyleDelta {
-            features: Some(vec![FontFeatureSetting {
+            features: Some(vec![FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }]),

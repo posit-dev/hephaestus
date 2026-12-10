@@ -20,7 +20,9 @@ use crate::geometry::Affine;
 use crate::pick::PickId;
 use crate::scene::{Decorations, Font, GlyphRun, Rule, SceneBuilder, TextGroup, TextSource};
 use crate::text::shape_common::{emit_decoration_rect, glyphs_of_run, DecorationRect};
-use agalma::style::{FontFamilyEntry, FontSpec, FontStyleKind, Palette};
+use agalma::font::{FontFamilyEntry, FontStyle};
+use agalma::palette::Palette;
+use agalma::text::FontRequest;
 
 // ─── Draw ───────────────────────────────────────────────────────────────────
 
@@ -180,17 +182,17 @@ pub fn draw_rich_text(
 /// `ResolvedStyle` names at most one family; where it names none the
 /// block's base chain applies, which is the same fallback the shaper
 /// used when it picked the face.
-fn font_spec_of_resolved(style: &ResolvedStyle, base: &FontSpec) -> FontSpec {
-    FontSpec {
+fn font_spec_of_resolved(style: &ResolvedStyle, base: &FontRequest) -> FontRequest {
+    FontRequest {
         families: match &style.family {
             Some(name) => vec![FontFamilyEntry::Named(name.clone())],
             None => base.families.clone(),
         },
         weight: style.weight,
         style: if style.italic {
-            FontStyleKind::Italic
+            FontStyle::Italic
         } else {
-            FontStyleKind::Normal
+            FontStyle::Normal
         },
         width: style.width,
         tracking: style.tracking,
@@ -211,7 +213,7 @@ pub(crate) struct SourceCtx<'a> {
     pub text: &'a str,
     /// The block's base font description, used where a run falls
     /// outside every styled span.
-    pub base: &'a FontSpec,
+    pub base: &'a FontRequest,
     /// The block this line belongs to.
     pub group: TextGroup,
     /// Link destinations over `text`.
@@ -588,7 +590,7 @@ fn emit_marker(
     final_transform: Affine,
     dpi: f64,
     pick_id: PickId,
-    base_spec: &FontSpec,
+    base_spec: &FontRequest,
     group: TextGroup,
 ) {
     let Some(marker) = &bl.marker else { return };

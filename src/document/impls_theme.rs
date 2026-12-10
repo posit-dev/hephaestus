@@ -28,8 +28,8 @@ use super::DocumentError;
 use crate::brush::Sampling;
 use crate::plot::geom::ImageFit;
 use crate::plot::theme::{
-    AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFamily, FontFeature,
-    FontSpec, FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
+    AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFeature, FontSpec,
+    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
     LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
     PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
     TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
@@ -47,10 +47,7 @@ use crate::text::rich::{
     FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextSheetBase, RichTextSheetPart,
     RichTextStyleSheet, StyleDelta, StyleField,
 };
-use crate::text::{
-    FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting, GenericFamilyKind,
-    LineHeight, TextStyle,
-};
+use crate::text::{FontFamilyEntry, GenericFamilyKind, LineHeight, TextStyle};
 
 // ─── Cascade wrappers ────────────────────────────────────────────────────────
 
@@ -69,17 +66,6 @@ impl_codec! {
 // ─── Fonts ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum FontFamily {
-        0 => Named(names),
-        1 => Serif,
-        2 => SansSerif,
-        3 => Mono,
-        4 => Cursive,
-        5 => Fantasy,
-        6 => SystemUi,
-        7 => Chain(entries),
-    }
-
     newtype FontWeight;
 
     enum FontWidth {
@@ -344,17 +330,8 @@ impl_codec! {
         1 => Generic(kind),
     }
 
-    enum FontStyleKind {
-        0 => Normal,
-        1 => Italic,
-        2 => Oblique(degrees),
-    }
-
-    struct FontFeatureSetting { tag, value }
-    struct FontVariationSetting { tag, value }
-
     enum LineHeight {
-        0 => Relative(factor),
+        0 => Mult(factor),
         1 => Absolute(pt),
     }
 
@@ -747,7 +724,8 @@ mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use agalma::style::{HAlign, Length, MarginPart, VAlign};
+    use agalma::length::{Length, MarginPart};
+    use agalma::style::{HAlign, VAlign};
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -859,7 +837,10 @@ mod tests {
     #[test]
     fn font_descriptors_round_trip() {
         assert_roundtrip(FontSpec {
-            family: Some(FontFamily::Named(vec!["Inter".into(), "Helvetica".into()])),
+            family: Some(vec![
+                FontFamilyEntry::Named("Inter".into()),
+                FontFamilyEntry::Named("Helvetica".into()),
+            ]),
             weight: Some(FontWeight(600)),
             width: Some(FontWidth::SemiCondensed),
             style: Some(FontStyle::Oblique(12.5)),
@@ -872,15 +853,15 @@ mod tests {
                 value: 600.0,
             }],
         });
-        for f in [
-            FontFamily::Serif,
-            FontFamily::SansSerif,
-            FontFamily::Mono,
-            FontFamily::Cursive,
-            FontFamily::Fantasy,
-            FontFamily::SystemUi,
+        for kind in [
+            GenericFamilyKind::Serif,
+            GenericFamilyKind::SansSerif,
+            GenericFamilyKind::Mono,
+            GenericFamilyKind::Cursive,
+            GenericFamilyKind::Fantasy,
+            GenericFamilyKind::SystemUi,
         ] {
-            assert_roundtrip(f);
+            assert_roundtrip(FontFamilyEntry::Generic(kind));
         }
     }
 
@@ -894,16 +875,16 @@ mod tests {
             ],
             weight: 700,
             width: 0.875,
-            style: FontStyleKind::Italic,
+            style: FontStyle::Italic,
             line_height: LineHeight::Absolute(14.0),
             tracking: 0.25,
             underline: true,
             strikethrough: false,
-            features: vec![FontFeatureSetting {
+            features: vec![FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }],
-            variations: vec![FontVariationSetting {
+            variations: vec![FontVariation {
                 tag: *b"slnt",
                 value: -8.0,
             }],
@@ -962,14 +943,14 @@ mod tests {
             italic: Some(true),
             width: Some(0.9),
             size: Some(LengthSpec::Em(1.5)),
-            color: Some(agalma::style::ThemeColor::Accent),
+            color: Some(agalma::palette::ThemeColor::Accent),
             tracking: Some(20.0),
             underline: Some(false),
             strikethrough: Some(true),
             baseline: Some(LengthSpec::Rem(0.3)),
-            text_stroke: Some(agalma::style::ThemeColor::Ink),
+            text_stroke: Some(agalma::palette::ThemeColor::Ink),
             text_stroke_width: Some(LengthSpec::Pt(0.5)),
-            features: Some(vec![FontFeatureSetting {
+            features: Some(vec![FontFeature {
                 tag: *b"kern",
                 value: 1,
             }]),
@@ -990,8 +971,8 @@ mod tests {
                 bottom: LengthSpec::Pt(0.0),
                 left: LengthSpec::Pt(0.0),
             }),
-            background: Some(agalma::style::ThemeColor::Paper),
-            border_color: Some(agalma::style::ThemeColor::Ink),
+            background: Some(agalma::palette::ThemeColor::Paper),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: LengthSpec::Pt(1.0),
                 right: LengthSpec::Pt(1.0),

@@ -24,7 +24,7 @@ use crate::geometry::Rect;
 use super::length::swap_lr;
 use super::run::{BlockLayout, RichTextRun};
 use crate::color::Color;
-use agalma::style::{Palette, ThemeColor};
+use agalma::palette::{Palette, ThemeColor};
 
 /// A drawing instruction for one block-level box. Emitted by
 /// `compute_block_paints` in outer-first order.
@@ -225,7 +225,7 @@ mod tests {
     use crate::text::rich::style::StyleDelta;
     use crate::text::rich::{RichTextRun, RichTextStyleSheet};
     use crate::text::TextStyle;
-    use agalma::style::ThemeColor;
+    use agalma::palette::ThemeColor;
 
     fn palette() -> Palette {
         Palette::new(

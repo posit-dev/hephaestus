@@ -51,13 +51,15 @@ use super::image::ObjectLayout;
 use super::parser::parse;
 use super::reduce::{reduce, BaselineRun, Block, BlockKind, InlineRun, LinkRun};
 use super::shape::shape_run;
-use super::style::{ResolvedStyle, RichTextStyleSheet};
+use super::sheet::RichTextStyleSheet;
+use super::style::ResolvedStyle;
 use super::wrap::EdgeSpacing;
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
 use crate::layout::{Measure, WidthHint};
 use crate::text::TextStyle;
-use agalma::style::{HAlign, Palette};
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 // ─── Brush newtype ──────────────────────────────────────────────────────────
 

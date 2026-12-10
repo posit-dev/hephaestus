@@ -122,11 +122,12 @@ fn main() {
 }
 
 fn apply_family_to_theme(theme: &mut hephaestus::plot::theme::Theme, family: &str) {
-    use hephaestus::plot::theme::{FontFamily, FontSpec};
-    theme.text.font.family = Some(FontFamily::Named(vec![family.to_string()]));
+    theme.text.font.family = Some(vec![hephaestus::text::FontFamilyEntry::Named(
+        family.to_string(),
+    )]);
     // Geom defaults — text geoms read theme.plot.geom.text.family on the
     // hot path through scales; this example sets the family directly
     // on each geom too, so the global theme update is a belt-and-
     // braces redundancy that also covers axis / legend / title text.
-    let _ = FontSpec::default();
+    let _ = hephaestus::plot::theme::FontSpec::default();
 }

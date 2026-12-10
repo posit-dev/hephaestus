@@ -2,7 +2,7 @@
 //!
 //! An `Extent` resolves to pixels against a dpi and, for
 //! [`Extent::TrackOf`], against another grid's already-resolved tracks. It is
-//! distinct from [`agalma::style::Length`], the typographic measurement.
+//! distinct from [`agalma::length::Length`], the typographic measurement.
 
 use std::ops::{Add, Div, Mul, Neg, Sub};
 

@@ -254,20 +254,17 @@ pub fn register_font_dir(dir: impl AsRef<Path>) -> std::io::Result<usize> {
 
 // ─── TextStyle ───────────────────────────────────────────────────────────────
 
-/// The font-description vocabulary lives in [`agalma::style`],
-/// beside the other styling types the theme, the text layer and
-/// `scales` all share. Re-exported here because this is where a caller
-/// building a [`TextStyle`] reaches for them.
-pub use agalma::style::{
-    FontFamilyEntry, FontFeatureSetting, FontSpec, FontStyleKind, FontVariationSetting,
-    GenericFamilyKind,
-};
+/// The font-description vocabulary lives in [`agalma::font`].
+/// Re-exported here because this is where a caller building a
+/// [`TextStyle`] reaches for them. The theme's sparse font spec is
+/// `plot::theme::FontSpec`.
+pub use agalma::font::{FontFamilyEntry, FontFeature, FontStyle, FontVariation, GenericFamilyKind};
 
-/// Shaper-facing text style and its line-height spec. Plain data —
-/// defined in `agalma` alongside the rich-text style sheets that
-/// resolve into it, re-exported here so `hephaestus::text` keeps
-/// naming them.
-pub use agalma::text::{LineHeight, TextStyle};
+/// Shaper-facing text style, its line-height spec, and the record of
+/// the face a run asked for. Plain data — defined in `agalma`
+/// alongside the rich-text style sheets that resolve into it,
+/// re-exported here so `hephaestus::text` keeps naming them.
+pub use agalma::text::{FontRequest, LineHeight, TextStyle};
 
 // ─── TextRun ─────────────────────────────────────────────────────────────────
 
@@ -296,7 +293,7 @@ pub struct TextRun {
     /// as text has nothing to index without this.
     source: String,
     /// How the face was asked for, kept so a glyph run can name its font.
-    font_spec: FontSpec,
+    font_request: FontRequest,
     /// Stable identity for this shaped run, so every pass over it at one
     /// position agrees on which block the glyphs belong to.
     group: TextGroup,
@@ -351,7 +348,7 @@ impl TextRun {
             natural_height,
             last_break: RefCell::new(None),
             source: text.to_string(),
-            font_spec: font_spec_of(style),
+            font_request: font_spec_of(style),
             group: TextGroup::next(),
         }
     }
@@ -363,8 +360,8 @@ impl TextRun {
 
     /// How the face was asked for — the CSS-shaped description a
     /// backend emitting text as text needs in order to name the font.
-    pub fn font_spec(&self) -> &FontSpec {
-        &self.font_spec
+    pub fn font_request(&self) -> &FontRequest {
+        &self.font_request
     }
 
     /// Re-break lines at `max_width` pixels, applying `alignment` to the
@@ -851,7 +848,7 @@ pub fn draw_text<S: SceneBuilder + ?Sized>(
             let text_range = shape_common::text_range_of_run(&gr, glyph_start, glyphs.len());
             let source = text_range.map(|r| TextSource {
                 text: &run.source[r],
-                font: &run.font_spec,
+                font: &run.font_request,
                 advance: gr.advance(),
                 rtl: prun.is_rtl(),
                 decorations: Decorations {
@@ -952,7 +949,7 @@ pub fn draw_text_outline<S: SceneBuilder + ?Sized>(
             let source = shape_common::text_range_of_run(&gr, glyph_start, glyphs.len()).map(|r| {
                 TextSource {
                     text: &run.source[r],
-                    font: &run.font_spec,
+                    font: &run.font_request,
                     advance: gr.advance(),
                     rtl: prun.is_rtl(),
                     // Decorations belong to the fill pass, which draws

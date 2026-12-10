@@ -15,10 +15,6 @@ pub use agalma::theme::*;
 pub use agalma::yaml;
 #[cfg(feature = "theme-yaml")]
 pub use agalma::yaml::{
-    export_theme, export_theme_diff, export_theme_part, load_theme, load_theme_file,
-    load_theme_file_with_meta, load_theme_file_with_resolver, load_theme_part,
-    load_theme_part_file, load_theme_part_file_with_meta, load_theme_part_file_with_resolver,
-    load_theme_part_with_meta, load_theme_part_with_resolver, load_theme_with_meta,
-    load_theme_with_resolver, LoadedTheme, ThemeRegistry, ThemeSource, ThemeYamlError,
-    ThemeYamlMeta, API_VERSION,
+    export_theme, export_theme_diff, export_theme_part, load_theme, load_theme_part, LoadedTheme,
+    ThemeLoader, ThemeRegistry, ThemeSource, ThemeYamlError, ThemeYamlMeta, API_VERSION,
 };

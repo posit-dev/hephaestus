@@ -27,7 +27,7 @@ use crate::pick::PickId;
 use crate::scene::SceneBuilder;
 use crate::stroke::Stroke;
 use crate::text::rich::reduce::InlineObject;
-use agalma::style::Palette;
+use agalma::palette::Palette;
 
 /// Base of the inline-box id space image objects use. Span padding
 /// numbers its boxes from zero upward, so images take the high bit and
