@@ -197,7 +197,7 @@ zygos = "0.5"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types), re-exported through `style_vocab`. The theme
 # tree itself moves here as the extraction proceeds.
-agalma = { version = "0.1", path = "../agalma" }
+agalma = "0.1"
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is

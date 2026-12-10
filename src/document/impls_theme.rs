@@ -36,6 +36,12 @@ use crate::plot::theme::{
     TextElement, TextFitDefaults, TextPathDefaults, Theme, ThemePart, TitleLocation,
 };
 use crate::plot::theme::{
+    AlphaScaleDefaults, AlphaScaleDefaultsPart, ColorScaleDefaults, ColorScaleDefaultsPart,
+    LinetypeScaleDefaults, LinetypeScaleDefaultsPart, LinewidthScaleDefaults,
+    LinewidthScaleDefaultsPart, ScaleDefaults, ScaleDefaultsPart, ShapeScaleDefaults,
+    ShapeScaleDefaultsPart, SizeScaleDefaults, SizeScaleDefaultsPart,
+};
+use crate::plot::theme::{
     AxisThemePart, BarThemePart, GeomThemePart, ImageDefaultsPart, KeyThemePart, LegendThemePart,
     LineDefaultsPart, LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart,
     RectElementClear, RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart,
@@ -508,6 +514,23 @@ impl Decode for std::sync::Arc<RichTextStyleSheet> {
 // ─── Theme ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
+    // ── Scale defaults: the sequences a range-less scale falls back to ──
+
+    record ColorScaleDefaults { discrete, continuous }
+    record ColorScaleDefaultsPart { discrete, continuous }
+    record ShapeScaleDefaults { discrete, continuous }
+    record ShapeScaleDefaultsPart { discrete, continuous }
+    record LinetypeScaleDefaults { discrete, continuous }
+    record LinetypeScaleDefaultsPart { discrete, continuous }
+    record AlphaScaleDefaults { discrete, continuous }
+    record AlphaScaleDefaultsPart { discrete, continuous }
+    record SizeScaleDefaults { discrete, continuous }
+    record SizeScaleDefaultsPart { discrete, continuous }
+    record LinewidthScaleDefaults { discrete, continuous }
+    record LinewidthScaleDefaultsPart { discrete, continuous }
+    record ScaleDefaults { color, shape, linetype, alpha, size, linewidth }
+    record ScaleDefaultsPart { color, shape, linetype, alpha, size, linewidth }
+
     record PlotTheme {
         panel_background,
         panel_border,
@@ -682,40 +705,181 @@ impl_codec! {
         geom,
     }
 
-    record Theme {
-        palette,
-        text,
-        line,
-        rect,
-        title,
-        subtitle,
-        caption,
-        text_align_to,
-        background,
-        margin,
-        padding,
-        plot,
-        table,
-        locale,
-        rich_text,
-    }
+}
 
-    record ThemePart {
-        palette,
-        text,
-        line,
-        rect,
-        title,
-        subtitle,
-        caption,
-        text_align_to,
-        background,
-        margin,
-        padding,
-        plot,
-        table,
-        locale,
-        rich_text,
+// `Theme` / `ThemePart` are hand-rolled rather than `record`: their
+// decode guards the trailing `scales` on the record's declared end,
+// the way `AxisTheme`'s once did for `label_location` — a document
+// written before scale defaults existed must still read, and the macro
+// form has no way to express an absent tail.
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &Theme) {
+        let Theme {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
+    }
+};
+
+#[cfg(feature = "document-write")]
+impl Encode for Theme {
+    fn encode(&self, w: &mut Writer) {
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for Theme {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(Theme {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // A document written before `scales` existed ends the
+                // record here; its scales fall back as they always did.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    ScaleDefaults::default()
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "Theme")?;
+        Ok(out)
+    }
+}
+
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &ThemePart) {
+        let ThemePart {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
+    }
+};
+
+#[cfg(feature = "document-write")]
+impl Encode for ThemePart {
+    fn encode(&self, w: &mut Writer) {
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for ThemePart {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(ThemePart {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // As on `Theme`: absent means no override.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    None
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "ThemePart")?;
+        Ok(out)
     }
 }
 
@@ -808,6 +972,50 @@ mod tests {
     #[test]
     fn an_empty_theme_part_round_trips() {
         assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+    }
+
+    #[test]
+    fn a_theme_with_scale_defaults_round_trips() {
+        use crate::plot::theme::{
+            ColorScaleDefaultsPart, ScaleDefaultsPart, ShapeScaleDefaultsPart,
+        };
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            agalma::palette::ThemeColor::Accent,
+            agalma::palette::ThemeColor::named("panel"),
+        ]);
+        theme.scales.color.continuous = Some(vec![
+            agalma::palette::ThemeColor::Paper,
+            agalma::palette::ThemeColor::Ink,
+        ]);
+        theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+        theme.scales.linetype.discrete =
+            Some(vec![agalma::style::solid(), agalma::style::dashed()]);
+        theme.scales.alpha.continuous = Some(vec![0.2, 1.0]);
+        theme.scales.size.discrete = Some(vec![Length::Abs(3.0), Length::Rel(0.5)]);
+        theme.scales.linewidth.continuous = Some(vec![
+            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 1.0),
+            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 2.5),
+        ]);
+        assert_eq!(roundtrip(&theme), theme);
+
+        // The sparse mirror exercises the tri-state: keep, clear, replace.
+        let part = ThemePart {
+            scales: Some(ScaleDefaultsPart {
+                color: Some(ColorScaleDefaultsPart {
+                    discrete: Some(None),
+                    continuous: Some(Some(vec![agalma::palette::ThemeColor::Ink])),
+                }),
+                shape: Some(ShapeScaleDefaultsPart {
+                    discrete: Some(Some(vec!["triangle".into()])),
+                    continuous: None,
+                }),
+                ..ScaleDefaultsPart::default()
+            }),
+            ..ThemePart::default()
+        };
+        assert_eq!(roundtrip(&part), part);
     }
 
     #[test]
