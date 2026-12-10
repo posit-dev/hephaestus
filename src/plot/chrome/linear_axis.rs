@@ -32,21 +32,24 @@ use crate::text::TextStyle;
 /// honoring linewidth, linetype (dash pattern), cap, and join.
 /// Width is pt, converted to px via the standard `pt * dpi / 72`
 /// factor; dash lengths are multiples of that width (see
-/// `crate::linetype`). Width resolves against 1.0 pt parent
-/// (the `theme.line` root width default). Any `None` field falls
-/// through to `line_concrete_defaults()`.
+/// `crate::linetype`). The element cascades over `root` — the
+/// theme's root line — before any remaining `None` field falls
+/// through to `line_concrete_defaults()`, so a relative width reads
+/// against the root width (`anchors.line_width_pt`).
 pub(crate) fn stroke_from_line_element(
     el: &LineElement,
+    root: &LineElement,
     dpi: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) -> Stroke {
     use crate::plot::theme::line_concrete_defaults;
     let defaults = line_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("line linewidth default")
-        .resolve(1.0, anchors);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let cap = el.cap.or(defaults.cap).expect("line cap default");
     let join = el.join.or(defaults.join).expect("line join default");
@@ -65,16 +68,18 @@ pub(crate) fn stroke_from_line_element(
 /// strokes). Width resolves against the 1.0 pt root linewidth.
 pub(crate) fn stroke_from_rect_border(
     el: &RectElement,
+    root: &RectElement,
     dpi: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) -> Stroke {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("rect linewidth default")
-        .resolve(1.0, anchors);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let linetype = el
         .linetype
@@ -173,18 +178,20 @@ impl AxisChromeStyle {
         let line_defaults = line_concrete_defaults();
         let text_defaults = text_concrete_defaults();
 
-        let line_color =
-            |el: &LineElement| -> Color { resolve_line_color(el, &line_defaults).resolve(palette) };
+        let line_color = |el: &LineElement| -> Color {
+            resolve_line_color(&el.cascade(&theme.line), &line_defaults).resolve(palette)
+        };
 
         let style_of = |el: &LineElement| {
-            el.style
+            el.cascade(&theme.line)
+                .style
                 .or(line_defaults.style)
                 .expect("line style default")
         };
         let (line_brush, line_stroke, line_style) = match &resolved.line {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi, anchors),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -196,7 +203,7 @@ impl AxisChromeStyle {
         let (tick_brush, tick_stroke, tick_style) = match &resolved.ticks {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi, anchors),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (
@@ -208,7 +215,7 @@ impl AxisChromeStyle {
         let (minor_brush, minor_stroke, minor_style) = match &resolved.ticks_minor {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi, anchors),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
                 style_of(el),
             ),
             None => (

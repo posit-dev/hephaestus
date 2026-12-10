@@ -476,6 +476,10 @@ pub(crate) fn parse_rect_element(
     if let Some(v) = map.take("sides")? {
         let p = format!("{path}.sides");
         let mut sides_map = Map::track(&p, v)?;
+        // Fields a per-side entry states — [width, color, linetype,
+        // style] — so a same-field shorthand can be rejected as
+        // conflicting.
+        let mut explicit = [false; 4];
         for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
             if let Some(side_value) = sides_map.take(side)? {
                 let sp = format!("{p}.{side}");
@@ -484,46 +488,89 @@ pub(crate) fn parse_rect_element(
                 if let Value::String(s) = side_value {
                     if s == "blank" {
                         sides.set_width(i, Length::Abs(0.0));
+                        explicit[0] = true;
                         continue;
                     }
                 }
                 let mut side_map = Map::track(&sp, side_value)?;
                 if let Some(w) = side_map.take("width")? {
+                    explicit[0] = true;
                     sides.set_width(i, scalar::parse_length(w, &format!("{sp}.width"))?);
                 }
                 if let Some(c) = side_map.take("color")? {
+                    explicit[1] = true;
                     let c = side_color(c, &format!("{sp}.color"))?;
                     sides.set_color(i, c);
                 }
                 if let Some(l) = side_map.take("linetype")? {
+                    explicit[2] = true;
                     sides.set_linetype(i, scalar::parse_linetype(l, &format!("{sp}.linetype"))?);
                 }
                 if let Some(s) = side_map.take("style")? {
+                    explicit[3] = true;
                     sides.set_style(i, scalar::parse_line_style(s, &format!("{sp}.style"))?);
                 }
                 side_map.finish()?;
             }
         }
-        // Margin-style shorthands for each border field.
+        // Margin-style shorthands for each border field. A shorthand
+        // conflicts with an explicit per-side entry for the same
+        // field — saying both is a load error, not a silent override.
         if let Some(w) = sides_map.take("width")? {
+            if explicit[0] {
+                return Err(ThemeYamlError::at(
+                    format!("{p}.width"),
+                    "a `width` shorthand conflicts with a per-side `width` — use one or the other",
+                ));
+            }
             sides_shorthand(w, &format!("{p}.width"), scalar::parse_length, |i, v| {
                 sides.set_width(i, v)
             })?;
         }
         if let Some(c) = sides_map.take("color")? {
+            if explicit[1] {
+                return Err(ThemeYamlError::at(
+                    format!("{p}.color"),
+                    "a `color` shorthand conflicts with a per-side `color` — use one or the other",
+                ));
+            }
             sides_shorthand(c, &format!("{p}.color"), side_color, |i, v| {
                 sides.set_color(i, v)
             })?;
         }
         if let Some(l) = sides_map.take("linetype")? {
-            sides_shorthand(
-                l,
-                &format!("{p}.linetype"),
-                scalar::parse_linetype,
-                |i, v| sides.set_linetype(i, v),
-            )?;
+            if explicit[2] {
+                return Err(ThemeYamlError::at(
+                    format!("{p}.linetype"),
+                    "a `linetype` shorthand conflicts with a per-side `linetype` — use one or the other",
+                ));
+            }
+            // A sequence of plain numbers is one shared dash pattern,
+            // not a per-side shorthand (no per-side entry is a bare
+            // number, so the two readings never collide).
+            let shared_pattern = matches!(&l, Value::Sequence(seq) if !seq.is_empty()
+                && seq.iter().all(|v| matches!(v, Value::Number(_))));
+            if shared_pattern {
+                let pattern = scalar::parse_linetype(l, &format!("{p}.linetype"))?;
+                for i in 0..4 {
+                    sides.set_linetype(i, pattern.clone());
+                }
+            } else {
+                sides_shorthand(
+                    l,
+                    &format!("{p}.linetype"),
+                    scalar::parse_linetype,
+                    |i, v| sides.set_linetype(i, v),
+                )?;
+            }
         }
         if let Some(s) = sides_map.take("style")? {
+            if explicit[3] {
+                return Err(ThemeYamlError::at(
+                    format!("{p}.style"),
+                    "a `style` shorthand conflicts with a per-side `style` — use one or the other",
+                ));
+            }
             sides_shorthand(
                 s,
                 &format!("{p}.style"),

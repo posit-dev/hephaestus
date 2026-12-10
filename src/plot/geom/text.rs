@@ -133,8 +133,12 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 
 // Style defaults (size, weight, anchor, bg linewidth) live on
 // `theme.plot.geom.text` and are read via `ctx.theme.plot.geom.text.*`.
-fn default_fill() -> crate::color::Color {
-    crate::color::Color::new([0.0, 0.0, 0.0, 1.0])
+/// The fill floor when neither a `"fill"` channel nor the theme
+/// default resolves a colour: the palette's ink, matching the
+/// legend's text key — so the geom and its key agree, and
+/// `Theme::invert()` flips both.
+fn default_fill(ctx: &super::GeomContext) -> crate::color::Color {
+    ctx.theme.palette.ink
 }
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
@@ -490,7 +494,7 @@ impl Geom for TextGeom {
                     resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
                     resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
                 )
-                .unwrap_or_else(default_fill);
+                .unwrap_or_else(|| default_fill(ctx));
                 // The row's outline channels fold onto the sheet's
                 // root selector so every span inherits them; a span
                 // that sets its own `text_stroke` still wins.
@@ -768,7 +772,7 @@ impl Geom for TextGeom {
                 resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             )
-            .unwrap_or_else(default_fill);
+            .unwrap_or_else(|| default_fill(ctx));
 
             // ── Per-glyph outline. ──
             let text_stroke_color = resolve_color_channel_or_theme(
@@ -1146,7 +1150,7 @@ mod tests {
     }
 
     #[test]
-    fn default_fill_is_black_when_unbound() {
+    fn default_fill_is_palette_ink_when_unbound() {
         let g = TextGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -1159,7 +1163,8 @@ mod tests {
             &mut scene,
             &ctx(Rect::new(0.0, 0.0, 200.0, 100.0), &shapes, &scales),
         );
-        // Should produce glyphs (no fill needed; we default to black).
+        // Should produce glyphs (no fill needed; the palette's ink
+        // is the floor).
         assert!(glyph_count(&scene) >= 1);
     }
 

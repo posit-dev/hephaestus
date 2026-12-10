@@ -35,7 +35,11 @@ impl<'a> Map<'a> {
 
     /// The child path for `key` under this map.
     pub(crate) fn at(&self, key: &str) -> String {
-        format!("{}.{}", self.path, key)
+        if self.path.is_empty() {
+            key.to_string()
+        } else {
+            format!("{}.{}", self.path, key)
+        }
     }
 
     /// Take `key`'s value, marking the key as known. A present `null`
@@ -134,7 +138,13 @@ pub(crate) fn as_str<'a>(value: &'a Value, path: &str) -> Result<&'a str> {
 /// `value` as a number.
 pub(crate) fn as_f64(value: &Value, path: &str) -> Result<f64> {
     match value {
-        Value::Number(n) => Ok(n.as_f64().unwrap_or(f64::NAN)),
+        Value::Number(n) => {
+            let v = n.as_f64().unwrap_or(f64::NAN);
+            if !v.is_finite() {
+                return Err(ThemeYamlError::at(path, "expected a finite number"));
+            }
+            Ok(v)
+        }
         _ => Err(ThemeYamlError::at(path, "expected a number")),
     }
 }
@@ -149,7 +159,7 @@ pub(crate) fn as_bool(value: &Value, path: &str) -> Result<bool> {
 
 /// The known key nearest to `key` by edit distance, when close enough
 /// to be a plausible typo.
-fn nearest<'a>(key: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+pub(crate) fn nearest<'a>(key: &str, known: impl Iterator<Item = &'a str>) -> Option<&'a str> {
     let mut best: Option<(&str, usize)> = None;
     for k in known {
         let d = levenshtein(key, k);

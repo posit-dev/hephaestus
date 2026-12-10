@@ -113,8 +113,10 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 /// fitting visible text. Tighter bounds via `min_font_size` /
 /// `max_font_size` narrow further.
 const MAX_ITERS: usize = 4;
-fn default_fill() -> crate::color::Color {
-    crate::color::Color::new([0.0, 0.0, 0.0, 1.0])
+/// The fill floor when neither a `"fill"` channel nor the theme
+/// default resolves a colour: the palette's ink (see `TextGeom`).
+fn default_fill(ctx: &super::GeomContext) -> crate::color::Color {
+    ctx.theme.palette.ink
 }
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
@@ -616,7 +618,7 @@ impl Geom for TextFitGeom {
                 resolve_color_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             )
-            .unwrap_or_else(default_fill);
+            .unwrap_or_else(|| default_fill(ctx));
             let text_stroke_color = resolve_color_channel_or_theme(
                 text_stroke_ch,
                 text_stroke_scale,

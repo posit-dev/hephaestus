@@ -182,18 +182,22 @@ fn walk_geom(geom: &GeomTheme, f: &mut dyn FnMut(&ThemeColor)) {
             walk_color(color, f);
         }
     }
-    for text in [&geom.text, &geom.text_path] {
-        for color in [
-            &text.fill,
-            &text.bg_fill,
-            &text.bg_stroke,
-            &text.text_stroke,
-        ]
+    for color in [
+        &geom.text.fill,
+        &geom.text.bg_fill,
+        &geom.text.bg_stroke,
+        &geom.text.text_stroke,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        walk_color(color, f);
+    }
+    for color in [&geom.text_path.fill, &geom.text_path.text_stroke]
         .into_iter()
         .flatten()
-        {
-            walk_color(color, f);
-        }
+    {
+        walk_color(color, f);
     }
     let fit = &geom.text_fit;
     for color in [&fit.fill, &fit.bg_fill, &fit.bg_stroke, &fit.text_stroke]

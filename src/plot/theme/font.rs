@@ -52,6 +52,11 @@ impl FontSpec {
 pub enum FontFamily {
     /// One or more named families, in fallback order.
     Named(Vec<String>),
+    /// A fallback chain mixing named families and generic categories —
+    /// `["Inter", sans-serif]` in CSS terms. A chain of named families
+    /// only is [`FontFamily::Named`]; a lone generic family is the
+    /// matching generic variant.
+    Chain(Vec<crate::style_vocab::FontFamilyEntry>),
     /// CSS-style generic family. The host shaper picks a concrete
     /// face that matches the category.
     Serif,

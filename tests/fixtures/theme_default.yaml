@@ -68,6 +68,10 @@ background:
 margin: 0
 padding: 5.5pt
 
+rich_text:
+  base: default
+  selectors: {}
+
 plot:
   panel:
     background:
@@ -126,12 +130,12 @@ plot:
       frame:
         fill: panel
         width: 0
-      width: 15.84pt
-      height: 15.84pt
+      width: 1.2 * text.lineheight
+      height: 1.2 * text.lineheight
       spacing: 4pt
     bar:
       length: 100pt
-      width: 15.84pt
+      width: 1.2 * text.lineheight
       frame: {}
     spacing: 10pt
     gap: 10pt
@@ -221,13 +225,10 @@ plot:
       markdown: false
     text_path:
       size: 12pt
-      anchor_x: 0.5
+      anchor_x: 0
       anchor_y: 0.5
       weight: regular
       fill: ink
-      bg_fill: none
-      bg_stroke: none
-      bg_linewidth: 1pt
       tracking: 0
       underline: false
       strikethrough: false

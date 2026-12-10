@@ -92,6 +92,22 @@ pub(super) fn cardinal_side(side: LegendSide) -> LegendSide {
     }
 }
 
+/// The side whose body geometry a legend draws with. The resolved
+/// flow direction picks the body's orientation; within one
+/// orientation the sides differ only in which edge the block hugs and
+/// where the tick rail sits, so any side maps onto the one whose
+/// geometry applies: horizontal flow draws as Bottom (rail under the
+/// bar) unless the legend sits Top; vertical flow draws as Right
+/// (rail right of the bar) unless the legend sits Left.
+pub(super) fn geometry_side(side: LegendSide, horizontal: bool) -> LegendSide {
+    match (horizontal, side) {
+        (true, LegendSide::Top) => LegendSide::Top,
+        (true, _) => LegendSide::Bottom,
+        (false, LegendSide::Left) => LegendSide::Left,
+        (false, _) => LegendSide::Right,
+    }
+}
+
 /// Resolved panel-to-legend gap in px against the theme.
 fn legend_gap_px(theme: &crate::plot::theme::Theme, dpi: f64) -> f64 {
     let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
@@ -439,6 +455,25 @@ pub(crate) fn render_legend_with_measure(
     // `primary_dim_px` already reserved that strip, but we don't paint
     // background, body, or chrome into it.
     let draw_rect = inset_for_panel_gap(slot_rect, legend.side, gap_px);
+    // The theme's outer margin insets the whole block — background
+    // included — from the reserved slot.
+    let draw_rect = {
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let m =
+            |l: crate::plot::theme::Length| pt_to_px(l.resolve(anchors.text_size_pt, anchors), dpi);
+        let (t, r, b, l) = (
+            m(lt.margin.top),
+            m(lt.margin.right),
+            m(lt.margin.bottom),
+            m(lt.margin.left),
+        );
+        Rect::new(
+            draw_rect.x0 + l,
+            draw_rect.y0 + t,
+            (draw_rect.x1 - r).max(draw_rect.x0 + l),
+            (draw_rect.y1 - b).max(draw_rect.y0 + t),
+        )
+    };
     // Background fill + border, sourced from the resolved
     // LegendTheme. Painted under the legend body so keys + text layer
     // on top.
@@ -446,7 +481,7 @@ pub(crate) fn render_legend_with_measure(
     paint_legend_background(
         scene,
         lt,
-        &theme.palette,
+        theme,
         draw_rect,
         dpi,
         crate::plot::theme::LengthAnchors::from_theme(theme),
@@ -557,9 +592,11 @@ pub(super) fn legend_text_elements(
     // Break labels come out of the legend's own `AxisTheme` cascade,
     // which already merges the axis tick-label defaults underneath
     // whatever the theme set.
+    // Only the text slot is read here, so the root line has nothing
+    // to add.
     let label = lt
         .axis
-        .resolved_with_root(Some(root_text))
+        .resolved_with_root(Some(root_text), None)
         .text
         .map(|el| el.cascade(&root));
     (title, label)
@@ -615,6 +652,7 @@ pub(super) fn legend_text_styles(
 pub(super) fn paint_rect_frame(
     scene: &mut dyn SceneBuilder,
     frame: &crate::plot::theme::RectElement,
+    root: &crate::plot::theme::RectElement,
     palette: &crate::plot::theme::Palette,
     rect: Rect,
     dpi: f64,
@@ -623,6 +661,9 @@ pub(super) fn paint_rect_frame(
     anchors: crate::plot::theme::LengthAnchors,
 ) {
     use crate::plot::theme::rect_concrete_defaults;
+    // The frame cascades over the theme's root rect before the
+    // concrete defaults net whatever both leave unset.
+    let frame = &frame.cascade(root);
     let defaults = rect_concrete_defaults();
     let path = path_for_rect_element(rect, frame, &defaults, dpi, anchors);
     if paint_fill {
@@ -640,7 +681,7 @@ pub(super) fn paint_rect_frame(
     }
     if paint_stroke {
         crate::plot::chrome::panel::stroke_rect_element_sides(
-            scene, frame, palette, rect, dpi, anchors,
+            scene, frame, root, palette, rect, dpi, anchors,
         );
     }
 }
@@ -674,7 +715,7 @@ fn path_for_rect_element(
 fn paint_legend_background(
     scene: &mut dyn SceneBuilder,
     lt: &crate::plot::theme::LegendTheme,
-    palette: &crate::plot::theme::Palette,
+    theme: &crate::plot::theme::Theme,
     slot_rect: Rect,
     dpi: f64,
     anchors: crate::plot::theme::LengthAnchors,
@@ -682,7 +723,17 @@ fn paint_legend_background(
     let Some(bg) = lt.background.as_set() else {
         return;
     };
-    paint_rect_frame(scene, bg, palette, slot_rect, dpi, true, true, anchors);
+    paint_rect_frame(
+        scene,
+        bg,
+        &theme.rect,
+        &theme.palette,
+        slot_rect,
+        dpi,
+        true,
+        true,
+        anchors,
+    );
 }
 
 /// Render a discrete-stack legend: one row of marker keys per break,
@@ -783,6 +834,7 @@ fn render_stack_body(
             paint_rect_frame(
                 scene,
                 frame_el,
+                &theme.rect,
                 palette,
                 swatch_rect,
                 dpi,
@@ -814,6 +866,7 @@ fn render_stack_body(
             paint_rect_frame(
                 scene,
                 frame_el,
+                &theme.rect,
                 palette,
                 swatch_rect,
                 dpi,

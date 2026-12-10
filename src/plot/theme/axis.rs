@@ -184,18 +184,21 @@ impl PerAxis {
     /// Use [`Self::resolve_with_root`] to continue the text cascade
     /// into a theme-wide root text element.
     pub fn resolve(&self, ch: u8, side: u8) -> ResolvedAxis {
-        self.resolve_with_root(ch, side, None)
+        self.resolve_with_root(ch, side, None, None)
     }
 
     /// [`Self::resolve`] with `root_text` as the final parent of both
     /// text-shaped slots — the theme's own `text` element, so a
     /// figure-wide font or line height reaches axis titles and tick
-    /// labels like it reaches every other text slot.
+    /// labels like it reaches every other text slot — and `root_line`
+    /// as the final parent of the line-shaped slots, so the theme's
+    /// root line reaches ticks and the baseline the same way.
     pub fn resolve_with_root(
         &self,
         ch: u8,
         side: u8,
         root_text: Option<&TextElement>,
+        root_line: Option<&LineElement>,
     ) -> ResolvedAxis {
         let ci = ch as usize;
         let si = side as usize;
@@ -203,7 +206,7 @@ impl PerAxis {
 
         let defaults = axis_concrete_defaults();
         let axis_root_text = self.all.text.as_set();
-        let root_line = self.all.line.as_set();
+        let axis_root_line = self.all.line.as_set();
 
         let by_ch = &self.by_channel[ci];
         let by_cs = &self.by_channel_side[ci][si];
@@ -221,12 +224,12 @@ impl PerAxis {
         let line = cascade_line_chain(
             [&by_cs.line, &by_ch.line, &self.all.line],
             defaults.line.as_set(),
-            None,
+            &[root_line],
         );
         let ticks = cascade_line_chain(
             [&by_cs.ticks, &by_ch.ticks, &self.all.ticks],
             defaults.ticks.as_set(),
-            root_line,
+            &[axis_root_line, root_line],
         );
         let ticks_minor = cascade_line_chain(
             [
@@ -235,7 +238,7 @@ impl PerAxis {
                 &self.all.ticks_minor,
             ],
             defaults.ticks_minor.as_set(),
-            root_line,
+            &[axis_root_line, root_line],
         );
 
         let tick_length = by_cs
@@ -309,9 +312,13 @@ impl AxisTheme {
     /// [`Self::resolved`] with `root_text` as the final parent of both
     /// text-shaped slots, so a figure-wide font, colour or markdown
     /// switch reaches a legend's break labels the way it reaches an
-    /// axis's.
-    pub fn resolved_with_root(&self, root_text: Option<&TextElement>) -> ResolvedAxis {
-        PerAxis::new(self.clone()).resolve_with_root(0, 0, root_text)
+    /// axis's — and `root_line` as the final parent of the tick slots.
+    pub fn resolved_with_root(
+        &self,
+        root_text: Option<&TextElement>,
+        root_line: Option<&LineElement>,
+    ) -> ResolvedAxis {
+        PerAxis::new(self.clone()).resolve_with_root(0, 0, root_text, root_line)
     }
 }
 
@@ -396,7 +403,7 @@ fn cascade_element_chain<const N: usize>(
 fn cascade_line_chain<const N: usize>(
     chain: [&Element<LineElement>; N],
     axis_default: Option<&LineElement>,
-    extra_root: Option<&LineElement>,
+    extra_roots: &[Option<&LineElement>],
 ) -> Option<LineElement> {
     let mut merged: Option<LineElement> = None;
     for e in chain {
@@ -417,10 +424,10 @@ fn cascade_line_chain<const N: usize>(
             None => d.clone(),
         });
     }
-    if let Some(r) = extra_root {
+    for r in extra_roots.iter().flatten() {
         merged = Some(match merged {
             Some(m) => m.cascade(r),
-            None => r.clone(),
+            None => (*r).clone(),
         });
     }
     merged

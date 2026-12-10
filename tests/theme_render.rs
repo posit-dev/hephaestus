@@ -185,6 +185,27 @@ fn default_theme_grids_stroke_in_paper() {
 }
 
 #[test]
+fn root_line_color_reaches_grids() {
+    // `theme.line` is the terminal parent of every line cascade: a
+    // root line colour set on a theme whose grid slot leaves `color`
+    // unset recolours the grid lines.
+    let mut theme = Theme::default();
+    let red = Color::from_rgba8(0xff, 0, 0, 255);
+    theme.line.color = Some(ThemeColor::Fixed(red));
+    theme.plot.panel_grid_major.all = Element::Set(hephaestus::plot::theme::LineElement {
+        // Width set, colour deliberately unset — the root supplies it.
+        linewidth_pt: Some(Length::Abs(1.0)),
+        ..hephaestus::plot::theme::LineElement::default()
+    });
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+    assert!(
+        any_stroke_with_color(&scene.ops, red, 1e-4),
+        "expected grid lines drawn in the root line colour"
+    );
+}
+
+#[test]
 fn default_axis_baseline_blank_emits_no_baseline_stroke() {
     // `axis_concrete_defaults().line = Element::Blank` — the axis
     // baseline must not be stroked. With the panel border also

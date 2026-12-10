@@ -1082,6 +1082,7 @@ pub(crate) fn paint_background_slot(
     crate::plot::chrome::panel::stroke_rect_sides_with_radius(
         scene,
         &crate::plot::chrome::panel::specified_border(&bg),
+        &theme.rect,
         &theme.palette,
         rect,
         radius_px,

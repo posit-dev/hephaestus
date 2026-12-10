@@ -31,6 +31,10 @@ use super::{cardinal_side, legend_text_elements};
 /// legend, pre-shaped against the theme it will be drawn with.
 pub(crate) struct LegendMeasure {
     side: LegendSide,
+    /// Resolved flow direction: `LegendTheme.direction` after `Auto`
+    /// has read the placement side. Body geometry keys off this; the
+    /// side only decides which slot axis is primary.
+    pub(super) horizontal: bool,
     /// Pre-solved geometry for whichever body the legend carries —
     /// the draw pass reads its own variant back out.
     pub(super) body: BodyMeasure,
@@ -46,12 +50,15 @@ pub(crate) struct LegendMeasure {
     // `&LegendTheme` at width_hint/height_at call time.
     /// Inner padding in px (uniform — uses `lt.padding.left`).
     pub(super) padding_px: f64,
+    /// Outer margin in px, `[top, right, bottom, left]` — the slot
+    /// reservation includes it and the renderer insets by it.
+    pub(super) margin_px: [f64; 4],
     /// Gap between adjacent keys in a single legend, px.
     pub(super) row_gap_px: f64,
-    /// Gap between a key swatch and its label, px. Same value the
-    /// legend's axis renders for tick → label gap — pre-resolved
-    /// here only because [`build_discrete_stack_layout`] needs it as
-    /// a `Fixed` track gap during construction.
+    /// Gap between a key swatch and its label, px — resolved at
+    /// construction and read by [`build_discrete_stack_layout`] for
+    /// the layout's gap tracks.
+    #[allow(dead_code)]
     swatch_label_gap_px: f64,
     /// The legend's axis chrome — kept here so the binned + colorbar
     /// primary dim can ask the axis for its own thickness instead of
@@ -93,9 +100,11 @@ pub(super) enum BodyMeasure {
         no_keys: bool,
     },
     /// Colorbar — `bar_thickness_px` is the bar's perpendicular
-    /// extent; `samples` is forwarded to the renderer.
+    /// extent; `bar_length_px` its natural along-axis length, from
+    /// `BarTheme::length`; `samples` is forwarded to the renderer.
     Colorbar {
         bar_thickness_px: f64,
+        bar_length_px: f64,
         samples: usize,
     },
 }
@@ -119,6 +128,7 @@ impl LegendMeasure {
         root_pt: f64,
     ) -> Self {
         let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let horizontal = lt.direction.horizontal_for(cardinal_side(legend.side));
         // Label + title styles come from the LegendTheme so measure
         // and draw size identical glyph runs. `Blank` short-circuits
         // to `None` — the corresponding cell reserves zero space
@@ -170,9 +180,26 @@ impl LegendMeasure {
         // Resolve LegendTheme layout sizes the construction step needs
         // as px. `swatch_label_gap_px` is pulled forward of the body
         // match so the grid build below sees a `Fixed` gap track.
-        let padding_px = pt_to_px(lt.padding.left.resolve(0.0, anchors), dpi);
-        let row_gap_px = pt_to_px(lt.key.spacing.resolve(0.0, anchors), dpi);
-        let swatch_label_gap_px = pt_to_px(lt.axis.resolved().tick_gap.resolve(0.0, anchors), dpi);
+        // Relative lengths resolve against the same parents the axis
+        // chrome uses — spacings against the root text size, tick
+        // metrics against their bottom-of-cascade constants — so a
+        // themed `1.5x` measures what it draws.
+        let padding_px = pt_to_px(lt.padding.left.resolve(anchors.text_size_pt, anchors), dpi);
+        let margin_px = [
+            lt.margin.top,
+            lt.margin.right,
+            lt.margin.bottom,
+            lt.margin.left,
+        ]
+        .map(|l| pt_to_px(l.resolve(anchors.text_size_pt, anchors), dpi));
+        let row_gap_px = pt_to_px(lt.key.spacing.resolve(anchors.text_size_pt, anchors), dpi);
+        let swatch_label_gap_px = pt_to_px(
+            lt.axis
+                .resolved()
+                .tick_gap
+                .resolve(crate::plot::chrome::linear_axis::LABEL_GAP_PT, anchors),
+            dpi,
+        );
 
         let body = match &legend.body {
             LegendBody::Stack(stack) if stack.binned => {
@@ -180,14 +207,14 @@ impl LegendMeasure {
                     lt.key
                         .width
                         .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
-                        .resolve(0.0, anchors),
+                        .resolve(anchors.text_lineheight_pt, anchors),
                     dpi,
                 );
                 let key_h_floor = pt_to_px(
                     lt.key
                         .height
                         .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
-                        .resolve(0.0, anchors),
+                        .resolve(anchors.text_lineheight_pt, anchors),
                     dpi,
                 );
                 // One row per bin, sized from the bin midpoint — the
@@ -226,19 +253,15 @@ impl LegendMeasure {
                     lt.key
                         .width
                         .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
-                        .resolve(0.0, anchors),
+                        .resolve(anchors.text_lineheight_pt, anchors),
                     dpi,
                 );
                 let key_h_floor = pt_to_px(
                     lt.key
                         .height
                         .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
-                        .resolve(0.0, anchors),
+                        .resolve(anchors.text_lineheight_pt, anchors),
                     dpi,
-                );
-                let horizontal = matches!(
-                    cardinal_side(legend.side),
-                    LegendSide::Top | LegendSide::Bottom
                 );
                 let mut rows: Vec<(SwatchCellMeasure, LabelMeasure)> = Vec::new();
                 for v in breaks.iter().filter(|v| !matches!(v, Value::Null)) {
@@ -294,7 +317,14 @@ impl LegendMeasure {
                     lt.bar
                         .width
                         .unwrap_or(crate::plot::theme::DEFAULT_BAR_WIDTH)
-                        .resolve(0.0, anchors),
+                        .resolve(anchors.text_lineheight_pt, anchors),
+                    dpi,
+                ),
+                bar_length_px: pt_to_px(
+                    lt.bar
+                        .length
+                        .unwrap_or(crate::plot::theme::DEFAULT_BAR_LENGTH)
+                        .resolve(anchors.text_lineheight_pt, anchors),
                     dpi,
                 ),
                 samples: spec.samples.max(2),
@@ -319,6 +349,7 @@ impl LegendMeasure {
             // dim matches can use a 4-arm pattern. In-panel legends
             // size themselves the same as a Right legend.
             side: cardinal_side(legend.side),
+            horizontal,
             body,
             entry_count,
             max_label_w_px: max_label_w,
@@ -326,6 +357,7 @@ impl LegendMeasure {
             title_w_px,
             title_h_px,
             padding_px,
+            margin_px,
             row_gap_px,
             swatch_label_gap_px,
             axis: lt.axis.clone(),
@@ -355,153 +387,132 @@ impl LegendMeasure {
         )
     }
 
-    /// Block dimension along the side's primary axis: column width
-    /// for Right/Left, row height for Top/Bottom. Includes
-    /// [`Self::legend_gap_px`] — the renderer shrinks the slot by the
-    /// same amount on the panel-facing edge before drawing.
-    pub(super) fn primary_dim_px(&self, dpi: f64) -> f64 {
+    /// Content-box width and height of the legend block (title +
+    /// body + padding, no margin or panel gap), derived from the
+    /// resolved flow direction. The title always stacks above the
+    /// body; a bar-style body's axis arm lies along the bar's cross
+    /// axis. Tick + gap come from the legend's own AxisTheme — same
+    /// source the legend's axis renderer reads, so the slot
+    /// reservation matches the draw. Reservation uses the tick
+    /// magnitude — sign flips draw direction but the slot fits the
+    /// tick either way.
+    fn content_dims_px(&self, dpi: f64) -> (f64, f64) {
         let padding = self.padding_px;
         let title_gap = if self.title_h_px > 0.0 {
             self.row_gap_px
         } else {
             0.0
         };
-        // Bar-style bodies (binned + colorbar) carry an axis arm:
-        // bar thickness + tick + gap + label. Tick + gap come from
-        // the legend's own AxisTheme — same source the legend's axis
-        // renderer reads, so the slot reservation matches the draw.
-        // Reservation uses the tick magnitude — sign flips draw
-        // direction but the slot fits the tick either way.
         let axis_resolved = self.axis.resolved();
-        let tick_px = pt_to_px(axis_resolved.tick_length.resolve(0.0, self.anchors), dpi).abs();
-        let label_gap_axis = pt_to_px(axis_resolved.tick_gap.resolve(0.0, self.anchors), dpi);
-
-        let body_dim = match (&self.body, self.side) {
-            (BodyMeasure::Stack { layout, .. }, LegendSide::Right | LegendSide::Left) => {
-                // Vertical legend column width comes straight from
-                // the inner grid's resolved entries width.
-                layout.entries_w_px.max(self.title_w_px) + 2.0 * padding
-            }
-            (BodyMeasure::Stack { layout, .. }, LegendSide::Top | LegendSide::Bottom) => {
-                // Horizontal legend row height: title above + entries
-                // block height.
-                self.title_h_px + title_gap + layout.entries_h_px + 2.0 * padding
-            }
-            (
-                BodyMeasure::BinnedStack { row_cells_px, .. },
-                LegendSide::Right | LegendSide::Left,
-            ) => {
-                // Binned vertical: bar thickness = max of row widths.
+        let tick_px = pt_to_px(
+            axis_resolved.tick_length.resolve(
+                crate::plot::chrome::linear_axis::TICK_LENGTH_PT,
+                self.anchors,
+            ),
+            dpi,
+        )
+        .abs();
+        let label_gap_axis = pt_to_px(
+            axis_resolved
+                .tick_gap
+                .resolve(crate::plot::chrome::linear_axis::LABEL_GAP_PT, self.anchors),
+            dpi,
+        );
+        match (&self.body, self.horizontal) {
+            // The inner grid already encodes the flow: the block is
+            // the entries rect with the title stacked above, however
+            // the entries themselves are arranged.
+            (BodyMeasure::Stack { layout, .. }, _) => (
+                layout.entries_w_px.max(self.title_w_px) + 2.0 * padding,
+                self.title_h_px + title_gap + layout.entries_h_px + 2.0 * padding,
+            ),
+            (BodyMeasure::BinnedStack { row_cells_px, .. }, false) => {
+                // Vertical bar: thickness = max of row widths; length
+                // = sum of row heights (rows touch). Rail on the
+                // cross axis: tick + gap + label width.
                 let thickness = row_cells_px.iter().map(|(w, _)| *w).fold(0.0_f64, f64::max);
-                let axis_arm = thickness + tick_px + label_gap_axis + self.max_label_w_px;
-                axis_arm.max(self.title_w_px) + 2.0 * padding
+                let bar_len: f64 = row_cells_px.iter().map(|(_, h)| *h).sum();
+                let w = thickness + tick_px + label_gap_axis + self.max_label_w_px;
+                (
+                    w.max(self.title_w_px) + 2.0 * padding,
+                    self.title_h_px + title_gap + bar_len + 2.0 * padding,
+                )
             }
-            (
-                BodyMeasure::BinnedStack { row_cells_px, .. },
-                LegendSide::Top | LegendSide::Bottom,
-            ) => {
-                // Binned horizontal: bar thickness = max of row heights.
+            (BodyMeasure::BinnedStack { row_cells_px, .. }, true) => {
+                // Horizontal bar: thickness = max of row heights;
+                // length = sum of row widths.
                 let thickness = row_cells_px.iter().map(|(_, h)| *h).fold(0.0_f64, f64::max);
+                let bar_len: f64 = row_cells_px.iter().map(|(w, _)| *w).sum();
+                (
+                    bar_len.max(self.title_w_px) + 2.0 * padding,
+                    self.title_h_px
+                        + title_gap
+                        + thickness
+                        + tick_px
+                        + label_gap_axis
+                        + self.max_label_h_px
+                        + 2.0 * padding,
+                )
+            }
+            (
+                BodyMeasure::Colorbar {
+                    bar_thickness_px: thickness,
+                    bar_length_px: length,
+                    ..
+                },
+                false,
+            ) => {
+                let w = thickness + tick_px + label_gap_axis + self.max_label_w_px;
+                (
+                    w.max(self.title_w_px) + 2.0 * padding,
+                    self.title_h_px + title_gap + length + 2.0 * padding,
+                )
+            }
+            (
+                BodyMeasure::Colorbar {
+                    bar_thickness_px: thickness,
+                    bar_length_px: length,
+                    ..
+                },
+                true,
+            ) => (
+                length.max(self.title_w_px) + 2.0 * padding,
                 self.title_h_px
                     + title_gap
                     + thickness
                     + tick_px
                     + label_gap_axis
                     + self.max_label_h_px
-                    + 2.0 * padding
-            }
-            (
-                BodyMeasure::Colorbar {
-                    bar_thickness_px: thickness,
-                    ..
-                },
-                LegendSide::Right | LegendSide::Left,
-            ) => {
-                let axis_arm = thickness + tick_px + label_gap_axis + self.max_label_w_px;
-                axis_arm.max(self.title_w_px) + 2.0 * padding
-            }
-            (
-                BodyMeasure::Colorbar {
-                    bar_thickness_px: thickness,
-                    ..
-                },
-                LegendSide::Top | LegendSide::Bottom,
-            ) => {
-                // Row height = title + gap + bar thickness + tick + gap + label_h.
-                self.title_h_px
-                    + title_gap
-                    + thickness
-                    + tick_px
-                    + label_gap_axis
-                    + self.max_label_h_px
-                    + 2.0 * padding
-            }
-            (_, LegendSide::InPanel { .. }) => {
+                    + 2.0 * padding,
+            ),
+        }
+    }
+
+    /// Block dimension along the side's primary axis: column width
+    /// for Right/Left, row height for Top/Bottom. Includes
+    /// [`Self::legend_gap_px`] — the renderer shrinks the slot by the
+    /// same amount on the panel-facing edge before drawing.
+    pub(super) fn primary_dim_px(&self, dpi: f64) -> f64 {
+        let (w, h) = self.content_dims_px(dpi);
+        let (body_dim, margin_primary) = match self.side {
+            LegendSide::Right | LegendSide::Left => (w, self.margin_px[1] + self.margin_px[3]),
+            LegendSide::Top | LegendSide::Bottom => (h, self.margin_px[0] + self.margin_px[2]),
+            LegendSide::InPanel { .. } => {
                 unreachable!("LegendMeasure stores cardinal side, never InPanel")
             }
         };
-        body_dim + self.legend_gap_px
+        body_dim + self.legend_gap_px + margin_primary
     }
 
     /// Cross-axis dim: height for Right/Left, width for Top/Bottom.
     /// Used by [`LegendStackMeasure`] to split the slot rect among
     /// stacked legends.
     pub(super) fn cross_dim_px(&self, dpi: f64) -> f64 {
-        let _ = dpi;
-        let padding = self.padding_px;
-        let row_gap = self.row_gap_px;
-        let gap = self.swatch_label_gap_px;
-        let title_gap = if self.title_h_px > 0.0 {
-            self.row_gap_px
-        } else {
-            0.0
-        };
-        let n = self.entry_count as f64;
-
-        match (&self.body, self.side) {
-            (BodyMeasure::Stack { layout, .. }, LegendSide::Right | LegendSide::Left) => {
-                // Vertical legend along-axis: entries block height
-                // already accounts for per-row heights + inter-row
-                // gaps via the grid's Fixed gap rows.
-                self.title_h_px + title_gap + layout.entries_h_px + 2.0 * padding
-            }
-            (BodyMeasure::Stack { layout, .. }, LegendSide::Top | LegendSide::Bottom) => {
-                // Horizontal legend along-axis: entries block width.
-                layout.entries_w_px.max(self.title_w_px) + 2.0 * padding
-            }
-            (
-                BodyMeasure::BinnedStack { row_cells_px, .. },
-                LegendSide::Right | LegendSide::Left,
-            ) => {
-                // Binned vertical: rows touch, bar length = sum of
-                // each bin's own h.
-                let bar_len: f64 = row_cells_px.iter().map(|(_, h)| *h).sum();
-                self.title_h_px + title_gap + bar_len + 2.0 * padding
-            }
-            (
-                BodyMeasure::BinnedStack { row_cells_px, .. },
-                LegendSide::Top | LegendSide::Bottom,
-            ) => {
-                let bar_len: f64 = row_cells_px.iter().map(|(w, _)| *w).sum();
-                bar_len.max(self.title_w_px) + 2.0 * padding
-            }
-            (BodyMeasure::Colorbar { .. }, LegendSide::Right | LegendSide::Left) => {
-                // Vertical bar length defaults to (n−1) × label-pitch
-                // + label height — enough to space the major ticks
-                // legibly. The actual rendered length scales to the
-                // available slot height at draw time.
-                let pitch = self.max_label_h_px + row_gap;
-                let bar_len = (n - 1.0).max(1.0) * pitch + self.max_label_h_px;
-                self.title_h_px + title_gap + bar_len + 2.0 * padding
-            }
-            (BodyMeasure::Colorbar { .. }, LegendSide::Top | LegendSide::Bottom) => {
-                // Horizontal bar length: (n−1) × label-pitch +
-                // label_w to leave clear gaps between tick labels.
-                let pitch = self.max_label_w_px + gap * 3.0;
-                let bar_len = (n - 1.0).max(1.0) * pitch + self.max_label_w_px;
-                bar_len.max(self.title_w_px) + 2.0 * padding
-            }
-            (_, LegendSide::InPanel { .. }) => {
+        let (w, h) = self.content_dims_px(dpi);
+        match self.side {
+            LegendSide::Right | LegendSide::Left => h + self.margin_px[0] + self.margin_px[2],
+            LegendSide::Top | LegendSide::Bottom => w + self.margin_px[1] + self.margin_px[3],
+            LegendSide::InPanel { .. } => {
                 unreachable!("LegendMeasure stores cardinal side, never InPanel")
             }
         }
@@ -647,6 +658,83 @@ mod tests {
         );
         reg
     }
+    #[test]
+    fn direction_vertical_overrides_bottom_side_flow() {
+        // A Bottom-side legend defaults to one horizontal row of
+        // keys. `legend.direction: Vertical` overrides that — the
+        // reserved block grows from one row tall to one row per break.
+        let legend = Legend::new("category_color")
+            .side(LegendSide::Bottom)
+            .key(LegendKeySpec::rect().scaled("fill", "category_color"));
+        let reg = build_registry();
+        let row = legend_measure(
+            &legend,
+            &reg,
+            &shape_reg(),
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &default_theme(),
+        );
+        let mut theme = default_theme();
+        theme.plot.legend.direction = crate::plot::theme::Direction::Vertical;
+        let column = legend_measure(
+            &legend,
+            &reg,
+            &shape_reg(),
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &theme,
+        );
+        let h_row = row.height_at(400.0, dpi_96());
+        let h_col = column.height_at(400.0, dpi_96());
+        assert!(
+            h_col > h_row * 2.0,
+            "vertical flow should reserve one row per break ({h_col}) rather than one row total ({h_row})"
+        );
+    }
+
+    #[test]
+    fn direction_horizontal_overrides_right_side_flow() {
+        // A Right-side legend defaults to a vertical column one key
+        // wide. `legend.direction: Horizontal` lays the keys out in a
+        // row — the reserved column width grows past the single-key
+        // width to hold every entry side by side.
+        let legend = Legend::new("category_color")
+            .side(LegendSide::Right)
+            .key(LegendKeySpec::rect().scaled("fill", "category_color"));
+        let reg = build_registry();
+        let column = legend_measure(
+            &legend,
+            &reg,
+            &shape_reg(),
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &default_theme(),
+        );
+        let mut theme = default_theme();
+        theme.plot.legend.direction = crate::plot::theme::Direction::Horizontal;
+        let row = legend_measure(
+            &legend,
+            &reg,
+            &shape_reg(),
+            &crate::image_registry::no_images(),
+            dpi_96(),
+            &theme,
+        );
+        let w_col = match column.width_hint(dpi_96()) {
+            WidthHint::Min(w) => w,
+            WidthHint::NeedsHeight { seed } => seed,
+        };
+        let w_row = match row.width_hint(dpi_96()) {
+            WidthHint::Min(w) => w,
+            WidthHint::NeedsHeight { seed } => seed,
+        };
+        assert!(
+            w_row > w_col * 2.0,
+            "horizontal flow should reserve every entry side by side ({w_row}) rather than one column ({w_col})"
+        );
+    }
+
     #[test]
     fn empty_legend_reports_zero_size() {
         let legend = Legend::new("category_color");
@@ -832,7 +920,10 @@ mod tests {
                 .key
                 .height
                 .unwrap_or(crate::plot::theme::DEFAULT_KEY_SIZE)
-                .resolve(0.0, crate::plot::theme::LengthAnchors::from_theme(&theme)),
+                .resolve(
+                    crate::plot::theme::LengthAnchors::from_theme(&theme).text_lineheight_pt,
+                    crate::plot::theme::LengthAnchors::from_theme(&theme),
+                ),
             dpi_96(),
         );
         // No title, so the reserved cross extent is bar + padding only.

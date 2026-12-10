@@ -9,7 +9,7 @@ use serde_yaml::Value;
 
 use super::error::{Result, ThemeYamlError};
 use super::scalar;
-use super::value::{as_f64, as_str, Map};
+use super::value::{self, as_f64, as_str, Map};
 use crate::plot::theme::{Palette, ThemePart};
 use crate::text::rich::length::{FieldSet, LengthSpec, RichMargin, StyleField};
 use crate::text::rich::{Direction, RichTextSheetBase, RichTextSheetPart, StyleDelta};
@@ -48,11 +48,26 @@ pub(crate) fn parse_rich_text(
         let Value::Mapping(selector_map) = selectors else {
             return Err(ThemeYamlError::at("rich_text.selectors", "expected a map"));
         };
+        // Custom selectors are legitimate (a host resolves its own
+        // names), but a near-miss of a reserved markdown selector is
+        // a typo — fail fast, the way unknown keys do.
+        let reserved: Vec<String> = crate::text::rich::RichTextStyleSheet::new()
+            .iter()
+            .map(|(name, _)| name.to_string())
+            .collect();
         for (k, delta) in selector_map {
             let name = k
                 .as_str()
                 .ok_or_else(|| ThemeYamlError::at("rich_text.selectors", "non-string selector"))?;
             let path = format!("rich_text.selectors.{name}");
+            if !reserved.iter().any(|r| r == name) {
+                if let Some(close) = value::nearest(name, reserved.iter().map(String::as_str)) {
+                    return Err(ThemeYamlError::at(
+                        &path,
+                        format!("unknown selector `{name}` — did you mean `{close}`?"),
+                    ));
+                }
+            }
             if matches!(delta, Value::String(s) if s == "none") {
                 entries.insert(name.to_string(), None);
                 continue;
@@ -60,7 +75,8 @@ pub(crate) fn parse_rich_text(
             if matches!(delta, Value::Null) {
                 return Err(ThemeYamlError::at(
                     path,
-                    "null is not meaningful here — use `none` to remove a selector where                      the part lands",
+                    "null is not meaningful here — use `none` to remove a selector where \
+                     the part lands",
                 ));
             }
             let mut delta_map = Map::track(&path, delta)?;
@@ -76,8 +92,11 @@ pub(crate) fn parse_rich_text(
 
 /// A sparse `StyleDelta` from a selector map. Rich margins are
 /// concrete four-sided values, so a partial shorthand (`{ bottom:
-/// 1rem }`, `[0, 0, inherit, 0]`) fills its omitted sides from the
-/// existing entry the delta overlays — `existing` supplies them.
+/// 1rem }`, `[0, 0, inherit, 0]`) fills its omitted sides from
+/// `existing` — the default-sheet entry a full document parses
+/// against, or `StyleDelta::empty()` for a part (omitted sides read
+/// as zero there, since the base entry they would overlay isn't
+/// known until the part lands).
 fn parse_style_delta(
     map: &mut Map,
     palette: &Palette,
@@ -105,6 +124,12 @@ fn parse_style_delta(
         delta.size = Some(scalar::parse_length_spec(v, &format!("{path}.size"))?);
     }
     if let Some(v) = map.take("color")? {
+        if matches!(v, Value::String(s) if s == "none") {
+            return Err(ThemeYamlError::at(
+                format!("{path}.color"),
+                "rich-text fields have no reset spelling — omit the key instead",
+            ));
+        }
         delta.color = scalar::parse_color_or_none(v, palette, &format!("{path}.color"))?;
     }
     if let Some(v) = map.take("tracking")? {
@@ -120,6 +145,12 @@ fn parse_style_delta(
         delta.baseline = Some(scalar::parse_length_spec(v, &format!("{path}.baseline"))?);
     }
     if let Some(v) = map.take("text_stroke")? {
+        if matches!(v, Value::String(s) if s == "none") {
+            return Err(ThemeYamlError::at(
+                format!("{path}.text_stroke"),
+                "rich-text fields have no reset spelling — omit the key instead",
+            ));
+        }
         delta.text_stroke =
             scalar::parse_color_or_none(v, palette, &format!("{path}.text_stroke"))?;
     }
@@ -148,7 +179,16 @@ fn parse_style_delta(
             }
             let value = match fv {
                 Value::Bool(b) => u16::from(*b),
-                Value::Number(n) => n.as_f64().unwrap_or(0.0) as u16,
+                Value::Number(_) => {
+                    let v = value::as_f64(fv, &format!("{p}.{name}"))?;
+                    if v.fract() != 0.0 || v < 0.0 || v > u16::MAX as f64 {
+                        return Err(ThemeYamlError::at(
+                            format!("{p}.{name}"),
+                            "feature values are integers in 0..=65535",
+                        ));
+                    }
+                    v as u16
+                }
                 _ => {
                     return Err(ThemeYamlError::at(
                         format!("{p}.{name}"),
@@ -198,6 +238,12 @@ fn parse_style_delta(
         padding_sides = Some(scalar::parse_rich_sides(v, &format!("{path}.padding"))?);
     }
     if let Some(v) = map.take("background")? {
+        if matches!(v, Value::String(s) if s == "none") {
+            return Err(ThemeYamlError::at(
+                format!("{path}.background"),
+                "rich-text fields have no reset spelling — omit the key instead",
+            ));
+        }
         delta.background = scalar::parse_color_or_none(v, palette, &format!("{path}.background"))?;
     }
     if let Some(v) = map.take("border_color")? {

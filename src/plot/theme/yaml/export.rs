@@ -31,9 +31,9 @@ use super::super::geom::{
 };
 use super::super::table::{RegionRules, TableCellTheme, TableHeading, TableRules, TableTheme};
 use super::super::{
-    AlignTo, Alternating, AxisTheme, Direction, Element, FontFamily, FontSpec, FontStyle,
-    FontWidth, GeomTheme, HAlign, LegendTheme, Length, LineElement, LineStyle, Margin, MarginPart,
-    Palette, PerAxis, PerChannel, RectElement, Rotation, Sided, TextElement, Theme, ThemeColor,
+    AlignTo, Alternating, AxisTheme, Element, FontFamily, FontSpec, FontStyle, FontWidth,
+    GeomTheme, HAlign, LegendTheme, Length, LineElement, LineStyle, Margin, MarginPart, Palette,
+    PerAxis, PerChannel, RectElement, Rotation, Sided, TextElement, Theme, ThemeColor,
     TitleLocation, VAlign,
 };
 use super::super::{PalettePart, ThemePart};
@@ -63,11 +63,12 @@ pub fn export_theme(theme: &Theme) -> String {
 /// states, nothing more — no `extends`, no `complete`. Loading the
 /// output hands back an equivalent part.
 ///
-/// Two target-relative states do not survive the round trip:
+/// Three target-relative states do not survive the round trip:
 /// `inherit` slot spellings and field clears (`null` / `none`), which
 /// say something about a base the part cannot see — over the null
-/// theme they are no-ops. Explicit zeroed margins inside sub-theme
-/// sections (`table` paddings, `legend` margins) share the
+/// theme they are no-ops — and legend-variant removals, which are
+/// no-ops there for the same reason. Explicit zeroed margins inside
+/// sub-theme sections (`table` paddings, `legend` margins) share the
 /// limitation.
 pub fn export_theme_part(part: &ThemePart) -> String {
     let mut w = Writer::new();
@@ -92,7 +93,15 @@ pub fn export_theme_part(part: &ThemePart) -> String {
     // it: anything the part sets lands in the document.
     let full = Theme::null().merge(part);
     let null = Theme::null();
-    emit_theme_with(&mut w, &full, &null, false, false, false);
+    emit_theme_with(
+        &mut w,
+        &full,
+        &null,
+        false,
+        false,
+        false,
+        part.rich_text.as_ref(),
+    );
     w.out
 }
 
@@ -234,12 +243,17 @@ fn fmt_num32(v: f32) -> String {
 
 /// A plain YAML scalar for `s`, double-quoted when the content would
 /// otherwise misparse: indicator characters, `: `, a comment start,
-/// a YAML bool / null word, or a number lookalike.
+/// a YAML bool / null word, or a number lookalike. Flow indicators
+/// (`,[]{}`) quote anywhere in the string, not just at the start —
+/// this is also what emits the entries of inline lists, where they
+/// would split the value.
 fn yaml_str(s: &str) -> String {
     let bare_ok = !s.is_empty()
         && !s.starts_with(|c: char| "#*&!|>%@`\"'?,[]{}".contains(c))
+        && !s.contains(['[', ']', '{', '}', ','])
         && !s.contains(": ")
         && !s.contains(" #")
+        && s.trim() == s
         && !matches!(
             s,
             "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "~"
@@ -409,27 +423,8 @@ fn fmt_rich_margin(m: RichMargin) -> String {
 /// step list: a plain alternating `[dash, gap, …]` when the pattern
 /// allows, or a block sequence of step maps.
 fn emit_linetype(w: &mut Writer, key: &str, steps: &Arc<[LinetypeStep]>) {
-    if steps.is_empty() {
-        w.scalar(key, "solid");
-        return;
-    }
-    if let Some(word) = linetype_word(steps) {
-        w.scalar(key, word);
-        return;
-    }
-    let plain = steps
-        .iter()
-        .enumerate()
-        .all(|(i, s)| matches!(s, LinetypeStep::Dash(_)) == (i % 2 == 0));
-    if plain {
-        let parts: Vec<String> = steps
-            .iter()
-            .map(|s| match s {
-                LinetypeStep::Dash(v) | LinetypeStep::Gap(v) => fmt_num(*v),
-                LinetypeStep::Marker(_) => unreachable!(),
-            })
-            .collect();
-        w.scalar(key, &format!("[{}]", parts.join(", ")));
+    if let Some(inline) = linetype_inline(steps) {
+        w.scalar(key, &inline);
         return;
     }
     // A pattern with marker steps or non-alternating runs spells as
@@ -444,6 +439,48 @@ fn emit_linetype(w: &mut Writer, key: &str, steps: &Arc<[LinetypeStep]>) {
         }
     }
     w.indent -= 1;
+}
+
+/// The inline spelling for `steps` — the `solid` word, a named
+/// pattern, or a `[dash, gap, …]` sequence — or `None` when the
+/// pattern has marker steps or non-alternating runs, which only the
+/// block-sequence form expresses.
+fn linetype_inline(steps: &Arc<[LinetypeStep]>) -> Option<String> {
+    if steps.is_empty() {
+        return Some("solid".to_string());
+    }
+    if let Some(word) = linetype_word(steps) {
+        return Some(word.to_string());
+    }
+    let plain = steps
+        .iter()
+        .enumerate()
+        .all(|(i, s)| matches!(s, LinetypeStep::Dash(_)) == (i % 2 == 0));
+    if !plain {
+        return None;
+    }
+    let parts: Vec<String> = steps
+        .iter()
+        .map(|s| match s {
+            LinetypeStep::Dash(v) | LinetypeStep::Gap(v) => fmt_num(*v),
+            LinetypeStep::Marker(_) => unreachable!(),
+        })
+        .collect();
+    Some(format!("[{}]", parts.join(", ")))
+}
+
+/// The YAML word for a generic family category — the same spelling
+/// the loader's `family_entry` accepts.
+fn generic_family_word(kind: crate::style_vocab::GenericFamilyKind) -> &'static str {
+    use crate::style_vocab::GenericFamilyKind;
+    match kind {
+        GenericFamilyKind::Serif => "serif",
+        GenericFamilyKind::SansSerif => "sans-serif",
+        GenericFamilyKind::Mono => "mono",
+        GenericFamilyKind::Cursive => "cursive",
+        GenericFamilyKind::Fantasy => "fantasy",
+        GenericFamilyKind::SystemUi => "system-ui",
+    }
 }
 
 /// The named-pattern word for `steps`, when it matches one.
@@ -499,14 +536,6 @@ fn line_style_name(v: LineStyle) -> &'static str {
     match v {
         LineStyle::Single => "single",
         LineStyle::Double => "double",
-    }
-}
-
-fn direction_name(v: Direction) -> &'static str {
-    match v {
-        Direction::Auto => "auto",
-        Direction::Horizontal => "horizontal",
-        Direction::Vertical => "vertical",
     }
 }
 
@@ -663,6 +692,18 @@ fn emit_font_spec(w: &mut Writer, spec: &FontSpec, base: &FontSpec, full: bool) 
         |family| match family {
             FontFamily::Named(names) => {
                 let parts: Vec<String> = names.iter().map(|n| yaml_str(n)).collect();
+                format!("[{}]", parts.join(", "))
+            }
+            FontFamily::Chain(entries) => {
+                let parts: Vec<String> = entries
+                    .iter()
+                    .map(|e| match e {
+                        crate::style_vocab::FontFamilyEntry::Named(n) => yaml_str(n),
+                        crate::style_vocab::FontFamilyEntry::Generic(kind) => {
+                            generic_family_word(*kind).to_string()
+                        }
+                    })
+                    .collect();
                 format!("[{}]", parts.join(", "))
             }
             FontFamily::Serif => "serif".to_string(),
@@ -923,9 +964,35 @@ fn emit_sides_block(w: &mut Writer, el: &RectElement) {
         match shared {
             Some(word) => w.scalar("linetype", word),
             None => {
-                for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
-                    let _ = i;
-                    emit_linetype(w, side, a[i].as_ref().unwrap());
+                // Differing patterns: one `linetype` per-side
+                // shorthand sequence when every pattern has an inline
+                // spelling, else per-side maps.
+                let inline: Option<Vec<String>> = a
+                    .iter()
+                    .map(|s| linetype_inline(s.as_ref().unwrap()))
+                    .collect();
+                match inline {
+                    Some(words) if words.iter().all(|s| s == &words[0]) => {
+                        // A bare `[dash, gap]` pattern would read as a
+                        // per-side shorthand under `sides:`; wrap it as
+                        // a one-entry shorthand instead. Words are
+                        // unambiguous as a plain scalar.
+                        if words[0].starts_with('[') {
+                            w.scalar("linetype", &format!("[{}]", words[0]));
+                        } else {
+                            w.scalar("linetype", &words[0]);
+                        }
+                    }
+                    Some(words) => {
+                        w.scalar("linetype", &format!("[{}]", words.join(", ")));
+                    }
+                    None => {
+                        for (i, side) in ["top", "right", "bottom", "left"].iter().enumerate() {
+                            let opened = w.open_map(side);
+                            emit_linetype(w, "linetype", a[i].as_ref().unwrap());
+                            w.close_map(side, opened, Empty::Omit);
+                        }
+                    }
                 }
             }
         }
@@ -1188,7 +1255,14 @@ fn emit_legend_fields(w: &mut Writer, legend: &LegendTheme, base: &LegendTheme, 
         w.scalar("padding", &fmt_margin(legend.padding));
     }
     if full || legend.direction != base.direction {
-        w.scalar("direction", direction_name(legend.direction));
+        w.scalar(
+            "direction",
+            match legend.direction {
+                crate::plot::theme::Direction::Auto => "auto",
+                crate::plot::theme::Direction::Horizontal => "horizontal",
+                crate::plot::theme::Direction::Vertical => "vertical",
+            },
+        );
     }
     if full || legend.axis != base.axis {
         let opened = w.open_map("axis");
@@ -1337,12 +1411,10 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
             w.close_map(key, opened, Empty::Emit);
         }
     }
-    for (key, d, b) in [
-        ("text", &geom.text, &base.text),
-        ("text_path", &geom.text_path, &base.text_path),
-    ] {
+    {
+        let (d, b) = (&geom.text, &base.text);
         if full || d != b {
-            let opened = w.open_map(key);
+            let opened = w.open_map("text");
             if full || d.size_pt != b.size_pt {
                 w.scalar("size", &opt_pt(&d.size_pt));
             }
@@ -1358,7 +1430,29 @@ fn emit_geom(w: &mut Writer, geom: &GeomTheme, base: &GeomTheme, full: bool) {
                 &TextGeomFieldsRef::from_text(b),
                 full,
             );
-            w.close_map(key, opened, Empty::Emit);
+            w.close_map("text", opened, Empty::Emit);
+        }
+    }
+    {
+        let (d, b) = (&geom.text_path, &base.text_path);
+        if full || d != b {
+            let opened = w.open_map("text_path");
+            if full || d.size_pt != b.size_pt {
+                w.scalar("size", &opt_pt(&d.size_pt));
+            }
+            if full || d.anchor_x != b.anchor_x {
+                w.scalar("anchor_x", &opt_num(&d.anchor_x));
+            }
+            if full || d.anchor_y != b.anchor_y {
+                w.scalar("anchor_y", &opt_num(&d.anchor_y));
+            }
+            emit_text_geom_fields(
+                w,
+                &TextGeomFieldsRef::from_path(d),
+                &TextGeomFieldsRef::from_path(b),
+                full,
+            );
+            w.close_map("text_path", opened, Empty::Emit);
         }
     }
     {
@@ -1444,14 +1538,17 @@ fn emit_shape_defaults(w: &mut Writer, d: &ShapeDefaults, b: &ShapeDefaults, ful
     }
 }
 
-/// Read-only views onto the fields `TextDefaults` and
-/// `TextFitDefaults` share, so one emitter covers both.
+/// Read-only views onto the fields `TextDefaults` /
+/// `TextPathDefaults` / `TextFitDefaults` share, so one emitter
+/// covers all three. The `bg_*` fields are views only where the type
+/// carries them — `None` for `TextPathDefaults`, which has no label
+/// background.
 struct TextGeomFieldsRef<'a> {
     weight: &'a Option<u16>,
     fill: &'a Option<ThemeColor>,
-    bg_fill: &'a Option<ThemeColor>,
-    bg_stroke: &'a Option<ThemeColor>,
-    bg_linewidth_pt: &'a Option<f64>,
+    bg_fill: Option<&'a Option<ThemeColor>>,
+    bg_stroke: Option<&'a Option<ThemeColor>>,
+    bg_linewidth_pt: Option<&'a Option<f64>>,
     tracking: &'a f64,
     underline: &'a bool,
     strikethrough: &'a bool,
@@ -1465,9 +1562,25 @@ impl<'a> TextGeomFieldsRef<'a> {
         Self {
             weight: &d.weight,
             fill: &d.fill,
-            bg_fill: &d.bg_fill,
-            bg_stroke: &d.bg_stroke,
-            bg_linewidth_pt: &d.bg_linewidth_pt,
+            bg_fill: Some(&d.bg_fill),
+            bg_stroke: Some(&d.bg_stroke),
+            bg_linewidth_pt: Some(&d.bg_linewidth_pt),
+            tracking: &d.tracking,
+            underline: &d.underline,
+            strikethrough: &d.strikethrough,
+            text_stroke: &d.text_stroke,
+            text_linewidth_pt: &d.text_linewidth_pt,
+            markdown: &d.markdown,
+        }
+    }
+
+    fn from_path(d: &'a crate::plot::theme::TextPathDefaults) -> Self {
+        Self {
+            weight: &d.weight,
+            fill: &d.fill,
+            bg_fill: None,
+            bg_stroke: None,
+            bg_linewidth_pt: None,
             tracking: &d.tracking,
             underline: &d.underline,
             strikethrough: &d.strikethrough,
@@ -1481,9 +1594,9 @@ impl<'a> TextGeomFieldsRef<'a> {
         Self {
             weight: &d.weight,
             fill: &d.fill,
-            bg_fill: &d.bg_fill,
-            bg_stroke: &d.bg_stroke,
-            bg_linewidth_pt: &d.bg_linewidth_pt,
+            bg_fill: Some(&d.bg_fill),
+            bg_stroke: Some(&d.bg_stroke),
+            bg_linewidth_pt: Some(&d.bg_linewidth_pt),
             tracking: &d.tracking,
             underline: &d.underline,
             strikethrough: &d.strikethrough,
@@ -1502,14 +1615,20 @@ fn emit_text_geom_fields(w: &mut Writer, d: &TextGeomFieldsRef, b: &TextGeomFiel
     if full || d.fill != b.fill {
         w.scalar("fill", &geom_color(d.fill));
     }
-    if full || d.bg_fill != b.bg_fill {
-        w.scalar("bg_fill", &geom_color(d.bg_fill));
+    if let (Some(d_bg), Some(b_bg)) = (d.bg_fill, b.bg_fill) {
+        if full || d_bg != b_bg {
+            w.scalar("bg_fill", &geom_color(d_bg));
+        }
     }
-    if full || d.bg_stroke != b.bg_stroke {
-        w.scalar("bg_stroke", &geom_color(d.bg_stroke));
+    if let (Some(d_bg), Some(b_bg)) = (d.bg_stroke, b.bg_stroke) {
+        if full || d_bg != b_bg {
+            w.scalar("bg_stroke", &geom_color(d_bg));
+        }
     }
-    if full || d.bg_linewidth_pt != b.bg_linewidth_pt {
-        w.scalar("bg_linewidth", &opt_pt(d.bg_linewidth_pt));
+    if let (Some(d_bg), Some(b_bg)) = (d.bg_linewidth_pt, b.bg_linewidth_pt) {
+        if full || d_bg != b_bg {
+            w.scalar("bg_linewidth", &opt_pt(d_bg));
+        }
     }
     if full || d.tracking != b.tracking {
         w.scalar("tracking", &fmt_num(*d.tracking));
@@ -1713,26 +1832,41 @@ fn emit_table(w: &mut Writer, table: &TableTheme, base: &TableTheme, full: bool)
 
 // ─── Rich text ─────────────────────────────────────────────────────
 
-/// The `rich_text` section. Omitted when the sheet is the base's own
-/// (in full mode: the marquee-parity default, which omission loads).
-/// A diff emits `base: default` plus the changed entries — `none` for
-/// removals — when every changed entry overlays cleanly, and falls
-/// back to `base: empty` plus the whole sheet when one doesn't (a
-/// field the base sets has no removal spelling within an entry).
+/// The `rich_text` section. A full export always spells the sheet as
+/// `base: default` plus overlays (the null theme it seals against
+/// carries an *empty* sheet, so omission would load one). A diff is
+/// omitted when the sheet is the base's own, and otherwise emits
+/// `base: inherit` — the overlay lands on the extended theme's own
+/// sheet at load — plus the changed entries and `none` for removals,
+/// when every changed entry overlays cleanly, and falls back to
+/// `base: empty` plus the whole sheet when one doesn't (a field the
+/// base sets has no removal spelling within an entry).
 fn emit_rich_text(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
     let sheet: &RichTextStyleSheet = &theme.rich_text;
     let entries: std::collections::BTreeMap<String, StyleDelta> = sheet
         .iter()
         .map(|(k, v)| (k.to_string(), v.clone()))
         .collect();
-    let (base_entries, removed): (
+    let (base_word, base_entries, removed): (
+        &str,
         Option<std::collections::BTreeMap<String, StyleDelta>>,
         Vec<String>,
     ) = if full {
-        if *sheet == RichTextStyleSheet::new() {
-            return;
-        }
-        (None, Vec::new())
+        // A full export seals over the null theme's *empty* sheet, so
+        // the document must say what the sheet builds on: the default
+        // sheet, with the theme's own entries as an overlay and
+        // `none` for selectors the theme dropped.
+        let default_entries: std::collections::BTreeMap<String, StyleDelta> =
+            RichTextStyleSheet::new()
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.clone()))
+                .collect();
+        let removed: Vec<String> = default_entries
+            .keys()
+            .filter(|k| !entries.contains_key(*k))
+            .cloned()
+            .collect();
+        ("default", Some(default_entries), removed)
     } else {
         if base.rich_text == theme.rich_text {
             return;
@@ -1748,25 +1882,22 @@ fn emit_rich_text(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
             .iter()
             .all(|(name, delta)| bases.get(name).is_none_or(|b| b.overlay(delta) == *delta));
         if !expressible {
-            (None, Vec::new())
+            // A field the base sets has no removal spelling within an
+            // entry — spell the whole sheet over an empty base.
+            ("empty", None, Vec::new())
         } else {
             let removed: Vec<String> = bases
                 .keys()
                 .filter(|k| !entries.contains_key(*k))
                 .cloned()
                 .collect();
-            (Some(bases), removed)
+            // An expressible diff overlays the extended theme's sheet
+            // in place.
+            ("inherit", Some(bases), removed)
         }
     };
     let opened = w.open_map("rich_text");
-    w.scalar(
-        "base",
-        if base_entries.is_some() {
-            "default"
-        } else {
-            "empty"
-        },
-    );
+    w.scalar("base", base_word);
     let opened_sel = w.open_map("selectors");
     for name in &removed {
         w.scalar(&yaml_str(name), "none");
@@ -1784,6 +1915,35 @@ fn emit_rich_text(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
     }
     w.close_map("selectors", opened_sel, Empty::Emit);
     w.close_map("rich_text", opened, Empty::Omit);
+}
+
+/// A part's `rich_text` section, serialized from the part itself so
+/// the base choice survives: `inherit` stays `inherit` (omitted, the
+/// loader's default) rather than materializing over a sheet the part
+/// will never see.
+fn emit_rich_text_part(w: &mut Writer, part: &crate::text::rich::RichTextSheetPart) {
+    use crate::text::rich::RichTextSheetBase;
+    let opened = w.open_map("rich_text");
+    match part.base {
+        RichTextSheetBase::Inherit => {}
+        RichTextSheetBase::Default => w.scalar("base", "default"),
+        RichTextSheetBase::Empty => w.scalar("base", "empty"),
+    }
+    let mut entries: Vec<(&String, &Option<StyleDelta>)> = part.entries.iter().collect();
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let opened_sel = w.open_map("selectors");
+    for (name, delta) in entries {
+        match delta {
+            None => w.scalar(&yaml_str(name), "none"),
+            Some(d) => {
+                let opened_entry = w.open_map(&yaml_str(name));
+                emit_style_delta(w, d, &StyleDelta::empty(), true);
+                w.close_map(&yaml_str(name), opened_entry, Empty::Emit);
+            }
+        }
+    }
+    w.close_map("selectors", opened_sel, Empty::Omit);
+    w.close_map("rich_text", opened, Empty::Emit);
 }
 
 /// A `StyleDelta`'s entries, in the parser's key order.
@@ -1983,12 +2143,15 @@ fn emit_palette(w: &mut Writer, palette: &Palette, base: &Palette, full: bool) {
 /// document over (`Theme::default()` for a full export); `full`
 /// selects spelling everything out over emitting only the diff.
 fn emit_theme(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
-    emit_theme_with(w, theme, base, full, true, true);
+    emit_theme_with(w, theme, base, full, true, true, None);
 }
 
 /// [`emit_theme`], with the palette and root margin / padding
 /// sections optional — a part export emits those from the part
-/// itself, where explicit removals and zeroed sides survive.
+/// itself, where explicit removals and zeroed sides survive — and
+/// `rich_part` overriding the rich-text section with the part's own
+/// base choice, for the same reason.
+#[allow(clippy::too_many_arguments)]
 fn emit_theme_with(
     w: &mut Writer,
     theme: &Theme,
@@ -1996,6 +2159,7 @@ fn emit_theme_with(
     full: bool,
     with_palette: bool,
     with_root_margins: bool,
+    rich_part: Option<&crate::text::rich::RichTextSheetPart>,
 ) {
     // A diff's `extends` line is already out, so its first section
     // separates from it; a full export starts at the top of the file.
@@ -2082,7 +2246,10 @@ fn emit_theme_with(
             w.scalar("locale", &yaml_str(theme.locale.tag()));
         }
     });
-    w.section(&mut first, |w| emit_rich_text(w, theme, base, full));
+    w.section(&mut first, |w| match rich_part {
+        Some(part) => emit_rich_text_part(w, part),
+        None => emit_rich_text(w, theme, base, full),
+    });
     w.section(&mut first, |w| {
         if full || theme.plot != base.plot {
             let opened = w.open_map("plot");
@@ -2168,28 +2335,50 @@ fn emit_plot(w: &mut Writer, theme: &Theme, base: &Theme, full: bool) {
             w.close_map("legend", opened, Empty::Emit);
         }
     }
-    if (full || plot.legend_variants != b.legend_variants) && !plot.legend_variants.is_empty() {
-        let opened = w.open_map("legend_variants");
-        let mut variants: Vec<(&String, &LegendTheme)> = plot.legend_variants.iter().collect();
-        variants.sort_by(|a, b| a.0.cmp(b.0));
-        for (name, variant) in variants {
-            let base_variant = b.legend_variants.get(name);
-            if !full && base_variant == Some(variant) {
-                continue;
-            }
-            let empty;
-            let base_or_empty = match base_variant {
-                Some(v) if !full => v,
-                _ => {
-                    empty = LegendTheme::default();
-                    &empty
+    {
+        // A diff also spells removals: a variant the base holds and
+        // the theme does not exports as `name: none`.
+        let removals: Vec<&String> = if full {
+            Vec::new()
+        } else {
+            b.legend_variants
+                .keys()
+                .filter(|k| !plot.legend_variants.contains_key(*k))
+                .collect()
+        };
+        if (full || plot.legend_variants != b.legend_variants)
+            && !(plot.legend_variants.is_empty() && removals.is_empty())
+        {
+            let opened = w.open_map("legend_variants");
+            let mut names: Vec<&String> = plot
+                .legend_variants
+                .keys()
+                .chain(removals.iter().copied())
+                .collect();
+            names.sort();
+            for name in names {
+                let Some(variant) = plot.legend_variants.get(name) else {
+                    w.scalar(&yaml_str(name), "none");
+                    continue;
+                };
+                let base_variant = b.legend_variants.get(name);
+                if !full && base_variant == Some(variant) {
+                    continue;
                 }
-            };
-            let opened = w.open_map(&yaml_str(name));
-            emit_legend_fields(w, variant, base_or_empty, full || base_variant.is_none());
-            w.close_map(&yaml_str(name), opened, Empty::Emit);
+                let empty;
+                let base_or_empty = match base_variant {
+                    Some(v) if !full => v,
+                    _ => {
+                        empty = LegendTheme::default();
+                        &empty
+                    }
+                };
+                let opened = w.open_map(&yaml_str(name));
+                emit_legend_fields(w, variant, base_or_empty, full || base_variant.is_none());
+                w.close_map(&yaml_str(name), opened, Empty::Emit);
+            }
+            w.close_map("legend_variants", opened, Empty::Omit);
         }
-        w.close_map("legend_variants", opened, Empty::Omit);
     }
     {
         let strip_differs = full

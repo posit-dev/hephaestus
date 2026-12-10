@@ -12,6 +12,36 @@ use super::length::{Length, LengthAnchor, Margin};
 use super::palette::ThemeColor;
 use super::RectElement;
 
+/// Direction in which keys / bar flow within a legend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Direction {
+    /// Pick the direction from the legend's placement side:
+    /// horizontal for Top / Bottom, vertical for Left / Right and
+    /// in-panel. The default.
+    #[default]
+    Auto,
+    /// Keys stack left-to-right (one row, multiple columns); a bar
+    /// runs horizontally with its tick rail along the long edge.
+    Horizontal,
+    /// Keys stack top-to-bottom (one column, multiple rows); a bar
+    /// runs vertically.
+    Vertical,
+}
+
+impl Direction {
+    /// Resolve against the legend's placement side: concrete variants
+    /// pass through; `Auto` reads horizontal for Top / Bottom and
+    /// vertical otherwise, in-panel included.
+    pub fn horizontal_for(self, side: crate::scales::chrome::LegendSide) -> bool {
+        use crate::scales::chrome::LegendSide;
+        match self {
+            Direction::Horizontal => true,
+            Direction::Vertical => false,
+            Direction::Auto => matches!(side, LegendSide::Top | LegendSide::Bottom),
+        }
+    }
+}
+
 /// Draw-time fallback for [`KeyTheme::width`] / [`KeyTheme::height`]
 /// — 1.2 × the root text lineheight (ggplot2's `legend.key.size =
 /// unit(1.2, "lines")`), so an unset key cell tracks the theme's
@@ -23,49 +53,6 @@ pub const DEFAULT_BAR_LENGTH: Length = Length::Abs(100.0);
 /// [`DEFAULT_KEY_SIZE`], so a colorbar sits in line with a discrete
 /// key column.
 pub const DEFAULT_BAR_WIDTH: Length = DEFAULT_KEY_SIZE;
-
-/// Direction in which keys / bar flow within a legend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum Direction {
-    /// Pick direction from the legend's placement side: `Horizontal`
-    /// for Top / Bottom (key stacks form a row beneath the title),
-    /// `Vertical` for Left / Right (key stacks form a column).
-    /// In-panel legends fall back to `Vertical`. The default — most
-    /// users want this.
-    #[default]
-    Auto,
-    /// Keys stack left-to-right (one row, multiple columns).
-    Horizontal,
-    /// Keys stack top-to-bottom (one column, multiple rows).
-    Vertical,
-}
-
-impl Direction {
-    /// Resolve `Auto` against a placement side; concrete variants pass
-    /// through unchanged.
-    pub fn resolve(self, side: crate::scales::chrome::LegendSide) -> ResolvedDirection {
-        use crate::scales::chrome::LegendSide;
-        match self {
-            Direction::Horizontal => ResolvedDirection::Horizontal,
-            Direction::Vertical => ResolvedDirection::Vertical,
-            Direction::Auto => match side {
-                LegendSide::Top | LegendSide::Bottom => ResolvedDirection::Horizontal,
-                LegendSide::Left | LegendSide::Right => ResolvedDirection::Vertical,
-                LegendSide::InPanel { .. } => ResolvedDirection::Vertical,
-            },
-        }
-    }
-}
-
-/// Concrete flow direction after `Auto` has been resolved against
-/// the legend's placement side. Returned by [`Direction::resolve`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ResolvedDirection {
-    /// Keys flow left-to-right.
-    Horizontal,
-    /// Keys flow top-to-bottom.
-    Vertical,
-}
 
 /// Theme for the discrete-key portion of a legend (standard legend).
 /// Symmetric with [`BarTheme`].
@@ -111,8 +98,8 @@ impl Default for KeyTheme {
                 linewidth_pt: Some(Length::Abs(0.0)),
                 ..RectElement::default()
             }),
-            width: Some(Length::Abs(15.84)),
-            height: Some(Length::Abs(15.84)),
+            width: Some(DEFAULT_KEY_SIZE),
+            height: Some(DEFAULT_KEY_SIZE),
             spacing: Length::Abs(4.0),
         }
     }
@@ -136,7 +123,9 @@ impl KeyTheme {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BarTheme {
     /// Bar dimension along the legend's [`Direction`], pt. `None`
-    /// reads [`DEFAULT_BAR_LENGTH`].
+    /// reads [`DEFAULT_BAR_LENGTH`]. Sizes the colorbar's natural
+    /// length — a binned stack's length is structural (bin count ×
+    /// row heights) and does not read it.
     pub length: Option<Length>,
     /// Bar dimension perpendicular to the legend's [`Direction`], pt.
     /// `None` reads [`DEFAULT_BAR_WIDTH`].
@@ -147,14 +136,14 @@ pub struct BarTheme {
 }
 
 impl Default for BarTheme {
-    /// 100pt × 15.84pt bar — width matches ggplot2's
-    /// `legend.key.width = unit(1.2, "lines")` at the default 11pt
-    /// base size with the theme's 1.2× lineheight, so a colorbar
-    /// sits visually in line with a discrete key column.
+    /// 100pt long, [`DEFAULT_KEY_SIZE`] wide — ggplot2's
+    /// `legend.key.width = unit(1.2, "lines")` tracks the base text
+    /// size, so a colorbar sits visually in line with a discrete key
+    /// column at any base size.
     fn default() -> Self {
         Self {
             length: Some(Length::Abs(100.0)),
-            width: Some(Length::Abs(15.84)),
+            width: Some(DEFAULT_BAR_WIDTH),
             frame: Element::Set(RectElement {
                 // Explicit None: the bar's own gradient fills the
                 // interior, so the frame stays unfilled.
@@ -194,7 +183,10 @@ pub struct LegendTheme {
     pub margin: Margin,
     /// Inner padding inside the background.
     pub padding: Margin,
-    /// Direction keys / bar flow within the legend.
+    /// Direction keys / bar flow within the legend. `Auto` derives
+    /// it from the placement side; a concrete value overrides the
+    /// side's implication (a vertical stack under a Bottom legend, a
+    /// horizontal row beside a Right one).
     pub direction: Direction,
     /// Shared axis-like component reused from plot axes. Covers tick
     /// labels (used as key labels in standard legends), ticks,
@@ -216,7 +208,7 @@ impl Default for LegendTheme {
             title: Element::Inherit,
             margin: Margin::ZERO,
             padding: Margin::all(Length::Abs(6.0)),
-            direction: Direction::default(),
+            direction: Direction::Auto,
             // Sparse AxisTheme: only override the slots that legends
             // suppress (no baseline, no ticks). Everything else
             // cascades through the resolver's per-type defaults at
@@ -246,7 +238,7 @@ impl LegendTheme {
             title: Element::Inherit,
             margin: Margin::ZERO,
             padding: Margin::ZERO,
-            direction: Direction::default(),
+            direction: Direction::Auto,
             axis: AxisTheme::default(),
             key: KeyTheme::null(),
             bar: BarTheme::null(),
@@ -304,7 +296,7 @@ pub struct LegendThemePart {
     pub margin: Option<MarginPart>,
     /// Optional padding override — merged per side.
     pub padding: Option<MarginPart>,
-    /// Optional direction override.
+    /// Optional flow-direction override.
     pub direction: Option<Direction>,
     /// Optional tick-component override — applied field-by-field.
     pub axis: Option<AxisThemePart>,

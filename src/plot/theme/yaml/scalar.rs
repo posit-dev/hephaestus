@@ -8,10 +8,10 @@ use std::sync::Arc;
 use serde_yaml::Value;
 
 use super::error::{Result, ThemeYamlError};
-use super::value::{as_bool, as_f64, as_str, Map, Taken};
+use super::value::{self, as_bool, as_f64, as_str, Map, Taken};
 use crate::plot::theme::{
-    Direction, FontFamily, FontSpec, FontStyle, FontWeight, FontWidth, HAlign, Length,
-    LengthAnchor, LineStyle, MarginPart, Palette, Rotation, ThemeColor, TitleLocation, VAlign,
+    FontFamily, FontSpec, FontStyle, FontWeight, FontWidth, HAlign, Length, LengthAnchor,
+    LineStyle, MarginPart, Palette, Rotation, ThemeColor, TitleLocation, VAlign,
 };
 use crate::stroke::{Cap, Join};
 use crate::style_vocab::LinetypeStep;
@@ -149,10 +149,17 @@ impl Term {
 
 /// Recursive-descent parser for the length arithmetic grammar:
 /// literals with an optional unit suffix, `+ - * /` and parentheses.
+/// Nesting cap for the recursive-descent grammars (lengths, colors):
+/// deep enough for anything hand-written, shallow enough that a
+/// hostile document cannot overflow the stack — wasm's default stack
+/// is 1 MB.
+const MAX_PARSE_DEPTH: usize = 32;
+
 struct ExprParser<'a> {
     s: &'a [u8],
     i: usize,
     path: &'a str,
+    depth: usize,
 }
 
 impl<'a> ExprParser<'a> {
@@ -161,6 +168,7 @@ impl<'a> ExprParser<'a> {
             s: s.as_bytes(),
             i: 0,
             path,
+            depth: 0,
         }
     }
 
@@ -223,7 +231,13 @@ impl<'a> ExprParser<'a> {
     fn factor(&mut self) -> Result<Term> {
         self.skip_ws();
         if self.eat(b'(') {
-            let t = self.expr()?;
+            self.depth += 1;
+            if self.depth > MAX_PARSE_DEPTH {
+                return Err(self.err("expression nested too deeply"));
+            }
+            let t = self.expr();
+            self.depth -= 1;
+            let t = t?;
             if !self.eat(b')') {
                 return Err(self.err("expected `)`"));
             }
@@ -334,7 +348,11 @@ impl<'a> ExprParser<'a> {
 
 /// Parse a length expression string into a value + unit term.
 fn parse_term(text: &str, path: &str) -> Result<Term> {
-    ExprParser::new(text, path).finish()
+    let term = ExprParser::new(text, path).finish()?;
+    if !term.v.is_finite() {
+        return Err(ThemeYamlError::at(path, "length is not finite"));
+    }
+    Ok(term)
 }
 
 /// A theme `Length` from a YAML scalar: a bare number is pt, `Npt` is
@@ -345,8 +363,8 @@ fn parse_term(text: &str, path: &str) -> Result<Term> {
 /// and are rejected here.
 pub(crate) fn parse_length(value: &Value, path: &str) -> Result<Length> {
     let term = match value {
-        Value::Number(n) => Term {
-            v: n.as_f64().unwrap_or(f64::NAN),
+        Value::Number(_) => Term {
+            v: value::as_f64(value, path)?,
             unit: Unit::Pt,
             anchor: None,
         },
@@ -379,8 +397,8 @@ pub(crate) fn parse_length_spec(
 ) -> Result<crate::text::rich::length::LengthSpec> {
     use crate::text::rich::length::LengthSpec;
     let term = match value {
-        Value::Number(n) => Term {
-            v: n.as_f64().unwrap_or(f64::NAN),
+        Value::Number(_) => Term {
+            v: value::as_f64(value, path)?,
             unit: Unit::Pt,
             anchor: None,
         },
@@ -409,7 +427,7 @@ pub(crate) fn parse_lineheight_spec(
 ) -> Result<crate::text::rich::length::LineHeightSpec> {
     use crate::text::rich::length::LineHeightSpec;
     match value {
-        Value::Number(n) => Ok(LineHeightSpec::Mult(n.as_f64().unwrap_or(f64::NAN))),
+        Value::Number(_) => Ok(LineHeightSpec::Mult(value::as_f64(value, path)?)),
         Value::String(s) => {
             let term = parse_term(s, path)?;
             if term.anchor.is_some() {
@@ -455,6 +473,7 @@ struct ColorParser<'a> {
     i: usize,
     path: &'a str,
     palette: &'a Palette,
+    depth: usize,
 }
 
 impl<'a> ColorParser<'a> {
@@ -464,6 +483,7 @@ impl<'a> ColorParser<'a> {
             i: 0,
             path,
             palette,
+            depth: 0,
         }
     }
 
@@ -527,7 +547,13 @@ impl<'a> ColorParser<'a> {
         let name = self.ident()?;
         self.skip_ws();
         if self.eat(b'(') {
-            return self.call(name);
+            self.depth += 1;
+            if self.depth > MAX_PARSE_DEPTH {
+                return Err(self.err("color expression nested too deeply"));
+            }
+            let inner = self.call(name);
+            self.depth -= 1;
+            return inner;
         }
         self.bare(name)
     }
@@ -632,6 +658,9 @@ impl<'a> ColorParser<'a> {
                     return Err(self.err("mix takes `mix(a, b, t)` — expected `,`"));
                 }
                 let t = self.number()?;
+                if !(0.0..=1.0).contains(&t) {
+                    return Err(self.err("mix fraction must be in 0..=1"));
+                }
                 self.skip_ws();
                 let space = if self.eat(b',') {
                     let space = self.ident()?;
@@ -656,6 +685,9 @@ impl<'a> ColorParser<'a> {
                     return Err(self.err("alpha takes `alpha(color, a)` — expected `,`"));
                 }
                 let a = self.number()?;
+                if !(0.0..=1.0).contains(&a) {
+                    return Err(self.err("alpha must be in 0..=1"));
+                }
                 close(self)?;
                 Ok(ThemeColor::alpha(inner, a as f32))
             }
@@ -950,15 +982,32 @@ fn parse_family(value: &Value, path: &str) -> Result<FontFamily> {
             return Ok(generic);
         }
     }
-    for name in &names {
-        if family_entry(name).is_some() {
-            return Err(ThemeYamlError::at(
-                path,
-                format!("generic family `{name}` cannot be mixed into a fallback chain"),
-            ));
-        }
+    if names.iter().all(|n| family_entry(n).is_none()) {
+        return Ok(FontFamily::Named(names));
     }
-    Ok(FontFamily::Named(names))
+    // A chain mixing named families and generic categories.
+    let entries = names
+        .iter()
+        .map(|n| match family_entry(n) {
+            Some(generic) => crate::style_vocab::FontFamilyEntry::Generic(generic_kind(generic)),
+            None => crate::style_vocab::FontFamilyEntry::Named(n.clone()),
+        })
+        .collect();
+    Ok(FontFamily::Chain(entries))
+}
+
+/// The [`GenericFamilyKind`] matching a generic [`FontFamily`] variant.
+fn generic_kind(generic: FontFamily) -> crate::style_vocab::GenericFamilyKind {
+    use crate::style_vocab::GenericFamilyKind;
+    match generic {
+        FontFamily::Serif => GenericFamilyKind::Serif,
+        FontFamily::SansSerif => GenericFamilyKind::SansSerif,
+        FontFamily::Mono => GenericFamilyKind::Mono,
+        FontFamily::Cursive => GenericFamilyKind::Cursive,
+        FontFamily::Fantasy => GenericFamilyKind::Fantasy,
+        FontFamily::SystemUi => GenericFamilyKind::SystemUi,
+        _ => unreachable!("family_entry only yields generic variants"),
+    }
 }
 
 /// A 4-byte OpenType tag.
@@ -1016,7 +1065,16 @@ pub(crate) fn parse_font_spec(map: &mut Map, path: &str) -> Result<(FontSpec, Ve
                 .ok_or_else(|| ThemeYamlError::at(&p, "non-string feature tag"))?;
             let value = match fv {
                 Value::Bool(b) => u32::from(*b),
-                Value::Number(n) => n.as_f64().unwrap_or(0.0) as u32,
+                Value::Number(_) => {
+                    let v = value::as_f64(fv, &format!("{p}.{name}"))?;
+                    if v.fract() != 0.0 || v < 0.0 || v > u32::MAX as f64 {
+                        return Err(ThemeYamlError::at(
+                            format!("{p}.{name}"),
+                            "feature values are integers in 0..=4294967295",
+                        ));
+                    }
+                    v as u32
+                }
                 _ => {
                     return Err(ThemeYamlError::at(
                         format!("{p}.{name}"),
@@ -1201,7 +1259,11 @@ pub(crate) fn parse_angle_degrees(value: &Value, path: &str) -> Result<f64> {
                         .trim()
                         .parse()
                         .map_err(|_| ThemeYamlError::at(path, expected))?;
-                    return Ok(v * scale);
+                    let v = v * scale;
+                    if !v.is_finite() {
+                        return Err(ThemeYamlError::at(path, "angle is not finite"));
+                    }
+                    return Ok(v);
                 }
             }
             Err(ThemeYamlError::at(path, expected))
@@ -1267,18 +1329,6 @@ pub(crate) fn parse_title_location(value: &Value, path: &str) -> Result<TitleLoc
 }
 
 /// `auto | horizontal | vertical`.
-pub(crate) fn parse_direction(value: &Value, path: &str) -> Result<Direction> {
-    one_of(
-        value,
-        path,
-        &[
-            ("auto", Direction::Auto),
-            ("horizontal", Direction::Horizontal),
-            ("vertical", Direction::Vertical),
-        ],
-    )
-}
-
 /// `panel | edge`.
 pub(crate) fn parse_align_to(value: &Value, path: &str) -> Result<crate::plot::theme::AlignTo> {
     one_of(

@@ -56,9 +56,43 @@ const PALETTE_CAPACITY: usize = 16;
 /// value on every thread, and never reused.
 static NEXT_PALETTE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Source of style-sheet ids, on the same never-reused policy as
+/// [`NEXT_PALETTE_ID`].
+static NEXT_SHEET_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     /// Interned palettes, most recently used last.
     static PALETTES: RefCell<Vec<(u64, Arc<Palette>)>> = const { RefCell::new(Vec::new()) };
+    /// Interned style sheets, most recently used last. Holding the
+    /// `Arc` keeps the address match sound, and matching by value is
+    /// what lets a per-render `Arc::make_mut` clone of the same
+    /// logical sheet hit the same runs.
+    static SHEETS: RefCell<Vec<(u64, Arc<RichTextStyleSheet>)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The id and shared handle for `sheet`'s value, interned on first
+/// sight — [`intern_palette`] for style sheets, with the same
+/// soundness argument.
+fn intern_sheet(sheet: &Arc<RichTextStyleSheet>) -> (u64, Arc<RichTextStyleSheet>) {
+    SHEETS.with(|table| {
+        let mut table = table.borrow_mut();
+        let found = table
+            .iter()
+            .rposition(|(_, s)| Arc::ptr_eq(s, sheet))
+            .or_else(|| table.iter().rposition(|(_, s)| **s == **sheet));
+        if let Some(i) = found {
+            let entry = table.remove(i);
+            let out = (entry.0, Arc::clone(&entry.1));
+            table.push(entry);
+            return out;
+        }
+        let id = NEXT_SHEET_ID.fetch_add(1, Ordering::Relaxed);
+        if table.len() >= PALETTE_CAPACITY {
+            table.remove(0);
+        }
+        table.push((id, Arc::clone(sheet)));
+        (id, Arc::clone(sheet))
+    })
 }
 
 /// The id and shared handle for `palette`'s value, interning it on
@@ -98,9 +132,9 @@ pub struct RichKey {
     source: String,
     style: TextStyle,
     brush: Color,
-    /// Pointer identity of the sheet the run resolved its selectors
+    /// Interned id of the sheet the run resolved its selectors
     /// through.
-    sheet: usize,
+    sheet: u64,
     /// Interned id of the palette the run resolved its colors against.
     palette: u64,
     dpi: u64,
@@ -132,7 +166,7 @@ impl RichKey {
             source: source.to_string(),
             style: style.clone(),
             brush,
-            sheet: Arc::as_ptr(sheet) as usize,
+            sheet: intern_sheet(sheet).0,
             palette: intern_palette(palette).0,
             dpi: dpi.to_bits(),
             // Quantized to whole pixels: a solver that converges on
@@ -398,10 +432,18 @@ mod tests {
         let cache = RichShapeCache::new();
         let palette = Palette::default();
         let a = Arc::new(RichTextStyleSheet::new());
-        let b = Arc::new(RichTextStyleSheet::new());
+        // Equal content behind another `Arc` hits the same entry —
+        // the sheet keys by value, not by pointer.
+        let a_clone = Arc::new(RichTextStyleSheet::new());
+        let mut b_sheet = RichTextStyleSheet::new();
+        b_sheet.set("strong", crate::text::rich::StyleDelta::empty());
+        let b = Arc::new(b_sheet);
         cache.get_or_shape(key("hi", &a, &palette), || shape("hi", &a, &palette));
+        cache.get_or_shape(key("hi", &a_clone, &palette), || {
+            panic!("an equal sheet must hit the cache")
+        });
         cache.get_or_shape(key("hi", &b, &palette), || shape("hi", &b, &palette));
-        assert_eq!(cache.len(), 2, "sheets are keyed by identity");
+        assert_eq!(cache.len(), 2, "sheets are keyed by content");
     }
 
     #[test]

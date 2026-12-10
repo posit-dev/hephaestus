@@ -154,8 +154,10 @@ api_version: hep/v1
 
 The key is **optional to write, enforced when present**: the loader
 validates it before anything else (a newer format may give even
-`extends` different semantics) and rejects any other value with
-`unsupported api_version "…" — this build reads "hep/v1"`. That
+`extends` different semantics) and rejects a different major, a
+newer minor, or a malformed value with
+`unsupported api_version "…" — this build reads "hep/v1"` — see the
+comparison rule under Versioning policy below. That
 enforcement is the point of having the key at all — because unknown
 *keys* are load errors in this format, any additive change later is
 breaking for older loaders, and the header is what turns that
@@ -534,7 +536,7 @@ Entries may be relative: `[0, 0, 0.5x, 0]`.
 ```yaml
 font:
   family: "Inter"            # or a comma-separated string, split on commas
-  weight: 600                # 100..=900, or names: thin … regular, bold, black
+  weight: 600                # 1..=1000, or names: thin … regular, bold, black
   width: 87.5                # percentage, or names: condensed, expanded, …
   style: italic              # normal | italic | oblique, or { oblique: 10deg } —
                              # the angle takes the same suffixes as `angle` (below)
@@ -571,7 +573,11 @@ panel:
 
 Each of `width`, `color`, `linetype` and `style` inside `sides` may
 also take a margin-style shorthand list instead of a per-side map,
-expanded in `[top, right, bottom, left]` order:
+expanded in `[top, right, bottom, left]` order (a bare list of
+numbers under `linetype` is one shared dash pattern, not a per-side
+list; a shorthand beside a per-side entry for the same field is a
+load error, as are both `x` and `theta` — or `y` and `radius` — in
+one container):
 
 ```yaml
 panel:
@@ -610,6 +616,13 @@ Lowercase strings: `align: start | center | end`,
 `title_location` / `label_location: outside | inside`,
 `direction: auto | horizontal | vertical`,
 `fit: stretch | cover | contain`, `sampling: nearest | bilinear`.
+
+`plot.legend.direction` picks which way keys / the bar flow within a
+legend: `auto` (the default) derives it from the placement side —
+horizontal for top / bottom legends, vertical for left / right and
+in-panel ones — and a concrete value overrides that implication, so a
+`bottom` legend can stack its keys in a column or a `right` legend
+lay them out in a row.
 
 `text_align_to` maps `panel` → `AlignTo::Panel` (align to the panel
 column) and `edge` → `AlignTo::Edge` (align to the figure edge, i.e.
@@ -665,7 +678,10 @@ like these.)
 each a sparse layer merging per field.
 
 **`legend_variants`**: a name → `LegendTheme` map; entries merge over
-`plot.legend` per field, so a variant only states its differences.
+`plot.legend` per field, so a variant only states its differences. A
+variant set to `none` removes it where the part lands — the one
+spelling a diff export needs for "the base registered this and the
+theme doesn't".
 
 ### Table rules
 
@@ -735,8 +751,8 @@ This is `Theme::default()` written in the format — a complete
 document, sealed with `complete: true`, that fully populates the
 part. It doubles as the reference for every key the format accepts,
 and it is byte-identical to `export_theme(&Theme::default())` and to
-`tests/fixtures/theme_default.yaml`, whose load must reproduce the
-theme exactly.
+`tests/fixtures/theme_default.yaml` below the fixture's header
+comment — whose load must reproduce the theme exactly.
 
 ```yaml
 api_version: hep/v1
@@ -801,6 +817,10 @@ background:
 margin: 0
 padding: 5.5pt
 
+rich_text:
+  base: default
+  selectors: {}
+
 plot:
   panel:
     background:
@@ -859,12 +879,12 @@ plot:
       frame:
         fill: panel
         width: 0
-      width: 15.84pt
-      height: 15.84pt
+      width: 1.2 * text.lineheight
+      height: 1.2 * text.lineheight
       spacing: 4pt
     bar:
       length: 100pt
-      width: 15.84pt
+      width: 1.2 * text.lineheight
       frame: {}
     spacing: 10pt
     gap: 10pt
@@ -954,13 +974,10 @@ plot:
       markdown: false
     text_path:
       size: 12pt
-      anchor_x: 0.5
+      anchor_x: 0
       anchor_y: 0.5
       weight: regular
       fill: ink
-      bg_fill: none
-      bg_stroke: none
-      bg_linewidth: 1pt
       tracking: 0
       underline: false
       strikethrough: false
@@ -1145,7 +1162,7 @@ rich_text:
       color: "#b91c1c"
       background: mix(paper, "#b91c1c", 0.06)
       padding: [0.25em, 0.5em]
-    #name: { color: accent }   # `{#name …}` ids share the map verbatim
+    "#name": { color: accent }   # `{#name …}` ids share the map verbatim — quote the key: unquoted, `#` starts a comment
 ```
 
 ### Base sheet
@@ -1352,8 +1369,9 @@ loader sees only the expanded maps.
   `export_theme_diff` (only the fields differing from a named base,
   emitted with `extends` — what a GUI writes when the user started
   from `bw` and moved two sliders), and `export_theme_part` (a sparse
-  part document — target-relative states like `inherit` spellings and
-  field clears do not survive it). Emission is canonical key order with the
+  part document — target-relative states like `inherit` spellings,
+  field clears and legend-variant removals do not survive it).
+  Emission is canonical key order with the
   default-theme serialization above as the layout reference; comments
   are not preserved. Cleared fields spell `null` (`none` on colors),
   so every built-in variant — `classic()`'s unpinned table colors and
@@ -1377,16 +1395,18 @@ loader sees only the expanded maps.
 
 - **One-knob scaling (`base_size`).** Partially exists already: every
   built-in text size is `Rel`-chained to the root `text` element, and
-  every linewidth to the root `line`, so setting `text.size` (and
-  `line.width`) ripples through the whole theme. What does *not*
-  follow are the absolute spacings (tick lengths, legend key sizes,
-  margins) — those hang off `DEFAULT_*_PT` constants, not theme
-  fields. A per-theme root length is an internal feature request
-  first; the format would spell it `base_size: 11pt` with no other
-  change. Deferred until then.
+  every linewidth cascades to the root `line` (relative widths read
+  against the root width), so setting `text.size` (and `line.width`)
+  ripples through the whole theme. Legend key and bar sizes follow
+  too — they default to `1.2 * text.lineheight`. What does *not*
+  follow are the absolute spacings (tick lengths, paddings, margins)
+  — those hang off `DEFAULT_*_PT` constants, not theme fields. A
+  per-theme root length is an internal feature request first; the
+  format would spell it `base_size: 11pt` with no other change.
+  Deferred until then.
 - **Additive relative sizes** (`+5pt` over the parent) — no internal
-  representation (`Length` is `Abs | Rel`); `0.5x` covers the common
-  case. Rejected for now.
+  representation (`Length` is `Abs | Rel | Anchored`); `0.5x` covers
+  the common case. Rejected for now.
 - **CSS-declaration strings** (`labels: "family: X; color: blue"`) —
   a second parser inside the first, invisible to schema validation
   and GUI editors; YAML flow maps are already nearly as terse.

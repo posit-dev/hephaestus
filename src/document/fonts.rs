@@ -373,6 +373,16 @@ fn collect_font_spec(
 ) {
     match family {
         Some(FontFamily::Named(names)) => named.extend(names.iter().cloned()),
+        Some(FontFamily::Chain(entries)) => {
+            for entry in entries {
+                match entry {
+                    crate::text::FontFamilyEntry::Named(name) => {
+                        named.insert(name.clone());
+                    }
+                    crate::text::FontFamilyEntry::Generic(kind) => push_generic(generic, *kind),
+                }
+            }
+        }
         Some(FontFamily::Serif) => {
             push_generic(generic, GenericFamilyKind::Serif);
         }

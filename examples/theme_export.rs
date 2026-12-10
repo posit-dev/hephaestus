@@ -3,15 +3,29 @@
 //! `tests/fixtures/theme_default.yaml`.
 //!
 //! ```sh
-//! cargo run --example theme_export --features theme-yaml            # default theme
+//! cargo run --example theme_export --features theme-yaml            # rewrite the fixture
 //! cargo run --example theme_export --features theme-yaml -- bw      # any variant
 //! cargo run --example theme_export --features theme-yaml -- dark out.yaml
 //! ```
 //!
-//! With no second argument the file lands at
+//! With no second argument the default theme regenerates
+//! `tests/fixtures/theme_default.yaml` (with its header comment);
+//! with one the file lands at the given path, or at
 //! `examples/theme_<variant>.yaml`.
 
 use hephaestus::plot::theme::{export_theme, Theme};
+
+/// The fixture's pinned header, restored on every regeneration.
+const FIXTURE_HEADER: &str = "\
+# Theme::default() — mirrors ggplot2's theme_gray(), serialized by
+# `export_theme` (see examples/theme_export.rs).
+#
+# Fixture for tests/theme_yaml.rs: a complete document — loading it
+# over the null theme must reproduce `Theme::default()` exactly.
+# Mirrors the serialization in docs/theme-yaml.md; regenerate with
+# `cargo run --example theme_export --features theme-yaml`.
+
+";
 
 fn main() {
     let mut args = std::env::args().skip(1);
@@ -27,9 +41,20 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let path = args
-        .next()
-        .unwrap_or_else(|| format!("examples/theme_{variant}.yaml"));
-    std::fs::write(&path, export_theme(&theme)).expect("write theme YAML");
+    let explicit = args.next();
+    let path = explicit.clone().unwrap_or_else(|| {
+        if variant == "default" {
+            "tests/fixtures/theme_default.yaml".to_string()
+        } else {
+            format!("examples/theme_{variant}.yaml")
+        }
+    });
+    let body = export_theme(&theme);
+    let out = if variant == "default" && explicit.is_none() {
+        format!("{FIXTURE_HEADER}{body}")
+    } else {
+        body
+    };
+    std::fs::write(&path, out).expect("write theme YAML");
     println!("wrote {path}");
 }

@@ -63,6 +63,26 @@ use super::{
 /// unknown-key error. The exporter always emits it.
 pub const API_VERSION: &str = "hep/v1";
 
+/// Validate an `api_version` header against the format this build
+/// reads: `hep/vMAJOR[.MINOR]`, rejecting a different major or a
+/// newer minor — the up-front error that keeps a too-new file from
+/// surfacing as a cascade of unknown-key errors.
+fn check_api_version(s: &str) -> Result<()> {
+    let parsed = s.strip_prefix("hep/v").and_then(|rest| {
+        let (major, minor) = rest.split_once('.').unwrap_or((rest, "0"));
+        let major: u32 = major.parse().ok()?;
+        let minor: u32 = minor.parse().ok()?;
+        Some((major, minor))
+    });
+    if parsed != Some((1, 0)) {
+        return Err(ThemeYamlError::at(
+            "api_version",
+            format!("unsupported api_version `{s}` — this build reads `{API_VERSION}`"),
+        ));
+    }
+    Ok(())
+}
+
 /// Metadata a theme document may carry about itself (`name`,
 /// `description`, `version`). Inert: parsed and handed back to the
 /// caller, never consulted during loading — nothing in the document
@@ -168,6 +188,11 @@ type Resolver<'a> = &'a dyn Fn(&str) -> Option<ThemeSource>;
 /// here (use [`load_theme_part`]). `extends:` file paths resolve
 /// relative to the current working directory — use
 /// [`load_theme_file`] when the source lives on disk.
+///
+/// Loaders follow `extends:` to any readable path, so they are for
+/// documents the caller trusts; a host serving untrusted themes
+/// should resolve them through [`load_theme_with_resolver`] and keep
+/// its documents on `@name` references.
 pub fn load_theme(source: &str) -> std::result::Result<Theme, ThemeYamlError> {
     load_source(source, None).and_then(|(loaded, _)| expect_theme(loaded))
 }
@@ -408,17 +433,21 @@ fn load_value(
     resolver: Option<Resolver>,
     mut meta: Option<&mut ThemeYamlMeta>,
 ) -> Result<Inner> {
+    if matches!(root, Value::Null) {
+        return Err(ThemeYamlError::at(
+            "",
+            "the document is empty — a theme file needs at least one key",
+        ));
+    }
     let mut map = Map::track("", root)?;
     // The format header is validated before anything else: a file
     // from a newer format may give `extends` different semantics too.
     if let Some(v) = map.take("api_version")? {
-        let s = value::as_str(v, "api_version")?;
-        if s != API_VERSION {
-            return Err(ThemeYamlError::at(
-                "api_version",
-                format!("unsupported api_version `{s}` — this build reads `{API_VERSION}`"),
-            ));
-        }
+        // A non-string version (a bare float, say) is unsupported in
+        // the same way a newer one is — the message names the
+        // expected shape either way.
+        let s = value::as_str(v, "api_version").unwrap_or("<not a string>");
+        check_api_version(s)?;
     }
     let complete = map.take_bool("complete")?;
     for key in ["name", "description", "version"] {
@@ -435,7 +464,7 @@ fn load_value(
     }
     let target = resolve_extends(&mut map, dir, stack, names, resolver)?;
     let mut part = Box::new(ThemePart::default());
-    apply_sections(&mut part, &mut map)?;
+    apply_sections(&mut part, &mut map, target.as_ref())?;
     finish_document(complete, target, part)
 }
 
@@ -604,8 +633,30 @@ fn parse_required_map<T: element::IntoPart>(
 }
 
 /// Apply every theme section the file sets onto the part.
-fn apply_sections(part: &mut ThemePart, map: &mut Map) -> Result<()> {
+fn apply_sections(part: &mut ThemePart, map: &mut Map, base: Option<&Inner>) -> Result<()> {
     let mut parse_palette = EMPTY_PALETTE.clone();
+    // Seed the names the `extends` base defines, so a reference to
+    // one parses as a palette name — and outranks a CSS keyword of
+    // the same spelling, per the spec's lookup order. The seed values
+    // are placeholders: parsing is symbolic and only name recognition
+    // reads this map.
+    match base {
+        Some(Inner::Theme(theme)) => {
+            for name in theme.palette.named.keys() {
+                parse_palette.named.insert(name.clone(), ThemeColor::Ink);
+            }
+        }
+        Some(Inner::Part(base_part)) => {
+            if let Some(palette) = &base_part.palette {
+                for (name, def) in &palette.named {
+                    if def.is_some() {
+                        parse_palette.named.insert(name.clone(), ThemeColor::Ink);
+                    }
+                }
+            }
+        }
+        None => {}
+    }
     apply_palette(part, map, &mut parse_palette)?;
     let palette = &parse_palette;
 
@@ -727,6 +778,14 @@ fn apply_palette(part: &mut ThemePart, map: &mut Map, parse_palette: &mut Palett
             let name = k
                 .as_str()
                 .ok_or_else(|| ThemeYamlError::at("palette.named", "non-string color name"))?;
+            // The color grammar tokenizes names as `[A-Za-z0-9_]+`;
+            // anything else could be defined but never referenced.
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(ThemeYamlError::at(
+                    format!("palette.named.{name}"),
+                    "color names may only contain letters, digits and `_`",
+                ));
+            }
             parse_palette
                 .named
                 .insert(name.to_string(), ThemeColor::Ink);
@@ -868,49 +927,121 @@ fn blank_axis_slots(axis: &mut AxisThemePart) {
     axis.ticks_minor = Some(Element::Blank);
 }
 
-/// Blank every element slot a legend part carries.
+/// Blank every element slot a legend part carries, except slots the
+/// document states — a `Blank` here would veto the exemption at
+/// resolve time.
 fn blank_legend(legend: &mut LegendThemePart) {
-    legend.background = Some(Element::Blank);
-    legend.title = Some(Element::Blank);
-    blank_axis_slots(legend.axis.get_or_insert_with(Default::default));
-    legend.key.get_or_insert_with(Default::default).frame = Some(Element::Blank);
-    legend.bar.get_or_insert_with(Default::default).frame = Some(Element::Blank);
+    if legend.background.is_none() {
+        legend.background = Some(Element::Blank);
+    }
+    if legend.title.is_none() {
+        legend.title = Some(Element::Blank);
+    }
+    let axis = legend.axis.get_or_insert_with(Default::default);
+    blank_axis_slots_conditional(axis);
+    let key = legend.key.get_or_insert_with(Default::default);
+    if key.frame.is_none() {
+        key.frame = Some(Element::Blank);
+    }
+    let bar = legend.bar.get_or_insert_with(Default::default);
+    if bar.frame.is_none() {
+        bar.frame = Some(Element::Blank);
+    }
 }
 
-/// Blank a `PerAxisPart`. Only the leaf layers are blanked: the
-/// internal per-field cascade lets a `Blank` anywhere in the chain
-/// veto the whole slot, so blanking the parent layers would silence a
-/// deeper `Set` written as an exemption — `axis: { blank: true, x:
-/// { bottom: { title: … } } }` must leave the bottom title drawable.
-/// With every leaf blank, resolution stops there and the parent
-/// layers never read.
-fn blank_per_axis(axis: &mut PerAxisPart) {
-    for row in &mut axis.by_channel_side {
-        for cell in row {
-            blank_axis_slots(cell);
+/// [`blank_axis_slots`], skipping slots the document states.
+fn blank_axis_slots_conditional(axis: &mut AxisThemePart) {
+    for slot in [&mut axis.title, &mut axis.text] {
+        if slot.is_none() {
+            *slot = Some(Element::Blank);
+        }
+    }
+    for slot in [&mut axis.line, &mut axis.ticks, &mut axis.ticks_minor] {
+        if slot.is_none() {
+            *slot = Some(Element::Blank);
         }
     }
 }
 
-/// Blank a `PerChannel` part — the leaf (`by_channel`) level only,
-/// for the same reason as [`blank_per_axis`].
+/// Blank a `PerAxisPart`'s unstated slots, leaf layer only. The
+/// per-field cascade lets a `Blank` anywhere in the chain veto the
+/// whole slot, so a leaf is left alone when the slot is stated at the
+/// leaf, its channel, or `all` — otherwise the blank would silence
+/// that exemption: `axis: { blank: true, x: { title: … } }` must
+/// leave both `x` titles drawable.
+fn blank_per_axis(axis: &mut PerAxisPart) {
+    macro_rules! expand {
+        ($($field:ident),+) => {$(
+            let stated_all = axis.all.$field.is_some();
+            for ch in 0..2 {
+                let stated = stated_all || axis.by_channel[ch].$field.is_some();
+                for cell in &mut axis.by_channel_side[ch] {
+                    if !stated && cell.$field.is_none() {
+                        cell.$field = Some(Element::Blank);
+                    }
+                }
+            }
+        )+};
+    }
+    expand!(title, text, line, ticks, ticks_minor);
+}
+
+/// Blank one channel's unstated slots, leaf layer only — the scoped
+/// form of [`blank_per_axis`] for `x: { blank: true, … }`, where a
+/// slot stated at the channel layer is the exemption.
+fn blank_axis_channel(axis: &mut PerAxisPart, ch: usize) {
+    macro_rules! expand {
+        ($($field:ident),+) => {$(
+            let stated = axis.by_channel[ch].$field.is_some();
+            for cell in &mut axis.by_channel_side[ch] {
+                if !stated && cell.$field.is_none() {
+                    cell.$field = Some(Element::Blank);
+                }
+            }
+        )+};
+    }
+    expand!(title, text, line, ticks, ticks_minor);
+}
+
+/// Blank a `PerChannel` part's unstated channels — the leaf
+/// (`by_channel`) level only, for the same reason as
+/// [`blank_per_axis`]: a channel whose element the document states
+/// anywhere is the exemption.
 fn blank_per_channel<P>(channel: &mut PerChannel<P>) {
-    channel.by_channel = [Element::Blank, Element::Blank];
+    let stated_all = !matches!(channel.all, Element::Inherit);
+    for slot in &mut channel.by_channel {
+        if !stated_all && matches!(slot, Element::Inherit) {
+            *slot = Element::Blank;
+        }
+    }
 }
 
-/// Blank a `Sided` part — the leaf (`by_channel_side`) level only,
-/// for the same reason as [`blank_per_axis`].
+/// Blank a `Sided` part's unstated slots — the leaf
+/// (`by_channel_side`) level only, for the same reason as
+/// [`blank_per_axis`]: a slot stated at the leaf, its channel, or
+/// `all` is the exemption and must not be vetoed.
 fn blank_sided<P>(sided: &mut Sided<P>) {
-    sided.by_channel_side = [
-        [Element::Blank, Element::Blank],
-        [Element::Blank, Element::Blank],
-    ];
+    let stated_all = !matches!(sided.all, Element::Inherit);
+    for ch in 0..2 {
+        let stated = stated_all || !matches!(sided.by_channel[ch], Element::Inherit);
+        for slot in &mut sided.by_channel_side[ch] {
+            if !stated && matches!(slot, Element::Inherit) {
+                *slot = Element::Blank;
+            }
+        }
+    }
 }
 
-/// Blank every element slot in the plot sub-theme part.
+/// Blank every element slot in the plot sub-theme part, except slots
+/// the document states — each sub-expansion leaves exemptions alone
+/// (see `blank_per_axis`).
 fn blank_plot(plot: &mut PlotThemePart) {
-    plot.panel_background = Some(Element::Blank);
-    plot.panel_border = Some(Element::Blank);
+    if plot.panel_background.is_none() {
+        plot.panel_background = Some(Element::Blank);
+    }
+    if plot.panel_border.is_none() {
+        plot.panel_border = Some(Element::Blank);
+    }
     blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
     blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
     blank_per_axis(plot.axis.get_or_insert_with(Default::default));
@@ -927,9 +1058,9 @@ fn parse_plot(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Res
         return Ok(());
     }
     let mut map = Map::track("plot", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_plot(plot);
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption (see `blank_plot`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     if let Some(v) = map.take("panel")? {
         parse_panel(plot, v, palette)?;
     }
@@ -953,6 +1084,11 @@ fn parse_plot(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Res
                 .as_str()
                 .ok_or_else(|| ThemeYamlError::at("plot.legend_variants", "non-string key"))?;
             let path = format!("plot.legend_variants.{name}");
+            // `none` removes the variant where the part lands.
+            if matches!(variant, Value::String(s) if s == "none") {
+                plot.legend_variants.insert(name.to_string(), None);
+                continue;
+            }
             // A variant only states its differences — where the part
             // lands it merges over the variant of the same name, or
             // over the base legend.
@@ -961,10 +1097,13 @@ fn parse_plot(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Res
                 blank_legend(&mut legend);
             } else {
                 let mut vmap = Map::track(&path, variant)?;
+                if vmap.take_bool("blank")? == Some(true) {
+                    blank_legend(&mut legend);
+                }
                 parse_legend_fields(&mut legend, &mut vmap, palette, &path)?;
                 vmap.finish()?;
             }
-            plot.legend_variants.insert(name.to_string(), legend);
+            plot.legend_variants.insert(name.to_string(), Some(legend));
         }
     }
     if let Some(v) = map.take("strip")? {
@@ -979,6 +1118,9 @@ fn parse_plot(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Res
         )?;
     }
     map.finish()?;
+    if blank_all {
+        blank_plot(plot);
+    }
     Ok(())
 }
 
@@ -993,12 +1135,9 @@ fn parse_panel(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Re
         return Ok(());
     }
     let mut map = Map::track("plot.panel", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        plot.panel_background = Some(Element::Blank);
-        plot.panel_border = Some(Element::Blank);
-        blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
-        blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption.
+    let blank_all = map.take_bool("blank")? == Some(true);
     if let Some(v) = map.take("background")? {
         plot.panel_background = Some(element::parse_slot(
             v,
@@ -1041,6 +1180,16 @@ fn parse_panel(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Re
         }
     }
     map.finish()?;
+    if blank_all {
+        if plot.panel_background.is_none() {
+            plot.panel_background = Some(Element::Blank);
+        }
+        if plot.panel_border.is_none() {
+            plot.panel_border = Some(Element::Blank);
+        }
+        blank_per_channel(plot.panel_grid_major.get_or_insert_with(Default::default));
+        blank_per_channel(plot.panel_grid_minor.get_or_insert_with(Default::default));
+    }
     Ok(())
 }
 
@@ -1068,8 +1217,21 @@ fn parse_per_channel(
             element::parse_line_element,
         )?;
     }
+    let mut channel_seen = [false; 2];
     for (key, ch) in [("x", 0usize), ("y", 1), ("theta", 0), ("radius", 1)] {
         if let Some(v) = map.take(key)? {
+            if channel_seen[ch] {
+                let alias = if ch == 0 {
+                    "x` and `theta"
+                } else {
+                    "y` and `radius"
+                };
+                return Err(ThemeYamlError::at(
+                    format!("{path}.{key}"),
+                    format!("`{alias}` are aliases for the same channel — use only one"),
+                ));
+            }
+            channel_seen[ch] = true;
             channel.by_channel[ch] = element::parse_slot(
                 v,
                 palette,
@@ -1097,13 +1259,14 @@ fn parse_sided<T: element::IntoPart>(
         return Ok(());
     }
     let mut map = Map::track(path, value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_sided(sided);
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption (see `blank_sided`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     if let Some(v) = map.take("all")? {
         sided.all = element::parse_slot(v, palette, &format!("{path}.all"), parse)?;
     }
     // Channel groups: `x` takes top / bottom, `y` takes left / right.
+    let mut channel_seen = [false; 2];
     for (key, ch, sides) in [
         ("x", 0usize, ["bottom", "top"]),
         ("theta", 0, ["bottom", "top"]),
@@ -1112,6 +1275,18 @@ fn parse_sided<T: element::IntoPart>(
     ] {
         if let Some(v) = map.take(key)? {
             let cpath = format!("{path}.{key}");
+            if channel_seen[ch] {
+                let alias = if ch == 0 {
+                    "x` and `theta"
+                } else {
+                    "y` and `radius"
+                };
+                return Err(ThemeYamlError::at(
+                    cpath,
+                    format!("`{alias}` are aliases for the same channel — use only one"),
+                ));
+            }
+            channel_seen[ch] = true;
             let mut channel_map = Map::track(&cpath, v)?;
             for (side_idx, side_name) in sides.iter().enumerate() {
                 if let Some(sv) = channel_map.take(side_name)? {
@@ -1137,6 +1312,9 @@ fn parse_sided<T: element::IntoPart>(
         }
     }
     map.finish()?;
+    if blank_all {
+        blank_sided(sided);
+    }
     Ok(())
 }
 
@@ -1154,12 +1332,14 @@ fn parse_per_axis(
         return Ok(());
     }
     let mut map = Map::track(path, value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_per_axis(per_axis);
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption (see `blank_per_axis`).
+    let blank_all = map.take_bool("blank")? == Some(true);
+    let mut blank_channels = [false; 2];
     if let Some(v) = map.take("all")? {
         parse_axis_value(&mut per_axis.all, v, palette, &format!("{path}.all"))?;
     }
+    let mut channel_seen = [false; 2];
     for (key, ch, sides) in [
         ("x", 0usize, ["bottom", "top"]),
         ("theta", 0, ["bottom", "top"]),
@@ -1168,20 +1348,25 @@ fn parse_per_axis(
     ] {
         if let Some(v) = map.take(key)? {
             let cpath = format!("{path}.{key}");
+            if channel_seen[ch] {
+                let alias = if ch == 0 {
+                    "x` and `theta"
+                } else {
+                    "y` and `radius"
+                };
+                return Err(ThemeYamlError::at(
+                    cpath,
+                    format!("`{alias}` are aliases for the same channel — use only one"),
+                ));
+            }
+            channel_seen[ch] = true;
             if matches!(v, Value::String(s) if s == "blank") {
-                for cell in &mut per_axis.by_channel_side[ch] {
-                    blank_axis_slots(cell);
-                }
+                blank_channels[ch] = true;
                 continue;
             }
             let mut channel_map = Map::track(&cpath, v)?;
             if channel_map.take_bool("blank")? == Some(true) {
-                // Leaves only — a `Blank` at the channel layer would
-                // veto a sibling side's exemption (see
-                // `blank_per_axis`).
-                for cell in &mut per_axis.by_channel_side[ch] {
-                    blank_axis_slots(cell);
-                }
+                blank_channels[ch] = true;
             }
             // Field keys apply to the channel layer; side keys nest
             // one level deeper.
@@ -1205,6 +1390,15 @@ fn parse_per_axis(
         }
     }
     map.finish()?;
+    if blank_all {
+        blank_per_axis(per_axis);
+    } else {
+        for (ch, blank) in blank_channels.iter().enumerate() {
+            if *blank {
+                blank_axis_channel(per_axis, ch);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1386,7 +1580,18 @@ fn parse_legend_fields(
         });
     }
     if let Some(v) = map.take("direction")? {
-        legend.direction = Some(scalar::parse_direction(v, &format!("{path}.direction"))?);
+        let dpath = format!("{path}.direction");
+        legend.direction = Some(match value::as_str(v, &dpath)? {
+            "auto" => crate::plot::theme::Direction::Auto,
+            "horizontal" => crate::plot::theme::Direction::Horizontal,
+            "vertical" => crate::plot::theme::Direction::Vertical,
+            other => {
+                return Err(ThemeYamlError::at(
+                    &dpath,
+                    format!("unknown direction `{other}` (expected auto, horizontal or vertical)"),
+                ))
+            }
+        });
     }
     if let Some(v) = map.take("axis")? {
         parse_axis_value(
@@ -1458,10 +1663,9 @@ fn parse_strip(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Re
         return Ok(());
     }
     let mut map = Map::track("plot.strip", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_sided(plot.strip_background.get_or_insert_with(Default::default));
-        blank_sided(plot.strip_text.get_or_insert_with(Default::default));
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption (see `blank_sided`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     if let Some(v) = map.take("background")? {
         parse_sided(
             plot.strip_background.get_or_insert_with(Default::default),
@@ -1488,6 +1692,10 @@ fn parse_strip(plot: &mut PlotThemePart, value: &Value, palette: &Palette) -> Re
         });
     }
     map.finish()?;
+    if blank_all {
+        blank_sided(plot.strip_background.get_or_insert_with(Default::default));
+        blank_sided(plot.strip_text.get_or_insert_with(Default::default));
+    }
     Ok(())
 }
 
@@ -1618,14 +1826,20 @@ fn parse_text_geom_fields(
     if let Some(c) = take_geom_color(map, "fill", palette, path)? {
         *fields.fill = Some(c);
     }
-    if let Some(c) = take_geom_color(map, "bg_fill", palette, path)? {
-        *fields.bg_fill = Some(c);
+    if let Some(bg_fill) = fields.bg_fill.as_deref_mut() {
+        if let Some(c) = take_geom_color(map, "bg_fill", palette, path)? {
+            *bg_fill = Some(c);
+        }
     }
-    if let Some(c) = take_geom_color(map, "bg_stroke", palette, path)? {
-        *fields.bg_stroke = Some(c);
+    if let Some(bg_stroke) = fields.bg_stroke.as_deref_mut() {
+        if let Some(c) = take_geom_color(map, "bg_stroke", palette, path)? {
+            *bg_stroke = Some(c);
+        }
     }
-    if let Some(w) = take_opt_pt(map, "bg_linewidth", path)? {
-        *fields.bg_linewidth_pt = Some(w);
+    if let Some(bg_linewidth_pt) = fields.bg_linewidth_pt.as_deref_mut() {
+        if let Some(w) = take_opt_pt(map, "bg_linewidth", path)? {
+            *bg_linewidth_pt = Some(w);
+        }
     }
     if let Some(v) = map.take("tracking")? {
         *fields.tracking = Some(value::as_f64(v, &format!("{path}.tracking"))?);
@@ -1648,14 +1862,17 @@ fn parse_text_geom_fields(
     Ok(())
 }
 
-/// Mutable views onto the fields `TextDefaultsPart` and
-/// `TextFitDefaultsPart` share, so one parser covers both.
+/// Mutable views onto the fields `TextDefaultsPart` /
+/// `TextPathDefaultsPart` / `TextFitDefaultsPart` share, so one
+/// parser covers all three. The `bg_*` fields are views only where
+/// the part carries them — `None` for `TextPathDefaultsPart`, and
+/// the parser never takes those keys, so they surface as unknown.
 struct TextGeomFields<'a> {
     weight: &'a mut Option<Option<u16>>,
     fill: &'a mut Option<Option<ThemeColor>>,
-    bg_fill: &'a mut Option<Option<ThemeColor>>,
-    bg_stroke: &'a mut Option<Option<ThemeColor>>,
-    bg_linewidth_pt: &'a mut Option<Option<f64>>,
+    bg_fill: Option<&'a mut Option<Option<ThemeColor>>>,
+    bg_stroke: Option<&'a mut Option<Option<ThemeColor>>>,
+    bg_linewidth_pt: Option<&'a mut Option<Option<f64>>>,
     tracking: &'a mut Option<f64>,
     underline: &'a mut Option<bool>,
     strikethrough: &'a mut Option<bool>,
@@ -1728,39 +1945,63 @@ fn parse_geom(geom: &mut GeomThemePart, map: &mut Map, palette: &Palette) -> Res
             parse_shape_defaults(defaults, &mut m, palette, &path)?;
         }
     }
-    for key in ["text", "text_path"] {
-        if let Some(v) = map.take(key)? {
-            let path = format!("plot.geom.{key}");
-            let mut m = Map::track(&path, v)?;
-            let defaults = match key {
-                "text" => geom.text.get_or_insert_with(Default::default),
-                _ => geom.text_path.get_or_insert_with(Default::default),
-            };
-            if let Some(s) = take_opt_pt(&mut m, "size", &path)? {
-                defaults.size_pt = Some(s);
-            }
-            if let Some(x) = take_opt_num(&mut m, "anchor_x", &path)? {
-                defaults.anchor_x = Some(x);
-            }
-            if let Some(y) = take_opt_num(&mut m, "anchor_y", &path)? {
-                defaults.anchor_y = Some(y);
-            }
-            let mut fields = TextGeomFields {
-                weight: &mut defaults.weight,
-                fill: &mut defaults.fill,
-                bg_fill: &mut defaults.bg_fill,
-                bg_stroke: &mut defaults.bg_stroke,
-                bg_linewidth_pt: &mut defaults.bg_linewidth_pt,
-                tracking: &mut defaults.tracking,
-                underline: &mut defaults.underline,
-                strikethrough: &mut defaults.strikethrough,
-                text_stroke: &mut defaults.text_stroke,
-                text_linewidth_pt: &mut defaults.text_linewidth_pt,
-                markdown: &mut defaults.markdown,
-            };
-            parse_text_geom_fields(&mut m, palette, &path, &mut fields)?;
-            m.finish()?;
+    if let Some(v) = map.take("text")? {
+        let path = "plot.geom.text";
+        let mut m = Map::track(path, v)?;
+        let defaults = geom.text.get_or_insert_with(Default::default);
+        if let Some(s) = take_opt_pt(&mut m, "size", path)? {
+            defaults.size_pt = Some(s);
         }
+        if let Some(x) = take_opt_num(&mut m, "anchor_x", path)? {
+            defaults.anchor_x = Some(x);
+        }
+        if let Some(y) = take_opt_num(&mut m, "anchor_y", path)? {
+            defaults.anchor_y = Some(y);
+        }
+        let mut fields = TextGeomFields {
+            weight: &mut defaults.weight,
+            fill: &mut defaults.fill,
+            bg_fill: Some(&mut defaults.bg_fill),
+            bg_stroke: Some(&mut defaults.bg_stroke),
+            bg_linewidth_pt: Some(&mut defaults.bg_linewidth_pt),
+            tracking: &mut defaults.tracking,
+            underline: &mut defaults.underline,
+            strikethrough: &mut defaults.strikethrough,
+            text_stroke: &mut defaults.text_stroke,
+            text_linewidth_pt: &mut defaults.text_linewidth_pt,
+            markdown: &mut defaults.markdown,
+        };
+        parse_text_geom_fields(&mut m, palette, path, &mut fields)?;
+        m.finish()?;
+    }
+    if let Some(v) = map.take("text_path")? {
+        let path = "plot.geom.text_path";
+        let mut m = Map::track(path, v)?;
+        let defaults = geom.text_path.get_or_insert_with(Default::default);
+        if let Some(s) = take_opt_pt(&mut m, "size", path)? {
+            defaults.size_pt = Some(s);
+        }
+        if let Some(x) = take_opt_num(&mut m, "anchor_x", path)? {
+            defaults.anchor_x = Some(x);
+        }
+        if let Some(y) = take_opt_num(&mut m, "anchor_y", path)? {
+            defaults.anchor_y = Some(y);
+        }
+        let mut fields = TextGeomFields {
+            weight: &mut defaults.weight,
+            fill: &mut defaults.fill,
+            bg_fill: None,
+            bg_stroke: None,
+            bg_linewidth_pt: None,
+            tracking: &mut defaults.tracking,
+            underline: &mut defaults.underline,
+            strikethrough: &mut defaults.strikethrough,
+            text_stroke: &mut defaults.text_stroke,
+            text_linewidth_pt: &mut defaults.text_linewidth_pt,
+            markdown: &mut defaults.markdown,
+        };
+        parse_text_geom_fields(&mut m, palette, path, &mut fields)?;
+        m.finish()?;
     }
     if let Some(v) = map.take("text_fit")? {
         let path = "plot.geom.text_fit";
@@ -1775,9 +2016,9 @@ fn parse_geom(geom: &mut GeomThemePart, map: &mut Map, palette: &Palette) -> Res
         let mut fields = TextGeomFields {
             weight: &mut defaults.weight,
             fill: &mut defaults.fill,
-            bg_fill: &mut defaults.bg_fill,
-            bg_stroke: &mut defaults.bg_stroke,
-            bg_linewidth_pt: &mut defaults.bg_linewidth_pt,
+            bg_fill: Some(&mut defaults.bg_fill),
+            bg_stroke: Some(&mut defaults.bg_stroke),
+            bg_linewidth_pt: Some(&mut defaults.bg_linewidth_pt),
             tracking: &mut defaults.tracking,
             underline: &mut defaults.underline,
             strikethrough: &mut defaults.strikethrough,
@@ -1805,6 +2046,14 @@ fn parse_geom(geom: &mut GeomThemePart, map: &mut Map, palette: &Palette) -> Res
             defaults.sampling = Some(scalar::parse_sampling(v, "plot.geom.image.sampling")?);
         }
         if let Some(o) = take_opt_num(&mut m, "opacity", path)? {
+            if let Some(v) = o {
+                if !(0.0..=1.0).contains(&v) {
+                    return Err(ThemeYamlError::at(
+                        format!("{path}.opacity"),
+                        "opacity must be in 0..=1",
+                    ));
+                }
+            }
             defaults.opacity = Some(o);
         }
         m.finish()?;

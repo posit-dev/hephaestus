@@ -114,11 +114,12 @@ pub struct Theme {
     pub table: TableTheme,
 
     // ── Locale ─────────────────────────────────────────────────────
-    /// Locale-specific formatting hints (decimal / grouping
+    /// Locale tag for label formatting (decimal / grouping
     /// separators, month / day names, AM / PM, first-day-of-week).
-    /// Threaded into [`crate::plot::scale::Scale::format`] so tick
-    /// labels render in the configured locale without per-scale
-    /// configuration.
+    /// Carried on the theme and through plot documents so a host's
+    /// locale-aware `LabelFormatter` can read it; the built-in
+    /// formatting in [`crate::plot::scale::Scale::format`] does not
+    /// consult it.
     pub locale: Locale,
 
     // ── Rich-text ─────────────────────────────────────────────────
@@ -247,12 +248,12 @@ impl Default for Theme {
 impl Theme {
     /// The null theme: every slot `Inherit`, every root-element field
     /// unset, margins and paddings zeroed, geom / legend / table
-    /// defaults null, and a grayscale palette with no named colors.
-    /// What a value falls back to is then a documented format
-    /// constant — the element types' `*_concrete_defaults()` safety
-    /// nets and the geom / legend `DEFAULT_*` constants — never a
-    /// built-in variant's setting. This is the base a
-    /// `complete: true` YAML theme merges over.
+    /// defaults null, an empty rich-text sheet, and a grayscale
+    /// palette with no named colors. What a value falls back to is
+    /// then a documented format constant — the element types'
+    /// `*_concrete_defaults()` safety nets and the geom / legend
+    /// `DEFAULT_*` constants — never a built-in variant's setting.
+    /// This is the base a `complete: true` YAML theme merges over.
     pub fn null() -> Self {
         Self {
             // White paper, black ink, neutral gray accent — and no
@@ -280,7 +281,10 @@ impl Theme {
             plot: PlotTheme::null(),
             table: TableTheme::null(),
             locale: Locale::default(),
-            rich_text: std::sync::Arc::new(crate::text::rich::RichTextStyleSheet::new()),
+            // Empty, not the marquee-parity default: a `complete:
+            // true` document's rendering must depend on the file
+            // alone, so rich selectors read the shaper's defaults.
+            rich_text: std::sync::Arc::new(crate::text::rich::RichTextStyleSheet::empty()),
         }
     }
 
@@ -306,8 +310,8 @@ impl Theme {
         self
     }
 
-    /// Replace the locale. Affects tick label formatting (decimal /
-    /// grouping marks, month / day names) at next render.
+    /// Replace the locale tag. Read by locale-aware label
+    /// formatters; the built-in formatting does not consult it.
     pub fn with_locale(mut self, locale: Locale) -> Self {
         self.locale = locale;
         self
@@ -339,7 +343,9 @@ impl Theme {
     /// should reach for this rather than `theme.plot.axis.resolve`, so
     /// a figure-wide font reaches axis titles and tick labels.
     pub fn resolved_axis(&self, ch: u8, side: u8) -> crate::plot::theme::ResolvedAxis {
-        self.plot.axis.resolve_with_root(ch, side, Some(&self.text))
+        self.plot
+            .axis
+            .resolve_with_root(ch, side, Some(&self.text), Some(&self.line))
     }
 }
 

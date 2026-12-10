@@ -27,21 +27,20 @@ use super::codec::{Encode, Writer};
 use super::DocumentError;
 use crate::brush::Sampling;
 use crate::plot::geom::ImageFit;
-use crate::plot::theme::legend::Direction as LegendDirection;
 use crate::plot::theme::{
-    AlignTo, Alternating, AxisTheme, BarTheme, Element, FontFamily, FontFeature, FontSpec,
-    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
+    AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFamily, FontFeature,
+    FontSpec, FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme,
     LegendTheme, LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme,
     PlotThemePart, PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided,
     TableCellTheme, TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults,
-    TextElement, TextFitDefaults, Theme, ThemePart, TitleLocation,
+    TextElement, TextFitDefaults, TextPathDefaults, Theme, ThemePart, TitleLocation,
 };
 use crate::plot::theme::{
     AxisThemePart, BarThemePart, GeomThemePart, ImageDefaultsPart, KeyThemePart, LegendThemePart,
     LineDefaultsPart, LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart,
     RectElementClear, RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart,
     TableHeadingPart, TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
-    TextFitDefaultsPart,
+    TextFitDefaultsPart, TextPathDefaultsPart,
 };
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
@@ -78,6 +77,7 @@ impl_codec! {
         4 => Cursive,
         5 => Fantasy,
         6 => SystemUi,
+        7 => Chain(entries),
     }
 
     newtype FontWeight;
@@ -176,7 +176,7 @@ impl_codec! {
 // ─── Legend ──────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum LegendDirection {
+    enum Direction {
         0 => Auto,
         1 => Horizontal,
         2 => Vertical,
@@ -270,6 +270,20 @@ impl_codec! {
         bg_fill,
         bg_stroke,
         bg_linewidth_pt,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
+
+    record TextPathDefaults {
+        size_pt,
+        weight,
+        fill,
+        anchor_x,
+        anchor_y,
         tracking,
         underline,
         strikethrough,
@@ -616,6 +630,19 @@ impl_codec! {
         text_linewidth_pt,
         markdown,
     }
+    record TextPathDefaultsPart {
+        size_pt,
+        weight,
+        fill,
+        anchor_x,
+        anchor_y,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
     record TextFitDefaultsPart {
         min_font_pt,
         max_font_pt,
@@ -772,7 +799,6 @@ mod tests {
         theme.plot.legend_variants.insert(
             "compact".to_string(),
             LegendTheme {
-                direction: LegendDirection::Horizontal,
                 ..LegendTheme::default()
             },
         );

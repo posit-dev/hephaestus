@@ -375,7 +375,7 @@ fn theme_part_merges_legend_variants_additively() {
     let mut variants = std::collections::HashMap::new();
     variants.insert(
         "b".to_string(),
-        crate::plot::theme::LegendThemePart::default(),
+        Some(crate::plot::theme::LegendThemePart::default()),
     );
     let part = ThemePart {
         plot: Some(crate::plot::theme::PlotThemePart {
@@ -428,45 +428,6 @@ fn rotation_along_across_resolve_against_baseline() {
 }
 
 #[test]
-fn direction_auto_resolves_from_side() {
-    use crate::scales::chrome::{Anchor, LegendSide};
-    // Auto → Horizontal for Top / Bottom; Vertical for Left / Right
-    // and InPanel.
-    assert_eq!(
-        Direction::Auto.resolve(LegendSide::Top),
-        ResolvedDirection::Horizontal
-    );
-    assert_eq!(
-        Direction::Auto.resolve(LegendSide::Bottom),
-        ResolvedDirection::Horizontal
-    );
-    assert_eq!(
-        Direction::Auto.resolve(LegendSide::Left),
-        ResolvedDirection::Vertical
-    );
-    assert_eq!(
-        Direction::Auto.resolve(LegendSide::Right),
-        ResolvedDirection::Vertical
-    );
-    assert_eq!(
-        Direction::Auto.resolve(LegendSide::InPanel {
-            anchor: Anchor::TopRight,
-            inset_pt: 4.0
-        }),
-        ResolvedDirection::Vertical
-    );
-    // Explicit variants pass through regardless of side.
-    assert_eq!(
-        Direction::Horizontal.resolve(LegendSide::Right),
-        ResolvedDirection::Horizontal
-    );
-    assert_eq!(
-        Direction::Vertical.resolve(LegendSide::Top),
-        ResolvedDirection::Vertical
-    );
-}
-
-#[test]
 fn themed_grid_dash_pattern_reaches_stroke() {
     // theme.plot.panel_grid_major with a dashed linetype produces a
     // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
@@ -480,8 +441,12 @@ fn themed_grid_dash_pattern_reaches_stroke() {
         linetype: Some(Arc::from([LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)])),
         ..LineElement::default()
     };
-    let stroke =
-        stroke_from_line_element(&element, 96.0, crate::plot::theme::LengthAnchors::DEFAULT);
+    let stroke = stroke_from_line_element(
+        &element,
+        &LineElement::default(),
+        96.0,
+        crate::plot::theme::LengthAnchors::DEFAULT,
+    );
     assert!(
         !stroke.dash_pattern.is_empty(),
         "dashed LineElement must produce a non-empty stroke dash pattern"

@@ -430,6 +430,80 @@ fn full_export_round_trips_builtins() {
     }
 }
 
+/// A theme exercising the format's full surface — per-side border
+/// arrays, a mixed font chain, margins, anchored lengths, per-channel
+/// and per-side slots, legend variants, a rich-text sheet, table
+/// rules — round-trips through a full export and through a diff
+/// export against `default`.
+#[test]
+fn kitchen_sink_round_trips() {
+    let source = r##"
+extends: default
+
+palette:
+  named:
+    brand: "#336699"
+    soft: mix(paper, ink, 0.25)
+    faint: alpha(brand, 0.5)
+
+text:
+  font:
+    family: [Inter, sans-serif]
+    weight: 450
+    features: { kern: 1, tnum: 0 }
+  size: 10.5pt
+
+title: { size: 0.5 * text.size, margin: [0, 0, inherit, 0] }
+
+plot:
+  panel:
+    border:
+      color: tick
+      width: 1pt
+      sides:
+        width: [1pt, 2pt]
+        color: [ink, tick, accent, brand]
+        linetype: [dashed, solid, dashdot, [4, 2]]
+        style: [single, double]
+  axis:
+    x:
+      bottom: { title: { size: 1.1x }, tick_length: 4pt }
+    y:
+      line: blank
+  legend_variants:
+    compact:
+      padding: 2pt
+      key: { width: 8pt, height: 8pt }
+  geom:
+    point: { size: 3pt, fill: brand }
+    text: { size: 9pt, anchor_x: 0.5 }
+
+table:
+  rules:
+    body:
+      horizontal:
+        color: soft
+        width: 0.5pt
+        linetype: dotted
+
+rich_text:
+  base: default
+  selectors:
+    strong: { color: brand, weight: 800 }
+    list: { bullet: ["a, b", "-"] }
+"##;
+    let mut theme = load_theme(source).unwrap();
+    quantize_anchors(&mut theme);
+
+    let full = hephaestus::plot::theme::export_theme(&theme);
+    let loaded = load_theme(&full).unwrap_or_else(|e| panic!("{e}\n\n{full}"));
+    assert_eq!(loaded, theme, "\n\nfull export:\n{full}");
+
+    let diff = hephaestus::plot::theme::export_theme_diff(&theme, &Theme::default(), "default");
+    let loaded = load_theme(&diff).unwrap_or_else(|e| panic!("{e}\n\n{diff}"));
+    assert_eq!(loaded, theme, "\n\ndiff export:\n{diff}");
+}
+
 /// `slot: inherit` resets a slot the base sets to `Element::Inherit`
 /// — the spelling a full export uses for exactly that state.
 #[test]
@@ -722,6 +796,72 @@ fn root_anchor_export_round_trips() {
     assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
 }
 
+/// Per-side border dash patterns export to a spelling the loader
+/// reads back — a shared word when all sides agree, a `linetype`
+/// per-side shorthand sequence when they differ — including the
+/// all-`solid` array and unnamed custom patterns.
+#[test]
+fn border_linetype_export_round_trips() {
+    use hephaestus::plot::theme::RectElement;
+    use hephaestus::style_vocab::LinetypeStep;
+    use std::sync::Arc;
+
+    let custom: Arc<[LinetypeStep]> =
+        Arc::from(vec![LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)]);
+    for linetypes in [
+        // Differing patterns, one of them `solid`, one unnamed.
+        [
+            Some(hephaestus::linetype::dashed()),
+            Some(Arc::from([])),
+            Some(hephaestus::linetype::dashdot()),
+            Some(custom.clone()),
+        ],
+        // All four sides `solid`.
+        [
+            Some(Arc::from([])),
+            Some(Arc::from([])),
+            Some(Arc::from([])),
+            Some(Arc::from([])),
+        ],
+        // All four sides sharing one unnamed pattern.
+        [
+            Some(custom.clone()),
+            Some(custom.clone()),
+            Some(custom.clone()),
+            Some(custom.clone()),
+        ],
+    ] {
+        let mut theme = Theme::default();
+        let border = RectElement {
+            color: Some(ThemeColor::Ink),
+            linewidth_pt: Some(Length::Abs(1.0)),
+            border_linetypes: Some(linetypes),
+            ..RectElement::default()
+        };
+        theme.plot.panel_border = Element::Set(border);
+        let yaml = hephaestus::plot::theme::export_theme(&theme);
+        let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+        // The accent anchor round-trips through 8-bit hex (see
+        // `default_theme_fixture_round_trips`).
+        theme.palette.accent = hephaestus::color::Color::from_rgba8(0x33, 0x73, 0xd9, 255);
+        assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
+    }
+}
+
+/// A fallback chain mixing named and generic families loads, exports,
+/// and re-loads unchanged.
+#[test]
+fn mixed_font_chain_round_trips() {
+    let mut theme =
+        load_theme("extends: default\ntext: { font: { family: [Inter, sans-serif] } }").unwrap();
+    let yaml = hephaestus::plot::theme::export_theme(&theme);
+    let loaded = load_theme(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    // The accent anchor round-trips through 8-bit hex (see
+    // `default_theme_fixture_round_trips`).
+    theme.palette.accent = hephaestus::color::Color::from_rgba8(0x33, 0x73, 0xd9, 255);
+    assert_eq!(loaded, theme, "\n\nexported:\n{yaml}");
+}
+
 /// A diff export carries only the changed fields, and loading it
 /// reproduces the modified theme.
 #[test]
@@ -980,7 +1120,7 @@ fn api_version_validated() {
         "{err}"
     );
     let err = load_theme("api_version: 3\n").unwrap_err();
-    assert!(err.to_string().contains("expected a string"), "{err}");
+    assert!(err.to_string().contains("unsupported api_version"), "{err}");
 
     let yaml = hephaestus::plot::theme::export_theme(&Theme::default());
     assert!(yaml.starts_with("api_version: hep/v1\n"), "{yaml}");
@@ -1241,6 +1381,341 @@ plot:
         Theme::default().merge(&part),
         "\n\nexported:\n{yaml}"
     );
+}
+
+/// Strings holding flow-indicator characters quote on export, so an
+/// inline list reloads as the same entries — a bullet `"a, b"` stays
+/// one string, not two.
+#[test]
+fn flow_indicator_strings_round_trip() {
+    let part = hephaestus::plot::theme::load_theme_part(
+        r##"rich_text: { selectors: { list: { bullet: ["a, b", "-"] } } }
+text: { font: { family: ["Family, With Comma"] } }
+"##,
+    )
+    .unwrap();
+    let yaml = hephaestus::plot::theme::export_theme_part(&part);
+    let reloaded =
+        hephaestus::plot::theme::load_theme_part(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    assert_eq!(
+        Theme::default().merge(&reloaded),
+        Theme::default().merge(&part),
+        "\n\nexported:\n{yaml}"
+    );
+}
+
+/// A palette name the color grammar cannot tokenize is a load error,
+/// not a definition no reference can reach.
+#[test]
+fn untokenizable_palette_name_rejected() {
+    let err = load_theme("palette: { named: { brand-red: \"#336699\" } }").unwrap_err();
+    assert!(err.to_string().contains("letters, digits"), "{err}");
+}
+
+/// Non-finite numbers and out-of-range fractions are load errors
+/// wherever they appear — never values that export un-loadably.
+#[test]
+fn non_finite_and_out_of_range_rejected() {
+    for source in [
+        "text: { size: .nan }",
+        "text: { size: .inf }",
+        "text: { size: \"1e308 * 10\" }",
+        "text: { angle: NaNdeg }",
+        "title: { color: \"mix(paper, ink, 5)\" }",
+        "title: { color: \"alpha(ink, 1.5)\" }",
+        "plot: { geom: { image: { opacity: 2 } } }",
+        "text: { font: { features: { liga: 1.5 } } }",
+        "text: { font: { features: { liga: -1 } } }",
+    ] {
+        assert!(
+            load_theme(source).is_err(),
+            "should be a load error: {source}"
+        );
+    }
+}
+
+/// A rich-text part keeps its `inherit` base through an export round
+/// trip: the overlay lands on whatever sheet is in place where the
+/// part is applied, not on a reset default sheet.
+#[test]
+fn rich_part_export_preserves_inherit_base() {
+    let part = hephaestus::plot::theme::load_theme_part(
+        "rich_text: { selectors: { strong: { color: accent } } }",
+    )
+    .unwrap();
+    let yaml = hephaestus::plot::theme::export_theme_part(&part);
+    assert!(!yaml.contains("base: default"), "{yaml}");
+    let reloaded =
+        hephaestus::plot::theme::load_theme_part(&yaml).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    // Over a theme whose sheet is customized, both parts overlay the
+    // sheet in place — the customization survives.
+    let custom =
+        load_theme("extends: default\nrich_text: { selectors: { em: { color: accent } } }")
+            .unwrap();
+    assert_eq!(
+        custom.merge(&reloaded),
+        custom.merge(&part),
+        "\n\nexported:\n{yaml}"
+    );
+}
+
+/// A diff export against a base with a customized sheet spells
+/// `base: inherit`, so loading it over that base keeps the base's
+/// untouched selectors.
+#[test]
+fn rich_diff_export_overlays_the_extended_sheet() {
+    let base =
+        load_theme("extends: default\nrich_text: { selectors: { strong: { color: accent } } }")
+            .unwrap();
+    let theme = base.merge(
+        &hephaestus::plot::theme::load_theme_part(
+            "rich_text: { selectors: { em: { color: accent } } }",
+        )
+        .unwrap(),
+    );
+    let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &base, "@base");
+    assert!(yaml.contains("base: inherit"), "{yaml}");
+    let base_yaml = hephaestus::plot::theme::export_theme(&base);
+    let registry = |name: &str| (name == "base").then(|| ThemeSource::from(base_yaml.as_str()));
+    let loaded =
+        load_theme_with_resolver(&yaml, registry).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    let mut expected = theme.clone();
+    quantize_anchors(&mut expected);
+    assert_eq!(loaded, expected, "\n\nexported:\n{yaml}");
+}
+
+/// A palette name the `extends` base defines outranks a CSS keyword
+/// of the same spelling — the reference stays symbolic and follows
+/// the palette, rather than pinning the CSS color.
+#[test]
+fn inherited_palette_name_outranks_css_keyword() {
+    let registry = |name: &str| match name {
+        "base" => Some(ThemeSource::from(
+            "extends: default\npalette: { named: { teal: \"#123456\" } }",
+        )),
+        _ => None,
+    };
+    let theme = load_theme_with_resolver(
+        r#"extends: "@base"
+text: { color: teal }"#,
+        registry,
+    )
+    .unwrap();
+    assert_eq!(theme.text.color, Some(ThemeColor::named("teal")));
+}
+
+/// `legend.direction` parses, applies, and re-exports; a concrete
+/// value overrides the side-implied flow at draw time.
+#[test]
+fn legend_direction_round_trips() {
+    use hephaestus::plot::theme::Direction;
+    let theme = load_theme("extends: default\nplot: { legend: { direction: vertical } }").unwrap();
+    assert_eq!(theme.plot.legend.direction, Direction::Vertical);
+    let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &Theme::default(), "@default");
+    assert!(yaml.contains("direction: vertical"), "{yaml}");
+    let bad = load_theme("plot: { legend: { direction: sideways } }");
+    assert!(bad.is_err(), "an unknown direction must not load");
+}
+
+/// Removing a legend variant a base registers spells `none` in a
+/// diff export, and loading the diff reproduces the removal.
+#[test]
+fn legend_variant_removal_round_trips() {
+    let base =
+        load_theme("extends: default\nplot: { legend_variants: { compact: { padding: 2pt } } }")
+            .unwrap();
+    let theme = base.merge(
+        &hephaestus::plot::theme::load_theme_part("plot: { legend_variants: { compact: none } }")
+            .unwrap(),
+    );
+    assert!(theme.plot.legend_variants.is_empty());
+    let yaml = hephaestus::plot::theme::export_theme_diff(&theme, &base, "@base");
+    assert!(yaml.contains("compact: none"), "{yaml}");
+    let base_yaml = hephaestus::plot::theme::export_theme(&base);
+    let registry = |name: &str| (name == "base").then(|| ThemeSource::from(base_yaml.as_str()));
+    let loaded =
+        load_theme_with_resolver(&yaml, registry).unwrap_or_else(|e| panic!("{e}\n\n{yaml}"));
+    let mut expected = theme.clone();
+    quantize_anchors(&mut expected);
+    assert_eq!(loaded, expected, "\n\nexported:\n{yaml}");
+}
+
+/// A subtree `blank` leaves exemptions drawable — the spec's promise
+/// that a `Set` deeper down wins over the blank above it. Exemptions
+/// work at the leaf level and at the channel level alike.
+#[test]
+fn axis_blank_exemptions_survive() {
+    let theme = load_theme(
+        r##"
+extends: default
+plot:
+  axis:
+    blank: true
+    x:
+      bottom: { title: { size: 1x } }
+"##,
+    )
+    .unwrap();
+    assert!(theme.resolved_axis(0, 0).title.is_some(), "bottom title");
+    assert!(theme.resolved_axis(0, 1).title.is_none(), "top title");
+    assert!(theme.resolved_axis(1, 0).title.is_none(), "left title");
+
+    // The channel-level spelling exempts both sides of the channel.
+    let theme = load_theme(
+        r##"
+extends: default
+plot:
+  axis:
+    blank: true
+    x: { title: { size: 1x } }
+"##,
+    )
+    .unwrap();
+    assert!(theme.resolved_axis(0, 0).title.is_some(), "bottom title");
+    assert!(theme.resolved_axis(0, 1).title.is_some(), "top title");
+    assert!(theme.resolved_axis(1, 0).title.is_none(), "left title");
+    // Non-exempt slots stay hidden even on the exempt channel.
+    assert!(theme.resolved_axis(0, 0).line.is_none(), "bottom line");
+}
+
+/// A table-wide `blank` leaves a deeper exemption drawable: odd body
+/// cells show their text while even rows and the stub stay hidden.
+#[test]
+fn table_blank_exemptions_survive() {
+    use hephaestus::plot::table::TableCellKind;
+    let theme = load_theme(
+        r##"
+extends: default
+table:
+  blank: true
+  body:
+    odd: { text: { color: ink } }
+"##,
+    )
+    .unwrap();
+    let odd = theme
+        .table
+        .resolved_cell(TableCellKind::Body { row: 0 }, 0, &theme);
+    assert!(odd.text.is_some(), "odd body text draws");
+    let even = theme
+        .table
+        .resolved_cell(TableCellKind::Body { row: 1 }, 0, &theme);
+    assert!(even.text.is_none(), "even body text hidden");
+    let stub = theme
+        .table
+        .resolved_cell(TableCellKind::Stub { row: 1 }, 0, &theme);
+    assert!(stub.text.is_none(), "stub text hidden");
+
+    // A rules exemption boxes the exempted region.
+    let theme = load_theme(
+        r##"
+extends: default
+table:
+  blank: true
+  rules:
+    body: { frame: { color: ink, width: 1pt } }
+"##,
+    )
+    .unwrap();
+    use hephaestus::plot::theme::table::{FrameSide, RulePosition, RuleRegion};
+    let frame = theme.table.resolved_rule(
+        RulePosition::Frame(RuleRegion::Body, FrameSide::Top),
+        &theme,
+    );
+    assert!(frame.is_some(), "body frame draws");
+    let header = theme.table.resolved_rule(
+        RulePosition::Frame(RuleRegion::Header, FrameSide::Top),
+        &theme,
+    );
+    assert!(header.is_none(), "header frame hidden");
+}
+
+/// Deeply nested expressions are a clean load error, never a stack
+/// overflow — the grammars cap their recursion depth.
+#[test]
+fn deeply_nested_expressions_error_not_crash() {
+    let color = format!(
+        "title: {{ color: \"{}ink{}\" }}",
+        "alpha(".repeat(500),
+        ", 0.5)".repeat(500)
+    );
+    let err = load_theme(&color).unwrap_err();
+    assert!(err.to_string().contains("nested too deeply"), "{err}");
+    let length = format!(
+        "text: {{ size: \"{}1pt{}\" }}",
+        "(".repeat(500),
+        ")".repeat(500)
+    );
+    let err = load_theme(&length).unwrap_err();
+    assert!(err.to_string().contains("nested too deeply"), "{err}");
+}
+
+/// `api_version` follows the spec's MAJOR[.MINOR] rule: `hep/v1` and
+/// `hep/v1.0` load; a newer minor, a different major, and a malformed
+/// string are rejected up front.
+#[test]
+fn api_version_major_minor_rule() {
+    assert!(hephaestus::plot::theme::load_theme_part("api_version: hep/v1").is_ok());
+    assert!(hephaestus::plot::theme::load_theme_part("api_version: hep/v1.0").is_ok());
+    for bad in ["hep/v1.1", "hep/v2", "hep/v1.x", "v1", "1.0"] {
+        let err = load_theme(&format!("api_version: {bad}")).unwrap_err();
+        assert!(
+            err.to_string().contains("unsupported api_version"),
+            "{bad}: {err}"
+        );
+    }
+}
+
+/// Keys that say the same thing twice — channel aliases, and a
+/// per-side shorthand beside an explicit side — are load errors, not
+/// silent last-wins.
+#[test]
+fn conflicting_keys_error() {
+    for source in [
+        "plot: { axis: { x: {}, theta: {} } }",
+        "plot: { axis: { y: {}, radius: {} } }",
+        "plot: { strip: { background: { x: {}, theta: {} } } }",
+        "plot: { panel: { grid: { major: { x: blank, theta: blank } } } }",
+        "plot: { panel: { border: { sides: { width: 0, bottom: { width: 2pt } } } } }",
+        "plot: { panel: { border: { sides: { style: double, top: { style: single } } } } }",
+    ] {
+        assert!(
+            load_theme(source).is_err(),
+            "should be a load error: {source}"
+        );
+    }
+}
+
+/// Error quality: paths have no leading dot at the root, an empty
+/// file says so, a near-miss selector suggests the reserved name,
+/// rich-text fields reject the `none` reset they don't support, and
+/// a `blank: true` map form works on legend variants.
+#[test]
+fn error_message_quality() {
+    let err = load_theme("plot: { panle: {} }").unwrap_err();
+    assert!(err.to_string().starts_with("plot:"), "{err}");
+
+    let err = load_theme("# nothing here\n").unwrap_err();
+    assert!(err.to_string().contains("empty"), "{err}");
+
+    let err = load_theme("rich_text: { selectors: { strogn: {} } }").unwrap_err();
+    assert!(err.to_string().contains("did you mean `strong`"), "{err}");
+
+    let err = load_theme("rich_text: { selectors: { strong: { color: none } } }").unwrap_err();
+    assert!(err.to_string().contains("no reset spelling"), "{err}");
+
+    // Custom selectors far from any reserved name stay legal.
+    assert!(hephaestus::plot::theme::load_theme_part(
+        "rich_text: { selectors: { \"#warning\": { color: accent } } }"
+    )
+    .is_ok());
+
+    // The map form of `blank` works on a legend variant, like
+    // `plot.legend` itself.
+    let theme =
+        load_theme("extends: default\nplot: { legend_variants: { v: { blank: true } } }").unwrap();
+    let variant = &theme.plot.legend_variants["v"];
+    assert!(variant.title.is_blank());
 }
 
 /// A parent's selector removal composes with a child's redefinition:

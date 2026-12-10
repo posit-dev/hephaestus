@@ -21,23 +21,179 @@ fn blank_cell(cell: &mut TableCellThemePart) {
     cell.background = Some(Element::Blank);
 }
 
-/// Blank a heading cascade part at every layer.
+/// The cell layers a subtree-blank expansion fills, and the
+/// resolution chains they sit in — mirroring
+/// `TableTheme::resolved_cell`, whose `over()` lets a `Blank` at any
+/// layer veto the whole chain. A chain the document states a slot on
+/// is an exemption: none of its layers may be blanked, or the blank
+/// would veto the exemption. Every other chain gets all its
+/// non-exempt layers blanked, so no cell falls through to the base.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CellLayer {
+    HeadingAll,
+    Spanner,
+    ColumnLabel,
+    StubHead,
+    BodyAll,
+    BodyOdd,
+    BodyEven,
+    ColOdd,
+    ColEven,
+    Stub,
+    RowGroup,
+    Summary,
+    GrandSummary,
+}
+
+/// The cell chains, most specific layer first.
+const CELL_CHAINS: &[&[CellLayer]] = &[
+    &[CellLayer::Spanner, CellLayer::HeadingAll],
+    &[CellLayer::ColumnLabel, CellLayer::HeadingAll],
+    &[CellLayer::StubHead, CellLayer::HeadingAll],
+    &[CellLayer::BodyOdd, CellLayer::ColOdd, CellLayer::BodyAll],
+    &[CellLayer::BodyOdd, CellLayer::ColEven, CellLayer::BodyAll],
+    &[CellLayer::BodyEven, CellLayer::ColOdd, CellLayer::BodyAll],
+    &[CellLayer::BodyEven, CellLayer::ColEven, CellLayer::BodyAll],
+    &[CellLayer::Stub, CellLayer::BodyOdd, CellLayer::BodyAll],
+    &[CellLayer::Stub, CellLayer::BodyEven, CellLayer::BodyAll],
+    &[CellLayer::RowGroup, CellLayer::BodyAll],
+    &[CellLayer::Summary, CellLayer::BodyAll],
+    &[
+        CellLayer::GrandSummary,
+        CellLayer::Summary,
+        CellLayer::BodyAll,
+    ],
+];
+
+/// The layers to blank: every layer of every chain that states
+/// nothing, except layers shared with a stated (exempt) chain.
+fn layers_to_blank<L: Copy + Eq>(chains: &[&[L]], stated: impl Fn(L) -> bool) -> Vec<L> {
+    let exempt: Vec<L> = chains
+        .iter()
+        .filter(|chain| chain.iter().any(|&l| stated(l)))
+        .flat_map(|chain| chain.iter().copied())
+        .collect();
+    let mut out = Vec::new();
+    for chain in chains {
+        if chain.iter().any(|&l| stated(l)) {
+            continue;
+        }
+        for &layer in chain.iter() {
+            if !exempt.contains(&layer) && !out.contains(&layer) {
+                out.push(layer);
+            }
+        }
+    }
+    out
+}
+
+/// A cell layer's part, materializing the containers on the path.
+fn cell_layer_mut(table: &mut TableThemePart, layer: CellLayer) -> &mut TableCellThemePart {
+    use CellLayer::*;
+    match layer {
+        HeadingAll => table
+            .heading
+            .get_or_insert_with(Default::default)
+            .all
+            .get_or_insert_with(Default::default),
+        Spanner => table
+            .heading
+            .get_or_insert_with(Default::default)
+            .spanner
+            .get_or_insert_with(Default::default),
+        ColumnLabel => table
+            .heading
+            .get_or_insert_with(Default::default)
+            .column_label
+            .get_or_insert_with(Default::default),
+        StubHead => table
+            .heading
+            .get_or_insert_with(Default::default)
+            .stub_head
+            .get_or_insert_with(Default::default),
+        BodyAll => &mut table.body.get_or_insert_with(Default::default).all,
+        BodyOdd => &mut table.body.get_or_insert_with(Default::default).odd,
+        BodyEven => &mut table.body.get_or_insert_with(Default::default).even,
+        ColOdd => &mut table.columns.get_or_insert_with(Default::default).odd,
+        ColEven => &mut table.columns.get_or_insert_with(Default::default).even,
+        Stub => table.stub.get_or_insert_with(Default::default),
+        RowGroup => table.row_group.get_or_insert_with(Default::default),
+        Summary => table.summary.get_or_insert_with(Default::default),
+        GrandSummary => table.grand_summary.get_or_insert_with(Default::default),
+    }
+}
+
+/// Read-only [`cell_layer_mut`]; a missing container states nothing.
+fn cell_layer(table: &TableThemePart, layer: CellLayer) -> Option<&TableCellThemePart> {
+    use CellLayer::*;
+    match layer {
+        HeadingAll => table.heading.as_ref()?.all.as_ref(),
+        Spanner => table.heading.as_ref()?.spanner.as_ref(),
+        ColumnLabel => table.heading.as_ref()?.column_label.as_ref(),
+        StubHead => table.heading.as_ref()?.stub_head.as_ref(),
+        BodyAll => table.body.as_ref().map(|a| &a.all),
+        BodyOdd => table.body.as_ref().map(|a| &a.odd),
+        BodyEven => table.body.as_ref().map(|a| &a.even),
+        ColOdd => table.columns.as_ref().map(|a| &a.odd),
+        ColEven => table.columns.as_ref().map(|a| &a.even),
+        Stub => table.stub.as_ref(),
+        RowGroup => table.row_group.as_ref(),
+        Summary => table.summary.as_ref(),
+        GrandSummary => table.grand_summary.as_ref(),
+    }
+}
+
+/// Blank every unstated cell slot in the table sub-theme part,
+/// exemption-aware per [`CELL_CHAINS`].
+fn blank_table_cells(table: &mut TableThemePart) {
+    let text_blank = layers_to_blank(CELL_CHAINS, |l| {
+        cell_layer(table, l).is_some_and(|c| c.text.is_some())
+    });
+    for layer in text_blank {
+        cell_layer_mut(table, layer).text = Some(Element::Blank);
+    }
+    let background_blank = layers_to_blank(CELL_CHAINS, |l| {
+        cell_layer(table, l).is_some_and(|c| c.background.is_some())
+    });
+    for layer in background_blank {
+        cell_layer_mut(table, layer).background = Some(Element::Blank);
+    }
+}
+
+/// Blank a heading cascade part's unstated slots, exemption-aware:
+/// a slot stated at `all` covers every heading cell; a slot stated
+/// on one leaf leaves the other leaves to be blanked.
 fn blank_heading(heading: &mut TableHeadingPart) {
-    for cell in [
-        &mut heading.all,
+    let (all_text, all_background) = match heading.all.as_ref() {
+        Some(a) => (a.text.is_some(), a.background.is_some()),
+        None => (false, false),
+    };
+    for leaf in [
         &mut heading.spanner,
         &mut heading.column_label,
         &mut heading.stub_head,
     ] {
-        blank_cell(cell.get_or_insert_with(Default::default));
+        let leaf = leaf.get_or_insert_with(Default::default);
+        if !all_text && leaf.text.is_none() {
+            leaf.text = Some(Element::Blank);
+        }
+        if !all_background && leaf.background.is_none() {
+            leaf.background = Some(Element::Blank);
+        }
     }
 }
 
-/// Blank an alternating cascade part at every layer.
+/// Blank an alternating cascade part's unstated parity layers,
+/// exemption-aware in the same way as [`blank_heading`].
 fn blank_alternating(alternating: &mut Alternating<TableCellThemePart>) {
-    blank_cell(&mut alternating.all);
-    blank_cell(&mut alternating.odd);
-    blank_cell(&mut alternating.even);
+    for parity in [&mut alternating.odd, &mut alternating.even] {
+        if !alternating.all.text.is_some() && parity.text.is_none() {
+            parity.text = Some(Element::Blank);
+        }
+        if !alternating.all.background.is_some() && parity.background.is_none() {
+            parity.background = Some(Element::Blank);
+        }
+    }
 }
 
 /// Blank a region part's three rule slots.
@@ -47,36 +203,101 @@ fn blank_region_rules(rules: &mut RegionRulesPart) {
     rules.frame = Some(Element::Blank);
 }
 
-/// Blank every region in a `TableRulesPart`.
+/// Blank every unstated rule slot in a `TableRulesPart`,
+/// exemption-aware: a slot stated on one region exempts its whole
+/// lineage (the cascade parents it resolves through), so a `blank`
+/// with `body: { frame: … }` inside still boxes the body.
 fn blank_rules(rules: &mut TableRulesPart) {
-    for region in [
-        &mut rules.all,
-        &mut rules.header,
-        &mut rules.labels,
-        &mut rules.stub,
-        &mut rules.body,
-        &mut rules.summary,
-        &mut rules.grand_summary,
-        &mut rules.footer,
-        &mut rules.row_group,
-    ] {
-        blank_region_rules(region.get_or_insert_with(Default::default));
+    use crate::plot::theme::table::RuleRegion;
+    const REGIONS: &[RuleRegion] = &[
+        RuleRegion::All,
+        RuleRegion::Header,
+        RuleRegion::Labels,
+        RuleRegion::Stub,
+        RuleRegion::Body,
+        RuleRegion::Summary,
+        RuleRegion::GrandSummary,
+        RuleRegion::Footer,
+        RuleRegion::RowGroup,
+    ];
+    fn region_part(rules: &TableRulesPart, region: RuleRegion) -> Option<&RegionRulesPart> {
+        use crate::plot::theme::table::RuleRegion as R;
+        match region {
+            R::All => rules.all.as_ref(),
+            R::Header => rules.header.as_ref(),
+            R::Labels => rules.labels.as_ref(),
+            R::Stub => rules.stub.as_ref(),
+            R::Body => rules.body.as_ref(),
+            R::Summary => rules.summary.as_ref(),
+            R::GrandSummary => rules.grand_summary.as_ref(),
+            R::Footer => rules.footer.as_ref(),
+            R::RowGroup => rules.row_group.as_ref(),
+        }
+    }
+    fn region_part_mut(rules: &mut TableRulesPart, region: RuleRegion) -> &mut RegionRulesPart {
+        use crate::plot::theme::table::RuleRegion as R;
+        match region {
+            R::All => rules.all.get_or_insert_with(Default::default),
+            R::Header => rules.header.get_or_insert_with(Default::default),
+            R::Labels => rules.labels.get_or_insert_with(Default::default),
+            R::Stub => rules.stub.get_or_insert_with(Default::default),
+            R::Body => rules.body.get_or_insert_with(Default::default),
+            R::Summary => rules.summary.get_or_insert_with(Default::default),
+            R::GrandSummary => rules.grand_summary.get_or_insert_with(Default::default),
+            R::Footer => rules.footer.get_or_insert_with(Default::default),
+            R::RowGroup => rules.row_group.get_or_insert_with(Default::default),
+        }
+    }
+    let chains: Vec<Vec<RuleRegion>> = REGIONS
+        .iter()
+        .map(|r| r.lineage().collect::<Vec<_>>())
+        .collect();
+    let chain_refs: Vec<&[RuleRegion]> = chains.iter().map(Vec::as_slice).collect();
+    for slot in [RuleSlot::Horizontal, RuleSlot::Vertical, RuleSlot::Frame] {
+        let stated = |r: RuleRegion| {
+            region_part(rules, r).is_some_and(|p| match slot {
+                RuleSlot::Horizontal => p.horizontal.is_some(),
+                RuleSlot::Vertical => p.vertical.is_some(),
+                RuleSlot::Frame => p.frame.is_some(),
+            })
+        };
+        for region in layers_to_blank(&chain_refs, stated) {
+            blank_region_rules_slot(region_part_mut(rules, region), slot);
+        }
     }
 }
 
-/// Blank every element slot in the table sub-theme part.
+/// One of a region's three rule slots.
+#[derive(Clone, Copy)]
+enum RuleSlot {
+    Horizontal,
+    Vertical,
+    Frame,
+}
+
+/// Blank one rule slot of a region part.
+fn blank_region_rules_slot(rules: &mut RegionRulesPart, slot: RuleSlot) {
+    match slot {
+        RuleSlot::Horizontal => rules.horizontal = Some(Element::Blank),
+        RuleSlot::Vertical => rules.vertical = Some(Element::Blank),
+        RuleSlot::Frame => rules.frame = Some(Element::Blank),
+    }
+}
+
+/// Blank every element slot in the table sub-theme part, except the
+/// slots the document states as exemptions.
 fn blank_table(table: &mut TableThemePart) {
-    table.title = Some(Element::Blank);
-    table.subtitle = Some(Element::Blank);
-    table.caption = Some(Element::Blank);
-    table.footnote = Some(Element::Blank);
-    blank_heading(table.heading.get_or_insert_with(Default::default));
-    blank_alternating(table.body.get_or_insert_with(Default::default));
-    blank_alternating(table.columns.get_or_insert_with(Default::default));
-    blank_cell(table.stub.get_or_insert_with(Default::default));
-    blank_cell(table.row_group.get_or_insert_with(Default::default));
-    blank_cell(table.summary.get_or_insert_with(Default::default));
-    blank_cell(table.grand_summary.get_or_insert_with(Default::default));
+    for slot in [
+        &mut table.title,
+        &mut table.subtitle,
+        &mut table.caption,
+        &mut table.footnote,
+    ] {
+        if slot.is_none() {
+            *slot = Some(Element::Blank);
+        }
+    }
+    blank_table_cells(table);
     blank_rules(table.rules.get_or_insert_with(Default::default));
 }
 
@@ -91,9 +312,9 @@ pub(crate) fn parse_table(
         return Ok(());
     }
     let mut map = Map::track("table", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_table(table);
-    }
+    // Blank expansion runs after the sibling keys parse, so a slot
+    // they state is left alone as an exemption (see `blank_table`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     for (key, slot) in [
         ("title", &mut table.title),
         ("subtitle", &mut table.subtitle),
@@ -169,6 +390,9 @@ pub(crate) fn parse_table(
         table.spanner_gap = Some(scalar::parse_length(v, "table.spanner_gap")?);
     }
     map.finish()?;
+    if blank_all {
+        blank_table(table);
+    }
     Ok(())
 }
 
@@ -227,9 +451,9 @@ fn parse_heading(heading: &mut TableHeadingPart, value: &Value, palette: &Palett
         return Ok(());
     }
     let mut map = Map::track("table.heading", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_heading(heading);
-    }
+    // Blank expansion runs after the sibling keys parse (see
+    // `blank_heading`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     for (key, cell) in [
         ("all", &mut heading.all),
         ("spanner", &mut heading.spanner),
@@ -246,6 +470,9 @@ fn parse_heading(heading: &mut TableHeadingPart, value: &Value, palette: &Palett
         }
     }
     map.finish()?;
+    if blank_all {
+        blank_heading(heading);
+    }
     Ok(())
 }
 
@@ -261,9 +488,9 @@ fn parse_alternating(
         return Ok(());
     }
     let mut map = Map::track(path, value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_alternating(alternating);
-    }
+    // Blank expansion runs after the sibling keys parse (see
+    // `blank_alternating`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     for (key, cell) in [
         ("all", &mut alternating.all),
         ("odd", &mut alternating.odd),
@@ -274,6 +501,9 @@ fn parse_alternating(
         }
     }
     map.finish()?;
+    if blank_all {
+        blank_alternating(alternating);
+    }
     Ok(())
 }
 
@@ -328,9 +558,9 @@ fn parse_rules(rules: &mut TableRulesPart, value: &Value, palette: &Palette) -> 
         return Ok(());
     }
     let mut map = Map::track("table.rules", value)?;
-    if map.take_bool("blank")? == Some(true) {
-        blank_rules(rules);
-    }
+    // Blank expansion runs after the sibling keys parse (see
+    // `blank_rules`).
+    let blank_all = map.take_bool("blank")? == Some(true);
     for (key, region) in [
         ("all", &mut rules.all),
         ("header", &mut rules.header),
@@ -352,5 +582,8 @@ fn parse_rules(rules: &mut TableRulesPart, value: &Value, palette: &Palette) -> 
         }
     }
     map.finish()?;
+    if blank_all {
+        blank_rules(rules);
+    }
     Ok(())
 }

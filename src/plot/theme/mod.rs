@@ -66,17 +66,18 @@ pub use font::{
 };
 pub use geom::{
     GeomTheme, ImageDefaults, LineDefaults, PointDefaults, ShapeDefaults, TextDefaults,
-    TextFitDefaults, DEFAULT_GEOM_ANCHOR, DEFAULT_GEOM_FONT_WEIGHT, DEFAULT_IMAGE_OPACITY,
-    DEFAULT_MARKER_OUTLINE_PT, DEFAULT_MAX_FONT_PT, DEFAULT_MIN_FONT_PT, DEFAULT_POINT_SHAPE,
-    DEFAULT_POINT_SIZE_PT, DEFAULT_TEXT_GEOM_SIZE_PT,
+    TextFitDefaults, TextPathDefaults, DEFAULT_GEOM_ANCHOR, DEFAULT_GEOM_FONT_WEIGHT,
+    DEFAULT_IMAGE_OPACITY, DEFAULT_MARKER_OUTLINE_PT, DEFAULT_MAX_FONT_PT, DEFAULT_MIN_FONT_PT,
+    DEFAULT_POINT_SHAPE, DEFAULT_POINT_SIZE_PT, DEFAULT_TEXT_GEOM_SIZE_PT,
+    DEFAULT_TEXT_PATH_ANCHOR_X,
 };
 pub use geom::{
     GeomThemePart, ImageDefaultsPart, LineDefaultsPart, PointDefaultsPart, ShapeDefaultsPart,
-    TextDefaultsPart, TextFitDefaultsPart,
+    TextDefaultsPart, TextFitDefaultsPart, TextPathDefaultsPart,
 };
 pub use legend::{
-    BarTheme, Direction, KeyTheme, LegendTheme, ResolvedDirection, DEFAULT_BAR_LENGTH,
-    DEFAULT_BAR_WIDTH, DEFAULT_KEY_SIZE,
+    BarTheme, Direction, KeyTheme, LegendTheme, DEFAULT_BAR_LENGTH, DEFAULT_BAR_WIDTH,
+    DEFAULT_KEY_SIZE,
 };
 pub use legend::{BarThemePart, KeyThemePart, LegendThemePart};
 pub use length::{pt, rel, Length, LengthAnchor, LengthAnchors, Margin, MarginPart};

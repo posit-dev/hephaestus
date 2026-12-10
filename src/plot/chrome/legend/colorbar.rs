@@ -146,7 +146,7 @@ pub(super) fn render_binned_stack_body(
         Some(s) => s,
         None => return,
     };
-    let side = cardinal_side(legend.side);
+    let side = super::geometry_side(cardinal_side(legend.side), measure.horizontal);
     let row_cells_px: &[(f64, f64)] = match &measure.body {
         BodyMeasure::BinnedStack { row_cells_px, .. } => row_cells_px.as_slice(),
         _ => return,
@@ -176,7 +176,7 @@ pub(super) fn render_binned_stack_body(
     // legends use each row's height for the bin along-extent and
     // the max width as the bar thickness; horizontal legends swap
     // (max heights = thickness, each row's width = along-extent).
-    let horizontal = matches!(side, LegendSide::Top | LegendSide::Bottom);
+    let horizontal = measure.horizontal;
     let bar_thickness = if horizontal {
         row_cells_px.iter().map(|(_, h)| *h).fold(0.0_f64, f64::max)
     } else {
@@ -247,7 +247,15 @@ pub(super) fn render_binned_stack_body(
     let bar_frame = lt.bar.frame.as_set();
     if let Some(frame_el) = bar_frame {
         paint_rect_frame(
-            scene, frame_el, palette, bar_rect, dpi, true, false, anchors,
+            scene,
+            frame_el,
+            &theme.rect,
+            palette,
+            bar_rect,
+            dpi,
+            true,
+            false,
+            anchors,
         );
     }
 
@@ -292,7 +300,15 @@ pub(super) fn render_binned_stack_body(
     // Frame border on top of the bins.
     if let Some(frame_el) = bar_frame {
         paint_rect_frame(
-            scene, frame_el, palette, bar_rect, dpi, false, true, anchors,
+            scene,
+            frame_el,
+            &theme.rect,
+            palette,
+            bar_rect,
+            dpi,
+            false,
+            true,
+            anchors,
         );
     }
 
@@ -308,7 +324,8 @@ pub(super) fn render_binned_stack_body(
     };
     let majors = open_end_trim(&majors_owned, legend.open_lower, legend.open_upper);
     let style = crate::plot::chrome::linear_axis::AxisChromeStyle::from_resolved(
-        &lt.axis.resolved_with_root(Some(&theme.text)),
+        &lt.axis
+            .resolved_with_root(Some(&theme.text), Some(&theme.line)),
         theme,
         dpi,
         root_pt,
@@ -353,11 +370,12 @@ pub(super) fn render_colorbar_body(
         Some(s) => s,
         None => return,
     };
-    let side = cardinal_side(legend.side);
+    let side = super::geometry_side(cardinal_side(legend.side), measure.horizontal);
     let (bar_thickness_px, samples) = match measure.body {
         BodyMeasure::Colorbar {
             bar_thickness_px,
             samples,
+            ..
         } => (bar_thickness_px, samples),
         _ => return,
     };
@@ -443,7 +461,15 @@ pub(super) fn render_colorbar_body(
         .unwrap_or(0.0);
     if let Some(frame_el) = frame {
         paint_rect_frame(
-            scene, frame_el, palette, bar_rect, dpi, true, false, anchors,
+            scene,
+            frame_el,
+            &theme.rect,
+            palette,
+            bar_rect,
+            dpi,
+            true,
+            false,
+            anchors,
         );
     }
     // Bar and frame are one target: hovering the ramp should not report
@@ -455,7 +481,7 @@ pub(super) fn render_colorbar_body(
         legend.bin_spacing,
         registry,
         &bar_rect,
-        side,
+        measure.horizontal,
         bar_radius_px,
         scene,
         palette,
@@ -464,7 +490,15 @@ pub(super) fn render_colorbar_body(
     );
     if let Some(frame_el) = frame {
         paint_rect_frame(
-            scene, frame_el, palette, bar_rect, dpi, false, true, anchors,
+            scene,
+            frame_el,
+            &theme.rect,
+            palette,
+            bar_rect,
+            dpi,
+            false,
+            true,
+            anchors,
         );
     }
     scene.pop_pick_scope();
@@ -483,7 +517,8 @@ pub(super) fn render_colorbar_body(
     };
     let majors = open_end_trim(&majors_owned, legend.open_lower, legend.open_upper);
     let style = crate::plot::chrome::linear_axis::AxisChromeStyle::from_resolved(
-        &lt.axis.resolved_with_root(Some(&theme.text)),
+        &lt.axis
+            .resolved_with_root(Some(&theme.text), Some(&theme.line)),
         theme,
         dpi,
         root_pt,
@@ -611,7 +646,7 @@ fn draw_gradient_bar(
     bin_spacing: BinSpacing,
     registry: &ScaleRegistry,
     bar: &Rect,
-    side: LegendSide,
+    horizontal: bool,
     corner_radius_px: f64,
     scene: &mut dyn SceneBuilder,
     palette: &crate::plot::theme::Palette,
@@ -627,7 +662,6 @@ fn draw_gradient_bar(
         return;
     }
     let n = spec.samples.max(2);
-    let horizontal = matches!(side, LegendSide::Top | LegendSide::Bottom);
 
     // Gradient endpoints (in pixel space). For Right/Left the
     // gradient runs from BOTTOM (low frac) to TOP (high frac) so

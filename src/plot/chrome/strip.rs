@@ -52,7 +52,11 @@ fn baseline_deg(side: AxisSide) -> f32 {
 /// as `None`.
 fn resolved_background(theme: &Theme, side: AxisSide) -> Option<RectElement> {
     let (ch, side_idx) = axis_side_to_channel_side(side);
-    theme.plot.strip_background.resolve(ch, side_idx).cloned()
+    theme
+        .plot
+        .strip_background
+        .resolve(ch, side_idx)
+        .map(|el| el.cascade(&theme.rect))
 }
 
 /// Look up the strip text element for `side`. `Blank` surfaces as
@@ -525,6 +529,7 @@ fn paint_strip_background(
     crate::plot::chrome::panel::stroke_rect_element_sides(
         scene,
         bg,
+        &theme.rect,
         &theme.palette,
         area,
         dpi,

@@ -48,6 +48,10 @@ pub const DEFAULT_GEOM_FONT_WEIGHT: u16 = 400;
 /// Draw-time fallback for the `anchor_x` / `anchor_y` fields (0 =
 /// left / top, 0.5 = center, 1 = right / bottom).
 pub const DEFAULT_GEOM_ANCHOR: f64 = 0.5;
+/// Draw-time fallback for [`TextPathDefaults::anchor_x`] — text
+/// packs to the start of its path unless themed otherwise (0 =
+/// start, 0.5 = centered, 1 = end).
+pub const DEFAULT_TEXT_PATH_ANCHOR_X: f64 = 0.0;
 /// Draw-time fallback for [`TextFitDefaults::min_font_pt`].
 pub const DEFAULT_MIN_FONT_PT: f64 = 6.0;
 /// Draw-time fallback for [`TextFitDefaults::max_font_pt`].
@@ -85,7 +89,7 @@ pub struct GeomTheme {
     /// Defaults for `TextFitGeom`.
     pub text_fit: TextFitDefaults,
     /// Defaults for `TextPathGeom`.
-    pub text_path: TextDefaults,
+    pub text_path: TextPathDefaults,
     /// Defaults for `ImageGeom`.
     pub image: ImageDefaults,
     /// Stroke width for shape markers stamped into linetype dash
@@ -162,15 +166,12 @@ impl GeomTheme {
                 text_linewidth_pt: None,
                 markdown: false,
             },
-            text_path: TextDefaults {
+            text_path: TextPathDefaults {
                 size_pt: None,
                 weight: None,
                 fill: None,
                 anchor_x: None,
                 anchor_y: None,
-                bg_fill: None,
-                bg_stroke: None,
-                bg_linewidth_pt: None,
                 tracking: 0.0,
                 underline: false,
                 strikethrough: false,
@@ -205,7 +206,7 @@ impl Default for GeomTheme {
             ribbon_bspline: ShapeDefaults::default(),
             text: TextDefaults::default(),
             text_fit: TextFitDefaults::default(),
-            text_path: TextDefaults::default(),
+            text_path: TextPathDefaults::default(),
             image: ImageDefaults::default(),
             marker_outline_pt: Some(DEFAULT_MARKER_OUTLINE_PT),
         }
@@ -323,7 +324,8 @@ pub struct TextDefaults {
     /// bound. `None` reads [`DEFAULT_GEOM_FONT_WEIGHT`].
     pub weight: Option<u16>,
     /// Default text fill colour when no `"fill"` channel is bound.
-    /// `None` = no text rendered (rare; text usually needs a fill).
+    /// `None` falls back to the palette's ink at draw time — the
+    /// same floor the legend's text key reads.
     pub fill: Option<ThemeColor>,
     /// `"anchor_x"` fallback (0 = left, 0.5 = center, 1 = right).
     /// `None` reads [`DEFAULT_GEOM_ANCHOR`].
@@ -367,9 +369,9 @@ pub struct TextDefaults {
 
 impl Default for TextDefaults {
     /// 12pt regular black text, centered, 1pt bg outline width. No
-    /// background rect by default (caller-bound only). Note: `fill`
-    /// is `Some(Ink)` since text without a fill renders nothing —
-    /// the historic behaviour fell back to a hardcoded black fill.
+    /// background rect by default (caller-bound only). `fill` is
+    /// `Some(Ink)` since text without a fill renders nothing; an
+    /// unset fill falls back to the palette's ink at draw time.
     fn default() -> Self {
         Self {
             size_pt: Some(DEFAULT_TEXT_GEOM_SIZE_PT),
@@ -380,6 +382,66 @@ impl Default for TextDefaults {
             bg_fill: None,
             bg_stroke: None,
             bg_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
+            tracking: 0.0,
+            underline: false,
+            strikethrough: false,
+            text_stroke: None,
+            text_linewidth_pt: Some(DEFAULT_LINEWIDTH_PT),
+            markdown: false,
+        }
+    }
+}
+
+/// Defaults for [`TextPathGeom`](crate::plot::geom::TextPathGeom) —
+/// [`TextDefaults`] without the `bg_*` fields, which have no meaning
+/// for text laid along a path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextPathDefaults {
+    /// Font size in pt when no `"size"` channel is bound. `None`
+    /// reads [`DEFAULT_TEXT_GEOM_SIZE_PT`].
+    pub size_pt: Option<f64>,
+    /// Font weight (CSS 100..=900) when no `"weight"` channel is
+    /// bound. `None` reads [`DEFAULT_GEOM_FONT_WEIGHT`].
+    pub weight: Option<u16>,
+    /// Default text fill colour when no `"fill"` channel is bound.
+    /// `None` falls back to the palette's ink at draw time.
+    pub fill: Option<ThemeColor>,
+    /// Horizontal justification along the path when no `"hjust"`
+    /// channel is bound. `None` reads [`DEFAULT_TEXT_PATH_ANCHOR_X`].
+    pub anchor_x: Option<f64>,
+    /// Perpendicular anchor (0 = top, 0.5 = center, 1 = bottom) when
+    /// no `"anchor_y"` channel is bound. `None` reads
+    /// [`DEFAULT_GEOM_ANCHOR`].
+    pub anchor_y: Option<f64>,
+    /// Letter spacing (tracking) in 1/1000 em when no `"tracking"`
+    /// channel is bound.
+    pub tracking: f64,
+    /// Underline the text when no `"underline"` channel is bound.
+    pub underline: bool,
+    /// Strike through the text when no `"strikethrough"` channel is
+    /// bound.
+    pub strikethrough: bool,
+    /// Default per-glyph outline colour. See
+    /// [`TextDefaults::text_stroke`].
+    pub text_stroke: Option<ThemeColor>,
+    /// Default outline thickness in pt. `None` reads
+    /// [`DEFAULT_LINEWIDTH_PT`].
+    pub text_linewidth_pt: Option<f64>,
+    /// Parse the text as markdown when no `"markdown"` channel is
+    /// bound.
+    pub markdown: bool,
+}
+
+impl Default for TextPathDefaults {
+    /// Matches [`TextDefaults::default`] — 12pt regular ink text,
+    /// centered on the path.
+    fn default() -> Self {
+        Self {
+            size_pt: Some(DEFAULT_TEXT_GEOM_SIZE_PT),
+            weight: Some(DEFAULT_GEOM_FONT_WEIGHT),
+            fill: Some(ThemeColor::Ink),
+            anchor_x: Some(DEFAULT_TEXT_PATH_ANCHOR_X),
+            anchor_y: Some(DEFAULT_GEOM_ANCHOR),
             tracking: 0.0,
             underline: false,
             strikethrough: false,
@@ -618,6 +680,37 @@ pub struct TextDefaultsPart {
     pub markdown: Option<bool>,
 }
 
+/// Sparse mirror of [`TextPathDefaults`], carried by theme parts —
+/// [`TextDefaultsPart`] without the `bg_*` fields.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TextPathDefaultsPart {
+    /// Text size, same convention as [`PointDefaultsPart::size_pt`].
+    pub size_pt: Option<Option<f64>>,
+    /// Font weight, same convention.
+    pub weight: Option<Option<u16>>,
+    /// Text color, same convention as [`PointDefaultsPart::fill`].
+    pub fill: Option<Option<ThemeColor>>,
+    /// Horizontal justification along the path, same convention as
+    /// [`TextDefaultsPart::anchor_x`].
+    pub anchor_x: Option<Option<f64>>,
+    /// Vertical anchor, same convention as `anchor_x`.
+    pub anchor_y: Option<Option<f64>>,
+    /// Optional tracking override.
+    pub tracking: Option<f64>,
+    /// Optional underline override.
+    pub underline: Option<bool>,
+    /// Optional strikethrough override.
+    pub strikethrough: Option<bool>,
+    /// Text outline color, same convention as
+    /// [`PointDefaultsPart::fill`].
+    pub text_stroke: Option<Option<ThemeColor>>,
+    /// Text outline width, same convention as
+    /// [`PointDefaultsPart::size_pt`].
+    pub text_linewidth_pt: Option<Option<f64>>,
+    /// Optional markdown override.
+    pub markdown: Option<bool>,
+}
+
 /// Sparse mirror of [`TextFitDefaults`], carried by theme parts.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TextFitDefaultsPart {
@@ -704,7 +797,7 @@ pub struct GeomThemePart {
     /// Optional text-fit-defaults override.
     pub text_fit: Option<TextFitDefaultsPart>,
     /// Optional text-path-defaults override.
-    pub text_path: Option<TextDefaultsPart>,
+    pub text_path: Option<TextPathDefaultsPart>,
     /// Optional image-defaults override.
     pub image: Option<ImageDefaultsPart>,
     /// Marker outline width, same convention as
@@ -770,6 +863,20 @@ geom_part_impl!(
         bg_fill,
         bg_stroke,
         bg_linewidth_pt,
+        text_stroke,
+        text_linewidth_pt
+    ],
+    opt = [tracking, underline, strikethrough, markdown]
+);
+geom_part_impl!(
+    TextPathDefaultsPart,
+    TextPathDefaults,
+    tri = [
+        size_pt,
+        weight,
+        fill,
+        anchor_x,
+        anchor_y,
         text_stroke,
         text_linewidth_pt
     ],

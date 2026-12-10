@@ -169,6 +169,7 @@ pub(crate) fn text_style_from(
                 .iter()
                 .map(|n| FontFamilyEntry::Named(n.clone()))
                 .collect(),
+            FontFamily::Chain(entries) => entries.clone(),
             FontFamily::Serif => vec![FontFamilyEntry::Generic(GenericFamilyKind::Serif)],
             FontFamily::SansSerif => vec![FontFamilyEntry::Generic(GenericFamilyKind::SansSerif)],
             FontFamily::Mono => vec![FontFamilyEntry::Generic(GenericFamilyKind::Mono)],

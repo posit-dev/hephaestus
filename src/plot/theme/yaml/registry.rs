@@ -72,7 +72,8 @@ impl ThemeRegistry {
             let Ok(root) = serde_yaml::from_str::<Value>(&source) else {
                 continue;
             };
-            let meta = super::read_meta(&root)?;
+            let meta =
+                super::read_meta(&root).map_err(|e| e.prefixed(&format!("{}", path.display())))?;
             let Some(name) = meta.name.clone() else {
                 continue;
             };
@@ -165,6 +166,9 @@ impl ThemeRegistry {
             None,
         )
         .map(super::Inner::into_loaded)
+        // Name the file the failing document came from — the registry
+        // indexed it, the caller may never have seen it.
+        .map_err(|e| e.prefixed(&format!("{}", entry.path.display())))
     }
 
     /// [`ThemeRegistry::load`], requiring a theme-kind document.

@@ -210,8 +210,9 @@ pub struct PlotThemePart {
     /// Optional named legend variants — merged per entry: a variant
     /// key in `part` merges field-by-field over the entry of the same
     /// name, or over the (already part-merged) base legend when the
-    /// name isn't registered yet.
-    pub legend_variants: HashMap<String, super::legend::LegendThemePart>,
+    /// name isn't registered yet. A `None` entry removes the variant
+    /// where the part lands.
+    pub legend_variants: HashMap<String, Option<super::legend::LegendThemePart>>,
     /// Optional legend-spacing override.
     pub legend_spacing: Option<Length>,
     /// Optional legend-gap override (panel ↔ legend rail).
@@ -257,11 +258,18 @@ impl PlotThemePart {
             part.apply_to(&mut plot.legend);
         }
         for (name, variant_part) in &self.legend_variants {
-            let variant = plot
-                .legend_variants
-                .entry(name.clone())
-                .or_insert_with(|| plot.legend.clone());
-            variant_part.apply_to(variant);
+            match variant_part {
+                Some(variant_part) => {
+                    let variant = plot
+                        .legend_variants
+                        .entry(name.clone())
+                        .or_insert_with(|| plot.legend.clone());
+                    variant_part.apply_to(variant);
+                }
+                None => {
+                    plot.legend_variants.remove(name);
+                }
+            }
         }
         if let Some(v) = self.legend_spacing {
             plot.legend_spacing = v;
@@ -287,10 +295,24 @@ impl PlotThemePart {
     pub fn merged_over(&self, base: &Self) -> Self {
         let mut legend_variants = base.legend_variants.clone();
         for (name, part) in &self.legend_variants {
-            legend_variants
-                .entry(name.clone())
-                .and_modify(|existing| *existing = part.merged_over(existing))
-                .or_insert_with(|| part.clone());
+            match part {
+                // A removal wins over anything the base states.
+                None => {
+                    legend_variants.insert(name.clone(), None);
+                }
+                Some(part) => {
+                    legend_variants
+                        .entry(name.clone())
+                        .and_modify(|existing| {
+                            *existing = match existing {
+                                Some(existing) => Some(part.merged_over(existing)),
+                                // Redefine over the base's removal.
+                                None => Some(part.clone()),
+                            };
+                        })
+                        .or_insert_with(|| Some(part.clone()));
+                }
+            }
         }
         Self {
             panel_background: super::element::compose_opt_slot(

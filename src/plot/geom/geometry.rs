@@ -1107,9 +1107,9 @@ fn draw_polygons(
         cap,
         join,
         corner_rounding,
-        marker_fill: fill_solid.unwrap_or_else(|| {
-            stroke_color.unwrap_or(crate::color::Color::new([0.0, 0.0, 0.0, 1.0]))
-        }),
+        // No fill or stroke anywhere: fall back to the palette's ink,
+        // like the text geoms, rather than pinning black.
+        marker_fill: fill_solid.unwrap_or_else(|| stroke_color.unwrap_or(ctx.theme.palette.ink)),
         xform,
         pick,
     };

@@ -121,8 +121,10 @@ use crate::plot::diff::{diff_columns, diff_positional, KeyIndex};
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
 // Style defaults (size, weight) live on `theme.plot.geom.text_path`.
-fn default_fill() -> Color {
-    Color::new([0.0, 0.0, 0.0, 1.0])
+/// The fill floor when neither a `"fill"` channel nor the theme
+/// default resolves a colour: the palette's ink (see `TextGeom`).
+fn default_fill(ctx: &super::GeomContext) -> Color {
+    ctx.theme.palette.ink
 }
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
@@ -534,12 +536,32 @@ impl Geom for TextPathGeom {
                 resolve_color_channel_or_theme(fill_ch, fill_scale, i0, fill_theme),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i0),
             )
-            .unwrap_or_else(default_fill);
+            .unwrap_or_else(|| default_fill(ctx));
 
             let offset_pt = resolve_number_channel_or(offset_ch, offset_scale, i0, 0.0);
-            let justify_x = resolve_number_channel_or(hjust_ch, hjust_scale, i0, 0.0);
+            let justify_x = resolve_number_channel_or(
+                hjust_ch,
+                hjust_scale,
+                i0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_path
+                    .anchor_x
+                    .unwrap_or(crate::plot::theme::DEFAULT_TEXT_PATH_ANCHOR_X),
+            );
             let upright = resolve_bool_channel_or(upright_ch, upright_scale, i0, false);
-            let anchor_y = resolve_number_channel_or(anchor_y_ch, anchor_y_scale, i0, 0.5);
+            let anchor_y = resolve_number_channel_or(
+                anchor_y_ch,
+                anchor_y_scale,
+                i0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .text_path
+                    .anchor_y
+                    .unwrap_or(crate::plot::theme::DEFAULT_GEOM_ANCHOR),
+            );
             let angle_user = resolve_angle_channel(angle_ch, angle_scale, i0);
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
 
