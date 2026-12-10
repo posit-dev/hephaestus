@@ -19,8 +19,8 @@ use hephaestus::primitives::rect as rect_path;
 use hephaestus::scales::value::LinetypeStep;
 use hephaestus::stroke::Stroke;
 use hephaestus::text::rich::{
-    draw_rich_text, pt, relative, Direction, RichAnchor, RichMargin, RichTextRun,
-    RichTextStyleSheet, RichTextWidth, StyleDelta,
+    draw_rich_text, em, pt, Direction, RichAnchor, RichMargin, RichTextRun, RichTextStyleSheet,
+    RichTextWidth, StyleDelta,
 };
 use hephaestus::text::{FontFeature, TextStyle};
 use hephaestus::{Renderer, SceneBuilder};
@@ -95,14 +95,14 @@ Fenced divs pick up a custom class; users can theme them via the sheet.
 ## Custom indent + hanging + justification
 
 :::first-line-indent
-Sheet-defined class `.first-line-indent` sets a `Rel(2)` first-line
+Sheet-defined class `.first-line-indent` sets an `Em(2)` first-line
 indent — this paragraph's first line steps in by two em, while continuation
 lines start flush with the block's left. Try wrapping a few sentences at
 this width and see the effect apply to each paragraph inside the div.
 :::
 
 :::hanging-block
-Sheet-defined class `.hanging-block` sets a `Rel(2.5)` hanging indent —
+Sheet-defined class `.hanging-block` sets an `Em(2.5)` hanging indent —
 the first line stays flush at the left while every wrapped continuation
 line steps in. Handy for a definition-list-style layout where each
 paragraph's first word acts as the term.
@@ -151,14 +151,14 @@ fn main() {
     sheet.set(
         "first-line-indent",
         StyleDelta {
-            indent: Some(relative(2.0)),
+            indent: Some(em(2.0)),
             ..StyleDelta::empty()
         },
     );
     sheet.set(
         "hanging-block",
         StyleDelta {
-            hanging: Some(relative(2.5)),
+            hanging: Some(em(2.5)),
             ..StyleDelta::empty()
         },
     );
