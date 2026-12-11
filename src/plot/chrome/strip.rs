@@ -229,7 +229,7 @@ impl StripMeasure {
         };
         self.run.set_max_width(wrap_px);
         let (rotated_w, rotated_h) = rotated_bbox(
-            self.run.content_width(),
+            self.run.content_width_at(wrap_px),
             self.run.current_height(),
             self.angle_deg,
         );
@@ -252,12 +252,10 @@ impl StripMeasure {
         } else {
             (text_dim_px, interior)
         };
-        self.run
-            .set_max_width(crate::plot::chrome::text::rotated_wrap_width(
-                rect_w, rect_h, theta,
-            ));
+        let wrap_px = crate::plot::chrome::text::rotated_wrap_width(rect_w, rect_h, theta);
+        self.run.set_max_width(wrap_px);
         let (rotated_w, rotated_h) = rotated_bbox(
-            self.run.content_width(),
+            self.run.content_width_at(wrap_px),
             self.run.current_height(),
             self.angle_deg,
         );
@@ -302,10 +300,16 @@ impl StripRun {
         }
     }
 
-    fn content_width(&self) -> f64 {
+    /// Content width after a `set_max_width(wrap_px)`. A rich run's
+    /// `content_width` reports the wrap constraint itself, so the
+    /// infinite single-line probe would read as infinite there — take
+    /// its natural width instead, matching what the plain run's max
+    /// line advance reports for the same probe.
+    fn content_width_at(&self, wrap_px: f64) -> f64 {
         match self {
             StripRun::Plain(r) => r.content_width(),
-            StripRun::Rich(r) => r.content_width(),
+            StripRun::Rich(r) if wrap_px.is_finite() => r.content_width(),
+            StripRun::Rich(r) => r.natural_width(),
         }
     }
 
@@ -811,6 +815,27 @@ mod tests {
             plain - markdown,
             4,
             "the markdown label drops four asterisks (plain {plain}, markdown {markdown})"
+        );
+    }
+
+    /// A rich run reports its wrap constraint as `content_width`, so
+    /// the single-line probe (`cross_px(INFINITY)`) must read the
+    /// natural width instead — an infinite claimed thickness otherwise
+    /// leaks into the patch background band.
+    #[test]
+    fn markdown_strip_reports_a_finite_single_line_thickness() {
+        let mut theme = Theme::default();
+        theme.text.markdown = Some(true);
+        let m = measure("a label", AxisSide::Right, &theme);
+        let thickness = m.width_at(400.0, DPI);
+        assert!(
+            thickness.is_finite() && thickness > 0.0,
+            "single-line thickness must be finite, got {thickness}"
+        );
+        let plain = measure("a label", AxisSide::Right, &Theme::default()).width_at(400.0, DPI);
+        assert!(
+            (thickness - plain).abs() < 0.5,
+            "markdown must not change the reserved box: markdown {thickness}, plain {plain}"
         );
     }
 

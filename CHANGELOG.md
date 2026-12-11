@@ -5,6 +5,12 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.6.1
+
+### Fixed
+
+- **Infinite patch background band when a right-column facet carries a markdown strip label.** `StripMeasure`'s single-line thickness probe reads `RichTextRun::content_width()`, which reports the wrap constraint — infinite for the probe's infinite wrap — so a markdown-labelled `AxisSide::Right` strip claimed an infinite intrinsic cross thickness and the patch's background band solved to `x1 = inf`. The PDF backend reported `PdfWarning::NonFiniteCoordinate` and wrote 0; SVG clamped silently. The probe now reads the rich run's natural width for the infinite case, matching the plain run's semantics.
+
 ## 0.6.0
 
 ### Added
