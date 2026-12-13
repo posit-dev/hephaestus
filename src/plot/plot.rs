@@ -16,7 +16,9 @@
 //! Stand-alone Plot use is supported for tests and one-off renders.
 //!
 
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::composition::{Composition, Slot};
@@ -34,6 +36,7 @@ use super::image_registry::ImageRegistry;
 use super::scale::{Scale, ScaleRegistry};
 use crate::scales::input::InputRange;
 
+use super::mutator::MutatorScope;
 use super::scale::AxisSide;
 use crate::composition::Patch;
 use crate::layout::Cell;
@@ -311,6 +314,38 @@ pub struct Plot {
     /// `StripBottom` / `StripLeft` slot and renders against the
     /// theme's `strip_background` / `strip_text` / `strip_padding`.
     strips: [Option<String>; 4],
+
+    /// Scene mutator applied to this plot's draw passes, with its
+    /// scope. Behind `Rc<RefCell<_>>` because most draw passes take
+    /// `&self` — the mutator's per-frame state still needs `&mut`, and
+    /// cloning the `Rc` lets a pass wrap the scene without holding a
+    /// borrow on `self` across the call. `Plot` is deliberately not
+    /// `Send` / `Sync`, so this matches the geom memo caches.
+    mutator: Option<(crate::plot::mutator::MutatorScope, SharedMutator)>,
+
+    /// Per-geom mutators, keyed by the [`GeomId`] `add_geom` returns.
+    /// Applied inside the plot-level one when both are set.
+    geom_mutators: HashMap<GeomId, Box<dyn crate::scene::mutate::SceneMutator>>,
+}
+
+/// A plot-level scene mutator behind its shared handle. The `Rc` clone
+/// is what lets a `&mut self` draw pass borrow the mutator without
+/// holding a borrow on `self` across the call.
+pub(crate) type SharedMutator = Rc<RefCell<Box<dyn crate::scene::mutate::SceneMutator>>>;
+
+/// Wrap `scene` in a [`MutatedScene`](crate::scene::mutate::MutatedScene)
+/// over `handle`'s mutator for the duration of `f`. The px-per-point
+/// scale handed to the mutator is `dpi / 72.0`, the crate-wide pt → px
+/// convention.
+pub(crate) fn with_mutated<R>(
+    handle: &SharedMutator,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&mut dyn SceneBuilder) -> R,
+) -> R {
+    let mut guard = handle.borrow_mut();
+    let mut wrapped = crate::scene::mutate::MutatedScene::new(scene, &mut **guard, dpi / 72.0);
+    f(&mut wrapped)
 }
 
 /// Index into [`Plot::strips`] for the given [`AxisSide`]. Order is
@@ -386,6 +421,8 @@ impl Plot {
             aspect_mode: AspectMode::default(),
             theme_override: None,
             strips: [None, None, None, None],
+            mutator: None,
+            geom_mutators: HashMap::new(),
         })
     }
 
@@ -1196,6 +1233,26 @@ impl Plot {
         dpi: f64,
         theme: &crate::plot::theme::Theme,
     ) {
+        match self.mutator_handle() {
+            Some((MutatorScope::Geoms, m)) => with_mutated(&m, scene, dpi, |s| {
+                self.draw_geoms_scoped(s, layout, registry, dpi, theme)
+            }),
+            // `Everything` wraps at the caller — the orchestrator
+            // interleaves passes across plots, so it wraps each call
+            // site, and `draw_into` / `draw_panel_into` wrap their
+            // whole run.
+            _ => self.draw_geoms_scoped(scene, layout, registry, dpi, theme),
+        }
+    }
+
+    fn draw_geoms_scoped(
+        &mut self,
+        scene: &mut dyn SceneBuilder,
+        layout: &crate::composition::CompositionLayout,
+        registry: &ScaleRegistry,
+        dpi: f64,
+        theme: &crate::plot::theme::Theme,
+    ) {
         scene.push_pick_scope(&self.pick_scope());
         scene.push_pick_scope(&crate::plot::pick::region_scope(Slot::Panel));
         self.draw_geoms_into_inner(scene, layout, registry, dpi, theme);
@@ -1267,13 +1324,85 @@ impl Plot {
         }
         for (id, geom) in self.geoms.iter() {
             scene.push_pick_scope(&crate::plot::pick::geom_scope(*id));
-            geom.draw(scene, &ctx);
+            if let Some(mutator) = self.geom_mutators.get_mut(id) {
+                let mut wrapped = crate::scene::mutate::MutatedScene::new(
+                    &mut *scene,
+                    &mut **mutator,
+                    dpi / 72.0,
+                );
+                geom.draw(&mut wrapped, &ctx);
+            } else {
+                geom.draw(scene, &ctx);
+            }
             scene.pop_pick_scope();
         }
         if clip_path.is_some() {
             scene.pop_layer();
         }
         self.dirty = false;
+    }
+
+    /// Route this plot's draw passes through `mutator`, which may
+    /// rewrite any draw call on its way to the backend. `scope` decides
+    /// whether the mutator sees the geoms only or everything the plot
+    /// draws; composition-level chrome is never the plot's. See
+    /// [`crate::plot::mutator`] for the built-in sketch look.
+    pub fn set_scene_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
+        &mut self,
+        scope: MutatorScope,
+        mutator: M,
+    ) {
+        self.mutator = Some((scope, Rc::new(RefCell::new(Box::new(mutator)))));
+    }
+
+    /// [`Self::set_scene_mutator`] in builder form.
+    pub fn with_scene_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
+        mut self,
+        scope: MutatorScope,
+        mutator: M,
+    ) -> Self {
+        self.set_scene_mutator(scope, mutator);
+        self
+    }
+
+    /// Remove the mutator set with [`Self::set_scene_mutator`].
+    pub fn clear_scene_mutator(&mut self) {
+        self.mutator = None;
+    }
+
+    /// The scope of this plot's mutator, when one is set.
+    pub fn mutator_scope(&self) -> Option<MutatorScope> {
+        self.mutator.as_ref().map(|(scope, _)| *scope)
+    }
+
+    /// This plot's mutator behind its shared handle, for the draw
+    /// passes that wrap the scene with it. Cloning the `Rc` is what
+    /// lets a `&mut self` pass borrow the mutator without holding a
+    /// borrow on `self` across the call.
+    pub(crate) fn mutator_handle(&self) -> Option<(MutatorScope, SharedMutator)> {
+        self.mutator.clone()
+    }
+
+    /// Route one geom's draw calls through `mutator`, nested inside any
+    /// plot-level mutator — the slot per-geom effects (a drop shadow on
+    /// one mark layer, say) plug into. Returns `false` when `id` names
+    /// no geom on this plot.
+    pub fn set_geom_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
+        &mut self,
+        id: GeomId,
+        mutator: M,
+    ) -> bool {
+        if !self.geoms.iter().any(|(gid, _)| *gid == id) {
+            return false;
+        }
+        self.geom_mutators.insert(id, Box::new(mutator));
+        true
+    }
+
+    /// Remove the mutator set on `id` by [`Self::set_geom_mutator`].
+    /// Returns `false` when the geom had none.
+    pub fn clear_geom_mutator(&mut self, id: GeomId) -> bool {
+        self.geom_mutators.remove(&id).is_some()
     }
 
     /// One-call panel draw: panel background + grid, then geoms.
@@ -1290,8 +1419,16 @@ impl Plot {
         dpi: f64,
         theme: &crate::plot::theme::Theme,
     ) {
-        self.draw_panel_chrome_into(scene, layout, registry, dpi, theme);
-        self.draw_geoms_into(scene, layout, registry, dpi, theme);
+        match self.mutator_handle() {
+            Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| {
+                self.draw_panel_chrome_into(s, layout, registry, dpi, theme);
+                self.draw_geoms_into(s, layout, registry, dpi, theme);
+            }),
+            _ => {
+                self.draw_panel_chrome_into(scene, layout, registry, dpi, theme);
+                self.draw_geoms_into(scene, layout, registry, dpi, theme);
+            }
+        }
     }
 
     /// Draw the whole plot into `layout` in the right order, frame
@@ -1304,6 +1441,22 @@ impl Plot {
     /// passes across every attached plot so that one plot's background
     /// can't overpaint another's spilled geoms.
     pub fn draw_into(
+        &mut self,
+        scene: &mut dyn SceneBuilder,
+        layout: &crate::composition::CompositionLayout,
+        registry: &ScaleRegistry,
+        dpi: f64,
+        theme: &crate::plot::theme::Theme,
+    ) {
+        match self.mutator_handle() {
+            Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| {
+                self.draw_phases(s, layout, registry, dpi, theme)
+            }),
+            _ => self.draw_phases(scene, layout, registry, dpi, theme),
+        }
+    }
+
+    fn draw_phases(
         &mut self,
         scene: &mut dyn SceneBuilder,
         layout: &crate::composition::CompositionLayout,

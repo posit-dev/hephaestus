@@ -37,6 +37,7 @@ The algorithms `Scale` delegates to live in [`crate::scales`]; see `../zygos/AGE
 
   A name the register does not hold is read as a location and cached there, so `resolve` (not `get`) is what a draw path calls. That is also what the document writer embeds, which is how a figure whose title holds `![](logo.png)` survives being rebuilt in a browser.
 - **`ValidationIssue`** — issue returned by composition / plot validation.
+- **`mutator.rs`** — the plot layer's switches over the low-level scene-mutation hook (`scene::mutate`), re-exporting `SceneMutator` / `MutatedScene` / `Sketch` and adding the chart vocabulary (`MutatorScope`). `Plot::set_scene_mutator(scope, …)` routes that plot's drawing through a mutator — `Geoms` wraps `draw_geoms_into`, `Everything` wraps every pass (per call site in the orchestrator, which interleaves passes across plots; `Plot::draw_into` / `draw_panel_into` wrap their whole run for stand-alone use). `Plot::set_geom_mutator(GeomId, …)` addresses one geom and nests inside the plot-level wrap. The plot's mutator lives behind `Rc<RefCell<_>>` so `&self` passes can still wrap; composition chrome and other plots are never affected.
 
 (`Value` / `DataColumn` / `Date` / `DateTime` / `Time` / `Duration` / `LinetypeStep` live in `crate::scales::value` — moved alongside `Scale` since they're the data the scales operate on.)
 

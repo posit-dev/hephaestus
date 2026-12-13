@@ -32,6 +32,38 @@ use crate::composition::{spacer, Composition, CompositionLayout, Element, Patch,
 use crate::geometry::Size;
 use crate::layout::{Inset, Track};
 use crate::scene::SceneBuilder;
+
+use super::mutator::MutatorScope;
+use super::plot::with_mutated;
+
+/// Run one plot's draw pass, routing through the plot's scene mutator
+/// when its scope is [`MutatorScope::Everything`]. The orchestrator
+/// interleaves passes across plots, so the whole-plot wrap happens per
+/// call site rather than around a contiguous span.
+fn draw_plot_phase(
+    plot: &Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
+
+/// [`draw_plot_phase`] for the passes that need `&mut Plot`.
+fn draw_plot_phase_mut(
+    plot: &mut Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&mut Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
 use crate::shape::ShapeRegistry;
 
 use super::plot::Plot;
@@ -1812,7 +1844,9 @@ impl PlotComposition {
         scene.push_pick_scope(&crate::plot::pick::composition_scope(&self.root_id));
 
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_patch_background_into(scene, layout, effective, dpi);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_patch_background_into(s, layout, effective, dpi)
+            });
         }
 
         // Phase 2: panel chromes. Every plot paints its projection
@@ -1821,7 +1855,9 @@ impl PlotComposition {
         // into a neighbouring panel don't get overpainted by that
         // neighbour's panel chrome in a later step.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_panel_chrome_into(scene, layout, registry, dpi, effective);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_panel_chrome_into(s, layout, registry, dpi, effective)
+            });
         }
 
         // Phase 3: the frames of plots that don't clip. Their geoms
@@ -1829,7 +1865,9 @@ impl PlotComposition {
         // and strips go underneath and the mark stays continuous.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
             if !plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1851,7 +1889,9 @@ impl PlotComposition {
             for plot in list.iter_mut() {
                 let effective = &plot_themes[theme_idx];
                 theme_idx += 1;
-                plot.draw_geoms_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase_mut(plot, scene, dpi, |p, s| {
+                    p.draw_geoms_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1861,7 +1901,9 @@ impl PlotComposition {
         // the line that produced it.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
             if plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1883,7 +1925,9 @@ impl PlotComposition {
         // Phase 6: every plot's labels — legends, title / subtitle /
         // caption, axis titles. Over the data, always.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_labels_into(scene, layout, registry, dpi, effective);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_labels_into(s, layout, registry, dpi, effective)
+            });
         }
         scene.pop_pick_scope();
 

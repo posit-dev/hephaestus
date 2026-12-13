@@ -5,6 +5,14 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Added
+
+- **Scene mutation: an official hook for rewriting draw calls on their way to a backend** (`scene::mutate`, issue #69). `SceneMutator` is one method per `SceneBuilder` op, forwarding unchanged by default — an implementation may rewrite arguments, drop an op, or expand it into several; `MutatedScene` is the adapter that routes a scene's ops through one. The hook is backend-agnostic (it sits above the scene, so raster and vector output mutate identically) and composes with picking: the hit index records the mutated geometry.
+- **A hand-drawn look, in the spirit of rough.js** (`scene::sketch::Sketch`). Strokes are emitted as several jittered passes with a slight bow per segment; fills take a jittered outline or a hachure (`SketchFill::hachure()`, `SketchFill::cross_hatch()`) trimmed against the jittered outline, with line ends that mostly stop at or just short of it and occasionally stray past — as separate lines (the rough.js default) or, via `SketchFill::connected`, as one continuous pen path zigzagging across the shape, its return strokes trimmed against the outline the same way. `Sketch::with_simplification` decimates densely sampled paths before jittering and renders them as a Catmull–Rom spline through the survivors — breaking at true corners so sharp peaks stay sharp — so a wobble stays smooth rather than turning fuzzy or angular. All distances are configured in points so the look is dpi-invariant, and the noise is seeded per draw op, so an unchanged drawing renders bit-identical frames (no shimmer on interactive redraw). Text, images and meshes pass through untouched. `cargo run --example sketch` renders a plain plot beside a sketched one; `cargo run --example sketch_gallery` grids the fill styles against roughness, bowing and spacing settings; `cargo run --example sketch_simplify` shows the simplification tolerance turning a dense curve's fuzz into a smooth wobble.
+- **Per-plot and per-geom mutator switches** (`plot::mutator`). `Plot::set_scene_mutator` / `with_scene_mutator` attach a mutator with a `MutatorScope` — `Geoms` (marks only, axes and labels crisp) or `Everything` (the whole plot's drawing) — so one plot in a composition can be sketched while its neighbour is not. `Plot::set_geom_mutator` addresses a single geom by its `GeomId` and nests inside the plot-level one — the slot per-geom effects (a drop shadow on one mark layer) plug into. Composition-level chrome is never affected.
+
 ## 0.6.1
 
 ### Fixed
