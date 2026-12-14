@@ -92,9 +92,29 @@ pub(super) fn cardinal_side(side: LegendSide) -> LegendSide {
     }
 }
 
+/// The side whose body geometry a legend draws with. The resolved
+/// flow direction picks the body's orientation; within one
+/// orientation the sides differ only in which edge the block hugs and
+/// where the tick rail sits, so any side maps onto the one whose
+/// geometry applies: horizontal flow draws as Bottom (rail under the
+/// bar) unless the legend sits Top; vertical flow draws as Right
+/// (rail right of the bar) unless the legend sits Left.
+pub(super) fn geometry_side(side: LegendSide, horizontal: bool) -> LegendSide {
+    match (horizontal, side) {
+        (true, LegendSide::Top) => LegendSide::Top,
+        (true, _) => LegendSide::Bottom,
+        (false, LegendSide::Left) => LegendSide::Left,
+        (false, _) => LegendSide::Right,
+    }
+}
+
 /// Resolved panel-to-legend gap in px against the theme.
 fn legend_gap_px(theme: &crate::plot::theme::Theme, dpi: f64) -> f64 {
-    pt_to_px(theme.legend_gap.resolve(PANEL_LEGEND_GAP_PT), dpi)
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+    pt_to_px(
+        theme.plot.legend_gap.resolve(PANEL_LEGEND_GAP_PT, anchors),
+        dpi,
+    )
 }
 
 /// Shrink `slot_rect` by `gap_px` on the panel-facing edge for a
@@ -179,7 +199,10 @@ pub fn legend_stack_natural_size(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) -> (f64, f64) {
-    let gap_px = legend_gap_px(theme, dpi);
+    // In-panel legends anchor to the panel rect directly — the
+    // panel-facing slot gap belongs to the cardinal slot machinery
+    // and would inflate the anchored box with a strip nothing draws
+    // into.
     let measures: Vec<LegendMeasure> = legends
         .iter()
         .map(|l| {
@@ -189,11 +212,10 @@ pub fn legend_stack_natural_size(
                 shapes,
                 images,
                 dpi,
-                theme.legend_for(l.theme_variant.as_deref()),
+                theme.plot.legend_for(l.theme_variant.as_deref()),
                 theme,
-                &theme.geom,
-                gap_px,
-                &theme.locale,
+                &theme.plot.geom,
+                0.0,
                 crate::plot::chrome::root_text_pt(theme),
             )
         })
@@ -202,7 +224,13 @@ pub fn legend_stack_natural_size(
     if measures.is_empty() {
         return (0.0, 0.0);
     }
-    let gap_px = pt_to_px(theme.legend_spacing.resolve(LEGEND_GAP_PT), dpi);
+    let gap_px = pt_to_px(
+        theme.plot.legend_spacing.resolve(
+            LEGEND_GAP_PT,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
+        dpi,
+    );
     let primary = measures
         .iter()
         .map(|m| m.primary_dim_px(dpi))
@@ -234,11 +262,10 @@ pub fn legend_measure(
         shapes,
         images,
         dpi,
-        theme.legend_for(legend.theme_variant.as_deref()),
+        theme.plot.legend_for(legend.theme_variant.as_deref()),
         theme,
-        &theme.geom,
+        &theme.plot.geom,
         legend_gap_px(theme, dpi),
-        &theme.locale,
         crate::plot::chrome::root_text_pt(theme),
     ))
 }
@@ -257,7 +284,13 @@ pub fn legend_stack_measure(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) -> Box<dyn Measure> {
-    let inter_gap_px = pt_to_px(theme.legend_spacing.resolve(LEGEND_GAP_PT), dpi);
+    let inter_gap_px = pt_to_px(
+        theme.plot.legend_spacing.resolve(
+            LEGEND_GAP_PT,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
+        dpi,
+    );
     let panel_gap_px = legend_gap_px(theme, dpi);
     let children: Vec<LegendMeasure> = legends
         .iter()
@@ -268,11 +301,10 @@ pub fn legend_stack_measure(
                 shapes,
                 images,
                 dpi,
-                theme.legend_for(l.theme_variant.as_deref()),
+                theme.plot.legend_for(l.theme_variant.as_deref()),
                 theme,
-                &theme.geom,
+                &theme.plot.geom,
                 panel_gap_px,
-                &theme.locale,
                 crate::plot::chrome::root_text_pt(theme),
             )
         })
@@ -303,12 +335,26 @@ pub fn render_legend_stack(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) {
-    let inter_gap_px = pt_to_px(theme.legend_spacing.resolve(LEGEND_GAP_PT), dpi);
+    let inter_gap_px = pt_to_px(
+        theme.plot.legend_spacing.resolve(
+            LEGEND_GAP_PT,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        ),
+        dpi,
+    );
     let panel_gap_px = legend_gap_px(theme, dpi);
     let measures: Vec<(usize, LegendMeasure)> = legends
         .iter()
         .enumerate()
         .map(|(i, l)| {
+            // The panel gap reserves a strip of a cardinal legend's
+            // slot; an in-panel legend has no slot, so its measures
+            // carry no gap.
+            let panel_gap_px = if matches!(l.side, LegendSide::InPanel { .. }) {
+                0.0
+            } else {
+                panel_gap_px
+            };
             (
                 i,
                 LegendMeasure::new(
@@ -317,11 +363,10 @@ pub fn render_legend_stack(
                     shapes,
                     images,
                     dpi,
-                    theme.legend_for(l.theme_variant.as_deref()),
+                    theme.plot.legend_for(l.theme_variant.as_deref()),
                     theme,
-                    &theme.geom,
+                    &theme.plot.geom,
                     panel_gap_px,
-                    &theme.locale,
                     crate::plot::chrome::root_text_pt(theme),
                 ),
             )
@@ -378,7 +423,7 @@ pub fn render_legend(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) {
-    let lt = theme.legend_for(legend.theme_variant.as_deref());
+    let lt = theme.plot.legend_for(legend.theme_variant.as_deref());
     let measure = LegendMeasure::new(
         legend,
         registry,
@@ -387,9 +432,8 @@ pub fn render_legend(
         dpi,
         lt,
         theme,
-        &theme.geom,
+        &theme.plot.geom,
         legend_gap_px(theme, dpi),
-        &theme.locale,
         crate::plot::chrome::root_text_pt(theme),
     );
     render_legend_with_measure(
@@ -413,7 +457,7 @@ pub(crate) fn render_legend_with_measure(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
 ) {
-    let lt = theme.legend_for(legend.theme_variant.as_deref());
+    let lt = theme.plot.legend_for(legend.theme_variant.as_deref());
     let gap_px = legend_gap_px(theme, dpi);
     if measure.is_empty() {
         return;
@@ -422,11 +466,37 @@ pub(crate) fn render_legend_with_measure(
     // `primary_dim_px` already reserved that strip, but we don't paint
     // background, body, or chrome into it.
     let draw_rect = inset_for_panel_gap(slot_rect, legend.side, gap_px);
+    // The theme's outer margin insets the whole block — background
+    // included — from the reserved slot.
+    let draw_rect = {
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let m =
+            |l: crate::plot::theme::Length| pt_to_px(l.resolve(anchors.text_size_pt, anchors), dpi);
+        let (t, r, b, l) = (
+            m(lt.margin.top),
+            m(lt.margin.right),
+            m(lt.margin.bottom),
+            m(lt.margin.left),
+        );
+        Rect::new(
+            draw_rect.x0 + l,
+            draw_rect.y0 + t,
+            (draw_rect.x1 - r).max(draw_rect.x0 + l),
+            (draw_rect.y1 - b).max(draw_rect.y0 + t),
+        )
+    };
     // Background fill + border, sourced from the resolved
     // LegendTheme. Painted under the legend body so keys + text layer
     // on top.
     scene.push_pick_scope(&part_scope(PlotPart::LegendBackground));
-    paint_legend_background(scene, lt, &theme.palette, draw_rect, dpi);
+    paint_legend_background(
+        scene,
+        lt,
+        theme,
+        draw_rect,
+        dpi,
+        crate::plot::theme::LengthAnchors::from_theme(theme),
+    );
     scene.pop_pick_scope();
 
     match &legend.body {
@@ -442,8 +512,7 @@ pub(crate) fn render_legend_with_measure(
             dpi,
             lt,
             theme,
-            &theme.geom,
-            &theme.locale,
+            &theme.plot.geom,
             crate::plot::chrome::root_text_pt(theme),
         ),
         LegendBody::Stack(stack) => render_stack_body(
@@ -458,8 +527,7 @@ pub(crate) fn render_legend_with_measure(
             dpi,
             lt,
             theme,
-            &theme.geom,
-            &theme.locale,
+            &theme.plot.geom,
             crate::plot::chrome::root_text_pt(theme),
         ),
         LegendBody::Colorbar(spec) => render_colorbar_body(
@@ -473,8 +541,7 @@ pub(crate) fn render_legend_with_measure(
             dpi,
             lt,
             theme,
-            &theme.geom,
-            &theme.locale,
+            &theme.plot.geom,
             crate::plot::chrome::root_text_pt(theme),
         ),
     }
@@ -536,9 +603,11 @@ pub(super) fn legend_text_elements(
     // Break labels come out of the legend's own `AxisTheme` cascade,
     // which already merges the axis tick-label defaults underneath
     // whatever the theme set.
+    // Only the text slot is read here, so the root line has nothing
+    // to add.
     let label = lt
         .axis
-        .resolved_with_root(Some(root_text))
+        .resolved_with_root(Some(root_text), None)
         .text
         .map(|el| el.cascade(&root));
     (title, label)
@@ -562,11 +631,20 @@ pub(super) fn legend_text_styles(
             .expect("text color default")
             .resolve(palette);
         LegendTextPaint {
-            style: crate::plot::chrome::text::text_style_from(&merged, root_pt),
+            style: crate::plot::chrome::text::text_style_from(
+                &merged,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            ),
             brush: Brush::Solid(color),
             // Resolve off the cascaded element so the safety net's
             // unset outline and any themed value both come through.
-            outline: crate::plot::chrome::text::text_outline_from(&merged, palette, dpi),
+            outline: crate::plot::chrome::text::text_outline_from(
+                &merged,
+                palette,
+                dpi,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            ),
             rich: crate::plot::chrome::text::rich_chrome_for(&merged, theme, dpi, images),
         }
     };
@@ -590,47 +668,66 @@ pub(super) fn legend_text_styles(
 /// frame paint site (legend background, bar frame, per-row key
 /// frame) so corner-radius and the fill / stroke ordering stay
 /// consistent.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn paint_rect_frame(
     scene: &mut dyn SceneBuilder,
     frame: &crate::plot::theme::RectElement,
+    root: &crate::plot::theme::RectElement,
     palette: &crate::plot::theme::Palette,
     rect: Rect,
     dpi: f64,
     paint_fill: bool,
     paint_stroke: bool,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     use crate::plot::theme::rect_concrete_defaults;
+    // The frame cascades over the theme's root rect before the
+    // concrete defaults net whatever both leave unset.
+    let frame = &frame.cascade(root);
     let defaults = rect_concrete_defaults();
-    let path = path_for_rect_element(rect, frame, &defaults, dpi);
+    let path = path_for_rect_element(rect, frame, &defaults, dpi, anchors);
     if paint_fill {
         if let Some(fill) = frame.fill.clone() {
             let brush = Brush::Solid(fill.resolve(palette));
-            scene.fill(
+            crate::plot::chrome::fill_with_filter(
+                scene,
+                frame.filter.as_ref(),
                 crate::path::FillRule::NonZero,
-                Affine::IDENTITY,
                 &brush,
-                None,
                 &path,
-                PickId::Skip,
+                rect,
+                palette,
+                anchors,
+                dpi,
             );
         }
     }
     if paint_stroke {
-        let lw = frame
-            .linewidth_pt
-            .or(defaults.linewidth_pt)
-            .expect("rect linewidth default");
-        if lw.resolve(1.0) > 0.0 {
-            let stroke = crate::plot::chrome::linear_axis::stroke_from_rect_border(frame, dpi);
-            let color = frame
-                .color
-                .clone()
-                .or(defaults.color)
-                .expect("rect color default");
-            let brush = Brush::Solid(color.resolve(palette));
-            scene.stroke(&stroke, Affine::IDENTITY, &brush, None, &path, PickId::Skip);
-        }
+        crate::plot::chrome::panel::stroke_rect_element_sides(
+            scene, frame, root, palette, rect, dpi, anchors,
+        );
     }
+}
+
+/// Resolve a RectElement's corner radius to px through the same
+/// chain `paint_rect_frame` draws with — cascade over the root rect,
+/// then the concrete defaults. Consumers that need the radius rather
+/// than the path (a gradient's clip corners) resolve through here so
+/// the two agree.
+pub(super) fn rect_corner_radius_px(
+    frame: &crate::plot::theme::RectElement,
+    root: &crate::plot::theme::RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> f64 {
+    use crate::plot::theme::rect_concrete_defaults;
+    let frame = frame.cascade(root);
+    let defaults = rect_concrete_defaults();
+    frame
+        .corner_radius
+        .or(defaults.corner_radius)
+        .map(|l| (l.resolve(0.0, anchors) * dpi / 72.0).max(0.0))
+        .unwrap_or(0.0)
 }
 
 /// Resolve `el.corner_radius` to px and build either a sharp or
@@ -642,11 +739,12 @@ fn path_for_rect_element(
     el: &crate::plot::theme::RectElement,
     defaults: &crate::plot::theme::RectElement,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) -> crate::path::Path {
     let radius_pt = el
         .corner_radius
         .or(defaults.corner_radius)
-        .map(|l| l.resolve(0.0))
+        .map(|l| l.resolve(0.0, anchors))
         .unwrap_or(0.0);
     let radius_px = (radius_pt * dpi / 72.0).max(0.0);
     if radius_px > 0.0 {
@@ -661,14 +759,25 @@ fn path_for_rect_element(
 fn paint_legend_background(
     scene: &mut dyn SceneBuilder,
     lt: &crate::plot::theme::LegendTheme,
-    palette: &crate::plot::theme::Palette,
+    theme: &crate::plot::theme::Theme,
     slot_rect: Rect,
     dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
 ) {
     let Some(bg) = lt.background.as_set() else {
         return;
     };
-    paint_rect_frame(scene, bg, palette, slot_rect, dpi, true, true);
+    paint_rect_frame(
+        scene,
+        bg,
+        &theme.rect,
+        &theme.palette,
+        slot_rect,
+        dpi,
+        true,
+        true,
+        anchors,
+    );
 }
 
 /// Render a discrete-stack legend: one row of marker keys per break,
@@ -688,7 +797,6 @@ fn render_stack_body(
     lt: &crate::plot::theme::LegendTheme,
     theme: &crate::plot::theme::Theme,
     geom: &crate::plot::theme::GeomTheme,
-    locale: &crate::scales::Locale,
     root_pt: f64,
 ) {
     let palette = &theme.palette;
@@ -702,7 +810,7 @@ fn render_stack_body(
         _ => return,
     };
 
-    let padding = measure.padding_px;
+    let [pad_t, pad_r, pad_b, pad_l] = measure.padding_px;
     let (title_text, is_title_placeholder) = match legend.title_or_placeholder() {
         Some((t, ph)) => (Some(t), ph),
         None => (None, false),
@@ -727,12 +835,12 @@ fn render_stack_body(
     let block_w = layout.entries_w_px.max(measure.title_w_px);
     let block_h = measure.title_h_px + title_gap + layout.entries_h_px;
     let title_x = match side {
-        LegendSide::Left => slot_rect.x1 - padding - block_w,
-        _ => slot_rect.x0 + padding,
+        LegendSide::Left => slot_rect.x1 - pad_r - block_w,
+        _ => slot_rect.x0 + pad_l,
     };
     let title_y = match side {
-        LegendSide::Top => slot_rect.y1 - padding - block_h,
-        _ => slot_rect.y0 + padding,
+        LegendSide::Top => slot_rect.y1 - pad_b - block_h,
+        _ => slot_rect.y0 + pad_t,
     };
     let entries_x = title_x;
     let entries_y = title_y + measure.title_h_px + title_gap;
@@ -760,6 +868,7 @@ fn render_stack_body(
         let (swatch_local, label_local) = &layout.entries[idx];
         let swatch_rect = translate_rect(*swatch_local, entries_x, entries_y);
         let label_rect = translate_rect(*label_local, entries_x, entries_y);
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         // One item frame per row. The row index addresses the domain
         // scale's break list, so a consumer recovers the level it names.
         scene.push_pick_scope(&item_scope(idx as u32));
@@ -770,7 +879,17 @@ fn render_stack_body(
         // through. Both halves are the same target.
         if let Some(frame_el) = key_frame {
             scene.push_pick_scope(&part_scope(PlotPart::LegendKeyFrame));
-            paint_rect_frame(scene, frame_el, palette, swatch_rect, dpi, true, false);
+            paint_rect_frame(
+                scene,
+                frame_el,
+                &theme.rect,
+                palette,
+                swatch_rect,
+                dpi,
+                true,
+                false,
+                anchors,
+            );
             scene.pop_pick_scope();
         }
         for (k, key) in keys.iter().enumerate() {
@@ -792,11 +911,21 @@ fn render_stack_body(
         }
         if let Some(frame_el) = key_frame {
             scene.push_pick_scope(&part_scope(PlotPart::LegendKeyFrame));
-            paint_rect_frame(scene, frame_el, palette, swatch_rect, dpi, false, true);
+            paint_rect_frame(
+                scene,
+                frame_el,
+                &theme.rect,
+                palette,
+                swatch_rect,
+                dpi,
+                false,
+                true,
+                anchors,
+            );
             scene.pop_pick_scope();
         }
         if let Some(paint) = &styles.label {
-            let label = domain.format(v, locale);
+            let label = domain.format(v);
             let anchor = Point::new(label_rect.x0, (label_rect.y0 + label_rect.y1) * 0.5);
             scene.push_pick_scope(&part_scope(PlotPart::LegendLabel));
             draw_axis_label(
@@ -837,7 +966,7 @@ mod tests {
         // Blank the key frame so tests count only emissions driven by
         // the key specs themselves, not the theme's swatch background.
         let mut t = Theme::default();
-        t.legend.key.frame = crate::plot::theme::Element::Blank;
+        t.plot.legend.key.frame = crate::plot::theme::Element::Blank;
         t
     }
 

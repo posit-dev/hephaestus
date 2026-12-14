@@ -1,7 +1,7 @@
 //! One document, on the GPU, end to end. Needs a working wgpu adapter.
 //!
 //! Run with `cargo test --test render_smoke`. It is deliberately not part of
-//! the default `cargo test` narrative in `CLAUDE.md` for the same reason the
+//! the default `cargo test` narrative in `AGENTS.md` for the same reason the
 //! crate's own smoke test is not: a machine with no adapter should still be
 //! able to check everything else.
 
@@ -254,7 +254,7 @@ fn repeated_theme_edits_redraw() {
     for (i, edit) in edits.iter().enumerate() {
         // The sidebar's loop: theme out as JSON, edited, handed back.
         let mut json = doc.theme_json();
-        json["panel_background"] = edit.clone();
+        json["plot"]["panel_background"] = edit.clone();
         let mut theme: hephaestus::plot::theme::Theme =
             serde_json::from_value(json).expect("edit decodes");
         theme.rich_text = doc.base_theme().rich_text.clone();

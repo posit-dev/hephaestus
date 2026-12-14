@@ -19,8 +19,10 @@ use crate::color::Color;
 use crate::geometry::Affine;
 use crate::pick::PickId;
 use crate::scene::{Decorations, Font, GlyphRun, Rule, SceneBuilder, TextGroup, TextSource};
-use crate::style_vocab::{FontFamilyEntry, FontSpec, FontStyleKind, Palette};
 use crate::text::shape_common::{emit_decoration_rect, glyphs_of_run, DecorationRect};
+use agalma::font::{FontFamilyEntry, FontStyle};
+use agalma::palette::{Palette, ThemeColor};
+use agalma::text::FontRequest;
 
 // ─── Draw ───────────────────────────────────────────────────────────────────
 
@@ -76,7 +78,15 @@ pub fn draw_rich_text(
     // Block backgrounds + borders first.
     let dpi = run.dpi;
     for paint in &run.block_paints() {
-        emit_block_paint(scene, paint, offsets, final_transform, dpi, pick_id);
+        emit_block_paint(
+            scene,
+            paint,
+            offsets,
+            final_transform,
+            dpi,
+            pick_id,
+            &run.palette,
+        );
     }
     let palette = &run.palette;
     let base_spec = crate::text::shape_common::font_spec_of(&run.base_style);
@@ -111,7 +121,9 @@ pub fn draw_rich_text(
                     &bl.source_inlines,
                     &bl.objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -137,7 +149,9 @@ pub fn draw_rich_text(
                     &bl.continuation_inlines,
                     &bl.continuation_objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -168,7 +182,9 @@ pub fn draw_rich_text(
                     &bl.source_inlines,
                     &bl.objects,
                     palette,
-                    run.base_brush,
+                    bl.brush,
+                    run.base_color.as_ref(),
+                    bl.glyph_backdrop(palette),
                     dpi,
                     offsets,
                     final_transform,
@@ -198,17 +214,17 @@ pub fn draw_rich_text(
 /// `ResolvedStyle` names at most one family; where it names none the
 /// block's base chain applies, which is the same fallback the shaper
 /// used when it picked the face.
-fn font_spec_of_resolved(style: &ResolvedStyle, base: &FontSpec) -> FontSpec {
-    FontSpec {
+fn font_spec_of_resolved(style: &ResolvedStyle, base: &FontRequest) -> FontRequest {
+    FontRequest {
         families: match &style.family {
             Some(name) => vec![FontFamilyEntry::Named(name.clone())],
             None => base.families.clone(),
         },
         weight: style.weight,
         style: if style.italic {
-            FontStyleKind::Italic
+            FontStyle::Italic
         } else {
-            FontStyleKind::Normal
+            FontStyle::Normal
         },
         width: style.width,
         tracking: style.tracking,
@@ -229,7 +245,7 @@ pub(crate) struct SourceCtx<'a> {
     pub text: &'a str,
     /// The block's base font description, used where a run falls
     /// outside every styled span.
-    pub base: &'a FontSpec,
+    pub base: &'a FontRequest,
     /// The block this line belongs to.
     pub group: TextGroup,
     /// Link destinations over `text`.
@@ -251,6 +267,8 @@ fn emit_line_glyphs(
     objects: &[ObjectLayout],
     palette: &Palette,
     base_brush: Color,
+    base_color: Option<&ThemeColor>,
+    backdrop: Color,
     dpi: f64,
     offsets: super::anchor::AnchorOffsets,
     final_transform: Affine,
@@ -328,17 +346,33 @@ fn emit_line_glyphs(
         // are the InlineRuns whose decorations we can actually emit.
         // Falls back to any overlapping InlineRun with matching brush
         // so plain (colour-only) spans still resolve for the fill pass.
+        // The innermost color behind a span's glyphs: its own chip
+        // background, or the block's backdrop — the same resolution
+        // the shape pass used, so the brush comparison below agrees
+        // with the brush parley baked into the GlyphRun.
+        let span_backdrop = |r: &InlineRun| -> Color {
+            r.style
+                .background
+                .as_ref()
+                .map_or(backdrop, |bg| bg.resolve_against(palette, backdrop))
+        };
         let brush_matches = |r: &&InlineRun| -> bool {
             let overlaps = r.range.start < run_range.end && r.range.end > run_range.start;
             if !overlaps {
                 return false;
             }
+            // Mirror of the shape pass: an unset color inherits the
+            // block brush, re-resolved against the span's own chip.
+            let inherited = match (base_color, &r.style.background) {
+                (Some(tc), Some(_)) => tc.resolve_against(palette, span_backdrop(r)),
+                _ => base_brush,
+            };
             let effective = r
                 .style
                 .color
                 .as_ref()
-                .map(|c| c.resolve(palette))
-                .unwrap_or(base_brush);
+                .map(|c| c.resolve_against(palette, span_backdrop(r)))
+                .unwrap_or(inherited);
             effective == gr_brush
         };
         let has_decoration = |r: &&InlineRun| -> bool {
@@ -346,11 +380,63 @@ fn emit_line_glyphs(
                 || (r.style.border_color.is_some()
                     && r.style.border_width_pt.iter().any(|w| *w > 0.0))
                 || (r.style.text_stroke.is_some() && r.style.text_stroke_width_pt > 0.0)
+                || r.style.filter.is_some()
         };
         let matched: Option<&InlineRun> = inlines
             .iter()
             .find(|r| brush_matches(r) && has_decoration(r))
             .or_else(|| inlines.iter().find(brush_matches));
+
+        // A span-level filter wraps the whole line-fragment —
+        // background, border, outline, glyphs and decorations — in one
+        // filter layer, clipped to the fragment's paint rect inflated
+        // by the effect's reach. `.censored` (a blur) and `.emph` (a
+        // glow) are the canonical classes. The layer opens before the
+        // fragment's background/border emission and closes after its
+        // decorations, at the end of this loop body.
+        let span_filter = matched.and_then(|inl| inl.style.filter.as_ref()).map(|f| {
+            crate::filter::resolve_filter(f, palette, agalma::length::LengthAnchors::DEFAULT, dpi)
+        });
+        let mut opened_filter = false;
+        if let Some(inl) = matched {
+            match &span_filter {
+                Some(Ok(filter)) => {
+                    let idx = inlines.iter().position(|r| std::ptr::eq(r, inl));
+                    let left_box_x =
+                        idx.and_then(|i| inline_box_x.get(&((i as u64) * 2)).map(|(x0, _)| *x0));
+                    let right_box_x1 = idx
+                        .and_then(|i| inline_box_x.get(&((i as u64) * 2 + 1)).map(|(_, x1)| *x1));
+                    let starts_here = inl.range.start >= run_range.start;
+                    let ends_here = inl.range.end <= run_range.end;
+                    let x0 = if starts_here {
+                        left_box_x.map(|x| x + run_x_base).unwrap_or(glyph_x0)
+                    } else {
+                        glyph_x0
+                    };
+                    let x1 = if ends_here {
+                        right_box_x1.map(|x| x + run_x_base).unwrap_or(glyph_x1)
+                    } else {
+                        glyph_x1
+                    };
+                    let rect = crate::geometry::Rect::new(
+                        x0 as f64,
+                        (y_base - metrics.ascent) as f64,
+                        x1 as f64,
+                        (y_base + metrics.descent) as f64,
+                    );
+                    let clip = crate::filter::filter_clip(filter, rect);
+                    let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+                    scene.push_filter_layer(*filter, final_transform, &clip);
+                    opened_filter = true;
+                }
+                Some(Err(unsupported)) => {
+                    scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                        name: unsupported.kind,
+                    });
+                }
+                None => {}
+            }
+        }
 
         // ── Span background + border, per line-fragment. Bracketed
         //    by any InlineBox padding placeholders on this line.
@@ -403,7 +489,7 @@ fn emit_line_glyphs(
                         crate::primitives::rect(rect)
                     };
                     if let Some(bg) = &d.background {
-                        let c = bg.resolve(palette);
+                        let c = bg.resolve_against(palette, backdrop);
                         scene.fill(
                             crate::path::FillRule::NonZero,
                             final_transform,
@@ -505,7 +591,7 @@ fn emit_line_glyphs(
                 return None;
             }
             Some((
-                Brush::Solid(color.resolve(palette)),
+                Brush::Solid(color.resolve_against(palette, span_backdrop(inl))),
                 crate::stroke::Stroke::new(w_px as f64),
             ))
         });
@@ -579,6 +665,9 @@ fn emit_line_glyphs(
                 );
             }
         }
+        if opened_filter {
+            scene.pop_layer();
+        }
     }
 }
 /// Horizontal extent (px) a block's marker occupies, in run-local
@@ -606,7 +695,7 @@ fn emit_marker(
     final_transform: Affine,
     dpi: f64,
     pick_id: PickId,
-    base_spec: &FontSpec,
+    base_spec: &FontRequest,
     group: TextGroup,
 ) {
     let Some(marker) = &bl.marker else { return };
@@ -633,6 +722,8 @@ fn emit_marker(
             &[],
             palette,
             base_brush,
+            None,
+            bl.glyph_backdrop(palette),
             dpi,
             offsets,
             final_transform,

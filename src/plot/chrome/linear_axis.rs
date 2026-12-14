@@ -18,8 +18,8 @@
 use crate::brush::Brush;
 use crate::color::{rgb, Color};
 use crate::geometry::{Affine, Point};
-use crate::path::Path;
 use crate::pick::PickId;
+use crate::plot::chrome::panel::stroke_segment_styled;
 use crate::plot::chrome::text::{ChromeRun, RichChrome};
 use crate::plot::geom::resolve::build_stroke_for_pattern;
 use crate::plot::pick::{item_scope, part_scope, PlotPart};
@@ -30,18 +30,26 @@ use crate::text::TextStyle;
 
 /// Build a kurbo [`Stroke`] from a themed [`LineElement`] at `dpi`,
 /// honoring linewidth, linetype (dash pattern), cap, and join.
-/// Width and dash lengths are pt; converted to px via the standard
-/// `pt * dpi / 72` factor. Width resolves against 1.0 pt parent
-/// (the `theme.line` root width default). Any `None` field falls
-/// through to `line_concrete_defaults()`.
-pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
+/// Width is pt, converted to px via the standard `pt * dpi / 72`
+/// factor; dash lengths are multiples of that width (see
+/// `crate::linetype`). The element cascades over `root` — the
+/// theme's root line — before any remaining `None` field falls
+/// through to `line_concrete_defaults()`, so a relative width reads
+/// against the root width (`anchors.line_width_pt`).
+pub(crate) fn stroke_from_line_element(
+    el: &LineElement,
+    root: &LineElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::line_concrete_defaults;
     let defaults = line_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("line linewidth default")
-        .resolve(1.0);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let cap = el.cap.or(defaults.cap).expect("line cap default");
     let join = el.join.or(defaults.join).expect("line join default");
@@ -50,7 +58,7 @@ pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
         .clone()
         .or(defaults.linetype)
         .expect("line linetype default");
-    build_stroke_for_pattern(width_px, cap, join, &linetype, 0.0, width_pt, dpi)
+    build_stroke_for_pattern(width_px, cap, join, &linetype, 0.0, dpi)
 }
 
 /// Build a kurbo [`Stroke`] from a themed [`RectElement`]'s border
@@ -58,29 +66,27 @@ pub(crate) fn stroke_from_line_element(el: &LineElement, dpi: f64) -> Stroke {
 /// (closed paths don't expose endpoints); the helper picks
 /// `Cap::Butt` + `Join::Miter` (the kurbo defaults for closed
 /// strokes). Width resolves against the 1.0 pt root linewidth.
-pub(crate) fn stroke_from_rect_border(el: &RectElement, dpi: f64) -> Stroke {
+pub(crate) fn stroke_from_rect_border(
+    el: &RectElement,
+    root: &RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> Stroke {
     use crate::plot::theme::rect_concrete_defaults;
     let defaults = rect_concrete_defaults();
     let width_pt = el
+        .cascade(root)
         .linewidth_pt
         .or(defaults.linewidth_pt)
         .expect("rect linewidth default")
-        .resolve(1.0);
+        .resolve(anchors.line_width_pt, anchors);
     let width_px = pt_to_px(width_pt, dpi);
     let linetype = el
         .linetype
         .clone()
         .or(defaults.linetype)
         .expect("rect linetype default");
-    build_stroke_for_pattern(
-        width_px,
-        Cap::Butt,
-        Join::Miter,
-        &linetype,
-        0.0,
-        width_pt,
-        dpi,
-    )
+    build_stroke_for_pattern(width_px, Cap::Butt, Join::Miter, &linetype, 0.0, dpi)
 }
 
 // Default measurements are the same constants the theme's concrete
@@ -102,16 +108,26 @@ pub(crate) fn pt_to_px(pt: f64, dpi: f64) -> f64 {
     pt * dpi / 72.0
 }
 
+/// Convert px to pt at the current dpi — the inverse of
+/// [`pt_to_px`], for handing a rendered extent to something specified
+/// in pt (a `BreakTarget::Spacing`).
+pub(crate) fn px_to_pt(px: f64, dpi: f64) -> f64 {
+    px * 72.0 / dpi
+}
+
 /// Resolved styling for one linear-axis draw call. Carries concrete
 /// colors + widths (palette already applied) so the draw routine
 /// itself touches no theme types.
 pub(crate) struct AxisChromeStyle {
     pub line_brush: Option<Brush>,
     pub line_stroke: Stroke,
+    pub line_style: crate::plot::theme::LineStyle,
     pub tick_brush: Option<Brush>,
     pub tick_stroke: Stroke,
+    pub tick_style: crate::plot::theme::LineStyle,
     pub minor_brush: Option<Brush>,
     pub minor_stroke: Stroke,
+    pub minor_style: crate::plot::theme::LineStyle,
     pub tick_length_px: f64,
     pub minor_tick_length_px: f64,
     pub gap_px: f64,
@@ -127,6 +143,11 @@ pub(crate) struct AxisChromeStyle {
     /// pipeline and `text_outline` is carried on the sheet instead.
     pub rich: Option<RichChrome>,
     pub draw_labels: bool,
+    /// Which side of the baseline the tick-label rail sits on.
+    /// `Inside` flips the rail into the panel; tick direction is
+    /// unaffected (a negative `tick_length_px` is what points ticks
+    /// inward).
+    pub label_location: crate::plot::theme::TitleLocation,
 }
 
 fn resolve_line_color(el: &LineElement, defaults: &LineElement) -> crate::plot::theme::ThemeColor {
@@ -151,34 +172,57 @@ impl AxisChromeStyle {
     ) -> Self {
         use crate::plot::theme::{line_concrete_defaults, text_concrete_defaults};
         let palette = &theme.palette;
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         let fallback_stroke = || Stroke::new(pt_to_px(STROKE_WIDTH_PT, dpi));
         let mk_brush = |c: Color| Brush::Solid(c);
         let line_defaults = line_concrete_defaults();
         let text_defaults = text_concrete_defaults();
 
-        let line_color =
-            |el: &LineElement| -> Color { resolve_line_color(el, &line_defaults).resolve(palette) };
+        let line_color = |el: &LineElement| -> Color {
+            resolve_line_color(&el.cascade(&theme.line), &line_defaults).resolve(palette)
+        };
 
-        let (line_brush, line_stroke) = match &resolved.line {
-            Some(el) => (
-                Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
-            ),
-            None => (None, fallback_stroke()),
+        let style_of = |el: &LineElement| {
+            el.cascade(&theme.line)
+                .style
+                .or(line_defaults.style)
+                .expect("line style default")
         };
-        let (tick_brush, tick_stroke) = match &resolved.ticks {
+        let (line_brush, line_stroke, line_style) = match &resolved.line {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
+                style_of(el),
             ),
-            None => (None, fallback_stroke()),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
         };
-        let (minor_brush, minor_stroke) = match &resolved.ticks_minor {
+        let (tick_brush, tick_stroke, tick_style) = match &resolved.ticks {
             Some(el) => (
                 Some(mk_brush(line_color(el))),
-                stroke_from_line_element(el, dpi),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
+                style_of(el),
             ),
-            None => (None, fallback_stroke()),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
+        };
+        let (minor_brush, minor_stroke, minor_style) = match &resolved.ticks_minor {
+            Some(el) => (
+                Some(mk_brush(line_color(el))),
+                stroke_from_line_element(el, &theme.line, dpi, anchors),
+                style_of(el),
+            ),
+            None => (
+                None,
+                fallback_stroke(),
+                crate::plot::theme::LineStyle::Single,
+            ),
         };
 
         let (text_style, text_brush, text_outline, rich, draw_labels) = match &resolved.text {
@@ -194,9 +238,9 @@ impl AxisChromeStyle {
                     // weight, width, style, features, variations, line
                     // height, letter spacing and decorations are all
                     // themeable on tick labels.
-                    crate::plot::chrome::text::text_style_from(el, root_pt),
+                    crate::plot::chrome::text::text_style_from(el, root_pt, anchors),
                     mk_brush(color),
-                    crate::plot::chrome::text::text_outline_from(el, palette, dpi),
+                    crate::plot::chrome::text::text_outline_from(el, palette, dpi, anchors),
                     crate::plot::chrome::text::rich_chrome_for(el, theme, dpi, images),
                     true,
                 )
@@ -213,22 +257,28 @@ impl AxisChromeStyle {
         Self {
             line_brush,
             line_stroke,
+            line_style,
             tick_brush,
             tick_stroke,
+            tick_style,
             minor_brush,
             minor_stroke,
-            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT), dpi),
+            minor_style,
+            tick_length_px: pt_to_px(resolved.tick_length.resolve(TICK_LENGTH_PT, anchors), dpi),
             minor_tick_length_px: pt_to_px(
-                resolved.tick_length_minor.resolve(MINOR_TICK_LENGTH_PT),
+                resolved
+                    .tick_length_minor
+                    .resolve(MINOR_TICK_LENGTH_PT, anchors),
                 dpi,
             ),
-            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT), dpi),
-            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT), dpi),
+            gap_px: pt_to_px(resolved.tick_gap.resolve(LABEL_GAP_PT, anchors), dpi),
+            title_gap_px: pt_to_px(resolved.title_gap.resolve(TITLE_GAP_PT, anchors), dpi),
             text_style,
             text_brush,
             text_outline,
             rich,
             draw_labels,
+            label_location: resolved.label_location,
         }
     }
 }
@@ -275,7 +325,6 @@ pub(crate) struct AxisTick {
 pub(crate) fn axis_ticks(
     breaks: &[crate::scales::value::Value],
     scale: &crate::plot::scale::Scale,
-    locale: &crate::scales::Locale,
 ) -> Vec<AxisTick> {
     breaks
         .iter()
@@ -285,7 +334,7 @@ pub(crate) fn axis_ticks(
             scale.map_break(v).as_number().map(|frac| AxisTick {
                 break_index,
                 frac,
-                label: scale.format(v, locale),
+                label: scale.format(v),
             })
         })
         .filter(|t| t.frac.is_finite())
@@ -295,15 +344,211 @@ pub(crate) fn axis_ticks(
 /// The minor ticks a scale contributes, as `(break_index, frac)`. Indexed
 /// against the scale's minor-break list exactly as [`axis_ticks`] is against
 /// its major one.
-pub(crate) fn axis_minor_ticks(scale: &crate::plot::scale::Scale, n: usize) -> Vec<(usize, f64)> {
-    scale
-        .minor_breaks(n)
-        .into_iter()
+pub(crate) fn axis_minor_ticks(
+    minors: &[crate::scales::value::Value],
+    scale: &crate::plot::scale::Scale,
+) -> Vec<(usize, f64)> {
+    minors
+        .iter()
         .enumerate()
         .filter(|(_, v)| !matches!(v, crate::scales::value::Value::Null))
-        .filter_map(|(i, v)| scale.map_break(&v).as_number().map(|f| (i, f)))
+        .filter_map(|(i, v)| scale.map_break(v).as_number().map(|f| (i, f)))
         .filter(|(_, f)| f.is_finite())
         .collect()
+}
+
+/// Clearance kept between two surviving labels, px. Added to each
+/// label box on all sides, so neighbours land at least
+/// `2 * LABEL_PAD_PX` apart.
+const LABEL_PAD_PX: f64 = 1.0;
+
+/// One label's ink footprint in screen space, as an oriented box.
+/// All labels on a rail share one rotation, so the boxes are directly
+/// comparable and a separating-axis test on the box's own two axes is
+/// exact — including under rotation, where an axis-aligned bounding
+/// box would report false overlaps.
+struct LabelBox {
+    cx: f64,
+    cy: f64,
+    hw: f64,
+    hh: f64,
+    cos: f64,
+    sin: f64,
+}
+
+impl LabelBox {
+    /// True when the two boxes overlap. Assumes both carry the same
+    /// rotation — the separating axes are `self`'s.
+    fn overlaps(&self, other: &Self) -> bool {
+        let dx = other.cx - self.cx;
+        let dy = other.cy - self.cy;
+        let along = (dx * self.cos + dy * self.sin).abs() <= self.hw + other.hw;
+        let across = (dy * self.cos - dx * self.sin).abs() <= self.hh + other.hh;
+        along && across
+    }
+}
+
+/// Coarsest roughly-even subset of `boxes` that fits without overlap,
+/// as a keep mask. Terminal labels always survive — they carry the
+/// range — even when they overlap each other. Interior labels are
+/// admitted by recursive bisection: try the label nearest the spatial
+/// midpoint of each gap between kept labels, subdivide the gap only
+/// when it lands, and drop the whole gap when it doesn't (squeezing a
+/// label in off-centre would crowd one side). `fracs` are the labels'
+/// positions along the rail, non-decreasing.
+fn bisect_keep(boxes: &[LabelBox], fracs: &[f64]) -> Vec<bool> {
+    let n = boxes.len();
+    let mut keep = vec![false; n];
+    if n == 0 {
+        return keep;
+    }
+    keep[0] = true;
+    if n == 1 {
+        return keep;
+    }
+    keep[n - 1] = true;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((lo, hi)) = stack.pop() {
+        if hi - lo < 2 {
+            continue;
+        }
+        let mid = (fracs[lo] + fracs[hi]) * 0.5;
+        let m = (lo + 1..hi)
+            .min_by(|&a, &b| (fracs[a] - mid).abs().total_cmp(&(fracs[b] - mid).abs()))
+            .expect("gap of at least two holds an interior index");
+        let fits = (0..n)
+            .filter(|&i| keep[i])
+            .all(|i| !boxes[m].overlaps(&boxes[i]));
+        if fits {
+            keep[m] = true;
+            stack.push((lo, m));
+            stack.push((m, hi));
+        }
+    }
+    keep
+}
+
+/// Signed standoff of the label rail's anchor from the baseline, px,
+/// positive outward along the tick direction. `Outside` labels hold
+/// the full tick magnitude off the baseline even when the tick itself
+/// grows inward; `Inside` mirrors the rail across the baseline —
+/// beyond the inward tick end when the tick points inward, else a
+/// bare gap — yielding a negative (inward) standoff. Shared by the
+/// draw's [`label_anchor`] and the polar bleed reservation so both
+/// place the rail by the same rule.
+pub(crate) fn label_rail_standoff_px(style: &AxisChromeStyle) -> f64 {
+    match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => style.tick_length_px.abs() + style.gap_px,
+        crate::plot::theme::TitleLocation::Inside => {
+            -((-style.tick_length_px).max(0.0) + style.gap_px)
+        }
+    }
+}
+
+/// Where the label at `pos` sits: the anchor its near edge aligns to,
+/// and the direction the label extends into, as a unit vector.
+///
+/// The side is the one `style.label_location` names: `Outside` puts
+/// the rail a tick-length plus gap out from the baseline, on the
+/// tick side. `Inside` mirrors that across the baseline: beyond the
+/// inward tick end when the tick points inward (negative length),
+/// else a gap inside the baseline.
+fn label_anchor(
+    pos: Point,
+    tick_direction: (f64, f64),
+    style: &AxisChromeStyle,
+) -> (Point, (f64, f64)) {
+    let (tx, ty) = tick_direction;
+    let standoff = label_rail_standoff_px(style);
+    // Unit vector from the baseline toward the label rail. Outside,
+    // that is the tick direction; inside, its mirror.
+    let sign = match style.label_location {
+        crate::plot::theme::TitleLocation::Outside => 1.0,
+        crate::plot::theme::TitleLocation::Inside => -1.0,
+    };
+    let offset = standoff.abs();
+    let (dir_x, dir_y) = (sign * tx, sign * ty);
+    (
+        Point::new(pos.x + offset * dir_x, pos.y + offset * dir_y),
+        (dir_x, dir_y),
+    )
+}
+
+/// Snap a label direction to its alignment quadrant. The dead-band
+/// around the cardinals keeps near-vertical / near-horizontal
+/// directions from jittering their alignment.
+fn snapped_label_dir(direction: (f64, f64)) -> (f64, f64) {
+    const CARDINAL_EPS: f64 = 0.05;
+    let (tx, ty) = direction;
+    let snap = |t: f64| {
+        if t > CARDINAL_EPS {
+            1.0
+        } else if t < -CARDINAL_EPS {
+            -1.0
+        } else {
+            0.0
+        }
+    };
+    (snap(tx), snap(ty))
+}
+
+/// Ink box `tick`'s label would occupy, or `None` for a tick outside
+/// the rail — it draws nothing and is no obstacle. Anchoring mirrors
+/// [`draw_axis_label`]: the box is the shaped run's cap-height band
+/// centred the way the draw pass centres it.
+fn label_box(
+    tick: &AxisTick,
+    start: Point,
+    end: Point,
+    tick_direction: (f64, f64),
+    style: &AxisChromeStyle,
+    dpi: f64,
+) -> Option<LabelBox> {
+    if !tick.frac.is_finite() || !(0.0..=1.0).contains(&tick.frac) {
+        return None;
+    }
+    let pos = lerp(start, end, tick.frac);
+    let (anchor, direction) = label_anchor(pos, tick_direction, style);
+    let run = ChromeRun::shape(&tick.label, &style.text_style, dpi, style.rich.as_ref());
+    let w = run.width();
+    let cap_h = run.cap_height();
+    let (dir_x, dir_y) = snapped_label_dir(direction);
+    Some(LabelBox {
+        cx: anchor.x + dir_x * w * 0.5,
+        cy: anchor.y + dir_y * cap_h * 0.5,
+        hw: w * 0.5 + LABEL_PAD_PX,
+        hh: cap_h * 0.5 + LABEL_PAD_PX,
+        cos: 1.0,
+        sin: 0.0,
+    })
+}
+
+/// Keep mask over `majors`' labels. Ticks outside the rail draw no
+/// label and stay `false`; the rest pass through [`bisect_keep`].
+fn cull_overlapping_labels(
+    majors: &[AxisTick],
+    start: Point,
+    end: Point,
+    tick_direction: (f64, f64),
+    style: &AxisChromeStyle,
+    dpi: f64,
+) -> Vec<bool> {
+    let mut idx = Vec::new();
+    let mut boxes = Vec::new();
+    let mut fracs = Vec::new();
+    for (i, tick) in majors.iter().enumerate() {
+        if let Some(b) = label_box(tick, start, end, tick_direction, style, dpi) {
+            idx.push(i);
+            boxes.push(b);
+            fracs.push(tick.frac);
+        }
+    }
+    let kept = bisect_keep(&boxes, &fracs);
+    let mut keep = vec![false; majors.len()];
+    for (k, &i) in idx.iter().enumerate() {
+        keep[i] = kept[k];
+    }
+    keep
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -322,7 +567,14 @@ pub(crate) fn draw_linear_axis_at(
     // Baseline.
     if let Some(brush) = &style.line_brush {
         scene.push_pick_scope(&part_scope(PlotPart::AxisLine));
-        stroke_line(scene, &style.line_stroke, brush, start, end);
+        stroke_segment_styled(
+            scene,
+            &style.line_stroke,
+            style.line_style,
+            brush,
+            start,
+            end,
+        );
         scene.pop_pick_scope();
     }
 
@@ -342,14 +594,29 @@ pub(crate) fn draw_linear_axis_at(
                 pos.y + style.minor_tick_length_px * ty,
             );
             scene.push_pick_scope(&item_scope(break_index as u32));
-            stroke_line(scene, &style.minor_stroke, brush, pos, tick_end);
+            stroke_segment_styled(
+                scene,
+                &style.minor_stroke,
+                style.minor_style,
+                brush,
+                pos,
+                tick_end,
+            );
             scene.pop_pick_scope();
         }
         scene.pop_pick_scope();
     }
 
+    // Tick marks draw for every break; labels draw only where they
+    // fit — culling drops the ones that would overlap a survivor.
+    let label_keep = if style.draw_labels {
+        cull_overlapping_labels(majors, start, end, tick_direction, style, dpi)
+    } else {
+        Vec::new()
+    };
+
     // Major ticks + labels.
-    for tick in majors {
+    for (i, tick) in majors.iter().enumerate() {
         let (frac, label) = (tick.frac, &tick.label);
         if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
             continue;
@@ -363,30 +630,22 @@ pub(crate) fn draw_linear_axis_at(
         if let Some(tick_brush) = &style.tick_brush {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            stroke_line(scene, &style.tick_stroke, tick_brush, pos, tick_end);
+            stroke_segment_styled(
+                scene,
+                &style.tick_stroke,
+                style.tick_style,
+                tick_brush,
+                pos,
+                tick_end,
+            );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
 
-        if style.draw_labels {
+        if style.draw_labels && label_keep.get(i).copied().unwrap_or(false) {
             // Labels sit on the side the tick extends to, with a
-            // small gap. Distinct from tick direction: if the tick
-            // length is negative (extends inward), labels still go
-            // outward — that's the user-visible side.
-            let outward_tx = if style.tick_length_px < 0.0 { -tx } else { tx };
-            let outward_ty = if style.tick_length_px < 0.0 { -ty } else { ty };
-            let outward_tick_end = if style.tick_length_px < 0.0 {
-                Point::new(
-                    pos.x - style.tick_length_px * tx,
-                    pos.y - style.tick_length_px * ty,
-                )
-            } else {
-                tick_end
-            };
-            let anchor = Point::new(
-                outward_tick_end.x + style.gap_px * outward_tx,
-                outward_tick_end.y + style.gap_px * outward_ty,
-            );
+            // small gap.
+            let (anchor, direction) = label_anchor(pos, tick_direction, style);
             scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
             scene.push_pick_scope(&item);
             draw_axis_label(
@@ -396,10 +655,7 @@ pub(crate) fn draw_linear_axis_at(
                 &style.text_brush,
                 style.text_outline.as_ref(),
                 style.rich.as_ref(),
-                AxisLabelAt {
-                    anchor,
-                    direction: (outward_tx, outward_ty),
-                },
+                AxisLabelAt { anchor, direction },
                 dpi,
             );
             scene.pop_pick_scope();
@@ -462,24 +718,7 @@ pub(crate) fn draw_axis_label(
     let cap_h = run.cap_height();
     let cap_top_offset = baseline - cap_h;
 
-    // Dead-band around the cardinals so near-vertical / near-horizontal
-    // directions don't jitter their alignment quadrant.
-    const CARDINAL_EPS: f64 = 0.05;
-    let (tx, ty) = at.direction;
-    let dir_x = if tx > CARDINAL_EPS {
-        1.0
-    } else if tx < -CARDINAL_EPS {
-        -1.0
-    } else {
-        0.0
-    };
-    let dir_y = if ty > CARDINAL_EPS {
-        1.0
-    } else if ty < -CARDINAL_EPS {
-        -1.0
-    } else {
-        0.0
-    };
+    let (dir_x, dir_y) = snapped_label_dir(at.direction);
 
     // Anchor on the cap-band centre / edges:
     //   dir_y =  0 → cap centre lands on anchor.y
@@ -497,18 +736,6 @@ fn lerp(a: Point, b: Point, t: f64) -> Point {
     Point::new(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y))
 }
 
-fn line_path(p0: Point, p1: Point) -> Path {
-    let mut p = Path::new();
-    p.move_to(p0);
-    p.line_to(p1);
-    p
-}
-
-fn stroke_line(scene: &mut dyn SceneBuilder, stroke: &Stroke, brush: &Brush, p0: Point, p1: Point) {
-    let path = line_path(p0, p1);
-    scene.stroke(stroke, Affine::IDENTITY, brush, None, &path, PickId::Skip);
-}
-
 // ─── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -521,7 +748,6 @@ mod tests {
     fn a_dropped_break_leaves_a_gap_rather_than_shifting_later_ticks() {
         use crate::plot::scale;
         use crate::scales::value::Value;
-        use crate::scales::Locale;
 
         // Breaks 1 and 3 are unmappable on a continuous scale, so the rail
         // draws three ticks out of five.
@@ -533,7 +759,7 @@ mod tests {
             Value::Number(1.0),
         ]);
         let breaks = sc.breaks(5);
-        let ticks = axis_ticks(&breaks, &sc, &Locale::default());
+        let ticks = axis_ticks(&breaks, &sc);
 
         assert_eq!(ticks.len(), 3);
         // The survivors report where they sit in `breaks`, not where they
@@ -544,10 +770,7 @@ mod tests {
         );
         // And each index really does address the break it came from.
         for t in &ticks {
-            assert_eq!(
-                sc.format(&breaks[t.break_index], &Locale::default()),
-                t.label
-            );
+            assert_eq!(sc.format(&breaks[t.break_index]), t.label);
         }
     }
 
@@ -707,5 +930,314 @@ mod tests {
                 anchor.x
             );
         }
+    }
+
+    // ── overlap culling ──
+
+    fn axis_box(cx: f64, cy: f64, hw: f64, hh: f64) -> LabelBox {
+        LabelBox {
+            cx,
+            cy,
+            hw,
+            hh,
+            cos: 1.0,
+            sin: 0.0,
+        }
+    }
+
+    fn rotated_box(cx: f64, cy: f64, hw: f64, hh: f64, deg: f64) -> LabelBox {
+        let rad = deg.to_radians();
+        LabelBox {
+            cx,
+            cy,
+            hw,
+            hh,
+            cos: rad.cos(),
+            sin: rad.sin(),
+        }
+    }
+
+    #[test]
+    fn axis_aligned_boxes_overlap_only_when_they_touch() {
+        let a = axis_box(0.0, 0.0, 1.0, 0.5);
+        assert!(a.overlaps(&axis_box(1.5, 0.0, 1.0, 0.5)));
+        assert!(!a.overlaps(&axis_box(3.0, 0.0, 1.0, 0.5)));
+        assert!(!a.overlaps(&axis_box(0.0, 2.0, 5.0, 0.5)));
+    }
+
+    #[test]
+    fn rotated_boxes_are_not_judged_by_their_bounding_boxes() {
+        // Long thin labels at 45°: the axis-aligned bounding boxes
+        // overlap well before the labels do, and keep overlapping
+        // after the labels have separated along the text axis.
+        let a = rotated_box(0.0, 0.0, 4.0, 0.5, 45.0);
+        let near = rotated_box(2.2, 2.2, 4.0, 0.5, 45.0);
+        let far = rotated_box(6.0, 6.0, 4.0, 0.5, 45.0);
+        assert!(a.overlaps(&near), "centres 3.1 apart along the text axis");
+        assert!(
+            !a.overlaps(&far),
+            "centres 8.5 apart along the text axis — the AABB still overlaps"
+        );
+    }
+
+    #[test]
+    fn bisection_keeps_an_even_subset() {
+        // Five labels, each wide enough to overlap its neighbour but
+        // not its next-neighbour: the even subset survives.
+        let boxes: Vec<_> = (0..5)
+            .map(|i| axis_box(i as f64 * 10.0, 0.0, 6.0, 1.0))
+            .collect();
+        let fracs: Vec<_> = (0..5).map(|i| i as f64 / 4.0).collect();
+        let keep = bisect_keep(&boxes, &fracs);
+        assert_eq!(keep, vec![true, false, true, false, true]);
+    }
+
+    #[test]
+    fn bisection_keeps_terminal_labels_even_when_they_overlap() {
+        let boxes = vec![axis_box(0.0, 0.0, 10.0, 1.0), axis_box(5.0, 0.0, 10.0, 1.0)];
+        let fracs = vec![0.0, 1.0];
+        assert_eq!(bisect_keep(&boxes, &fracs), vec![true, true]);
+    }
+
+    #[test]
+    fn bisection_prefers_the_spatial_midpoint_over_the_index_midpoint() {
+        // Breaks bunched at the left end: the first interior try is
+        // the break nearest the gap's spatial midpoint (frac 0.5),
+        // not the middle index.
+        let fracs = vec![0.0, 0.1, 0.2, 0.5, 1.0];
+        let boxes: Vec<_> = fracs
+            .iter()
+            .map(|f| axis_box(f * 100.0, 0.0, 1.0, 1.0))
+            .collect();
+        let keep = bisect_keep(&boxes, &fracs);
+        assert!(
+            keep[3],
+            "the label at frac 0.5 is the gap's spatial midpoint"
+        );
+        assert!(keep.iter().all(|&k| k), "nothing overlaps, so all fit");
+    }
+
+    #[test]
+    fn bisection_drops_a_gap_whose_midpoint_fails() {
+        // The midpoint of (0, 1) overlaps the terminal at 0, so the
+        // whole gap is dropped even though no other label exists.
+        let boxes = vec![
+            axis_box(0.0, 0.0, 10.0, 1.0),
+            axis_box(9.0, 0.0, 1.0, 1.0),
+            axis_box(100.0, 0.0, 1.0, 1.0),
+        ];
+        let fracs = vec![0.0, 0.09, 1.0];
+        assert_eq!(bisect_keep(&boxes, &fracs), vec![true, false, true]);
+    }
+
+    /// An axis style resolved from the default theme, the way a
+    /// Bottom x-axis sees it.
+    fn chrome_style() -> (crate::plot::theme::Theme, AxisChromeStyle) {
+        let theme = crate::plot::theme::Theme::default();
+        let resolved = theme.resolved_axis(0, 0);
+        let style = AxisChromeStyle::from_resolved(
+            &resolved,
+            &theme,
+            DPI,
+            crate::plot::chrome::root_text_pt(&theme),
+            &crate::image_registry::no_images(),
+        );
+        (theme, style)
+    }
+
+    fn glyph_run_count(scene: &RecordingScene) -> usize {
+        scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::DrawGlyphs(_)))
+            .count()
+    }
+
+    #[test]
+    fn crowded_labels_are_culled_but_their_ticks_still_draw() {
+        let (_theme, style) = chrome_style();
+        let long: String = "label-".repeat(4);
+        let majors: Vec<AxisTick> = (0..8)
+            .map(|i| AxisTick {
+                break_index: i,
+                frac: i as f64 / 7.0,
+                label: format!("{long}{i}"),
+            })
+            .collect();
+        let mut scene = RecordingScene::default();
+        let start = Point::new(0.0, 0.0);
+        let end = Point::new(400.0, 0.0);
+        draw_linear_axis_at(
+            &mut scene,
+            start,
+            end,
+            (0.0, 1.0),
+            &majors,
+            &[],
+            &style,
+            DPI,
+        );
+        let runs = glyph_run_count(&scene);
+        assert!(
+            runs < majors.len(),
+            "8 labels of ~150px on a 400px rail cannot all fit ({runs} drawn)"
+        );
+        assert!(runs >= 2, "at least the terminal labels survive");
+
+        // Every break keeps its tick mark even when its label drops.
+        let ticks = scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Stroke { .. }))
+            .count();
+        assert_eq!(ticks, majors.len());
+
+        // The terminal labels are among the survivors: some glyph
+        // lands in the leftmost and rightmost label footprints.
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        for op in &scene.ops {
+            if let Op::DrawGlyphs(run) = op {
+                for g in &run.glyphs {
+                    min_x = min_x.min(g.x as f64);
+                    max_x = max_x.max(g.x as f64);
+                }
+            }
+        }
+        assert!(
+            min_x < 10.0,
+            "first label drawn near the rail start ({min_x})"
+        );
+        assert!(
+            max_x > 390.0,
+            "last label drawn near the rail end ({max_x})"
+        );
+    }
+
+    /// Highest (smallest-y) and lowest glyph pen positions across
+    /// every emitted run.
+    fn glyph_y_extent(scene: &RecordingScene) -> (f64, f64) {
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for op in &scene.ops {
+            if let Op::DrawGlyphs(run) = op {
+                for g in &run.glyphs {
+                    min_y = min_y.min(g.y as f64);
+                    max_y = max_y.max(g.y as f64);
+                }
+            }
+        }
+        assert!(min_y.is_finite(), "no glyphs emitted");
+        (min_y, max_y)
+    }
+
+    fn three_tick_axis(style: &AxisChromeStyle) -> RecordingScene {
+        let majors: Vec<AxisTick> = (0..3)
+            .map(|i| AxisTick {
+                break_index: i,
+                frac: i as f64 / 2.0,
+                label: i.to_string(),
+            })
+            .collect();
+        let mut scene = RecordingScene::default();
+        draw_linear_axis_at(
+            &mut scene,
+            Point::new(0.0, 0.0),
+            Point::new(400.0, 0.0),
+            (0.0, 1.0),
+            &majors,
+            &[],
+            style,
+            DPI,
+        );
+        scene
+    }
+
+    /// A Bottom axis's tick direction points down (+y); `Inside`
+    /// labels must land above the baseline, outside ones below it.
+    #[test]
+    fn inside_labels_flip_to_the_other_side_of_the_baseline() {
+        let (_theme, mut style) = chrome_style();
+        let outside = three_tick_axis(&style);
+        let (_, out_max) = glyph_y_extent(&outside);
+        assert!(out_max > 0.0, "outside labels sit below the baseline");
+
+        style.label_location = crate::plot::theme::TitleLocation::Inside;
+        let inside = three_tick_axis(&style);
+        let (_, in_max) = glyph_y_extent(&inside);
+        assert!(
+            in_max < 0.0,
+            "inside labels sit entirely above the baseline ({in_max})"
+        );
+    }
+
+    /// An inward tick (negative length) pushes an inside label rail
+    /// further in by exactly the tick's length.
+    #[test]
+    fn an_inward_tick_pushes_inside_labels_past_its_end() {
+        let (_theme, mut style) = chrome_style();
+        style.label_location = crate::plot::theme::TitleLocation::Inside;
+        style.tick_length_px = 0.0;
+        let flush = three_tick_axis(&style);
+        let (_, flush_max) = glyph_y_extent(&flush);
+
+        style.tick_length_px = -10.0;
+        let ticked = three_tick_axis(&style);
+        let (_, ticked_max) = glyph_y_extent(&ticked);
+
+        assert!(
+            (flush_max - ticked_max - 10.0).abs() < 0.5,
+            "labels moved {}px, expected 10",
+            flush_max - ticked_max
+        );
+    }
+
+    #[test]
+    fn spaced_labels_all_survive() {
+        let (_theme, style) = chrome_style();
+        let majors: Vec<AxisTick> = (0..4)
+            .map(|i| AxisTick {
+                break_index: i,
+                frac: i as f64 / 3.0,
+                label: i.to_string(),
+            })
+            .collect();
+        let mut scene = RecordingScene::default();
+        draw_linear_axis_at(
+            &mut scene,
+            Point::new(0.0, 0.0),
+            Point::new(400.0, 0.0),
+            (0.0, 1.0),
+            &majors,
+            &[],
+            &style,
+            DPI,
+        );
+        assert_eq!(glyph_run_count(&scene), majors.len());
+    }
+
+    #[test]
+    fn themed_grid_dash_pattern_reaches_stroke() {
+        // theme.plot.panel_grid_major with a dashed linetype produces a
+        // non-empty `Stroke::dash_pattern` on the chrome-built stroke,
+        // proving linetype actually wires through to the renderer.
+        use crate::plot::theme::{Length, LengthAnchors, LineElement};
+        use agalma::style::LinetypeStep;
+        use std::sync::Arc;
+
+        let element = LineElement {
+            linewidth_pt: Some(Length::Abs(1.0)),
+            linetype: Some(Arc::from([LinetypeStep::Dash(4.0), LinetypeStep::Gap(2.0)])),
+            ..LineElement::default()
+        };
+        let stroke = stroke_from_line_element(
+            &element,
+            &LineElement::default(),
+            96.0,
+            LengthAnchors::DEFAULT,
+        );
+        assert!(
+            !stroke.dash_pattern.is_empty(),
+            "dashed LineElement must produce a non-empty stroke dash pattern"
+        );
+        assert_eq!(stroke.dash_pattern.len(), 2);
     }
 }

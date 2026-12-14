@@ -11,20 +11,21 @@
 //! output, an `"x"` column of dates can flow through a continuous scale
 //! to a `[0, 1]` panel fraction, etc.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::brush::Brush;
 use crate::color::{Color, ColorSpace};
 use crate::geometry::{Affine, Point, Vec2};
 use crate::linetype::{draw_linetype_with_markers, emit_marker_shape};
-use crate::path::Path;
+use crate::path::{FillRule, Path};
 use crate::pick::PickId;
-use crate::plot::scale::Scale;
+use crate::plot::scale::{InputRange, Scale, ScaleTypeKind};
 use crate::plot::value::{LinetypeStep, Value};
 use crate::primitives::PolylineSampler;
 use crate::scene::SceneBuilder;
-use crate::shape::ShapeRegistry;
+use crate::shape::{ShapeKind, ShapeRegistry, ShapeStyle};
 use crate::stroke::{Cap, Join, Stroke};
 
 use super::{Channel, GeomContext};
@@ -85,44 +86,173 @@ pub(crate) fn offset_px(ch: Option<&Channel>, scale: Option<&Scale>, row: usize,
 /// (numeric or temporal); other variants return `NaN` so the caller
 /// skips the row. Without a scale, the band offset is ignored — "band"
 /// is a scale-defined concept.
-pub(crate) fn resolve_position(raw: Value, scale: Option<&Scale>, band_offset: f64) -> f64 {
+pub(crate) fn resolve_position(raw: &Value, scale: Option<&Scale>, band_offset: f64) -> f64 {
     let mapped = match scale {
-        Some(s) => s.map_with_offset(&raw, band_offset),
-        None => raw,
+        Some(s) => s.map_with_offset(raw, band_offset),
+        None => return raw.as_number().unwrap_or(f64::NAN),
     };
     mapped.as_number().unwrap_or(f64::NAN)
+}
+
+/// A position scale prepared once per draw, so the per-row map skips
+/// work that depends only on the scale. A continuous or temporal
+/// scale's map transforms the two fixed domain endpoints on every
+/// call; here they are transformed once up front, leaving one forward
+/// transform (the row's own value) per row. Every other scale family
+/// delegates to [`resolve_position`] unchanged, as does a continuous
+/// scale with an output range set (its interpolation is not a plain
+/// fraction).
+pub(crate) struct PositionMap<'a> {
+    scale: Option<&'a Scale>,
+    /// Transformed `(domain_min, domain_max)` when the fast path
+    /// applies; `None` → delegate.
+    endpoints: Option<(f64, f64)>,
+}
+
+impl<'a> PositionMap<'a> {
+    /// Prepare `scale` for per-row mapping. Costs two transform
+    /// evaluations for a continuous scale, nothing otherwise.
+    pub(crate) fn new(scale: Option<&'a Scale>) -> Self {
+        let endpoints = match scale {
+            Some(s)
+                if matches!(
+                    s.scale_type_kind(),
+                    ScaleTypeKind::Continuous | ScaleTypeKind::Temporal(_)
+                ) && s.output_range().is_none() =>
+            {
+                match s.input_range() {
+                    Some(InputRange::Continuous { min, max }) => {
+                        Some((s.transform().forward(*min), s.transform().forward(*max)))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        Self { scale, endpoints }
+    }
+
+    /// Project a row's raw `Value` to a `[0, 1]` panel fraction — the
+    /// same result as [`resolve_position`]. The band offset is a no-op
+    /// on the fast path: a continuous scale's band width is 0.
+    pub(crate) fn map(&self, raw: &Value, band_offset: f64) -> f64 {
+        let Some(s) = self.scale else {
+            return raw.as_number().unwrap_or(f64::NAN);
+        };
+        if let Some((dmin_t, dmax_t)) = self.endpoints {
+            let Some(v) = raw.as_number() else {
+                return f64::NAN;
+            };
+            let v_t = s.transform().forward(v);
+            let t = if dmax_t == dmin_t {
+                0.0
+            } else {
+                (v_t - dmin_t) / (dmax_t - dmin_t)
+            };
+            return s.direction().apply_fraction(t);
+        }
+        s.map_with_offset(raw, band_offset)
+            .as_number()
+            .unwrap_or(f64::NAN)
+    }
+}
+
+/// True when the channel can resolve to different values across rows —
+/// i.e. it is data-driven. Constant and unset channels are
+/// loop-invariant, so a draw loop can resolve them once up front (at
+/// row 0) instead of per row.
+pub(crate) fn channel_varies_per_row(channel: Option<&Channel>) -> bool {
+    matches!(channel, Some(Channel::Data(_) | Channel::RawData(_)))
 }
 
 /// Read the raw `Value` at row `i` from a channel and run it through an
 /// optional scale. Returns `None` if `channel` itself is `None` (channel
 /// unset) — distinct from the scale producing `Value::Null`.
 ///
+/// Constant channels lend their stored value rather than cloning it, so
+/// resolving an unscaled constant is allocation-free; data columns and
+/// scale-mapped values arrive owned.
+///
 /// `Channel::Raw*` variants bypass the scale: the wrapped value flows
 /// through as-is, regardless of whether a scale is bound to the
 /// channel name. This lets callers draw with pre-computed output-unit
 /// values (panel fractions, colors, pt sizes) on a plot whose
 /// channels otherwise use scales.
-fn resolve_value(channel: Option<&Channel>, scale: Option<&Scale>, i: usize) -> Option<Value> {
+fn resolve_value<'a>(
+    channel: Option<&'a Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<Cow<'a, Value>> {
     let (raw, bypass_scale) = match channel? {
-        Channel::Constant(v) => (v.clone(), false),
-        Channel::Data(col) => (col.get(i), false),
-        Channel::RawConstant(v) => (v.clone(), true),
-        Channel::RawData(col) => (col.get(i), true),
+        Channel::Constant(v) => (Cow::Borrowed(v), false),
+        Channel::Data(col) => (Cow::Owned(col.get(i)), false),
+        Channel::RawConstant(v) => (Cow::Borrowed(v), true),
+        Channel::RawData(col) => (Cow::Owned(col.get(i)), true),
     };
     Some(match (bypass_scale, scale) {
         (true, _) | (false, None) => raw,
-        (false, Some(s)) => s.map(&raw),
+        (false, Some(s)) => Cow::Owned(s.map(&raw)),
     })
 }
 
 /// Resolve a color channel. Returns `None` when unset or when the
-/// resolved value isn't a color. Used for `"fill"` / `"stroke"`.
+/// resolved value isn't a color — a [`Value::Contrast`] included, so
+/// on a geom without a backdrop it drops to the theme fallback. Geoms
+/// that know what sits behind their marks use
+/// [`resolve_color_choice`] instead. Used for `"fill"` / `"stroke"`.
 pub(crate) fn resolve_color_channel(
     channel: Option<&Channel>,
     scale: Option<&Scale>,
     i: usize,
 ) -> Option<Color> {
     resolve_value(channel, scale, i)?.as_color()
+}
+
+/// A resolved color channel's offer: one concrete color, or a choice
+/// between two that the backdrop settles. A [`Value::Contrast`] — raw
+/// channels only; a scale never outputs one — surfaces as
+/// [`Self::Choice`], everything else resolves exactly as
+/// [`resolve_color_channel`] reports it.
+pub(crate) enum ResolvedColor {
+    /// A concrete color, ready to paint.
+    Concrete(Color),
+    /// Two candidates; [`Self::pick`] chooses the one contrasting more
+    /// strongly with the given backdrop.
+    Choice(Color, Color),
+}
+
+impl ResolvedColor {
+    /// The concrete color, picking by backdrop when the channel
+    /// offered a choice. `bg = None` takes the first candidate — the
+    /// documented fallback for a choice whose consumer has no backdrop
+    /// to measure against.
+    pub(crate) fn pick(self, bg: Option<Color>) -> Color {
+        match self {
+            ResolvedColor::Concrete(c) => c,
+            ResolvedColor::Choice(a, b) => match bg {
+                Some(bg) => crate::color::best_contrast(bg, a, b),
+                None => a,
+            },
+        }
+    }
+}
+
+/// Resolve a color channel to a [`ResolvedColor`], surfacing a
+/// [`Value::Contrast`] as a backdrop-dependent choice. Returns `None`
+/// when unset or when the resolved value is neither a color nor a
+/// well-formed choice (both candidates colors).
+pub(crate) fn resolve_color_choice(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<ResolvedColor> {
+    let value = resolve_value(channel, scale, i)?;
+    if let Some(c) = value.as_color() {
+        return Some(ResolvedColor::Concrete(c));
+    }
+    value
+        .as_color_choice()
+        .map(|(a, b)| ResolvedColor::Choice(a, b))
 }
 
 /// The space a color channel's gradient interpolates through: the bound
@@ -136,18 +266,105 @@ pub(crate) fn channel_color_space(scale: Option<&Scale>) -> ColorSpace {
 }
 
 /// Like [`resolve_color_channel`] but falls back to a theme-provided
-/// default when the channel resolves to `None`. The fallback is an
-/// `Option<&ThemeColor>` so the geom can pass
-/// `ctx.theme.geom.<geom>.fill.as_ref()` directly — `None` keeps the
-/// pre-theme "channel-or-nothing" semantic.
+/// default when the channel resolves to `None`. The fallback arrives
+/// pre-resolved — the theme colour is loop-invariant, so callers
+/// resolve `ThemeColor` against the palette once before the row loop
+/// rather than on every row with an unbound channel.
 pub(crate) fn resolve_color_channel_or_theme(
     channel: Option<&Channel>,
     scale: Option<&Scale>,
     i: usize,
-    theme_default: Option<&crate::plot::theme::ThemeColor>,
-    palette: &crate::plot::theme::Palette,
+    theme_default: Option<Color>,
 ) -> Option<Color> {
-    resolve_color_channel(channel, scale, i).or_else(|| theme_default.map(|tc| tc.resolve(palette)))
+    resolve_color_channel(channel, scale, i).or(theme_default)
+}
+
+/// Resolve a fill channel to a brush. A color becomes a solid brush; a
+/// [`Value::Brush`] passes through unchanged. Returns `None` when unset
+/// or when the resolved value is neither — the same contract as
+/// [`resolve_color_channel`], with a wider output type.
+pub(crate) fn resolve_brush_channel(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<Brush> {
+    match &*resolve_value(channel, scale, i)? {
+        Value::Color(c) => Some(Brush::Solid(*c)),
+        Value::Brush(b) => Some((**b).clone()),
+        _ => None,
+    }
+}
+
+/// Like [`resolve_brush_channel`] but falls back to a theme-provided
+/// solid when the channel resolves to `None`. See
+/// [`resolve_color_channel_or_theme`] for why the theme colour arrives
+/// pre-resolved.
+pub(crate) fn resolve_brush_channel_or_theme(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+    theme_default: Option<Color>,
+) -> Option<Brush> {
+    resolve_brush_channel(channel, scale, i).or_else(|| theme_default.map(Brush::Solid))
+}
+
+/// Replace a brush's alpha with `alpha` — the `fill_opacity` companion
+/// applied to a brush fill. Solid: the color's alpha; gradient: every
+/// stop's alpha; image: the sampler's multiplier; pattern: every
+/// element's `Fixed` paint, recursively (roles bind later, to paints
+/// that carry their own alpha).
+pub(crate) fn brush_override_alpha(brush: Option<Brush>, alpha: Option<f64>) -> Option<Brush> {
+    fn override_in(b: &Brush, a: f32) -> Brush {
+        use crate::brush::PatternElement as El;
+        match b {
+            Brush::Solid(c) => {
+                let [r, g, blue, _] = c.components;
+                Brush::Solid(Color::new([r, g, blue, a]))
+            }
+            Brush::Gradient(g) => {
+                let mut g = g.clone();
+                for stop in g.stops.iter_mut() {
+                    stop.color.components[3] = a;
+                }
+                Brush::Gradient(g)
+            }
+            Brush::Image(i) => {
+                let mut i = i.clone();
+                i.sampler.alpha = a;
+                Brush::Image(i)
+            }
+            Brush::Pattern(p) => {
+                use crate::brush::PatternPaint;
+                let mut p = (**p).clone();
+                // Roles bind later, to paints that carry their own alpha;
+                // the override reaches `Fixed` paints only.
+                let override_paint = |paint: &mut PatternPaint| {
+                    if let PatternPaint::Fixed(b) = paint {
+                        *b = override_in(b, a);
+                    }
+                };
+                for el in &mut p.elements {
+                    match el {
+                        El::Path { fill, stroke, .. } => {
+                            if let Some(f) = fill {
+                                override_paint(f);
+                            }
+                            if let Some(s) = stroke {
+                                override_paint(&mut s.1);
+                            }
+                        }
+                        El::Shape { paint, .. } | El::Text { paint, .. } => {
+                            override_paint(paint);
+                        }
+                    }
+                }
+                Brush::Pattern(std::sync::Arc::new(p))
+            }
+        }
+    }
+    let b = brush?;
+    let Some(a) = alpha else { return Some(b) };
+    Some(override_in(&b, a as f32))
 }
 
 /// Resolve an optional numeric channel. Returns `None` when the channel
@@ -182,7 +399,7 @@ pub(crate) fn channel_varies_across(
     for &i in rows {
         let v = resolve_value(Some(channel), scale, i);
         match (&first, &v) {
-            (None, Some(_)) => first = v,
+            (None, Some(v)) => first = Some(v.clone().into_owned()),
             (Some(a), Some(b)) if !a.key_eq(b) => return true,
             _ => {}
         }
@@ -201,6 +418,24 @@ pub(crate) fn resolve_number_channel_or(
     resolve_number_channel(channel, scale, i).unwrap_or(default)
 }
 
+/// Resolve a length channel that accepts an absolute point size or a
+/// factor of `base` (`Value::Relative`, e.g. `.set("bg_padding",
+/// rel(0.8))`). What `base` is — a resolved font size, a linewidth —
+/// is defined by the consuming channel's docs. Absolute numbers and
+/// the fallback are plain pt; a relative value multiplies `base`.
+pub(crate) fn resolve_len_channel_or(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+    base: f64,
+    default: f64,
+) -> f64 {
+    match resolve_value(channel, scale, i).as_deref() {
+        Some(Value::Relative(f)) => base * f,
+        other => other.and_then(Value::as_number).unwrap_or(default),
+    }
+}
+
 /// Resolve a boolean channel with a fallback default. Reads
 /// `Value::Bool`; any other resolved value (including numeric)
 /// falls back to `default` rather than coercing — keeps the channel
@@ -212,9 +447,26 @@ pub(crate) fn resolve_bool_channel_or(
     i: usize,
     default: bool,
 ) -> bool {
-    match resolve_value(channel, scale, i) {
-        Some(Value::Bool(b)) => b,
+    match resolve_value(channel, scale, i).as_deref() {
+        Some(Value::Bool(b)) => *b,
         _ => default,
+    }
+}
+
+/// Resolve an `"italic"`-style channel: `Value::Bool`, or the
+/// conventional `"italic"` / `"oblique"` / `"normal"` strings. `None`
+/// when the channel is unbound or resolves to something else — the
+/// caller falls back to the theme's font spec rather than to upright,
+/// so an unbound channel inherits a themed slant.
+pub(crate) fn resolve_bool_or_italic_string(
+    channel: Option<&Channel>,
+    scale: Option<&Scale>,
+    i: usize,
+) -> Option<bool> {
+    match resolve_value(channel, scale, i).as_deref() {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => Some(matches!(&**s, "italic" | "oblique")),
+        _ => None,
     }
 }
 
@@ -232,32 +484,44 @@ pub(crate) fn resolve_angle_channel(
 
 /// Resolve a linetype channel to a `LinetypeStep` pattern. Falls back
 /// to solid (empty array) when the channel is unset or the resolved
-/// value isn't a `Value::Linetype`.
+/// value isn't a `Value::Linetype`. The solid fallback is a shared
+/// allocation, so an unbound linetype channel costs an `Arc` clone per
+/// row rather than a fresh empty array.
 pub(crate) fn resolve_linetype_channel(
     channel: Option<&Channel>,
     scale: Option<&Scale>,
     i: usize,
 ) -> Arc<[LinetypeStep]> {
-    match resolve_value(channel, scale, i) {
-        Some(Value::Linetype(p)) => p,
-        _ => Arc::from(Vec::<LinetypeStep>::new()),
+    /// The shared solid (empty) pattern.
+    static SOLID: OnceLock<Arc<[LinetypeStep]>> = OnceLock::new();
+    match resolve_value(channel, scale, i).as_deref() {
+        Some(Value::Linetype(p)) => p.clone(),
+        _ => SOLID
+            .get_or_init(|| Arc::from(Vec::<LinetypeStep>::new()))
+            .clone(),
     }
 }
 
 /// Resolve a string channel with a fallback default. Used by
-/// shape-name lookups; returns a freshly-allocated `String` for
-/// matched names. The fallback accepts any `&str` so callers can
-/// pass either a `'static` literal or a runtime-owned string
-/// (e.g. `&theme.geom.point.shape`).
-pub(crate) fn resolve_str_channel_or(
-    channel: Option<&Channel>,
+/// shape-name lookups. Borrows whenever possible — a constant channel
+/// or the fallback costs no allocation; only a data-driven string
+/// column allocates, since its values arrive owned.
+pub(crate) fn resolve_str_channel_or<'a>(
+    channel: Option<&'a Channel>,
     scale: Option<&Scale>,
     i: usize,
-    default: &str,
-) -> String {
-    match resolve_value(channel, scale, i).and_then(|v| v.as_str().map(str::to_owned)) {
-        Some(s) => s,
-        None => default.to_string(),
+    default: &'a str,
+) -> Cow<'a, str> {
+    match resolve_value(channel, scale, i) {
+        Some(Cow::Borrowed(v)) => match v.as_str() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Borrowed(default),
+        },
+        Some(Cow::Owned(v)) => match v.as_str() {
+            Some(s) => Cow::Owned(s.to_owned()),
+            None => Cow::Borrowed(default),
+        },
+        None => Cow::Borrowed(default),
     }
 }
 
@@ -338,21 +602,18 @@ pub(crate) fn resolve_join_channel(
 
 /// Build a kurbo [`Stroke`] from the resolved per-mark channels.
 ///
-/// `pattern` is the resolved `LinetypeStep` slice. When the pattern
-/// contains [`LinetypeStep::Marker`] entries, the markers are silently
-/// treated as `Gap(linewidth_pt)` here — LineGeom is the only geom
+/// `pattern` is the resolved `LinetypeStep` slice, in line-width
+/// units: each `Dash` / `Gap` length multiplies `width_px`. When the
+/// pattern contains [`LinetypeStep::Marker`] entries, the markers are
+/// silently treated as `Gap(1.0)` here — LineGeom is the only geom
 /// that **also** stamps the marker shapes; other stroked geoms use
 /// the dashing portion only via this helper. Empty pattern → solid.
-///
-/// `linewidth_pt` is used both for the stroke width (after pt→px
-/// conversion) and as the arc-length contribution per `Marker` step.
 pub(crate) fn build_stroke_for_pattern(
     width_px: f64,
     cap: Cap,
     join: Join,
     pattern: &[LinetypeStep],
     offset_pt: f64,
-    linewidth_pt: f64,
     dpi: f64,
 ) -> Stroke {
     let mut s = Stroke::new(width_px).with_caps(cap).with_join(join);
@@ -360,8 +621,8 @@ pub(crate) fn build_stroke_for_pattern(
         let pattern_px: Vec<f64> = pattern
             .iter()
             .map(|step| match step {
-                LinetypeStep::Dash(p) | LinetypeStep::Gap(p) => pt_to_px(*p, dpi),
-                LinetypeStep::Marker(_) => pt_to_px(linewidth_pt, dpi),
+                LinetypeStep::Dash(p) | LinetypeStep::Gap(p) => *p * width_px,
+                LinetypeStep::Marker(_) => width_px,
             })
             .collect();
         let offset_px = pt_to_px(offset_pt, dpi);
@@ -441,6 +702,65 @@ pub(crate) fn apply_per_row_offsets(
     }
 }
 
+/// Bracket a lap position `u ∈ [0, n]` between control rows,
+/// wrapping: the lap-closing sample at exactly `u = n` lands on row
+/// 0, and a sample in the final segment brackets the last control
+/// row and row 0. Returns `(lo, hi, t)` — indices into the control
+/// rows and the lerp fraction between them.
+pub(crate) fn bracket_wrapped(u: f64, n_rows: usize) -> (usize, usize, f64) {
+    debug_assert!(n_rows > 0);
+    let u_wrapped = u.rem_euclid(n_rows as f64);
+    let lo = u_wrapped.floor() as usize % n_rows;
+    let hi = (lo + 1) % n_rows;
+    let t = u_wrapped - u_wrapped.floor();
+    (lo, hi, t)
+}
+
+/// The closed-ring counterpart of [`apply_per_row_offsets`]: sample
+/// parameters run one lap, `u ∈ [0, n]`, and the bracketing rows wrap
+/// — a sample in the final segment lerps from the last control row
+/// back to row 0.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_per_row_offsets_wrapped(
+    samples: &mut [Point],
+    us: &[f64],
+    row_for_ctrl: &[usize],
+    x_offset_ch: Option<&Channel>,
+    x_offset_scale: Option<&Scale>,
+    y_offset_ch: Option<&Channel>,
+    y_offset_scale: Option<&Scale>,
+    dpi: f64,
+) {
+    if x_offset_ch.is_none() && y_offset_ch.is_none() {
+        return;
+    }
+    let n_rows = row_for_ctrl.len();
+    if n_rows == 0 {
+        return;
+    }
+    let row_x = |row: usize| -> f64 {
+        resolve_number_channel(x_offset_ch, x_offset_scale, row).unwrap_or(0.0)
+    };
+    let row_y = |row: usize| -> f64 {
+        resolve_number_channel(y_offset_ch, y_offset_scale, row).unwrap_or(0.0)
+    };
+    for (idx, &u) in us.iter().enumerate().take(samples.len()) {
+        let (lo, hi, t) = bracket_wrapped(u, n_rows);
+        let dx_pt = {
+            let a = row_x(row_for_ctrl[lo]);
+            let b = row_x(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        let dy_pt = {
+            let a = row_y(row_for_ctrl[lo]);
+            let b = row_y(row_for_ctrl[hi]);
+            a + t * (b - a)
+        };
+        samples[idx].x += pt_to_px(dx_pt, dpi);
+        samples[idx].y -= pt_to_px(dy_pt, dpi);
+    }
+}
+
 /// Look up the band width (in `[0, 1]` panel fraction) for `raw` on
 /// `scale`. Continuous scales return 0 (no bands → no contribution).
 /// Discrete / Ordinal / Binned return the band width at the value.
@@ -509,10 +829,9 @@ pub(crate) fn draw_stroke_with_linetype(
     stroke_color: Color,
     marker_fill: Color,
     linewidth_px: f64,
-    linewidth_pt: f64,
     cap: Cap,
     join: Join,
-    dash_pattern_pt: &[LinetypeStep],
+    dash_pattern: &[LinetypeStep],
     dash_offset_pt: f64,
     xform: Affine,
     pick: PickId,
@@ -523,16 +842,9 @@ pub(crate) fn draw_stroke_with_linetype(
     if !linewidth_px.is_finite() || linewidth_px <= 0.0 {
         return;
     }
-    if super::linetype::is_marker_free(dash_pattern_pt) {
-        let stroke_spec = build_stroke_for_pattern(
-            linewidth_px,
-            cap,
-            join,
-            dash_pattern_pt,
-            dash_offset_pt,
-            linewidth_pt,
-            dpi,
-        );
+    if super::linetype::is_marker_free(dash_pattern) {
+        let stroke_spec =
+            build_stroke_for_pattern(linewidth_px, cap, join, dash_pattern, dash_offset_pt, dpi);
         scene.stroke(
             &stroke_spec,
             xform,
@@ -553,7 +865,7 @@ pub(crate) fn draw_stroke_with_linetype(
     draw_linetype_with_markers(
         scene,
         &samplers,
-        dash_pattern_pt,
+        dash_pattern,
         dash_offset_px,
         linewidth_px,
         marker_fill,
@@ -566,6 +878,235 @@ pub(crate) fn draw_stroke_with_linetype(
         pick,
         /* distribute */ closed,
     );
+}
+
+// ─── Vertex markers ──────────────────────────────────────────────────────────
+
+/// Channel handles for the per-vertex marker surface (`vertex_marker`
+/// and its companions), shared by the multi-vertex geoms.
+#[derive(Clone, Copy)]
+pub(crate) struct VertexMarkerChannels<'a> {
+    /// Shape name stamped at a vertex; empty disables that vertex.
+    pub name: Option<&'a Channel>,
+    /// Marker size in pt (or `rel(f)` of the vertex's linewidth).
+    pub size: Option<&'a Channel>,
+    /// Marker interior colour; falls back to the vertex's stroke colour.
+    pub fill: Option<&'a Channel>,
+    /// Marker outline colour; falls back to the vertex's stroke colour.
+    pub stroke: Option<&'a Channel>,
+    /// Arc-length trim radius around the vertex in pt.
+    pub buffer: Option<&'a Channel>,
+}
+
+impl<'a> VertexMarkerChannels<'a> {
+    /// Look up the five vertex-marker channels by name.
+    pub(crate) fn from_map(channels: &'a std::collections::HashMap<String, Channel>) -> Self {
+        VertexMarkerChannels {
+            name: channels.get("vertex_marker"),
+            size: channels.get("vertex_marker_size"),
+            fill: channels.get("vertex_marker_fill"),
+            stroke: channels.get("vertex_marker_stroke"),
+            buffer: channels.get("vertex_marker_buffer"),
+        }
+    }
+
+    /// Whether the `vertex_marker` channel is bound at all — the cheap
+    /// check geoms use to skip all per-vertex marker work.
+    pub(crate) fn is_bound(&self) -> bool {
+        self.name.is_some()
+    }
+}
+
+/// Scale references for the vertex-marker surface, mirroring
+/// [`VertexMarkerChannels`].
+#[derive(Clone, Copy)]
+pub(crate) struct VertexMarkerScales<'a> {
+    /// Scale for `vertex_marker`.
+    pub name: Option<&'a Scale>,
+    /// Scale for `vertex_marker_size`.
+    pub size: Option<&'a Scale>,
+    /// Scale for `vertex_marker_fill`.
+    pub fill: Option<&'a Scale>,
+    /// Scale for `vertex_marker_stroke`.
+    pub stroke: Option<&'a Scale>,
+    /// Scale for `vertex_marker_buffer`.
+    pub buffer: Option<&'a Scale>,
+}
+
+impl<'a> VertexMarkerScales<'a> {
+    /// Look up the five vertex-marker scales by channel name.
+    pub(crate) fn from_ctx(ctx: &'a GeomContext<'_>) -> Self {
+        VertexMarkerScales {
+            name: ctx.scale_for("vertex_marker"),
+            size: ctx.scale_for("vertex_marker_size"),
+            fill: ctx.scale_for("vertex_marker_fill"),
+            stroke: ctx.scale_for("vertex_marker_stroke"),
+            buffer: ctx.scale_for("vertex_marker_buffer"),
+        }
+    }
+}
+
+/// A resolved vertex marker for one source row.
+#[derive(Clone)]
+pub(crate) struct VertexMarkerSpec {
+    /// Shape name registered in the [`ShapeRegistry`].
+    pub name: String,
+    /// Marker size in pt.
+    pub size_pt: f64,
+    /// Marker interior colour (the vertex's stroke colour when the fill
+    /// channel is unset).
+    pub fill: Color,
+    /// Marker outline colour (the vertex's stroke colour when the
+    /// `vertex_marker_stroke` channel is unset).
+    pub stroke: Color,
+    /// Arc-length trim radius around the vertex in pt. Zero when both
+    /// the buffer channel and the marker's own forward extent are zero.
+    pub buffer_pt: f64,
+    /// Linewidth in pt the marker's outline width follows (the vertex's
+    /// own in ribbon mode, the mark's otherwise).
+    pub linewidth_pt: f64,
+}
+
+/// Resolve one source row's vertex marker. Returns `None` when the
+/// `vertex_marker` channel is unset or resolves to an empty name at
+/// this row. `linewidth_pt` / `stroke_color` are the vertex's own
+/// resolved values (per-row in ribbon mode, per-mark otherwise): the
+/// size default and outline width follow the former, the fill and
+/// outline colour the latter. A zero / unset `vertex_marker_buffer`
+/// is clearance added on top of the marker's own extent, mirroring
+/// the endpoint markers' additive auto-clip.
+pub(crate) fn resolve_vertex_marker(
+    ch: &VertexMarkerChannels<'_>,
+    sc: &VertexMarkerScales<'_>,
+    row: usize,
+    linewidth_pt: f64,
+    stroke_color: Color,
+    shapes: &ShapeRegistry,
+) -> Option<VertexMarkerSpec> {
+    let name = resolve_str_channel_or(ch.name, sc.name, row, "").into_owned();
+    if name.is_empty() {
+        return None;
+    }
+    let size_pt = resolve_len_channel_or(ch.size, sc.size, row, linewidth_pt, 3.0 * linewidth_pt);
+    let buffer_pt = {
+        // The user's buffer is clearance *beyond* the marker's own
+        // extent — the additive rule `clip_start_radius` follows for
+        // endpoint markers. A vertex marker is centred on its vertex,
+        // so its extent is the shape's largest half-extent — the
+        // centre-based analogue of the endpoint markers' anchor-based
+        // auto-clip.
+        let auto = shapes
+            .get(&name)
+            .map(|shape| {
+                let bbox = shape.bounding_box();
+                let half_w = (bbox.x1 - bbox.x0) * 0.5;
+                let half_h = (bbox.y1 - bbox.y0) * 0.5;
+                half_w.max(half_h).max(0.0) * size_pt
+            })
+            .unwrap_or(0.0);
+        resolve_number_channel_or(ch.buffer, sc.buffer, row, 0.0) + auto
+    };
+    Some(VertexMarkerSpec {
+        name,
+        size_pt,
+        fill: resolve_color_channel(ch.fill, sc.fill, row).unwrap_or(stroke_color),
+        stroke: resolve_color_channel(ch.stroke, sc.stroke, row).unwrap_or(stroke_color),
+        buffer_pt,
+        linewidth_pt,
+    })
+}
+
+/// Stamp a resolved vertex marker upright at `at`, centred on the
+/// point: the shape's bounding-box centre lands on the vertex, unlike
+/// [`emit_endpoint_marker`], which lands the shape's *anchor* — a
+/// tip-oriented reference point — on the curve terminal. The stamp
+/// paints over the curve, outlined at the vertex's linewidth floored
+/// at [`MIN_MARKER_OUTLINE_PT`], and inherits the mark's pick id.
+pub(crate) fn emit_vertex_marker(
+    scene: &mut dyn SceneBuilder,
+    at: Point,
+    spec: &VertexMarkerSpec,
+    xform: Affine,
+    shapes: &ShapeRegistry,
+    dpi: f64,
+    pick: PickId,
+) {
+    let Some(shape) = shapes.get(&spec.name) else {
+        return;
+    };
+    let size_px = pt_to_px(spec.size_pt, dpi);
+    if !(size_px.is_finite() && size_px > 0.0) {
+        return;
+    }
+    let bbox = shape.bounding_box();
+    let center = Vec2::new((bbox.x0 + bbox.x1) * 0.5, (bbox.y0 + bbox.y1) * 0.5);
+    let origin = at.to_vec2() - center * size_px;
+    let local = xform * Affine::translate(origin);
+    let outline_px = endpoint_marker_outline_px(pt_to_px(spec.linewidth_pt, dpi), dpi);
+    match shape.kind() {
+        ShapeKind::Paths { paths, style } => {
+            // Point-style emission, unlike the endpoint / linetype
+            // markers: a fill-style shape gets an outline ring too,
+            // and a fully transparent fill or stroke skips its op —
+            // transparent fill leaves an open (hollow) marker,
+            // transparent stroke a ringless one. The subpaths are
+            // stroked under `Affine::scale(size_px)`, so the width is
+            // divided by the same factor to land at `outline_px` in
+            // output pixels.
+            let xform = local * Affine::scale(size_px);
+            let outline = Stroke::new(outline_px / size_px);
+            for sub in paths {
+                match style {
+                    ShapeStyle::Fill => {
+                        if spec.fill.components[3] > 0.0 {
+                            scene.fill(
+                                FillRule::NonZero,
+                                xform,
+                                &Brush::Solid(spec.fill),
+                                None,
+                                sub,
+                                pick,
+                            );
+                        }
+                        if spec.stroke.components[3] > 0.0 {
+                            scene.stroke(
+                                &outline,
+                                xform,
+                                &Brush::Solid(spec.stroke),
+                                None,
+                                sub,
+                                pick,
+                            );
+                        }
+                    }
+                    ShapeStyle::Stroke => {
+                        if spec.stroke.components[3] > 0.0 {
+                            scene.stroke(
+                                &outline,
+                                xform,
+                                &Brush::Solid(spec.stroke),
+                                None,
+                                sub,
+                                pick,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        ShapeKind::Glyph { .. } => {
+            emit_marker_shape(
+                scene,
+                shape,
+                local,
+                size_px,
+                spec.fill,
+                spec.stroke,
+                outline_px,
+                pick,
+            );
+        }
+    }
 }
 
 /// Minimum outline width for a stamped marker, in pt. A marker's
@@ -729,23 +1270,23 @@ mod tests {
 
     #[test]
     fn resolve_position_without_a_scale_passes_the_raw_number_through() {
-        assert_eq!(resolve_position(Value::Number(0.25), None, 0.0), 0.25);
+        assert_eq!(resolve_position(&Value::Number(0.25), None, 0.0), 0.25);
         // Temporal variants project to their canonical f64.
-        assert_eq!(resolve_position(Value::Date(7), None, 0.0), 7.0);
+        assert_eq!(resolve_position(&Value::Date(7), None, 0.0), 7.0);
     }
 
     #[test]
     fn resolve_position_without_a_scale_ignores_the_band_offset() {
         // "Band" is defined by a scale; with none bound there is nothing
         // for the offset to be a fraction of.
-        assert_eq!(resolve_position(Value::Number(0.25), None, 0.5), 0.25);
+        assert_eq!(resolve_position(&Value::Number(0.25), None, 0.5), 0.25);
     }
 
     #[test]
     fn resolve_position_maps_through_a_bound_scale() {
         let s = scale::continuous(0.0..=10.0);
-        assert_eq!(resolve_position(Value::Number(5.0), Some(&s), 0.0), 0.5);
-        assert_eq!(resolve_position(Value::Number(0.0), Some(&s), 0.0), 0.0);
+        assert_eq!(resolve_position(&Value::Number(5.0), Some(&s), 0.0), 0.5);
+        assert_eq!(resolve_position(&Value::Number(0.0), Some(&s), 0.0), 0.0);
     }
 
     #[test]
@@ -753,21 +1294,61 @@ mod tests {
         let s = scale::discrete([cat("a"), cat("b")]);
         // Band centre of "a" is 0.25 over two bands; a +0.5 band offset
         // walks half a band width (0.5) further along.
-        assert_eq!(resolve_position(cat("a"), Some(&s), 0.0), 0.25);
-        assert_eq!(resolve_position(cat("a"), Some(&s), 0.5), 0.5);
+        assert_eq!(resolve_position(&cat("a"), Some(&s), 0.0), 0.25);
+        assert_eq!(resolve_position(&cat("a"), Some(&s), 0.5), 0.5);
     }
 
     #[test]
     fn resolve_position_is_nan_for_unmappable_input() {
         // No scale, non-numeric value.
-        assert!(resolve_position(cat("nope"), None, 0.0).is_nan());
+        assert!(resolve_position(&cat("nope"), None, 0.0).is_nan());
         // Scale bound, but the value is outside the domain the scale can
         // map (a category absent from a discrete domain maps to Null).
         let s = scale::discrete([cat("a")]);
-        assert!(resolve_position(cat("zzz"), Some(&s), 0.0).is_nan());
+        assert!(resolve_position(&cat("zzz"), Some(&s), 0.0).is_nan());
         // Scale bound, value has no numeric projection.
         let c = scale::continuous(0.0..=1.0);
-        assert!(resolve_position(cat("a"), Some(&c), 0.0).is_nan());
+        assert!(resolve_position(&cat("a"), Some(&c), 0.0).is_nan());
+    }
+
+    // ── PositionMap ────────────────────────────────────────────────
+
+    /// The prepared map must agree with `resolve_position` across the
+    /// scale families: fast-path continuous (identity and transformed,
+    /// both directions), delegating discrete, and no scale at all.
+    #[test]
+    fn position_map_agrees_with_resolve_position() {
+        let cases: Vec<Option<Scale>> = vec![
+            None,
+            Some(scale::continuous(0.0..=10.0)),
+            Some(
+                scale::continuous(1.0..=1000.0)
+                    .with_transform(crate::plot::scale::TransformKind::Log10),
+            ),
+            Some(scale::continuous(0.0..=10.0).with_direction(Direction::Reversed)),
+            Some(scale::discrete([cat("a"), cat("b"), cat("c")])),
+        ];
+        let inputs = [
+            Value::Number(0.0),
+            Value::Number(5.0),
+            Value::Number(10.0),
+            cat("a"),
+            cat("zzz"),
+            Value::Null,
+        ];
+        for s in &cases {
+            let pm = PositionMap::new(s.as_ref());
+            for v in &inputs {
+                for band in [0.0, 0.5] {
+                    let expected = resolve_position(v, s.as_ref(), band);
+                    let got = pm.map(v, band);
+                    assert!(
+                        got == expected || (got.is_nan() && expected.is_nan()),
+                        "{s:?} / {v:?} / band {band}: {got} != {expected}"
+                    );
+                }
+            }
+        }
     }
 
     // ── resolve_color_channel ──────────────────────────────────────
@@ -808,6 +1389,27 @@ mod tests {
         assert_eq!(resolve_number_channel_or(Some(&text), None, 0, 4.5), 4.5);
         let ok = Channel::Data(DataColumn::F64(vec![1.0, 2.0]));
         assert_eq!(resolve_number_channel_or(Some(&ok), None, 1, 4.5), 2.0);
+    }
+
+    #[test]
+    fn resolve_len_channel_or_multiplies_relative_by_base() {
+        // A relative constant multiplies the caller-supplied base.
+        let rel_ch = Channel::Constant(Value::Relative(0.5));
+        assert_eq!(
+            resolve_len_channel_or(Some(&rel_ch), None, 0, 12.0, 3.0),
+            6.0
+        );
+        // Absolute numbers stay absolute — the base is ignored.
+        let abs_ch = Channel::Constant(Value::Number(4.0));
+        assert_eq!(
+            resolve_len_channel_or(Some(&abs_ch), None, 0, 12.0, 3.0),
+            4.0
+        );
+        // Unset channel falls back to the default.
+        assert_eq!(resolve_len_channel_or(None, None, 0, 12.0, 3.0), 3.0);
+        // A per-row relative column resolves per row.
+        let col = Channel::RawData(DataColumn::Relative(vec![1.0, 2.0]));
+        assert_eq!(resolve_len_channel_or(Some(&col), None, 1, 12.0, 3.0), 24.0);
     }
 
     #[test]

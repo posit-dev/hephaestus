@@ -4,7 +4,7 @@
 // is not usable here: `qlmanage -t` prints nothing and writes nothing for this
 // type, and `qlmanage -p` / `-x -p` die with `NSInvalidArgumentException: key
 // cannot be nil` for **any** data-based preview extension — Apple's own
-// included. See CLAUDE.md for the control experiment.
+// included. See AGENTS.md for the control experiment.
 //
 // `QLThumbnailGenerator` goes through a different path and does work, so a
 // real image coming back is evidence that the thumbnail extension was

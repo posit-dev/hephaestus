@@ -34,7 +34,7 @@ path = "src/main.rs"
 # initialization *per file* — a file manager runs one process per thumbnail.
 # Measured at ~130 ms on this machine, which is tolerable and is the strongest
 # argument for the `blend2d` CPU backend the parent crate has a placeholder
-# for. See CLAUDE.md.
+# for. See AGENTS.md.
 hephaestus = { path = "../..", default-features = false, features = [
     "document-read",
     "vello-hybrid",

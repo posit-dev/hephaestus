@@ -11,7 +11,7 @@ use windows::Win32::System::Registry::{
 ///
 /// Class registration goes under `HKEY_CLASSES_ROOT`, which is the convention
 /// `regsvr32` expects; the preview-handler *list* is only read from
-/// `HKEY_LOCAL_MACHINE`. Both need administrator rights — see `CLAUDE.md` for
+/// `HKEY_LOCAL_MACHINE`. Both need administrator rights — see `AGENTS.md` for
 /// the per-user alternative.
 #[derive(Clone, Copy)]
 pub enum Hive {

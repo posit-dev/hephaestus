@@ -6,7 +6,7 @@
 //! once, a preview handler is given an `HWND` and told when its rectangle
 //! changes — so the plot can be re-solved at the new size, which is the whole
 //! point of shipping a document rather than a picture. See
-//! `../hephaestus-quicklook/CLAUDE.md` for why macOS cannot do this.
+//! `../hephaestus-quicklook/AGENTS.md` for why macOS cannot do this.
 //!
 //! Runs in `prevhost.exe` rather than in Explorer, which is what the `AppID`
 //! on the class registration arranges. A crash therefore costs a preview.

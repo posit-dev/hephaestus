@@ -50,7 +50,7 @@ fn the_theme_round_trips_through_json() {
     let doc = fixture_doc(fixture_path());
     let json = doc.theme_json();
     assert!(json.get("palette").is_some());
-    assert!(json.get("axis").is_some());
+    assert!(json["plot"].get("axis").is_some());
     // rich_text serializes like any other field and round-trips untouched.
     assert!(json.get("rich_text").is_some());
 
@@ -64,12 +64,12 @@ fn an_edit_marks_the_document_dirty_and_applies() {
     assert!(!doc.dirty);
 
     let mut theme = doc.base_theme().clone();
-    theme.panel_background = Element::Blank;
+    theme.plot.panel_background = Element::Blank;
     doc.set_base_theme(theme);
 
     assert!(doc.dirty);
     assert_eq!(
-        doc.comp.theme_ref().panel_background,
+        doc.comp.theme_ref().plot.panel_background,
         Element::<hephaestus::plot::theme::RectElement>::Blank
     );
     // An edit invalidates the pick index: it describes geometry the new
@@ -87,7 +87,7 @@ fn a_saved_edit_survives_a_reload() {
 
     let mut doc = fixture_doc(path.clone());
     let mut theme = doc.base_theme().clone();
-    theme.legend_spacing = hephaestus::plot::theme::Length::Abs(42.0);
+    theme.plot.legend_spacing = hephaestus::plot::theme::Length::Abs(42.0);
     doc.set_base_theme(theme);
     doc.save().expect("save writes the copy");
     assert!(!doc.dirty);
@@ -95,7 +95,7 @@ fn a_saved_edit_survives_a_reload() {
     let reread = OpenDoc::open(TabId(2), path.clone(), std::fs::read(&path).unwrap(), false)
         .expect("the saved file reads");
     assert_eq!(
-        reread.base_theme().legend_spacing,
+        reread.base_theme().plot.legend_spacing,
         hephaestus::plot::theme::Length::Abs(42.0)
     );
 
@@ -105,6 +105,14 @@ fn a_saved_edit_survives_a_reload() {
 #[test]
 fn a_click_finds_the_theme_element_under_it() {
     let mut doc = fixture_doc(fixture_path());
+    // The fixture's minimal theme draws no panel background; give it one so
+    // there is a panel to hit.
+    let mut theme = doc.base_theme().clone();
+    theme.plot.panel_background = Element::Set(hephaestus::plot::theme::RectElement {
+        fill: Some(hephaestus::ThemeColor::Paper),
+        ..Default::default()
+    });
+    doc.set_base_theme(theme);
     let (width, height, dpi) = (800u32, 600u32, 96.0);
     record_frame(&mut doc, width, height, dpi);
 
@@ -143,7 +151,7 @@ fn repeated_edits_all_apply() {
     for i in 0..3 {
         // What the sidebar does: take the JSON, edit it, hand it back.
         let mut json = doc.theme_json();
-        json["legend_spacing"] = serde_json::json!({ "Abs": 10.0 + f64::from(i) });
+        json["plot"]["legend_spacing"] = serde_json::json!({ "Abs": 10.0 + f64::from(i) });
         let mut theme: Theme = serde_json::from_value(json).expect("edit decodes");
         theme.rich_text = doc.base_theme().rich_text.clone();
         theme.locale = doc.base_theme().locale.clone();
@@ -151,7 +159,7 @@ fn repeated_edits_all_apply() {
 
         record_frame(&mut doc, 800, 600, 96.0);
         assert_eq!(
-            doc.comp.theme_ref().legend_spacing,
+            doc.comp.theme_ref().plot.legend_spacing,
             hephaestus::plot::theme::Length::Abs(10.0 + f64::from(i)),
             "edit {i} is in the composition's theme"
         );
@@ -210,7 +218,7 @@ fn two_patch_doc() -> (OpenDoc, PathBuf) {
 fn a_patch_scope_edits_one_patches_theme_and_labels() {
     use hephaestus::color::rgb;
     use hephaestus::plot::theme::ThemePart;
-    use hephaestus::style_vocab::Palette;
+    use hephaestus::PalettePart;
 
     let (mut doc, path) = two_patch_doc();
 
@@ -227,11 +235,12 @@ fn a_patch_scope_edits_one_patches_theme_and_labels() {
 
     // An override lands on "a"'s plot only.
     let part = ThemePart {
-        palette: Some(Palette::new(
-            rgb(1.0, 0.0, 0.0),
-            rgb(0.0, 0.0, 0.0),
-            rgb(0.0, 0.0, 1.0),
-        )),
+        palette: Some(PalettePart {
+            paper: Some(rgb(1.0, 0.0, 0.0)),
+            ink: Some(rgb(0.0, 0.0, 0.0)),
+            accent: Some(rgb(0.0, 0.0, 1.0)),
+            ..PalettePart::default()
+        }),
         ..ThemePart::default()
     };
     doc.set_patch_theme("a", Some(part)).unwrap();
@@ -344,7 +353,7 @@ fn a_session_on_a_placeholder_keeps_its_layout_space() {
 
     // Sessions bind only to markdown-drawn slots.
     let mut theme = doc.base_theme().clone();
-    theme.plot_title = Element::Set(hephaestus::plot::theme::TextElement {
+    theme.title = Element::Set(hephaestus::plot::theme::TextElement {
         markdown: Some(true),
         ..Default::default()
     });
@@ -412,7 +421,7 @@ fn typing_ahead_of_the_frame_does_not_crash() {
     use hephaestus_viewer::render::session::LabelOp;
     let (mut doc, path) = two_patch_doc();
     let mut theme = doc.base_theme().clone();
-    theme.plot_title = Element::Set(hephaestus::plot::theme::TextElement {
+    theme.title = Element::Set(hephaestus::plot::theme::TextElement {
         markdown: Some(true),
         ..Default::default()
     });

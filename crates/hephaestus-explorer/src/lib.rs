@@ -14,7 +14,7 @@
 //!
 //! **None of this has been built or run on Windows.** It type-checks against
 //! `x86_64-pc-windows-msvc`, which catches a great deal and proves nothing
-//! about whether Explorer loads it. See `CLAUDE.md` for what to check first.
+//! about whether Explorer loads it. See `AGENTS.md` for what to check first.
 //!
 //! Registration is `regsvr32 hephaestus_explorer.dll`, which calls
 //! [`DllRegisterServer`] below.

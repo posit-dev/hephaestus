@@ -34,17 +34,33 @@ pub(crate) const MAGIC: &[u8; 8] = b"HEPHPLOT";
 
 /// Incremented when a change would make an older reader misread a
 /// document: a renumbered discriminant, a reordered or removed record
-/// field, a new critical chunk. A reader refuses a major it doesn't
-/// know.
-pub(crate) const VERSION_MAJOR: u16 = 2;
+/// field, a new critical chunk. A reader refuses any major but this one.
+///
+/// Major 3 carries tables in the critical `TABL` chunk, `plot` /
+/// `table` sub-theme fields on the `Theme` and `ThemePart` records, and
+/// a `TableRules` record holding one `RegionRules` per region, the
+/// row-group separator included. Alongside those: `LinetypeStep` values
+/// in line-width units, the ancillary `brsh` chunk with the `Brush`
+/// values and columns that index it, and the spacing `BreakTarget`
+/// variants. Theme margins and palette overrides are sparse here:
+/// `TextElement.margin`, `TableCellTheme.padding`, the `TableThemePart`
+/// padding fields and `ThemePart.margin` / `padding` encode as
+/// `MarginPart` (four optional sides), and `ThemePart.palette` encodes
+/// as the additive `PalettePart`.
+pub(crate) const VERSION_MAJOR: u16 = 3;
 
 /// Incremented for additive changes — a trailing field on a record, a
 /// new section at a chunk body's tail, a new ancillary chunk.
 ///
 /// Only the writer names it: a reader accepts any minor, which is what
-/// makes such a change additive.
+/// makes such a change additive. Minor 0 is the layout
+/// [`VERSION_MAJOR`] describes, with nothing added to it.
+///
+/// Minor 1 adds the trailing `filter` field on the three element records
+/// and the `Filter` variant on their clear enums, plus the framed,
+/// skippable filter vocabulary itself (`impls_filter`).
 #[cfg(feature = "document-write")]
-pub(crate) const VERSION_MINOR: u16 = 0;
+pub(crate) const VERSION_MINOR: u16 = 1;
 
 /// Container-level flags. Every bit is reserved; a reader refuses any it
 /// doesn't know, since a set bit means the body is encoded in a way it
@@ -83,6 +99,9 @@ pub(crate) const CHUNK_SCALES: &[u8; 4] = b"SCAL";
 pub(crate) const CHUNK_COMPOSITION: &[u8; 4] = b"COMP";
 /// The plots, with their geoms.
 pub(crate) const CHUNK_PLOTS: &[u8; 4] = b"PLOT";
+/// The tables. Critical: a composition with a table in it rebuilt
+/// without one silently loses content.
+pub(crate) const CHUNK_TABLES: &[u8; 4] = b"TABL";
 
 /// Embedded font files. Ancillary: a document names families, and a
 /// reader with fonts of its own resolves them itself.
@@ -93,6 +112,11 @@ pub(crate) const CHUNK_SHAPES: &[u8; 4] = b"shps";
 /// Embedded raster images, PNG-encoded. Ancillary: pixels are payload,
 /// and a reader without the `png` feature skips them by design.
 pub(crate) const CHUNK_IMAGES: &[u8; 4] = b"imgs";
+/// The interned brush table, referenced from fill channel values.
+/// Ancillary: a document without brush fills writes an empty table,
+/// and a reader that skips the chunk leaves brush references
+/// unresolved — the same degradation a missing image produces.
+pub(crate) const CHUNK_BRUSHES: &[u8; 4] = b"brsh";
 
 /// Whether an unknown chunk with this tag must be refused rather than
 /// skipped. See the module docs.
@@ -112,9 +136,11 @@ const KNOWN_TAGS: &[&[u8; 4]] = &[
     CHUNK_SCALES,
     CHUNK_COMPOSITION,
     CHUNK_PLOTS,
+    CHUNK_TABLES,
     CHUNK_FONTS,
     CHUNK_SHAPES,
     CHUNK_IMAGES,
+    CHUNK_BRUSHES,
 ];
 
 /// One chunk's tag and body, as found in a document.

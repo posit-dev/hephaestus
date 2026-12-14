@@ -15,7 +15,7 @@
 //!
 //! Read by GNOME Files (through gnome-desktop's thumbnail factory) and by
 //! Thunar (through tumbler). **Not** by KDE's Dolphin, which uses its own
-//! C++ KIO plugins — see `CLAUDE.md`.
+//! C++ KIO plugins — see `AGENTS.md`.
 //!
 //! Exits non-zero with a message on stderr when it cannot produce a
 //! thumbnail, which is what tells the factory to fall back to a generic icon

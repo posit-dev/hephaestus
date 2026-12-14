@@ -228,7 +228,7 @@ impl LabelEdits {
             caption: shown(comp.caption_ref(), plot.and_then(Plot::caption_ref)),
             axis_titles: TITLE_SIDES.map(|side| {
                 shown(
-                    comp.axis_title_at(side),
+                    comp.axis_title_ref(side),
                     plot.and_then(|p| p.axis_title_at(side)),
                 )
             }),
@@ -395,7 +395,7 @@ impl LabelEdits {
                 // A plot with no axis on this side couldn't hold the title —
                 // it would vanish rather than move.
                 |c| {
-                    c.axis_title_at(side).is_none()
+                    c.axis_title_ref(side).is_none()
                         && c.single_plot().is_some_and(|plot| {
                             plot.axes().iter().any(|axis| {
                                 matches!(
@@ -924,7 +924,7 @@ impl OpenDoc {
                             )
                         })
                     });
-                    if self.comp.axis_title_at(side).is_none() && plot_has_side {
+                    if self.comp.axis_title_ref(side).is_none() && plot_has_side {
                         if let Some(plot) = self.comp.single_plot_mut() {
                             plot.set_axis_title_placeholder(side, Some(text));
                             continue;

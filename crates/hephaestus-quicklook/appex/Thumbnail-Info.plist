@@ -18,7 +18,7 @@
   <key>CFBundlePackageType</key>
   <string>XPC!</string>
   <!-- Required. Its absence is not diagnosed as a missing key — see the
-       preview bundle's plist and CLAUDE.md. -->
+       preview bundle's plist and AGENTS.md. -->
   <key>CFBundleSupportedPlatforms</key>
   <array>
     <string>MacOSX</string>

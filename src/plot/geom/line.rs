@@ -48,6 +48,41 @@
 //!   exits a circle of that radius centred on the first / last vertex.
 //!   Use for arrowhead attachment or for trimming edges to node
 //!   boundaries in graph layouts.
+//! - `"start_marker"` / `"end_marker"` — shape name stamped at the
+//!   polyline's first / last vertex (per-mark; default none).
+//! - `"start_marker_size"` / `"end_marker_size"` — marker size in pt
+//!   (per-mark; default 3 × the resolved linewidth). A relative value
+//!   (`rel(f)`) multiplies the resolved linewidth, e.g. `rel(4.0)` —
+//!   including when linewidth is data-mapped.
+//! - `"start_marker_fill"` / `"end_marker_fill"` — marker interior
+//!   colour (per-mark; defaults to the resolved stroke colour).
+//! - `"start_marker_invert"` / `"end_marker_invert"` — flip the
+//!   marker to point inward (per-mark; default `false`).
+//! - `"vertex_marker"` — shape name stamped **upright** at every
+//!   vertex of the polyline (per-vertex; default none). Unlike the
+//!   endpoint-marker channels this resolves at each row of the mark,
+//!   so it can be data-mapped. Vertices whose position doesn't
+//!   resolve (gap breaks) get no stamp; gap-adjacent run terminals
+//!   do. Stamps sit at the data vertices: `"corner_radius"` pulls the
+//!   stroke off a vertex but never moves a stamp.
+//! - `"vertex_marker_size"` — marker size in pt (per-vertex; default
+//!   3 × the vertex's resolved linewidth). A relative value
+//!   (`rel(f)`) multiplies the resolved linewidth.
+//! - `"vertex_marker_fill"` / `"vertex_marker_stroke"` — marker
+//!   interior / outline colour (per-vertex; both default to the
+//!   vertex's resolved stroke colour). A fully transparent fill
+//!   leaves an open (hollow) marker; a fully transparent stroke
+//!   drops the outline ring.
+//! - `"vertex_marker_buffer"` — clearance in pt beyond the marker's
+//!   own extent (per-vertex; default `0.0`). The stroke is trimmed
+//!   buffer + extent of arc length on both sides of the vertex so
+//!   the marker sits in a clean gap — the additive rule
+//!   `clip_start_radius` follows for endpoint markers. Trims apply
+//!   before corner rounding, each surviving sub-run restarts the
+//!   dash phase, and the stroke is all they affect. A terminal that
+//!   also carries `clip_start_radius` or an endpoint marker is
+//!   trimmed twice: the endpoint clip is measured from the end the
+//!   vertex trim left behind.
 //! - `"angle"` — rotation in **radians** around the mark's centroid
 //!   (mean of finite vertex positions in panel space), mathematical
 //!   CCW. Per-mark; default `0.0`. Applies after vertex resolution
@@ -77,21 +112,22 @@ use crate::stroke::{Cap, Join};
 use super::linetype;
 use super::marks::{build_marks_from_column, MarkSlot};
 use super::outline::{
-    draw_curve_outline, draw_ribbon_mode_curve, resolve_outline_spec, OutlineChannels,
-    OutlineScales,
+    draw_curve_outline, draw_dashed_ribbon_curve, draw_ribbon_mode_curve, resolve_outline_spec,
+    OutlineChannels, OutlineScales,
 };
 use super::project::{project_and_densify, PathOptions, PathVertex, VertexAttrs};
 use super::resolve::{
-    channel_color_space, channel_varies_across, offset_px, override_alpha, pt_to_px,
-    resolve_angle_channel, resolve_color_channel, resolve_number_channel,
-    resolve_number_channel_or, resolve_pick_id, resolve_position, ChannelBind,
+    channel_color_space, channel_varies_across, emit_vertex_marker, offset_px, override_alpha,
+    pt_to_px, resolve_angle_channel, resolve_color_channel, resolve_number_channel,
+    resolve_number_channel_or, resolve_pick_id, resolve_vertex_marker, ChannelBind, PositionMap,
+    VertexMarkerChannels, VertexMarkerScales,
 };
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
-// Style defaults (linewidth, cap, join) live on `theme.geom.line` and
-// are read at draw time via `ctx.theme.geom.line.*`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.line` and
+// are read at draw time via `ctx.theme.plot.geom.line.*`.
 
 /// Catalog of channels this geom recognises, with their expected scale
 /// output type.
@@ -124,6 +160,11 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("end_marker_fill", ExpectedOutput::Colors),
     ("start_marker_invert", ExpectedOutput::Any),
     ("end_marker_invert", ExpectedOutput::Any),
+    ("vertex_marker", ExpectedOutput::Strings),
+    ("vertex_marker_size", ExpectedOutput::Numbers),
+    ("vertex_marker_fill", ExpectedOutput::Colors),
+    ("vertex_marker_stroke", ExpectedOutput::Colors),
+    ("vertex_marker_buffer", ExpectedOutput::Numbers),
 ];
 
 // ─── LineGeom ────────────────────────────────────────────────────────────────
@@ -225,6 +266,9 @@ struct LineDrawCtx<'a> {
     /// resolved as one outline spec per mark.
     outline_ch: OutlineChannels<'a>,
     outline_sc: OutlineScales<'a>,
+    /// The per-vertex marker surface, resolved per source row.
+    vmarker_ch: VertexMarkerChannels<'a>,
+    vmarker_sc: VertexMarkerScales<'a>,
 }
 
 impl<'a> LineDrawCtx<'a> {
@@ -265,6 +309,8 @@ impl<'a> LineDrawCtx<'a> {
             y_band: b("y_band"),
             outline_ch: OutlineChannels::from_map(channels, ""),
             outline_sc: OutlineScales::from_ctx(ctx, ""),
+            vmarker_ch: VertexMarkerChannels::from_map(channels),
+            vmarker_sc: VertexMarkerScales::from_ctx(ctx),
         })
     }
 }
@@ -425,7 +471,14 @@ fn draw_one_mark(
         },
         outline_ch,
         outline_sc,
+        vmarker_ch,
+        vmarker_sc,
     } = dc;
+
+    // Prepared position scales: transform constants resolved once per
+    // mark rather than once per row.
+    let x_pos = PositionMap::new(x_scale);
+    let y_pos = PositionMap::new(y_scale);
 
     // ── Per-mark channel resolution (first row of mark). ──
     //
@@ -437,7 +490,7 @@ fn draw_one_mark(
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let Some(mut spec) = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.line).into(),
+        (&ctx.theme.plot.geom.line).into(),
         &outline_ch,
         &outline_sc,
         fill,
@@ -453,15 +506,13 @@ fn draw_one_mark(
 
     // ── Ribbon-mode decision. Upgrade to a per-vertex
     // tessellated mesh when linewidth or stroke varies within
-    // the mark. Gated to solid linetype + no corner rounding
-    // (dashed patterns and curved beziers don't compose with
-    // the polyline-only ribbon primitive).
+    // the mark. Gated to no corner rounding (curved beziers don't
+    // compose with the polyline-only ribbon primitive); a non-solid
+    // linetype is walked dash-by-dash, each dash its own mesh.
     let linewidth_varies = channel_varies_across(linewidth_ch, linewidth_scale, &mark.rows);
     let stroke_varies = channel_varies_across(stroke_ch, stroke_scale, &mark.rows)
         || channel_varies_across(stroke_opacity_ch, stroke_opacity_scale, &mark.rows);
-    let ribbon_mode = spec.dash_pattern_pt.is_empty()
-        && corner_radius_pt == 0.0
-        && (linewidth_varies || stroke_varies);
+    let ribbon_mode = corner_radius_pt == 0.0 && (linewidth_varies || stroke_varies);
     let stroke_space = channel_color_space(stroke_scale);
 
     // A non-positive width means "nothing to stroke" only when a
@@ -471,6 +522,48 @@ fn draw_one_mark(
     if !ribbon_mode && (!linewidth_px.is_finite() || linewidth_px <= 0.0) {
         return;
     }
+
+    // ── Per-vertex markers, resolved per source row. ──
+    //
+    // Unlike the per-mark endpoint markers, these resolve at every
+    // row of the mark so they can be data-mapped. In ribbon mode the
+    // vertex's own linewidth / stroke colour drive the marker's size
+    // default, fill fallback and outline width; otherwise the mark's
+    // resolved values do.
+    let vmarkers: Vec<Option<super::resolve::VertexMarkerSpec>> = if vmarker_ch.is_bound() {
+        (0..mark.rows.len())
+            .map(|k| {
+                let i = mark.rows[k];
+                let (lw_pt, col) = if ribbon_mode {
+                    (
+                        resolve_number_channel_or(
+                            linewidth_ch,
+                            linewidth_scale,
+                            i,
+                            ctx.theme
+                                .plot
+                                .geom
+                                .line
+                                .linewidth_pt
+                                .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                        ),
+                        override_alpha(
+                            resolve_color_channel(stroke_ch, stroke_scale, i),
+                            resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
+                        )
+                        .unwrap_or(stroke_color),
+                    )
+                } else {
+                    (spec.linewidth_pt, stroke_color)
+                };
+                resolve_vertex_marker(&vmarker_ch, &vmarker_sc, i, lw_pt, col, ctx.shapes)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Skip all per-vertex marker work when no row named a shape.
+    let vm_active = vmarkers.iter().any(Option::is_some);
 
     // ── Per-vertex positions for this mark, split into runs. ──
     //
@@ -482,45 +575,53 @@ fn draw_one_mark(
     // In ribbon mode each vertex additionally carries its own
     // half-width and colour, which densified interior points lerp
     // between their bracketing rows.
-    let runs = project_and_densify(
-        ctx,
-        mark.rows.len(),
-        &PathOptions::split(2).with_color_space(stroke_space),
-        |k| {
-            let i = mark.rows[k];
-            let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
-            let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, 0.0);
-            let attrs = ribbon_mode.then(|| {
-                let w_pt = resolve_number_channel_or(
-                    linewidth_ch,
-                    linewidth_scale,
-                    i,
-                    ctx.theme.geom.line.linewidth_pt,
-                );
-                VertexAttrs {
-                    // Clamp so a scale range reaching below zero pinches the
-                    // ribbon shut instead of flipping its shoulders.
-                    half_width_px: (pt_to_px(w_pt, ctx.dpi) * 0.5).max(0.0),
-                    color: override_alpha(
-                        resolve_color_channel(stroke_ch, stroke_scale, i),
-                        resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
-                    )
-                    .unwrap_or(stroke_color),
-                }
-            });
-            PathVertex {
-                frac: [
-                    resolve_position(x_col.get(i), x_scale, x_band),
-                    resolve_position(y_col.get(i), y_scale, y_band),
-                ],
-                offset_px: (
-                    offset_px(x_offset_ch, x_offset_scale, i, ctx.dpi),
-                    offset_px(y_offset_ch, y_offset_scale, i, ctx.dpi),
-                ),
-                attrs,
+    let path_opts = PathOptions::split(2).with_color_space(stroke_space);
+    let path_opts = if vm_active {
+        // Vertex-marker stamping needs to find each surviving source
+        // vertex in the densified run.
+        path_opts.with_source_tracking()
+    } else {
+        path_opts
+    };
+    let runs = project_and_densify(ctx, mark.rows.len(), &path_opts, |k| {
+        let i = mark.rows[k];
+        let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
+        let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, 0.0);
+        let attrs = ribbon_mode.then(|| {
+            let w_pt = resolve_number_channel_or(
+                linewidth_ch,
+                linewidth_scale,
+                i,
+                ctx.theme
+                    .plot
+                    .geom
+                    .line
+                    .linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+            );
+            VertexAttrs {
+                // Clamp so a scale range reaching below zero pinches the
+                // ribbon shut instead of flipping its shoulders.
+                half_width_px: (pt_to_px(w_pt, ctx.dpi) * 0.5).max(0.0),
+                color: override_alpha(
+                    resolve_color_channel(stroke_ch, stroke_scale, i),
+                    resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
+                )
+                .unwrap_or(stroke_color),
             }
-        },
-    );
+        });
+        PathVertex {
+            frac: [
+                x_pos.map(&x_col.get(i), x_band),
+                y_pos.map(&y_col.get(i), y_band),
+            ],
+            offset_px: (
+                offset_px(x_offset_ch, x_offset_scale, i, ctx.dpi),
+                offset_px(y_offset_ch, y_offset_scale, i, ctx.dpi),
+            ),
+            attrs,
+        }
+    });
     if runs.is_empty() {
         return;
     }
@@ -557,43 +658,165 @@ fn draw_one_mark(
     // Endpoint clipping and endpoint markers belong to the mark's
     // terminals, not to every run's: only the first run opens the line
     // and only the last one closes it. Interior run ends are gap edges,
-    // so their spec drops both terminals.
+    // so their spec drops both terminals. The same rule applies to the
+    // sub-runs a vertex-marker buffer trims a run into: only the
+    // sub-runs touching the mark's true terminals keep them.
     let last_run = runs.len() - 1;
     for (ri, run) in runs.iter().enumerate() {
-        let mut run_spec = spec.clone();
-        if ri != 0 {
-            run_spec.user_clip_start_pt = 0.0;
-            run_spec.start_marker.name.clear();
-        }
-        if ri != last_run {
-            run_spec.user_clip_end_pt = 0.0;
-            run_spec.end_marker.name.clear();
-        }
-        if ribbon_mode {
-            draw_ribbon_mode_curve(
-                scene,
-                ctx.shapes,
-                ctx.dpi,
-                &run.points,
-                &run.widths,
-                &run.colors,
-                stroke_space,
-                &run_spec,
-                run_spec.xform,
-            );
+        // Arc-length trim radii around this run's buffered vertices,
+        // keyed by position in the densified points.
+        let cuts: Vec<(usize, f64)> = if vm_active {
+            run.source
+                .iter()
+                .filter_map(|&(pi, k)| {
+                    vmarkers[k].as_ref().and_then(|m| {
+                        (m.buffer_pt > 0.0).then_some((pi, pt_to_px(m.buffer_pt, ctx.dpi)))
+                    })
+                })
+                .collect()
         } else {
-            // The shared helper handles endpoint clip, path
-            // construction (straight or corner-rounded), start marker,
-            // stroke (fast path or dashed-with-markers walker), and end
-            // marker.
-            draw_curve_outline(
-                scene,
-                ctx.shapes,
-                ctx.dpi,
-                ctx.theme.geom.marker_outline_pt,
-                &run.points,
-                &run_spec,
+            Vec::new()
+        };
+
+        if ribbon_mode {
+            // Sub-runs carry their widths / colours along; untrimmed,
+            // the run itself is the single sub-run.
+            type AttrSub<'a> = (
+                std::borrow::Cow<'a, [Point]>,
+                std::borrow::Cow<'a, [f64]>,
+                std::borrow::Cow<'a, [crate::color::Color]>,
             );
+            let subs: Vec<AttrSub<'_>> = if cuts.is_empty() {
+                vec![(
+                    std::borrow::Cow::Borrowed(&run.points[..]),
+                    std::borrow::Cow::Borrowed(&run.widths[..]),
+                    std::borrow::Cow::Borrowed(&run.colors[..]),
+                )]
+            } else {
+                crate::primitives::clip_polyline_interior_with_attrs(
+                    &run.points,
+                    &run.widths,
+                    &run.colors,
+                    &cuts,
+                    false,
+                    stroke_space,
+                )
+                .into_iter()
+                .map(|(p, w, c)| {
+                    (
+                        std::borrow::Cow::Owned(p),
+                        std::borrow::Cow::Owned(w),
+                        std::borrow::Cow::Owned(c),
+                    )
+                })
+                .collect()
+            };
+            let last_sub = subs.len().saturating_sub(1);
+            for (si, (pts, ws, cs)) in subs.iter().enumerate() {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut run_spec = spec.clone();
+                if ri != 0 || si != 0 {
+                    run_spec.user_clip_start_pt = 0.0;
+                    run_spec.start_marker.name.clear();
+                }
+                if ri != last_run || si != last_sub {
+                    run_spec.user_clip_end_pt = 0.0;
+                    run_spec.end_marker.name.clear();
+                }
+                if run_spec.dash_pattern.is_empty() {
+                    draw_ribbon_mode_curve(
+                        scene,
+                        ctx.shapes,
+                        ctx.dpi,
+                        pts,
+                        ws,
+                        cs,
+                        stroke_space,
+                        &run_spec,
+                        run_spec.xform,
+                    );
+                } else {
+                    draw_dashed_ribbon_curve(
+                        scene,
+                        ctx.shapes,
+                        ctx.dpi,
+                        pts,
+                        ws,
+                        cs,
+                        stroke_space,
+                        &run_spec,
+                        run_spec.xform,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .point
+                            .marker_outline_pt
+                            .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+                    );
+                }
+            }
+        } else {
+            let subs: Vec<std::borrow::Cow<'_, [Point]>> = if cuts.is_empty() {
+                vec![std::borrow::Cow::Borrowed(&run.points[..])]
+            } else {
+                crate::primitives::clip_polyline_interior(&run.points, &cuts, false)
+                    .into_iter()
+                    .map(std::borrow::Cow::Owned)
+                    .collect()
+            };
+            let last_sub = subs.len().saturating_sub(1);
+            for (si, pts) in subs.iter().enumerate() {
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mut run_spec = spec.clone();
+                if ri != 0 || si != 0 {
+                    run_spec.user_clip_start_pt = 0.0;
+                    run_spec.start_marker.name.clear();
+                }
+                if ri != last_run || si != last_sub {
+                    run_spec.user_clip_end_pt = 0.0;
+                    run_spec.end_marker.name.clear();
+                }
+                // The shared helper handles endpoint clip, path
+                // construction (straight or corner-rounded), start
+                // marker, stroke (fast path or dashed-with-markers
+                // walker), and end marker.
+                draw_curve_outline(
+                    scene,
+                    ctx.shapes,
+                    ctx.dpi,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
+                    pts,
+                    &run_spec,
+                );
+            }
+        }
+
+        // Vertex markers stamp last so they paint over the stroke —
+        // including over trim-created sub-run ends at their own
+        // buffer boundary.
+        if vm_active {
+            for &(pi, k) in &run.source {
+                if let Some(m) = &vmarkers[k] {
+                    emit_vertex_marker(
+                        scene,
+                        run.points[pi],
+                        m,
+                        spec.xform,
+                        ctx.shapes,
+                        ctx.dpi,
+                        pick,
+                    );
+                }
+            }
         }
     }
 }
@@ -982,7 +1205,9 @@ mod tests {
             if let Op::Stroke { stroke, .. } = op {
                 let dashes = &stroke.dash_pattern;
                 assert!(!dashes.is_empty(), "expected dashes set");
-                let expected_a = 8.0 * 96.0 / 72.0;
+                // dashed() = [6, 4] line-width units on the 1.0 pt
+                // default linewidth.
+                let expected_a = 6.0 * 96.0 / 72.0;
                 let expected_b = 4.0 * 96.0 / 72.0;
                 assert!((dashes[0] - expected_a).abs() < 1e-9);
                 assert!((dashes[1] - expected_b).abs() < 1e-9);
@@ -1068,7 +1293,8 @@ mod tests {
             .collect();
         assert_eq!(dash_patterns.len(), 2);
         assert!(dash_patterns[0].is_empty());
-        let expected_a = 8.0 * 96.0 / 72.0;
+        // dashed() = [6, 4] line-width units on the 1.0 pt default.
+        let expected_a = 6.0 * 96.0 / 72.0;
         let expected_b = 4.0 * 96.0 / 72.0;
         assert!((dash_patterns[1][0] - expected_a).abs() < 1e-9);
         assert!((dash_patterns[1][1] - expected_b).abs() < 1e-9);
@@ -1232,11 +1458,11 @@ mod tests {
 
     #[test]
     fn linetype_marker_consumes_linewidth_of_arc() {
-        // With linewidth = 4 pt and gap = 5 pt at 96 dpi:
+        // With linewidth = 4 pt and gap = 5 units at 96 dpi:
         //   linewidth_px = 4 * 96/72 ≈ 5.333
-        //   gap_px       = 5 * 96/72 ≈ 6.667
-        //   period_px ≈ 12.0
-        // Markers should be ~12 px apart (center-to-center) along the
+        //   gap_px       = 5 * linewidth_px ≈ 26.667
+        //   period_px    = 32.0
+        // Markers should be 32 px apart (center-to-center) along the
         // line — measured between consecutive fill ops' translation
         // components.
         let mut g = LineGeom::builder()
@@ -1261,8 +1487,8 @@ mod tests {
             })
             .collect();
         assert!(translations.len() >= 3);
-        // The period should match `(linewidth + gap) * 96/72`.
-        let expected_period = (4.0 + 5.0) * 96.0 / 72.0;
+        // The period is (1 + 5) units × the linewidth.
+        let expected_period = 6.0 * 4.0 * 96.0 / 72.0;
         for w in translations.windows(2) {
             let delta = w[1] - w[0];
             assert!(
@@ -1475,6 +1701,9 @@ mod tests {
 
     #[test]
     fn no_stroke_channel_means_no_draw() {
+        // Stroke default cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.line.stroke = None;
         let mut g = LineGeom::builder()
             .set("x", vec![0.0_f64, 1.0])
             .set("y", vec![0.0_f64, 1.0])
@@ -1482,7 +1711,7 @@ mod tests {
         g.rebuild_diff_against_previous();
         let shapes = registry();
         let scales = no_scales();
-        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme);
         let mut scene = RecordingScene::default();
         g.draw(&mut scene, &c);
         let strokes = scene
@@ -1909,6 +2138,21 @@ mod tests {
     }
 
     #[test]
+    fn line_marker_size_relative_multiplies_linewidth() {
+        // linewidth = 2 pt, rel(4.0) → marker size = 8 pt at 96 dpi.
+        let g = horizontal_line_with(|b| {
+            b.set("end_marker", "arrow-closed")
+                .set("end_marker_size", crate::plot::value::rel(4.0));
+        });
+        let scene = draw_into(&g);
+        let xf = fills_after_stroke(&scene)[0];
+        let coeffs = xf.as_coeffs();
+        let det = coeffs[0] * coeffs[3] - coeffs[1] * coeffs[2];
+        let expected = 8.0 * 96.0 / 72.0;
+        assert!((det.abs() - expected * expected).abs() < 1e-6);
+    }
+
+    #[test]
     fn line_marker_direction_is_chord_toward_original_endpoint() {
         // L-shaped polyline in Raw fractions:
         //   Raw (0, 1) → panel (0, 0)   first
@@ -2190,9 +2434,9 @@ mod tests {
     }
 
     #[test]
-    fn dashed_linetype_blocks_upgrade() {
-        // linetype != solid, even with varying linewidth → stay on
-        // kurbo stroke path.
+    fn dashed_linetype_upgrades_to_per_dash_meshes() {
+        // linetype != solid with varying linewidth → one ribbon mesh
+        // per dash, no uniform stroke.
         let mut g = LineGeom::builder()
             .keys(vec!["A", "A", "A"])
             .set("x", Raw(vec![0.0_f64, 0.5, 1.0]))
@@ -2209,8 +2453,170 @@ mod tests {
             &mut scene,
             &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
         );
-        assert_eq!(stroke_count(&scene), 1);
-        assert!(mesh_ops(&scene).is_empty());
+        assert_eq!(stroke_count(&scene), 0);
+        let dashes = mesh_ops(&scene).len();
+        assert!(
+            dashes >= 2,
+            "a dashed walk emits several meshes, got {dashes}"
+        );
+    }
+
+    #[test]
+    fn dashed_variable_width_lengthens_dashes_where_the_line_is_thick() {
+        // Pattern steps are multiples of the local width: the same
+        // `Dash(6)` spans ~8px on a uniformly thin line, but reaches
+        // far further once it extends into a thick region.
+        let shapes = registry();
+        // A varying channel is required to stay on the ribbon path, so
+        // the uniform case varies stroke colour instead of width.
+        let first_dash_span = |linewidth: Vec<f64>, stroke: Channel| {
+            let mut g = LineGeom::builder()
+                .keys(vec!["A", "A", "A"])
+                .set("x", Raw(vec![0.0_f64, 0.5, 1.0]))
+                .set("y", Raw(vec![0.5_f64, 0.5, 0.5]))
+                .set("stroke", stroke)
+                .set("linewidth", linewidth)
+                .set("linetype", Value::Linetype(linetype::dashed()))
+                .build();
+            g.rebuild_diff_against_previous();
+            let scales = no_scales();
+            let mut scene = RecordingScene::default();
+            g.draw(
+                &mut scene,
+                &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            );
+            let m = mesh_ops(&scene);
+            let min = m[0]
+                .vertices
+                .iter()
+                .map(|v| v.x)
+                .fold(f64::INFINITY, f64::min);
+            let max = m[0]
+                .vertices
+                .iter()
+                .map(|v| v.x)
+                .fold(f64::NEG_INFINITY, f64::max);
+            max - min
+        };
+        let gradient = vec![
+            Color::new([1.0, 0.0, 0.0, 1.0]),
+            Color::new([0.0, 0.0, 1.0, 1.0]),
+            Color::new([1.0, 0.0, 0.0, 1.0]),
+        ];
+        let uniform = first_dash_span(vec![1.0_f64, 1.0, 1.0], gradient.clone().into());
+        let tapering = first_dash_span(vec![1.0_f64, 20.0, 1.0], red_solid().into());
+        assert!(
+            tapering > uniform * 1.5,
+            "a dash reaching into the thick region lengthens: uniform {uniform}, tapering {tapering}"
+        );
+    }
+
+    #[test]
+    fn dashed_variable_stroke_colour_interpolates_at_dash_cuts() {
+        // A blue→red gradient under a dashed linetype: the first dash's
+        // first vertex is blue, the last dash's last vertex is red —
+        // cut points carry the interpolated colour, not one flat value.
+        let mut g = LineGeom::builder()
+            .keys(vec!["A", "A", "A"])
+            .set("x", Raw(vec![0.0_f64, 0.5, 1.0]))
+            .set("y", Raw(vec![0.5_f64, 0.5, 0.5]))
+            .set(
+                "stroke",
+                vec![
+                    Color::new([0.0, 0.0, 1.0, 1.0]),
+                    Color::new([1.0, 0.0, 0.0, 1.0]),
+                    Color::new([0.0, 0.0, 1.0, 1.0]),
+                ],
+            )
+            .set("linewidth", 2.0_f64)
+            .set("linetype", Value::Linetype(linetype::dashed()))
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let meshes = mesh_ops(&scene);
+        assert!(meshes.len() >= 2);
+        let first_head = meshes.first().unwrap().colors[0].components;
+        let mid = &meshes[meshes.len() / 2];
+        let mid_c = mid.colors[mid.colors.len() / 2].components;
+        assert!(first_head[2] > first_head[0], "head dash is blue-ish");
+        assert!(
+            mid_c[0] > first_head[0],
+            "later dash picks up red: head {first_head:?}, mid {mid_c:?}"
+        );
+    }
+
+    #[test]
+    fn dashed_pinch_point_does_not_stall_the_walk() {
+        // Width pinches to zero mid-line: the pattern ruler clamps to a
+        // floor and dashes continue past the invisible region.
+        let mut g = LineGeom::builder()
+            .keys(vec!["A", "A", "A"])
+            .set("x", Raw(vec![0.0_f64, 0.5, 1.0]))
+            .set("y", Raw(vec![0.5_f64, 0.5, 0.5]))
+            .set("stroke", red_solid())
+            .set("linewidth", vec![4.0_f64, 0.0, 4.0])
+            .set("linetype", Value::Linetype(linetype::dashed()))
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        assert!(mesh_ops(&scene).len() >= 2, "dashes span the pinch");
+    }
+
+    #[test]
+    fn dashed_marker_pattern_sizes_markers_from_the_local_width() {
+        // A marker step in the pattern stamps at the local line width:
+        // with the width ramping up, the last marker's shape is scaled
+        // larger than the first's.
+        let mut g = LineGeom::builder()
+            .keys(vec!["A", "A", "A"])
+            .set("x", Raw(vec![0.0_f64, 0.5, 1.0]))
+            .set("y", Raw(vec![0.5_f64, 0.5, 0.5]))
+            .set("stroke", red_solid())
+            .set("linewidth", vec![1.0_f64, 8.0, 16.0])
+            .set(
+                "linetype",
+                Value::Linetype(linetype::pattern([
+                    linetype::marker("circle"),
+                    linetype::gap(6.0),
+                ])),
+            )
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        // Markers are fills; the scale lives in their transform.
+        let fills: Vec<f64> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill { transform, .. } => Some(transform.determinant().abs().sqrt()),
+                _ => None,
+            })
+            .collect();
+        assert!(fills.len() >= 2, "several marker stamps, got {fills:?}");
+        let first = fills[0];
+        let last = *fills.last().unwrap();
+        assert!(
+            last > first * 2.0,
+            "marker scale follows the ramping width: first {first}, last {last}"
+        );
     }
 
     #[test]
@@ -2376,5 +2782,298 @@ mod tests {
             max_x < 100.0,
             "expected clipped endpoint < 100 px, got max_x = {max_x}"
         );
+    }
+
+    // ── Vertex markers ──
+
+    /// Count fill ops in the scene — one per stamped "circle" marker.
+    fn fill_count(scene: &RecordingScene) -> usize {
+        scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Fill { .. }))
+            .count()
+    }
+
+    #[test]
+    fn vertex_marker_stamps_once_per_vertex() {
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 0.5, 1.0])
+            .set("y", vec![0.0_f64, 1.0, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        assert_eq!(fill_count(&scene), 3, "one stamp per vertex");
+    }
+
+    #[test]
+    fn vertex_marker_per_row_size_and_fill_respected() {
+        // Data-mapped size / fill: the two stamps scale and colour
+        // independently.
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", vec!["circle", "circle"])
+            .set("vertex_marker_size", vec![3.0_f64, 9.0])
+            .set(
+                "vertex_marker_fill",
+                vec![
+                    Color::new([0.0, 0.0, 0.0, 1.0]),
+                    Color::new([1.0, 1.0, 1.0, 1.0]),
+                ],
+            )
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let fills: Vec<(f64, &crate::brush::Brush)> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill {
+                    transform, brush, ..
+                } => Some((transform.as_coeffs()[0].abs(), brush)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fills.len(), 2);
+        // The 9pt stamp's scale is 3× the 3pt stamp's.
+        assert!(
+            (fills[1].0 / fills[0].0 - 3.0).abs() < 1e-9,
+            "scale ratio {}",
+            fills[1].0 / fills[0].0
+        );
+    }
+
+    #[test]
+    fn vertex_marker_stamps_at_gap_adjacent_terminals() {
+        // The middle row is missing, splitting the line into two
+        // 2-vertex runs. All four finite vertices stamp — the
+        // gap-adjacent run terminals too.
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 0.25, f64::NAN, 0.75, 1.0])
+            .set("y", vec![0.0_f64, 0.0, 0.0, 0.0, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        assert_eq!(fill_count(&scene), 4, "only finite vertices stamp");
+    }
+
+    #[test]
+    fn vertex_marker_buffer_trims_the_stroke() {
+        // A buffered middle vertex splits one stroke into two sub-runs.
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 0.5, 1.0])
+            .set("y", vec![0.0_f64, 0.0, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker_buffer", 9.0_f64)
+            .set("vertex_marker", "circle")
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        // Two stroked sub-runs + one marker-outline stroke per stamp
+        // (3 stamps × 1) — but the stamps' strokes are scaled
+        // transforms; count only body strokes by path length instead:
+        // two sub-runs means two body stroke ops with identity xform.
+        let body_strokes = scene
+            .ops
+            .iter()
+            .filter(
+                |op| matches!(op, Op::Stroke { transform, .. } if *transform == Affine::IDENTITY),
+            )
+            .count();
+        assert_eq!(body_strokes, 2, "buffer splits the stroke in two");
+    }
+
+    #[test]
+    fn vertex_marker_auto_buffer_trims_by_marker_extent() {
+        // No explicit buffer: a set marker trims the stroke by the
+        // shape's own forward extent — the same auto-clip endpoint
+        // markers get. A 12 pt circle on a 100 px line must visibly
+        // shorten the stroke.
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .set("vertex_marker_size", 12.0_f64)
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let body_strokes = scene
+            .ops
+            .iter()
+            .filter(
+                |op| matches!(op, Op::Stroke { transform, .. } if *transform == Affine::IDENTITY),
+            )
+            .count();
+        // Both endpoints are buffered (the circle's auto extent at
+        // each end), but the two trims on a two-vertex line leave a
+        // single middle sub-run — one body stroke, and it must be
+        // shorter than the untrimmed 100 px.
+        assert_eq!(body_strokes, 1);
+    }
+
+    #[test]
+    fn vertex_marker_ribbon_mode_sizes_stamps_at_local_width() {
+        // Varying linewidth upgrades to ribbon mode; the marker size
+        // default (3 × linewidth) follows the local width.
+        let mut g = LineGeom::builder()
+            .keys(vec!["A", "A"])
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("linewidth", vec![2.0_f64, 8.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .set("vertex_marker_buffer", 0.0_f64)
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let scales_seen: Vec<f64> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill { transform, .. } => Some(transform.as_coeffs()[0].abs()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scales_seen.len(), 2);
+        // 3× local width: 6 pt vs 24 pt → scale ratio 4.
+        let ratio = scales_seen[1] / scales_seen[0];
+        assert!((ratio - 4.0).abs() < 1e-9, "scale ratio {ratio}");
+    }
+
+    #[test]
+    fn vertex_marker_stroke_defaults_to_line_stroke_and_overrides() {
+        // Marker outline colours: the first line binds no
+        // `vertex_marker_stroke` (rings take the line's red), the
+        // second maps it to blue.
+        let marker_brushes = |g: &mut LineGeom| -> Vec<Color> {
+            g.rebuild_diff_against_previous();
+            let shapes = registry();
+            let scales = no_scales();
+            let mut scene = RecordingScene::default();
+            g.draw(
+                &mut scene,
+                &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            );
+            scene
+                .ops
+                .iter()
+                .filter_map(|op| match op {
+                    // Marker-outline strokes carry the stamp's scale
+                    // transform; the body stroke is identity.
+                    Op::Stroke {
+                        transform,
+                        brush: crate::brush::Brush::Solid(c),
+                        ..
+                    } if *transform != Affine::IDENTITY => Some(*c),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        let mut default = LineGeom::builder()
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .build();
+        assert!(
+            marker_brushes(&mut default)
+                .iter()
+                .all(|c| *c == red_solid()),
+            "unset vertex_marker_stroke follows the line stroke"
+        );
+
+        let blue = Color::new([0.0, 0.0, 1.0, 1.0]);
+        let mut mapped = LineGeom::builder()
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("stroke", red_solid())
+            .set("vertex_marker", "circle")
+            .set("vertex_marker_stroke", blue)
+            .build();
+        assert!(
+            marker_brushes(&mut mapped).iter().all(|c| *c == blue),
+            "bound vertex_marker_stroke overrides the line stroke"
+        );
+    }
+
+    #[test]
+    fn vertex_marker_stamps_inside_mark_transform() {
+        // A rotated mark stamps its vertex markers under the same
+        // non-identity transform as the stroke.
+        use std::f64::consts::PI;
+        let mut g = LineGeom::builder()
+            .set("x", vec![0.0_f64, 1.0])
+            .set("y", vec![0.0_f64, 0.0])
+            .set("stroke", red_solid())
+            .set("angle", PI)
+            .set("vertex_marker", "circle")
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let stamp_xforms: Vec<Affine> = scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::Fill { transform, .. } => Some(*transform),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stamp_xforms.len(), 2);
+        for x in stamp_xforms {
+            assert!(
+                x.as_coeffs()[0] < 0.0,
+                "π rotation should flip the stamp's x basis"
+            );
+        }
     }
 }

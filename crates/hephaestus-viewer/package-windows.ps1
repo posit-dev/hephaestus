@@ -17,7 +17,7 @@
 #   .\package-windows.ps1 -Target aarch64-pc-windows-msvc
 #
 # UNTESTED. Nobody has run a Windows build; this is written from the config
-# schema. See ../hephaestus-explorer/CLAUDE.md.
+# schema. See ../hephaestus-explorer/AGENTS.md.
 
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
@@ -52,5 +52,5 @@ Write-Host @"
     del /q %LocalAppData%\Microsoft\Windows\Explorer\thumbcache_*.db
 
   Alt+P toggles the preview pane. If nothing appears, work through
-  "What to check first" in ../hephaestus-explorer/CLAUDE.md.
+  "What to check first" in ../hephaestus-explorer/AGENTS.md.
 "@

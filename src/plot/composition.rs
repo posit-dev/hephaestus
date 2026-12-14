@@ -24,6 +24,7 @@
 //! implicitly invalidate too. Per-plot and per-scale dirty bits are
 //! plumbed but not yet consumed; every render re-draws every plot.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -31,6 +32,37 @@ use crate::composition::{spacer, Composition, CompositionLayout, Element, Patch,
 use crate::geometry::Size;
 use crate::layout::{Inset, Track};
 use crate::scene::SceneBuilder;
+
+use super::plot::with_mutated;
+
+/// Run one plot's draw pass, routing through the plot's scene mutator
+/// when it has one. The orchestrator interleaves passes across plots,
+/// so the whole-plot wrap happens per call site rather than around a
+/// contiguous span.
+fn draw_plot_phase(
+    plot: &Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
+
+/// [`draw_plot_phase`] for the passes that need `&mut Plot`.
+fn draw_plot_phase_mut(
+    plot: &mut Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&mut Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
 use crate::shape::ShapeRegistry;
 
 use super::plot::Plot;
@@ -151,6 +183,20 @@ impl CompositionTemplate {
         }
     }
 
+    /// Collect the ids of every named composition in the tree, this
+    /// one included. Only named compositions are addressable by
+    /// composition chrome.
+    pub(crate) fn collect_composition_ids(&self, out: &mut Vec<String>) {
+        if let Some(id) = &self.id {
+            out.push(id.clone());
+        }
+        for placement in &self.placements {
+            if let ElementTemplate::Composition(nested) = &placement.element {
+                nested.collect_composition_ids(out);
+            }
+        }
+    }
+
     /// Rebuild a `Composition` from this template, wiring each known
     /// patch's chrome via the attached plots and each named
     /// composition's chrome from `ctx`. Per-patch aspect locks
@@ -182,7 +228,9 @@ impl CompositionTemplate {
         // Wired after the placements so the chrome slots land on the
         // canonical wrapping block around the finished facet grid.
         if let Some(chrome) = self.id.as_deref().and_then(|id| ctx.chrome.get(id)) {
-            c = chrome.wire(c, ctx);
+            let effective = chrome.effective_theme(ctx.theme);
+            let theme = effective.as_ref().unwrap_or(ctx.theme);
+            c = chrome.wire(c, &RebuildCtx { theme, ..*ctx });
         }
         c
     }
@@ -193,6 +241,7 @@ impl CompositionTemplate {
 /// composition-level chrome keyed by composition id.
 struct RebuildCtx<'a> {
     plots: &'a HashMap<String, Vec<Plot>>,
+    tables: &'a HashMap<String, crate::plot::table::Table>,
     registry: &'a ScaleRegistry,
     dpi: f64,
     theme: &'a Theme,
@@ -217,6 +266,7 @@ impl CompositionTemplate {
     #[cfg(feature = "document-read")]
     pub(crate) fn bare(&self) -> Composition {
         let plots = HashMap::new();
+        let tables = HashMap::new();
         let chrome = HashMap::new();
         let registry = ScaleRegistry::new();
         let theme = Theme::default();
@@ -224,6 +274,7 @@ impl CompositionTemplate {
         let images = std::sync::Arc::new(crate::image_registry::ImageRegistry::new());
         self.rebuild(&RebuildCtx {
             plots: &plots,
+            tables: &tables,
             registry: &registry,
             // The bare form is never measured, so any dpi does.
             dpi: 96.0,
@@ -251,7 +302,7 @@ impl ElementTemplate {
     fn rebuild(&self, ctx: &RebuildCtx<'_>) -> Element {
         match self {
             ElementTemplate::NamedPatch(id) => {
-                let patch = wire_into_patch(id, ctx.plots, ctx.registry, ctx.dpi, ctx.theme);
+                let patch = wire_into_patch(id, ctx);
                 Element::Patch(patch)
             }
             ElementTemplate::Spacer => Element::Patch(spacer()),
@@ -268,40 +319,37 @@ impl ElementTemplate {
 /// in [`MaxMergeMeasure`](crate::layout::MaxMergeMeasure) so a
 /// region's track sizes to fit *every* contributing plot's
 /// requirement, not just the last one.
-fn wire_into_patch(
-    id: &str,
-    plots: &HashMap<String, Vec<Plot>>,
-    registry: &ScaleRegistry,
-    dpi: f64,
-    comp_theme: &Theme,
-) -> Patch {
-    let plot_list = plots.get(id);
-    {
-        if let Some(list) = plot_list {
-            if !list.is_empty() {
-                return wire_merged_patch(id, list, registry, dpi, comp_theme);
-            }
-        }
+fn wire_into_patch(id: &str, ctx: &RebuildCtx<'_>) -> Patch {
+    let comp_theme = ctx.theme;
+    if let Some(list) = ctx.plots.get(id).filter(|list| !list.is_empty()) {
+        return wire_merged_patch(id, list, ctx.registry, ctx.dpi, comp_theme);
     }
-    let _ = registry;
-    let _ = dpi;
-    // Unattached patches, or non-text builds: just attach a Panel
-    // slot so the layout still places a rect for that patch. The
-    // outer margin band is still sized from `theme.plot_margin` so
-    // an empty patch sits within the same chrome rhythm as a
-    // populated one.
-    let p = apply_plot_chrome(Patch::new(id), comp_theme);
-    match plot_list.and_then(|list| list.first()) {
-        Some(pl) => pl.wire_panel(p),
-        None => pl_wire_panel_fallback(p),
+    if let Some(table) = ctx.tables.get(id) {
+        // A table's theme override merges over the composition theme
+        // the same way a plot's does, so its measured space matches
+        // what the draw pass styles.
+        let effective = match table.theme_override_ref() {
+            Some(part) => comp_theme.merge(part),
+            None => comp_theme.clone(),
+        };
+        let patch = apply_plot_chrome(Patch::new(id), &effective);
+        return table.wire_panel(patch, &effective, ctx.registry, ctx.dpi, ctx.images);
     }
+    // A patch with nothing attached still gets a Panel slot, so the
+    // layout places a rect for it, and an outer margin band sized
+    // from `theme.margin`, so it sits within the same chrome rhythm
+    // as a populated one.
+    pl_wire_panel_fallback(apply_plot_chrome(Patch::new(id), comp_theme))
 }
 
-/// Stitch the theme's outer-chrome fields onto the patch:
+/// Stitch the outer-chrome fields onto the patch, read from the
+/// patch's merged theme (the composition theme plus any per-plot or
+/// per-table override, so an override of one of these fields resizes
+/// its patch's bands):
 ///
-/// - `theme.plot_margin` → `Patch::margin` (outermost ring tracks).
-/// - `theme.plot_padding` → `Patch::padding` (second-ring tracks).
-/// - `theme.plot_background` → if `Set`, drop an empty cell into
+/// - `theme.margin` → `Patch::margin` (outermost ring tracks).
+/// - `theme.padding` → `Patch::padding` (second-ring tracks).
+/// - `theme.background` → if `Set`, drop an empty cell into
 ///   `Slot::Background` so the solver emits a rect for it (the cell
 ///   has no size opinion of its own; the slot's anatomical span
 ///   takes whatever the surrounding tracks allow). When `Blank`,
@@ -311,8 +359,9 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
     use crate::composition::Slot;
     use crate::layout::{Cell, Extent, Inset};
     let root_pt = crate::plot::chrome::root_text_pt(theme);
+    let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
     let margin_inset = {
-        let (mt, mr, mb, ml) = theme.plot_margin.resolve(root_pt);
+        let (mt, mr, mb, ml) = theme.margin.resolve(root_pt, anchors);
         (mt != 0.0 || mr != 0.0 || mb != 0.0 || ml != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(mt))
@@ -322,7 +371,7 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
         })
     };
     let padding_inset = {
-        let (pt, pr, pb, pl) = theme.plot_padding.resolve(root_pt);
+        let (pt, pr, pb, pl) = theme.padding.resolve(root_pt, anchors);
         (pt != 0.0 || pr != 0.0 || pb != 0.0 || pl != 0.0).then(|| {
             Inset::default()
                 .top(Extent::pt(pt))
@@ -338,7 +387,7 @@ fn apply_plot_chrome(patch: Patch, theme: &Theme) -> Patch {
     if let Some(inset) = padding_inset {
         patch = patch.padding(inset);
     }
-    if theme.plot_background.as_set().is_some() {
+    if theme.background.as_set().is_some() {
         patch = patch.slot(Slot::Background, Cell::empty());
     }
     patch
@@ -384,17 +433,15 @@ fn wire_merged_patch(
         }
     }
 
-    // Emit one cell per region with a max-merged measure. Patch chrome
-    // (margin / padding / background) is patch-level: plots stacked in
-    // one patch share its anatomy, so the first plot's effective theme
-    // — composition theme plus its override, if any — speaks for the
-    // patch. (The viewer writes one override to every plot of a patch,
-    // so a diverging later plot is out of contract anyway.)
-    let chrome_theme = match plots.first().and_then(Plot::theme_override_ref) {
+    // Emit one cell per region with a max-merged measure. One patch
+    // has one margin / padding / background band, taken from the
+    // first plot's merged theme — the same plot whose geometry sets
+    // each shared region's placement.
+    let patch_theme = match plots[0].theme_override_ref() {
         Some(part) => comp_theme.merge(part),
         None => comp_theme.clone(),
     };
-    let mut patch = apply_plot_chrome(Patch::new(id), &chrome_theme);
+    let mut patch = apply_plot_chrome(Patch::new(id), &patch_theme);
     // Cross-plot aspect agreement: every plot that has an opinion
     // on the panel aspect (polar projections, today) contributes
     // its `desired_panel_aspect`. If all opinions agree on the
@@ -503,6 +550,27 @@ pub(crate) struct CompositionChrome {
     /// [`Plot`]: nothing is inferred from the plots' bindings.
     pub(crate) legends: Vec<crate::plot::chrome::legend::Legend>,
     pub(crate) next_legend_id: u32,
+    /// Whether to paint the composition's own [`Slot::Background`]
+    /// band from the theme's `background`. Opt-in per
+    /// composition: the element is `Set` in the default theme, and
+    /// every nesting level painting it unprompted would stack
+    /// backgrounds across the whole tree.
+    pub(crate) background: bool,
+    /// Theme override merged over the composition theme before this
+    /// chrome's bands are measured and drawn — the composition-level
+    /// counterpart to a plot's own override. Applies to this
+    /// composition's chrome only; it does not cascade to nested
+    /// compositions or to the plots inside the facets.
+    pub(crate) theme_override: Option<super::theme::ThemePart>,
+}
+
+impl CompositionChrome {
+    /// Merge this chrome's theme override over `base`, if any. Wire
+    /// and draw must agree on the result — a band measured against the
+    /// base theme but drawn with a larger override font would overflow.
+    fn effective_theme(&self, base: &Theme) -> Option<Theme> {
+        self.theme_override.as_ref().map(|part| base.merge(part))
+    }
 }
 
 impl CompositionChrome {
@@ -520,24 +588,32 @@ impl CompositionChrome {
         let theme = ctx.theme;
         let root_pt = crate::plot::chrome::root_text_pt(theme);
 
-        // Title / subtitle / caption — `theme.plot_text_align_to`
+        // Background — opt-in via `background_at`. An empty cell so
+        // the solver emits a rect for the band, painted in the draw
+        // phase from the effective theme. Mirrors the per-patch path
+        // in `wire_into_patch`, including the theme's `Blank` veto.
+        if self.background && theme.background.as_set().is_some() {
+            c = c.slot(Slot::Background, Cell::empty());
+        }
+
+        // Title / subtitle / caption — `theme.text_align_to`
         // chooses between spanning the whole composition interior and
         // spanning just the facet band, exactly as it does per plot.
         for (slot, text_opt, theme_slot) in [
             (
                 Slot::Title,
                 Plot::slot_text(&self.title, &self.title_placeholder),
-                &theme.plot_title,
+                &theme.title,
             ),
             (
                 Slot::Subtitle,
                 Plot::slot_text(&self.subtitle, &self.subtitle_placeholder),
-                &theme.plot_subtitle,
+                &theme.subtitle,
             ),
             (
                 Slot::Caption,
                 Plot::slot_text(&self.caption, &self.caption_placeholder),
-                &theme.plot_caption,
+                &theme.caption,
             ),
         ] {
             if let (Some((t, is_placeholder)), Some(el)) =
@@ -548,7 +624,7 @@ impl CompositionChrome {
                 } else {
                     el
                 };
-                let (r, col, rs, cs) = title_band_placement(slot, theme.plot_text_align_to);
+                let (r, col, rs, cs) = title_band_placement(slot, theme.text_align_to);
                 c = c.place_at(
                     slot.name(),
                     r,
@@ -573,11 +649,7 @@ impl CompositionChrome {
 
         // Legends — one stack per populated side, sized through the
         // same measure the per-plot ring uses.
-        let collapsed = crate::plot::chrome::legend::collapse_legends(
-            &self.legends,
-            ctx.registry,
-            &theme.locale,
-        );
+        let collapsed = crate::plot::chrome::legend::collapse_legends(&self.legends, ctx.registry);
         for (side, slot, group) in legends_grouped_by_side(&collapsed) {
             if group.is_empty() {
                 continue;
@@ -612,6 +684,21 @@ impl CompositionChrome {
         )
     }
 
+    /// Paint the composition's own background band from the theme's
+    /// `background`, behind the facets — the same painter a patch
+    /// background uses. The caller has already pushed the
+    /// composition's pick scope.
+    fn draw_background_into(
+        &self,
+        comp_id: &str,
+        scene: &mut dyn SceneBuilder,
+        layout: &CompositionLayout,
+        theme: &Theme,
+        dpi: f64,
+    ) {
+        super::plot::paint_background_slot(comp_id, scene, layout, theme, dpi);
+    }
+
     /// Render this chrome into the rects solved for `comp_id`.
     #[allow(clippy::too_many_arguments)]
     fn draw_into(
@@ -640,17 +727,17 @@ impl CompositionChrome {
             (
                 Slot::Title,
                 Plot::slot_text(&self.title, &self.title_placeholder),
-                &theme.plot_title,
+                &theme.title,
             ),
             (
                 Slot::Subtitle,
                 Plot::slot_text(&self.subtitle, &self.subtitle_placeholder),
-                &theme.plot_subtitle,
+                &theme.subtitle,
             ),
             (
                 Slot::Caption,
                 Plot::slot_text(&self.caption, &self.caption_placeholder),
-                &theme.plot_caption,
+                &theme.caption,
             ),
         ] {
             let (Some((text, is_placeholder)), Some(rect), Some(el)) = (
@@ -676,6 +763,7 @@ impl CompositionChrome {
                 rect,
                 &theme.palette,
                 root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
                 dpi,
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
@@ -691,7 +779,8 @@ impl CompositionChrome {
                 continue;
             };
             let (ch, side_idx) = crate::plot::chrome::axis::axis_side_to_channel_side(side);
-            let Some(el) = theme.resolved_axis(ch, side_idx).title else {
+            let resolved_axis = theme.resolved_axis(ch, side_idx);
+            let Some(el) = resolved_axis.title else {
                 continue;
             };
             let el = if is_placeholder {
@@ -702,6 +791,33 @@ impl CompositionChrome {
             let Some(rect) = layout.get(comp_id, cartesian_axis_title_slot(side)) else {
                 continue;
             };
+            // The same title gap the plot-level path and the slot
+            // reservation apply.
+            let title_gap_px = crate::plot::chrome::linear_axis::pt_to_px(
+                resolved_axis.title_gap.resolve(
+                    crate::plot::chrome::linear_axis::TITLE_GAP_PT,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                ),
+                dpi,
+            );
+            let rect = crate::plot::chrome::text::inset_title_rect(rect, side, title_gap_px);
+            // The element margin insets the drawn block the same
+            // amount `axis_title_cell` reserves.
+            let (mt, mr, mb, ml) = el
+                .margin
+                .or(text_defaults.margin)
+                .expect("text_concrete_defaults sets margin")
+                .resolve(
+                    root_pt,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
+            let px = dpi / 72.0;
+            let rect = crate::geometry::Rect::new(
+                rect.x0 + ml * px,
+                rect.y0 + mt * px,
+                (rect.x1 - mr * px).max(rect.x0 + ml * px),
+                (rect.y1 - mb * px).max(rect.y0 + mt * px),
+            );
             let color = el
                 .color
                 .clone()
@@ -711,7 +827,11 @@ impl CompositionChrome {
                 .angle
                 .or(text_defaults.angle)
                 .expect("text_concrete_defaults sets angle");
-            let style = crate::plot::chrome::text::text_style_from(&el, root_pt);
+            let style = crate::plot::chrome::text::text_style_from(
+                &el,
+                root_pt,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+            );
             scene.push_pick_scope(&crate::plot::pick::region_scope(cartesian_axis_title_slot(
                 side,
             )));
@@ -734,8 +854,12 @@ impl CompositionChrome {
                 );
             } else {
                 let run = TextRun::new(title, &style, dpi);
-                let outline =
-                    crate::plot::chrome::text::text_outline_from(&el, &theme.palette, dpi);
+                let outline = crate::plot::chrome::text::text_outline_from(
+                    &el,
+                    &theme.palette,
+                    dpi,
+                    crate::plot::theme::LengthAnchors::from_theme(theme),
+                );
                 draw_axis_title(
                     scene,
                     &run,
@@ -752,8 +876,7 @@ impl CompositionChrome {
 
         // Must collapse identically to `wire` for the measured space
         // to match what gets drawn.
-        let collapsed =
-            crate::plot::chrome::legend::collapse_legends(&self.legends, registry, &theme.locale);
+        let collapsed = crate::plot::chrome::legend::collapse_legends(&self.legends, registry);
         for (side, slot, group) in legends_grouped_by_side(&collapsed) {
             if group.is_empty() {
                 continue;
@@ -771,8 +894,10 @@ impl CompositionChrome {
 
 // ─── ValidationIssue ─────────────────────────────────────────────────────────
 
-/// Per-plot diagnostic surfaced by [`PlotComposition::validate`].
+/// A configuration problem in one plot, table, patch or composition,
+/// surfaced by [`PlotComposition::validate`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ValidationIssue {
     /// A plot binds a channel to a scale name that isn't in the registry.
     MissingScale {
@@ -789,6 +914,32 @@ pub enum ValidationIssue {
         scale_name: String,
         expected: super::geom::ExpectedOutput,
         found: &'static str,
+    },
+    /// A table cell's scaled aesthetic names a scale that isn't in the
+    /// registry.
+    TableMissingScale {
+        patch_id: String,
+        scale_name: String,
+    },
+    /// A patch holds both plots and a table. Wiring keeps the plots
+    /// and the table still draws into the panel they sized, so the
+    /// two overpaint — one or the other has to move.
+    TableOverPlot { patch_id: String },
+    /// Chrome was attached to a composition id that no named
+    /// composition in the tree carries, so it can never resolve a rect
+    /// — an id-targeted chrome call naming a mistyped or detached
+    /// composition.
+    UnknownChromeComposition { composition_id: String },
+    /// A plot binds a visual channel to a scale with no output range
+    /// that the composition theme's scale defaults cannot serve — the
+    /// next render would panic with the carried
+    /// [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError).
+    ScaleDefaults {
+        plot_id: String,
+        channel: String,
+        scale_name: String,
+        /// Why the theme default cannot serve the scale.
+        error: super::scale::ScaleDefaultsError,
     },
 }
 
@@ -815,9 +966,16 @@ pub struct PlotComposition {
     /// patches overlap or an unclipped plot spills — is what the caller
     /// set up rather than whatever the hash seed produced this run.
     pub(crate) plot_order: Vec<String>,
-    /// Composition-level chrome by composition id. The root's entry is
-    /// keyed on `root_id`; the builder / mutator methods on this type
-    /// all target that entry.
+    /// Tables attached to each patch id. A patch holds at most one
+    /// table — a table fills its panel, so two would overpaint.
+    pub(crate) tables: HashMap<String, crate::plot::table::Table>,
+    /// Patch ids of attached tables in first-attach order, for the
+    /// same reason as [`Self::plot_order`].
+    pub(crate) table_order: Vec<String>,
+    /// Composition-level chrome by composition id. The unprefixed
+    /// builder / mutator methods target the root's entry, keyed on
+    /// `root_id`; the `_at` / `_for` variants address any named
+    /// composition in the tree.
     pub(crate) chrome: HashMap<String, CompositionChrome>,
     /// Composition ids in first-use order, for the same reason as
     /// [`Self::plot_order`].
@@ -844,6 +1002,13 @@ pub struct PlotComposition {
     last_layout: Option<CompositionLayout>,
     last_size: Option<Size>,
     last_dpi: Option<f64>,
+    /// Filter effect over the whole figure, applied as one layer around
+    /// the entire draw. Set with [`Self::filter`].
+    filter: Option<agalma::filter::Filter>,
+    /// Scene mutator wrapping the whole figure's draw — every phase of
+    /// every plot, table and piece of composition chrome. Set with
+    /// [`Self::mutator`].
+    mutator: Option<super::plot::SharedMutator>,
 }
 
 impl PlotComposition {
@@ -864,6 +1029,8 @@ impl PlotComposition {
             theme: Arc::new(Theme::default()),
             plots: HashMap::new(),
             plot_order: Vec::new(),
+            tables: HashMap::new(),
+            table_order: Vec::new(),
             chrome: HashMap::new(),
             chrome_order: Vec::new(),
             root_id,
@@ -875,6 +1042,8 @@ impl PlotComposition {
             last_layout: None,
             last_size: None,
             last_dpi: None,
+            filter: None,
+            mutator: None,
         }
     }
 
@@ -894,6 +1063,8 @@ impl PlotComposition {
         theme: Arc<Theme>,
         plots: HashMap<String, Vec<Plot>>,
         plot_order: Vec<String>,
+        tables: HashMap<String, crate::plot::table::Table>,
+        table_order: Vec<String>,
         chrome: HashMap<String, CompositionChrome>,
         chrome_order: Vec<String>,
     ) -> Self {
@@ -908,6 +1079,8 @@ impl PlotComposition {
             theme,
             plots,
             plot_order,
+            tables,
+            table_order,
             chrome,
             chrome_order,
             root_id,
@@ -919,6 +1092,8 @@ impl PlotComposition {
             last_layout: None,
             last_size: None,
             last_dpi: None,
+            filter: None,
+            mutator: None,
         }
     }
 
@@ -979,11 +1154,18 @@ impl PlotComposition {
 
     /// Borrow the root composition's chrome, creating it on first use.
     fn root_chrome_mut(&mut self) -> &mut CompositionChrome {
+        let id = self.root_id.clone();
+        self.chrome_mut(&id)
+    }
+
+    /// Borrow the chrome of the composition named `id`, creating the
+    /// entry on first use. Flags the layout dirty.
+    fn chrome_mut(&mut self, id: &str) -> &mut CompositionChrome {
         self.layout_dirty = true;
-        if !self.chrome.contains_key(&self.root_id) {
-            self.chrome_order.push(self.root_id.clone());
+        if !self.chrome.contains_key(id) {
+            self.chrome_order.push(id.to_string());
         }
-        self.chrome.entry(self.root_id.clone()).or_default()
+        self.chrome.entry(id.to_string()).or_default()
     }
 
     /// Set the composition's title, rendered in the [`Slot::Title`]
@@ -1103,6 +1285,47 @@ impl PlotComposition {
         self.plots.get_mut(&id)?.get_mut(index)
     }
 
+    /// Set the title of the composition named `id`, rendered in the
+    /// [`Slot::Title`] slot of the canonical block wrapping that
+    /// composition's facets. Chainable builder form of
+    /// [`Self::set_title_at`].
+    ///
+    /// [`Slot::Title`]: crate::composition::Slot::Title
+    pub fn title_at(mut self, id: &str, s: impl Into<String>) -> Self {
+        self.set_title_at(id, s);
+        self
+    }
+
+    /// Set the subtitle of the composition named `id`, rendered in the
+    /// [`Slot::Subtitle`] slot spanning that composition's facets.
+    ///
+    /// [`Slot::Subtitle`]: crate::composition::Slot::Subtitle
+    pub fn subtitle_at(mut self, id: &str, s: impl Into<String>) -> Self {
+        self.chrome_mut(id).subtitle = Some(s.into());
+        self
+    }
+
+    /// Set the caption of the composition named `id`, rendered in the
+    /// [`Slot::Caption`] slot spanning that composition's facets.
+    ///
+    /// [`Slot::Caption`]: crate::composition::Slot::Caption
+    pub fn caption_at(mut self, id: &str, s: impl Into<String>) -> Self {
+        self.chrome_mut(id).caption = Some(s.into());
+        self
+    }
+
+    /// Replace the title of the composition named `id`. Flags the
+    /// layout dirty.
+    pub fn set_title_at(&mut self, id: &str, s: impl Into<String>) {
+        self.chrome_mut(id).title = Some(s.into());
+    }
+
+    /// Clear the title of the composition named `id`, releasing its
+    /// chrome row. Flags the layout dirty.
+    pub fn clear_title_at(&mut self, id: &str) {
+        self.chrome_mut(id).title = None;
+    }
+
     /// Set a shared axis title on `side` — one label for the whole
     /// facet grid rather than one per plot. Each side holds at most one
     /// title; calling again with the same side replaces it.
@@ -1122,8 +1345,37 @@ impl PlotComposition {
         self.root_chrome_mut().axis_titles[idx] = text;
     }
 
-    /// Read the shared axis title for `side`, if any.
-    pub fn axis_title_at(&self, side: AxisSide) -> Option<&str> {
+    /// Read the root composition's shared axis title for `side`, if
+    /// any.
+    pub fn axis_title_of(&self, side: AxisSide) -> Option<&str> {
+        self.axis_title_for(&self.root_id, side)
+    }
+
+    /// Give the composition named `id` a shared axis title on `side` —
+    /// one label for that composition's whole facet grid rather than
+    /// one per plot. Chainable builder form of
+    /// [`Self::set_axis_title_at`].
+    pub fn axis_title_at(mut self, id: &str, side: AxisSide, text: impl Into<String>) -> Self {
+        self.set_axis_title_at(id, side, Some(text.into()));
+        self
+    }
+
+    /// Install or clear the shared axis title for `side` on the
+    /// composition named `id`. `None` removes it, releasing the slot.
+    /// Flags the layout dirty.
+    pub fn set_axis_title_at(&mut self, id: &str, side: AxisSide, text: Option<String>) {
+        let idx = super::plot::axis_side_index(side);
+        self.chrome_mut(id).axis_titles[idx] = text;
+    }
+
+    /// Read the shared axis title for `side` on the composition named
+    /// `id`, if any.
+    pub fn axis_title_for(&self, id: &str, side: AxisSide) -> Option<&str> {
+        self.chrome.get(id).and_then(|c| c.axis_title_at(side))
+    }
+
+    /// Read the root composition's shared axis title for `side`, if any.
+    pub fn axis_title_ref(&self, side: AxisSide) -> Option<&str> {
         self.chrome
             .get(&self.root_id)
             .and_then(|c| c.axis_title_at(side))
@@ -1147,7 +1399,26 @@ impl PlotComposition {
         &mut self,
         legend: crate::plot::chrome::legend::Legend,
     ) -> crate::plot::chrome::legend::LegendId {
-        self.push_legend(legend)
+        let id = self.root_id.clone();
+        self.add_legend_at(&id, legend)
+    }
+
+    /// Attach a legend to the composition named `id`, placed in that
+    /// composition's own legend ring so one legend serves every facet
+    /// of it, and return its id.
+    ///
+    /// Panics on [`LegendSide::InPanel`], as [`Self::add_legend`] does.
+    ///
+    /// [`LegendSide::InPanel`]: crate::scales::chrome::LegendSide::InPanel
+    pub fn add_legend_at(
+        &mut self,
+        id: &str,
+        legend: crate::plot::chrome::legend::Legend,
+    ) -> crate::plot::chrome::legend::LegendId {
+        match self.try_add_legend_at(id, legend) {
+            Ok(legend_id) => legend_id,
+            Err(e) => panic!("{e}"),
+        }
     }
 
     /// Attach a composition legend that renders as its own block even
@@ -1162,17 +1433,23 @@ impl PlotComposition {
         mut legend: crate::plot::chrome::legend::Legend,
     ) -> crate::plot::chrome::legend::LegendId {
         legend.merge = false;
-        self.push_legend(legend)
+        let id = self.root_id.clone();
+        self.add_legend_at(&id, legend)
     }
 
-    fn push_legend(
+    /// Attach a legend to the composition named `id` that renders as
+    /// its own block even when a compatible legend precedes it, as
+    /// [`Self::add_legend_separate`] does for the root. Panics on
+    /// [`LegendSide::InPanel`].
+    ///
+    /// [`LegendSide::InPanel`]: crate::scales::chrome::LegendSide::InPanel
+    pub fn add_legend_separate_at(
         &mut self,
-        legend: crate::plot::chrome::legend::Legend,
+        id: &str,
+        mut legend: crate::plot::chrome::legend::Legend,
     ) -> crate::plot::chrome::legend::LegendId {
-        match self.try_push_legend(legend) {
-            Ok(id) => id,
-            Err(e) => panic!("{e}"),
-        }
+        legend.merge = false;
+        self.add_legend_at(id, legend)
     }
 
     /// [`Self::add_legend`] / [`Self::add_legend_separate`] without the
@@ -1184,25 +1461,39 @@ impl PlotComposition {
         &mut self,
         legend: crate::plot::chrome::legend::Legend,
     ) -> Result<crate::plot::chrome::legend::LegendId, crate::plot::plot::PlotError> {
-        self.try_push_legend(legend)
+        let id = self.root_id.clone();
+        self.try_add_legend_at(&id, legend)
     }
 
-    fn try_push_legend(
+    /// [`Self::add_legend_at`] / [`Self::add_legend_separate_at`]
+    /// without the panic: reports
+    /// [`PlotError::InPanelLegendUnsupported`] rather than aborting
+    /// when a legend asks for an in-panel anchor.
+    ///
+    /// [`PlotError::InPanelLegendUnsupported`]: crate::plot::plot::PlotError::InPanelLegendUnsupported
+    pub fn try_add_legend_at(
         &mut self,
+        id: &str,
         legend: crate::plot::chrome::legend::Legend,
     ) -> Result<crate::plot::chrome::legend::LegendId, crate::plot::plot::PlotError> {
         reject_in_panel_legend(&legend)?;
-        let chrome = self.root_chrome_mut();
-        let id = crate::plot::chrome::legend::LegendId::new(chrome.next_legend_id);
+        let chrome = self.chrome_mut(id);
+        let legend_id = crate::plot::chrome::legend::LegendId::new(chrome.next_legend_id);
         chrome.next_legend_id += 1;
         chrome.legends.push(legend);
-        Ok(id)
+        Ok(legend_id)
     }
 
     /// Borrow the composition's legends in insertion order.
     pub fn legends(&self) -> &[crate::plot::chrome::legend::Legend] {
+        self.legends_at(&self.root_id)
+    }
+
+    /// Borrow the legends attached to the composition named `id`, in
+    /// insertion order.
+    pub fn legends_at(&self, id: &str) -> &[crate::plot::chrome::legend::Legend] {
         self.chrome
-            .get(&self.root_id)
+            .get(id)
             .map(|c| c.legends.as_slice())
             .unwrap_or(&[])
     }
@@ -1269,6 +1560,68 @@ impl PlotComposition {
         if let Some(legend) = chrome.legends.get_mut(index) {
             legend.title_placeholder = text;
         }
+    }
+
+    /// Remove every legend attached to the composition named `id`.
+    /// Flags the layout dirty.
+    pub fn clear_legends_at(&mut self, id: &str) {
+        self.chrome_mut(id).legends.clear();
+    }
+
+    /// Merge `part` on top of the composition's theme before measuring
+    /// and drawing the chrome of the composition named `id` — the
+    /// composition-level counterpart to [`Plot::theme_override`].
+    /// Applies to that composition's chrome only; it does not cascade
+    /// to nested compositions or to the plots inside the facets.
+    /// Chainable builder form of [`Self::set_theme_override_at`].
+    pub fn theme_override_at(mut self, id: &str, part: crate::plot::theme::ThemePart) -> Self {
+        self.set_theme_override_at(id, Some(part));
+        self
+    }
+
+    /// Install or clear the theme override for the chrome of the
+    /// composition named `id`. Flags the layout dirty, since an
+    /// override can change a chrome band's measure.
+    pub fn set_theme_override_at(&mut self, id: &str, part: Option<crate::plot::theme::ThemePart>) {
+        self.chrome_mut(id).theme_override = part;
+    }
+
+    /// Borrow the theme override for the chrome of the composition
+    /// named `id`, if any.
+    pub fn theme_override_for(&self, id: &str) -> Option<&crate::plot::theme::ThemePart> {
+        self.chrome.get(id).and_then(|c| c.theme_override.as_ref())
+    }
+
+    /// Paint the root composition's own background band, filled and
+    /// bordered from the theme's `background` and spanning every
+    /// facet. Chainable builder form of [`Self::background_at`].
+    pub fn background(mut self) -> Self {
+        self.root_chrome_mut().background = true;
+        self
+    }
+
+    /// Paint the background band of the composition named `id`, filled
+    /// and bordered from the effective theme's `background` and
+    /// spanning that composition's facets. Opt-in per composition:
+    /// the element is `Set` in the default theme, so every nesting
+    /// level painting it unprompted would stack backgrounds across
+    /// the whole tree. `Element::Blank` in the theme still suppresses
+    /// the band. Flags the layout dirty.
+    pub fn background_at(mut self, id: &str) -> Self {
+        self.chrome_mut(id).background = true;
+        self
+    }
+
+    /// Stop painting the root composition's background band, releasing
+    /// it. Flags the layout dirty.
+    pub fn clear_background(&mut self) {
+        self.root_chrome_mut().background = false;
+    }
+
+    /// Stop painting the background band of the composition named
+    /// `id`, releasing it. Flags the layout dirty.
+    pub fn clear_background_at(&mut self, id: &str) {
+        self.chrome_mut(id).background = false;
     }
 
     /// Replace the registry backing composition-level legend key
@@ -1389,6 +1742,37 @@ impl PlotComposition {
     /// Borrow the underlying scale registry.
     pub fn scales(&self) -> &ScaleRegistry {
         &self.scales
+    }
+
+    /// The registry the render phases see: `scales` with the
+    /// composition theme's default sequences materialized onto bound,
+    /// range-less scales. An associated function over the fields so
+    /// the returned borrow ties to `scales` alone — [`Self::render`]
+    /// keeps mutating its plots while holding it. Panics on a
+    /// [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError),
+    /// which is how a bound scale the theme cannot serve fails the
+    /// render.
+    fn effective_registry<'a>(
+        scales: &'a ScaleRegistry,
+        theme: &Theme,
+        bindings: Vec<(String, String)>,
+    ) -> Cow<'a, ScaleRegistry> {
+        super::scale::effective_scales(
+            scales,
+            bindings.iter().map(|(c, s)| (c.as_str(), s.as_str())),
+            theme,
+        )
+        .unwrap_or_else(|e| panic!("PlotComposition cannot render: {e}"))
+    }
+
+    /// Owned `(channel, scale_name)` pairs across every attached plot —
+    /// owned, so collecting them ends the borrow of the plots before
+    /// the effective registry's borrow of the scales begins.
+    fn union_bindings(&self) -> Vec<(String, String)> {
+        self.plots()
+            .flat_map(|(_, plot)| plot.bindings())
+            .map(|(c, s)| (c.to_string(), s.to_string()))
+            .collect()
     }
 
     /// Mutate a scale through a closure. Flags both the scale's dirty
@@ -1553,7 +1937,109 @@ impl PlotComposition {
         self.last_layout.as_ref()
     }
 
+    // ── Tables ────────────────────────────────────────────────────────
+
+    /// Attach a table bound to its patch id. Chainable builder form of
+    /// [`Self::attach_table`].
+    pub fn with_table(mut self, table: crate::plot::table::Table) -> Self {
+        self.attach_table(table);
+        self
+    }
+
+    /// Attach a table bound to its patch id. A patch holds at most one
+    /// table — a second attach replaces the first. Flips the layout's
+    /// dirty flag.
+    pub fn attach_table(&mut self, table: crate::plot::table::Table) {
+        let id = table.patch_id().to_string();
+        if !self.tables.contains_key(&id) {
+            self.table_order.push(id.clone());
+        }
+        self.tables.insert(id, table);
+        self.layout_dirty = true;
+    }
+
+    /// Detach the table attached to `patch_id`, if any. Flips the
+    /// layout's dirty flag.
+    pub fn detach_table(&mut self, patch_id: &str) -> Option<crate::plot::table::Table> {
+        let removed = self.tables.remove(patch_id);
+        self.table_order.retain(|id| id != patch_id);
+        if removed.is_some() {
+            self.layout_dirty = true;
+        }
+        removed
+    }
+
+    /// Borrow the table attached to `patch_id`, if any.
+    pub fn table(&self, patch_id: &str) -> Option<&crate::plot::table::Table> {
+        self.tables.get(patch_id)
+    }
+
+    /// Iterate over `(patch_id, table)` pairs in attach order.
+    pub fn tables(&self) -> impl Iterator<Item = (&str, &crate::plot::table::Table)> + '_ {
+        self.table_order
+            .iter()
+            .filter_map(|id| self.tables.get(id).map(|t| (id.as_str(), t)))
+    }
+
+    /// Mutate the table at `patch_id` through a closure. Flags the
+    /// global layout dirty bit. No-op when no table is attached there.
+    pub fn update_table(&mut self, patch_id: &str, f: impl FnOnce(&mut crate::plot::table::Table)) {
+        if let Some(t) = self.tables.get_mut(patch_id) {
+            f(t);
+            self.layout_dirty = true;
+        }
+    }
+
     // ── Render ────────────────────────────────────────────────────────
+
+    /// The composition's intrinsic minimum size at `dpi` — what the
+    /// content asks for, rebuilt through the same wiring a render uses.
+    /// Per track kind:
+    ///
+    /// - `Auto` tracks → measured content (a table's full natural size;
+    ///   chrome's measured bands).
+    /// - `Fr` tracks → `Σf × max(minᵢ/fᵢ)` over their cells' content
+    ///   minimums: the smallest allotment in which no `Fr` track falls
+    ///   below its minimum. Rendering at the returned size squeezes
+    ///   nothing; the slack lands in the least-demanding tracks. For
+    ///   table-only compositions the minimum *is* the natural size, so
+    ///   the stock `grid()` / `beside()` / `stack()` constructors work
+    ///   unchanged for shrink-wrapping.
+    /// - `Fixed` tracks → their absolute extent; percent terms
+    ///   contribute 0 to the floor.
+    /// - Plot panels → 0. A plot panel expands from nothing, so for
+    ///   plot-containing compositions the answer is a floor (chrome,
+    ///   axes, titles), not a useful render size. For table
+    ///   compositions the minimum is exact — and for a table with
+    ///   [`Table::anatomy_chrome`](crate::plot::Table::anatomy_chrome)
+    ///   it is exact even beside a plot: the table's body spans the
+    ///   rows the plot's chrome occupies, so the row's floor is the
+    ///   table's stack height rather than the stack plus the chrome.
+    ///
+    /// The writer recipe: `view.natural_size(dpi)` → render at the
+    /// returned size and the same dpi → no slack, no clipping.
+    ///
+    /// # Panics
+    ///
+    /// On any [`CompositionError`](crate::composition::CompositionError), like
+    /// [`Composition::solve`]. Also
+    /// panics on a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError), like
+    /// [`Self::render`].
+    pub fn natural_size(&self, dpi: f64) -> Size {
+        let bindings = self.union_bindings();
+        let registry = Self::effective_registry(&self.scales, &self.theme, bindings);
+        let comp = self.template.rebuild(&RebuildCtx {
+            plots: &self.plots,
+            tables: &self.tables,
+            registry: &registry,
+            dpi,
+            theme: &self.theme,
+            chrome: &self.chrome,
+            shapes: &self.shapes,
+            images: &self.images,
+        });
+        comp.natural_size(dpi)
+    }
 
     /// Force a re-solve on the next render regardless of dirty state.
     /// Useful after mutating a plot via lower-level primitives that
@@ -1563,13 +2049,45 @@ impl PlotComposition {
         self.last_layout = None;
     }
 
+    /// Apply a filter to the whole figure — every patch, table and
+    /// piece of chrome as one image. "Blur / dim the entire figure" is
+    /// the use; for a single subplot prefer [`Plot::filter`], and for
+    /// an element or geom the theme element's or
+    /// [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s hook.
+    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The filter set with [`Self::filter`], if any.
+    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
+        self.filter.as_ref()
+    }
+
+    /// Route the whole figure's draw — every phase of every plot, table
+    /// and piece of composition chrome — through `mutator`, which may
+    /// rewrite any draw call on its way to the backend. The
+    /// composition level of the attachment ladder
+    /// [`Plot::mutator`](crate::plot::Plot::mutator) describes; the two
+    /// nest, a plot's mutator seeing only its own passes.
+    pub fn mutator<M: crate::scene::mutate::SceneMutator + 'static>(mut self, mutator: M) -> Self {
+        self.mutator = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(mutator))));
+        self
+    }
+
+    /// Remove the mutator set with [`Self::mutator`].
+    pub fn clear_mutator(&mut self) {
+        self.mutator = None;
+    }
+
     /// Render every attached plot into `scene` at the given `size` / dpi.
     /// Re-solves the layout when needed; reuses the cached solve
     /// otherwise.
     ///
-    /// Render order: patch backgrounds, panel backgrounds + grids, the
-    /// frames of unclipped plots, geoms, the frames of clipped plots,
-    /// then every plot's labels and the composition's own chrome.
+    /// Render order: composition backgrounds, patch backgrounds, panel
+    /// backgrounds + grids, the frames of unclipped plots, geoms, the
+    /// frames of clipped plots, then every plot's labels and the
+    /// composition's own chrome.
     ///
     /// Legends and titles always sit over the data — they are there to
     /// be read. A plot's frame (panel outline, axes, strips) takes its
@@ -1578,7 +2096,37 @@ impl PlotComposition {
     /// show its cut edge lying half across that outline, and under them
     /// when they are not, since a mark meant to cross the boundary
     /// should read as continuous rather than sliced.
+    ///
+    /// Scale defaults come from the composition theme alone: a per-plot
+    /// [`theme_override`](Self::theme_override_at) restyles that plot's
+    /// chrome, but never re-defaults a shared scale, since a legend may
+    /// merge it across plots.
+    ///
+    /// # Panics
+    ///
+    /// On a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError): a scale bound to a visual
+    /// channel with no output range and no usable default sequence in
+    /// the theme fails the render rather than silently dropping rows.
     pub fn render(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
+        // A composition-level mutator wraps the whole render, so it
+        // sees every op the figure issues — including the layer
+        // boundaries a figure filter pushes, which it forwards like
+        // any other op.
+        let mutator = self.mutator.clone();
+        match mutator {
+            Some(m) => with_mutated(&m, scene, dpi, |s| self.render_inner(s, size, dpi)),
+            None => self.render_inner(scene, size, dpi),
+        }
+    }
+
+    fn render_inner(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
+        // The registry every phase sees: theme defaults materialized
+        // onto bound, range-less scales. Computed once per render so
+        // geoms, legends and tables agree.
+        let bindings = self.union_bindings();
+        let effective_registry = Self::effective_registry(&self.scales, &self.theme, bindings);
+        let registry = &*effective_registry;
+
         // Detect size/dpi change → layout invalidates implicitly.
         let size_or_dpi_changed = match (self.last_size, self.last_dpi) {
             (Some(s), Some(d)) => s.width != size.width || s.height != size.height || d != dpi,
@@ -1592,7 +2140,8 @@ impl PlotComposition {
         if self.layout_dirty || self.last_layout.is_none() {
             let comp = self.template.rebuild(&RebuildCtx {
                 plots: &self.plots,
-                registry: &self.scales,
+                tables: &self.tables,
+                registry,
                 dpi,
                 theme: &self.theme,
                 chrome: &self.chrome,
@@ -1610,10 +2159,60 @@ impl PlotComposition {
             .as_ref()
             .expect("layout must be cached by this point");
 
-        // Phase 1: patch backgrounds. Every plot lays down its
-        // `Slot::Background` fill from `theme.plot_background`.
+        // A composition-level filter wraps the whole figure as one
+        // layer: resolve against the shared theme and push it around
+        // every draw phase. The clip is the frame inflated by the
+        // filter's reach, since the clip bounds the filtered result.
+        let figure_filter = self.filter.as_ref().map(|f| {
+            crate::filter::resolve_filter(
+                f,
+                &self.theme.palette,
+                crate::plot::theme::LengthAnchors::from_theme(&self.theme),
+                dpi,
+            )
+        });
+        match figure_filter {
+            Some(Ok(filter)) => {
+                let frame = crate::geometry::Rect::new(0.0, 0.0, size.width, size.height);
+                let clip = crate::geometry::Shape::to_path(
+                    &crate::filter::filter_clip(&filter, frame),
+                    0.0,
+                );
+                scene.push_filter_layer(filter, crate::geometry::Affine::IDENTITY, &clip);
+            }
+            Some(Err(unsupported)) => {
+                scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                    name: unsupported.kind,
+                });
+            }
+            None => {}
+        }
+
+        // Phase 0: composition backgrounds. Behind everything else,
+        // painted outer-first — the template walk is depth-first — so
+        // a nested grid's background lands over the root's but under
+        // every patch background, geom, and label.
+        let mut comp_ids = Vec::new();
+        self.template.collect_composition_ids(&mut comp_ids);
+        for id in &comp_ids {
+            let Some(chrome) = self.chrome.get(id) else {
+                continue;
+            };
+            if !chrome.background {
+                continue;
+            }
+            let effective = chrome.effective_theme(&self.theme);
+            let theme = effective.as_ref().unwrap_or(&self.theme);
+            scene.push_pick_scope(&crate::plot::pick::composition_scope(id));
+            chrome.draw_background_into(id, scene, layout, theme, dpi);
+            scene.pop_pick_scope();
+        }
+
+        // Phase 1: plot patch backgrounds. Every plot lays down its
+        // `Slot::Background` fill from `theme.background`; a table
+        // paints its own, with the same painter, in phase 5b.
         // Slot::Background's rect already excludes the margin band
-        // sized via `theme.plot_margin` — the patch anatomy
+        // sized via `theme.margin` — the patch anatomy
         // automatically gives the margin space without any manual
         // translation.
         // Each plot's effective theme is resolved once here and shared
@@ -1633,7 +2232,12 @@ impl PlotComposition {
         scene.push_pick_scope(&crate::plot::pick::composition_scope(&self.root_id));
 
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_patch_background_into(scene, layout, effective, dpi);
+            if plot.filter_ref().is_some() {
+                continue;
+            }
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_patch_background_into(s, layout, effective, dpi)
+            });
         }
 
         // Phase 2: panel chromes. Every plot paints its projection
@@ -1642,15 +2246,25 @@ impl PlotComposition {
         // into a neighbouring panel don't get overpainted by that
         // neighbour's panel chrome in a later step.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_panel_chrome_into(scene, layout, &self.scales, dpi, effective);
+            if plot.filter_ref().is_some() {
+                continue;
+            }
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_panel_chrome_into(s, layout, registry, dpi, effective)
+            });
         }
 
         // Phase 3: the frames of plots that don't clip. Their geoms
         // are meant to cross the panel boundary, so the outline, axes
         // and strips go underneath and the mark stays continuous.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             if !plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, &self.scales, dpi, effective);
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1672,7 +2286,12 @@ impl PlotComposition {
             for plot in list.iter_mut() {
                 let effective = &plot_themes[theme_idx];
                 theme_idx += 1;
-                plot.draw_geoms_into(scene, layout, &self.scales, dpi, effective);
+                if plot.filter_ref().is_some() {
+                    continue;
+                }
+                draw_plot_phase_mut(plot, scene, dpi, |p, s| {
+                    p.draw_geoms_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1681,15 +2300,83 @@ impl PlotComposition {
         // is stroked over it — otherwise the cut edge sits half across
         // the line that produced it.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            if plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, &self.scales, dpi, effective);
+            if plot.filter_ref().is_some() {
+                continue;
             }
+            if plot.is_clipped() {
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
+            }
+        }
+
+        // Phase 5b: tables. A table fills its own patch's panel, so it
+        // never contends with another patch's geoms; drawing after the
+        // frames keeps a spilling unclipped geom from a neighbouring
+        // plot under the table's text.
+        for id in &self.table_order {
+            let Some(table) = self.tables.get(id) else {
+                continue;
+            };
+            let effective = match table.theme_override_ref() {
+                Some(part) => Arc::new(self.theme.merge(part)),
+                None => Arc::clone(&self.theme),
+            };
+            table.draw_into(scene, layout, &effective, registry, dpi, &self.images);
         }
 
         // Phase 6: every plot's labels — legends, title / subtitle /
         // caption, axis titles. Over the data, always.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
-            plot.draw_labels_into(scene, layout, &self.scales, dpi, effective);
+            if plot.filter_ref().is_some() {
+                continue;
+            }
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_labels_into(s, layout, registry, dpi, effective)
+            });
+        }
+
+        // Phase 6f: filtered plots, drawn as units. Every earlier phase
+        // skipped them (a plot filter post-processes the plot as one
+        // image, which the interleaved phases cannot express), so each
+        // one now runs its whole `draw_into` inside its filter layer.
+        // The clip is the patch's background rect inflated by the
+        // filter's reach, since the clip bounds the filtered result.
+        let mut theme_idx = 0usize;
+        for id in &self.plot_order {
+            let Some(list) = self.plots.get_mut(id) else {
+                continue;
+            };
+            for plot in list.iter_mut() {
+                let effective = &plot_themes[theme_idx];
+                theme_idx += 1;
+                let Some(style_filter) = plot.filter_ref().cloned() else {
+                    continue;
+                };
+                let anchors = crate::plot::theme::LengthAnchors::from_theme(effective);
+                let resolved =
+                    crate::filter::resolve_filter(&style_filter, &effective.palette, anchors, dpi);
+                let Some(patch_rect) =
+                    layout.get(plot.patch_id(), crate::composition::Slot::Background)
+                else {
+                    continue;
+                };
+                match resolved {
+                    Ok(filter) => {
+                        let clip = crate::filter::filter_clip(&filter, patch_rect);
+                        let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+                        scene.push_filter_layer(filter, crate::geometry::Affine::IDENTITY, &clip);
+                        plot.draw_into(scene, layout, registry, dpi, effective);
+                        scene.pop_layer();
+                    }
+                    Err(unsupported) => {
+                        scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                            name: unsupported.kind,
+                        });
+                        plot.draw_into(scene, layout, registry, dpi, effective);
+                    }
+                }
+            }
         }
         scene.pop_pick_scope();
 
@@ -1708,17 +2395,22 @@ impl PlotComposition {
             // Composition chrome has no owning plot, so its path is one
             // frame shorter and `PlotPath::plot` reports `None` for it.
             scene.push_pick_scope(&crate::plot::pick::composition_scope(comp_id));
+            let effective = chrome.effective_theme(&self.theme);
             chrome.draw_into(
                 comp_id,
                 scene,
                 layout,
-                &self.scales,
+                registry,
                 &self.shapes,
                 &self.images,
                 dpi,
-                &self.theme,
+                effective.as_ref().unwrap_or(&self.theme),
             );
             scene.pop_pick_scope();
+        }
+
+        if matches!(figure_filter, Some(Ok(_))) {
+            scene.pop_layer();
         }
 
         // Clear dirty bits after a successful render.
@@ -1732,6 +2424,9 @@ impl PlotComposition {
     /// - Channels bound to scale names that don't exist in the registry.
     /// - Channels with `Colors` / `Numbers` / `Strings` expectations
     ///   bound to scales whose output range doesn't match.
+    /// - Bound scales with no output range that the theme's scale
+    ///   defaults cannot serve — the non-panicking preview of what
+    ///   [`Self::render`] would fail with.
     pub fn validate(&self) -> Vec<ValidationIssue> {
         let mut out = Vec::new();
         for (plot_id, plot) in self.plots() {
@@ -1750,7 +2445,8 @@ impl PlotComposition {
                 // specific output kind for that channel. Canonical
                 // channel→output map:
                 //   x, y, size, *_offset, *_band, *_opacity → Numbers
-                //   fill, stroke                            → Colors
+                //   fill                                    → Fills
+                //   stroke                                  → Colors
                 //   shape                                   → Strings
                 // The static map avoids exposing the geom itself in this
                 // path.
@@ -1768,6 +2464,87 @@ impl PlotComposition {
                         }
                     }
                 }
+            }
+            // The per-plot scale-defaults pass: what the render's
+            // effective registry would materialize for this plot, or
+            // the first reason it cannot. One error per plot at most —
+            // the pass stops at the first unservable scale, as the
+            // render does.
+            if let Err(error) =
+                super::scale::effective_scales(&self.scales, plot.bindings(), &self.theme)
+            {
+                out.push(ValidationIssue::ScaleDefaults {
+                    plot_id: plot_id.to_string(),
+                    channel: error.channel().to_string(),
+                    scale_name: error.scale().to_string(),
+                    error,
+                });
+            }
+        }
+        // The one cross-plot case: two plots binding the same
+        // range-less scale to channels of different kinds. Per-plot
+        // passes can't see it; the union pass can. Reported against
+        // the plot that bound the conflicting channel.
+        let union = self.union_bindings();
+        if let Err(error) = super::scale::effective_scales(
+            &self.scales,
+            union.iter().map(|(c, s)| (c.as_str(), s.as_str())),
+            &self.theme,
+        ) {
+            let already = out.iter().any(|issue| {
+                matches!(issue, ValidationIssue::ScaleDefaults { scale_name, .. } if *scale_name == error.scale())
+            });
+            if !already {
+                let plot_id = self
+                    .plots()
+                    .find(|(_, plot)| plot.binding(error.channel()) == Some(error.scale()))
+                    .map(|(id, _)| id.to_string())
+                    .unwrap_or_default();
+                out.push(ValidationIssue::ScaleDefaults {
+                    plot_id,
+                    channel: error.channel().to_string(),
+                    scale_name: error.scale().to_string(),
+                    error,
+                });
+            }
+        }
+        // A patch holding both plots and a table wires the plots and
+        // still draws the table into their panel — the two overpaint.
+        for id in self.tables.keys() {
+            if self.plots.get(id).is_some_and(|list| !list.is_empty()) {
+                out.push(ValidationIssue::TableOverPlot {
+                    patch_id: id.clone(),
+                });
+            }
+        }
+        // Table cells' scaled aesthetics name scales directly.
+        for table in self.tables.values() {
+            for cell in table.cells_ref() {
+                for (_, aesthetic) in &cell.aesthetics {
+                    if let crate::plot::table::CellAesthetic::Scaled(_, name) = aesthetic {
+                        if !self.scales.contains(name) {
+                            out.push(ValidationIssue::TableMissingScale {
+                                patch_id: table.patch_id().to_string(),
+                                scale_name: name.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // Chrome keyed to an id no named composition carries can never
+        // resolve a rect and silently draws nothing.
+        let mut known_ids = Vec::new();
+        self.template.collect_composition_ids(&mut known_ids);
+        for id in self
+            .chrome_order
+            .iter()
+            .filter(|id| self.chrome.contains_key(*id))
+        {
+            if !known_ids.contains(id) {
+                out.push(ValidationIssue::UnknownChromeComposition {
+                    composition_id: id.clone(),
+                });
             }
         }
         out
@@ -1797,7 +2574,8 @@ fn expected_output_for_channel(channel: &str) -> Option<super::geom::ExpectedOut
         "x" | "y" | "size" | "linewidth" | "fill_opacity" | "stroke_opacity" | "x_offset"
         | "y_offset" | "x_band" | "y_band" | "dash_offset" | "width" | "height" | "opacity"
         | "anchor_x" | "anchor_y" => Numbers,
-        "fill" | "stroke" => Colors,
+        "fill" => Fills,
+        "stroke" => Colors,
         "shape" | "cap" | "join" | "image" | "fit" | "sampling" => Strings,
         "linetype" => Linetypes,
         _ => return None,
@@ -1822,7 +2600,9 @@ fn matches_expected(expected: super::geom::ExpectedOutput, found: &'static str) 
     use super::geom::ExpectedOutput::*;
     match expected {
         Numbers => found == "Numbers",
-        Colors => found == "Colors",
+        // A brush scale does not exist yet; until one does, a color
+        // scale is the only binding a fill channel can carry.
+        Colors | Fills => found == "Colors",
         Strings => found == "Strings",
         Linetypes => found == "Linetypes",
         Any => true,
@@ -2139,6 +2919,75 @@ mod tests {
         view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
     }
 
+    // ── Theme scale defaults ──
+
+    /// A two-category point plot whose `fill` channel is bound to the
+    /// range-less `"cat"` scale.
+    fn categorical_points() -> crate::plot::Plot {
+        let g = PointGeom::builder()
+            .set("x", vec![0.25_f64, 0.75])
+            .set("y", vec![0.5_f64, 0.5])
+            .set("fill", vec!["a", "b"])
+            .build();
+        let mut plot = crate::plot::Plot::new(&comp_two(), "a");
+        let _ = plot.add_geom(g);
+        plot.bind("fill", "cat")
+    }
+
+    /// The solid brush colors of every `Fill` op, in draw order.
+    fn fill_colors(scene: &crate::scene::recording::RecordingScene) -> Vec<crate::color::Color> {
+        scene
+            .ops
+            .iter()
+            .filter_map(|op| match op {
+                crate::scene::recording::Op::Fill {
+                    brush: crate::brush::Brush::Solid(c),
+                    ..
+                } => Some(*c),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn render_applies_theme_scale_defaults_to_a_range_less_scale() {
+        use crate::color::rgb;
+        use crate::plot::theme::ThemeColor;
+        use crate::scales::value::Value;
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            ThemeColor::Fixed(rgb(1.0, 0.0, 0.0)),
+            ThemeColor::Fixed(rgb(0.0, 0.0, 1.0)),
+        ]);
+        let mut view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .theme(theme);
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+
+        let colors = fill_colors(&scene);
+        assert!(
+            colors.contains(&rgb(1.0, 0.0, 0.0)) && colors.contains(&rgb(0.0, 0.0, 1.0)),
+            "the theme's default colors should reach the scene: {colors:?}"
+        );
+        // The authored registry keeps having no range.
+        assert!(view.scales().get("cat").unwrap().output_range().is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "no output range")]
+    fn render_panics_when_no_default_serves_a_range_less_scale() {
+        use crate::scales::value::Value;
+
+        let mut view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points());
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+    }
+
     // ── Draw order ──
 
     /// Ops recorded by a one-plot view, plus the index of the geom's
@@ -2235,19 +3084,22 @@ mod tests {
     /// them when they don't.
     #[test]
     fn the_panel_frame_follows_the_clip_flag() {
-        use crate::plot::theme::{Element, Length, Theme, ThemeColor};
+        use crate::plot::theme::{Element, Length, PlotTheme, RectElement, Theme, ThemeColor};
         use crate::scene::recording::Op;
 
         // A panel border at a width nothing else in the plot uses, so
         // the outline stroke is identifiable among the ops.
         const BORDER_PT: f64 = 3.5;
-        let bordered = || {
-            let mut theme = Theme::default();
-            if let Element::Set(bg) = &mut theme.panel_background {
-                bg.color = Some(ThemeColor::Ink);
-                bg.linewidth_pt = Some(Length::Abs(BORDER_PT));
-            }
-            theme
+        let bordered = || Theme {
+            plot: PlotTheme {
+                panel_border: Element::Set(RectElement {
+                    color: Some(ThemeColor::Ink),
+                    linewidth_pt: Some(Length::Abs(BORDER_PT)),
+                    ..Default::default()
+                }),
+                ..PlotTheme::default()
+            },
+            ..Theme::default()
         };
         // (outlines before the geom, outlines after it)
         let outlines = |clip: bool| {
@@ -2348,6 +3200,42 @@ mod tests {
         assert_eq!(view.root_id, "outer");
     }
 
+    /// A patch's margin / padding bands read from the patch's merged
+    /// theme, so a per-plot `ThemePart` override resizes them: a 30pt
+    /// left margin moves the panel 40px right at 96 dpi.
+    #[test]
+    fn a_plots_margin_override_sizes_its_patch_band() {
+        use crate::plot::theme::{Length, MarginPart, ThemePart};
+
+        let panel_x0 = |margin: Option<f64>| -> f64 {
+            let plot = crate::plot::Plot::new(&comp_two(), "a");
+            let plot = match margin {
+                Some(m) => plot.theme_override(ThemePart {
+                    margin: Some(MarginPart::all(Length::Abs(m))),
+                    ..Default::default()
+                }),
+                None => plot,
+            };
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(plot)
+                .with_plot(crate::plot::Plot::new(&comp_two(), "b"));
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            view.last_layout
+                .as_ref()
+                .unwrap()
+                .get("a", crate::composition::Slot::Panel)
+                .unwrap()
+                .x0
+        };
+
+        let shift = panel_x0(Some(30.0)) - panel_x0(None);
+        assert!(
+            (shift - 40.0).abs() < 0.5,
+            "a 30pt margin override moves the panel 40px, got {shift}"
+        );
+    }
+
     #[test]
     fn unnamed_composition_gets_a_root_id() {
         let view = PlotComposition::new(&comp_two());
@@ -2376,6 +3264,239 @@ mod tests {
             "both panels sit below the title band, got panel y0 {} vs title y1 {}",
             a.y0,
             title.y1
+        );
+    }
+
+    /// An axis whose labels and title flip inside frees its chrome
+    /// band, and the freed space accrues to the panel.
+    #[test]
+    fn inside_axis_chrome_grows_the_panel() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Length, TitleLocation};
+
+        let build = |inside: bool| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)).title("X"));
+            });
+            if inside {
+                let mut theme = Theme::default();
+                let ax = &mut theme.plot.axis.by_channel_side[0][0];
+                ax.label_location = Some(TitleLocation::Inside);
+                ax.title_location = Some(TitleLocation::Inside);
+                ax.tick_length = Some(Length::Abs(-2.75));
+                // Minors draw at their own signed length — pin them
+                // inward too, or their outward extent reserves a band.
+                ax.tick_length_minor = Some(Length::Abs(-1.375));
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            (view, scene)
+        };
+
+        let (out_view, _) = build(false);
+        let (in_view, in_scene) = build(true);
+        let panel = |v: &PlotComposition| {
+            v.last_layout
+                .as_ref()
+                .unwrap()
+                .get("a", crate::composition::Slot::Panel)
+                .unwrap()
+        };
+        let (out_p, in_p) = (panel(&out_view), panel(&in_view));
+        assert!(
+            in_p.y1 > out_p.y1 + 10.0,
+            "the panel grows into the freed chrome ({} → {})",
+            out_p.y1,
+            in_p.y1
+        );
+
+        // The freed band shows in the layout: neither the rail nor the
+        // title slot carries height any more.
+        let l = in_view.last_layout.as_ref().unwrap();
+        for slot in [
+            crate::composition::Slot::AxisBottom,
+            crate::composition::Slot::AxisBottomTitle,
+        ] {
+            let thin = l.get("a", slot).is_none_or(|r| r.y1 - r.y0 < 0.5);
+            assert!(thin, "{slot:?} still reserves a band");
+        }
+
+        // Chrome glyphs draw just within the panel's bottom edge.
+        let glyph_near_bottom = in_scene.ops.iter().any(|op| {
+            matches!(op, crate::scene::recording::Op::DrawGlyphs(run) if run.glyphs.iter().any(|g| {
+                let y = (run.transform * crate::geometry::Point::new(g.x as f64, g.y as f64)).y;
+                y < in_p.y1 && y > in_p.y1 - 40.0
+            }))
+        });
+        assert!(
+            glyph_near_bottom,
+            "inside labels and title draw just within the panel (bottom edge {})",
+            in_p.y1
+        );
+    }
+
+    /// A `Degrees(0)` title on a vertical side draws flat text, so the
+    /// slot must reserve the wrapped text width rather than one
+    /// rotated line height.
+    #[test]
+    fn axis_title_angle_drives_the_slot_reservation() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(
+                    Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Left))
+                        .title("Supercalifragilistic"),
+                );
+            });
+            if let Some(angle) = angle {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[1][0].title = Element::Set(TextElement {
+                    angle: Some(angle),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get("a", crate::composition::Slot::AxisLeftTitle)
+                .map(|r| r.x1 - r.x0)
+                .unwrap_or(0.0)
+        };
+
+        let rotated_w = build(None);
+        let flat_w = build(Some(Rotation::Degrees(0.0)));
+        assert!(
+            flat_w > rotated_w * 2.0,
+            "flat left title reserves the text width ({flat_w}), not a line height ({rotated_w})"
+        );
+    }
+
+    /// A `Degrees(90)` composition title draws rotated inside its
+    /// band, so the band reserves the rotated block's height — the
+    /// text's width — rather than one flat line.
+    #[test]
+    fn rotated_title_band_reserves_the_rotated_extent() {
+        use crate::plot::theme::{Element, Rotation, TextElement};
+
+        let build = |angle: Option<Rotation>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+            });
+            view.set_title("Supercalifragilistic");
+            if let Some(angle) = angle {
+                view.set_theme(Theme {
+                    title: Element::Set(TextElement {
+                        angle: Some(angle),
+                        ..TextElement::default()
+                    }),
+                    ..Theme::default()
+                });
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            l.get(ROOT_COMPOSITION_ID, crate::composition::Slot::Title)
+                .map(|r| r.y1 - r.y0)
+                .unwrap_or(0.0)
+        };
+
+        let flat_h = build(None);
+        let rotated_h = build(Some(Rotation::Degrees(90.0)));
+        assert!(
+            rotated_h > flat_h * 3.0,
+            "a quarter-turned title reserves the text's width ({rotated_h}), not a line height ({flat_h})"
+        );
+    }
+
+    /// An outside axis title's element margin reserves space in the
+    /// slot band and insets the drawn block by the same amount.
+    /// (Built-in themes leave it zero — the title gap owns spacing.)
+    #[test]
+    fn outside_axis_title_margin_reserves_and_insets() {
+        use crate::plot::chrome::axis::{Axis, AxisPlacement};
+        use crate::plot::theme::{Element, Length, MarginPart, TextElement};
+
+        let build = |margin: Option<MarginPart>| {
+            let mut view = PlotComposition::new(&comp_two())
+                .with_plot(crate::plot::Plot::new(&comp_two(), "a"));
+            view.insert_scale("x", scale::continuous(0.0..=1.0));
+            view.update_plot("a", |p| {
+                p.set_binding("x", "x");
+                p.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)).title("X"));
+            });
+            if let Some(margin) = margin {
+                let mut theme = Theme::default();
+                theme.plot.axis.by_channel_side[0][0].title = Element::Set(TextElement {
+                    margin: Some(margin),
+                    ..TextElement::default()
+                });
+                view.set_theme(theme);
+            }
+            let mut scene = crate::scene::recording::RecordingScene::default();
+            view.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let l = view.last_layout.as_ref().unwrap();
+            let band = l
+                .get("a", crate::composition::Slot::AxisBottomTitle)
+                .unwrap();
+            // The title's own glyphs, identified via the scope stack.
+            let min_glyph_x = scene
+                .ops
+                .iter()
+                .enumerate()
+                .filter(|(i, op)| {
+                    matches!(op, crate::scene::recording::Op::DrawGlyphs(_))
+                        && scene
+                            .scope_at(*i)
+                            .iter()
+                            .any(|s| s.kind() == "part" && s.name() == Some("axis_title"))
+                })
+                .filter_map(|(_, op)| match op {
+                    crate::scene::recording::Op::DrawGlyphs(run) => Some(
+                        run.glyphs
+                            .iter()
+                            .map(|g| g.x as f64)
+                            .fold(f64::INFINITY, f64::min),
+                    ),
+                    _ => None,
+                })
+                .fold(f64::INFINITY, f64::min);
+            (band, min_glyph_x)
+        };
+
+        let six_px = 6.0 * 96.0 / 72.0;
+        let (band_zero, glyphs_zero) = build(None);
+        // Asymmetric: the centred title shifts by half the left
+        // margin, which is what the inset assertion reads.
+        let (band_margined, glyphs_margined) = build(Some(MarginPart::new(
+            Length::Abs(6.0),
+            Length::Abs(0.0),
+            Length::Abs(6.0),
+            Length::Abs(12.0),
+        )));
+        let reserve = (band_margined.y1 - band_margined.y0) - (band_zero.y1 - band_zero.y0);
+        assert!(
+            (reserve - 2.0 * six_px).abs() < 0.5,
+            "top + bottom margins grow the band ({reserve} vs {})",
+            2.0 * six_px
+        );
+        assert!(
+            glyphs_margined >= glyphs_zero + six_px - 0.5,
+            "the left margin insets the drawn title ({glyphs_zero} → {glyphs_margined})"
         );
     }
 
@@ -2455,7 +3576,7 @@ mod tests {
 
         // The vocabulary this fixture should light up.
         for want in [
-            PlotPart::PlotBackground,
+            PlotPart::Background,
             PlotPart::PanelBackground,
             PlotPart::GridMajor,
             PlotPart::AxisTick,
@@ -2635,7 +3756,7 @@ mod tests {
         assert!(rect.y1 > rect.y0, "axis title row has height");
         assert!(rect.x0 <= a.x0 && rect.x1 >= b.x1, "spans both panels");
         assert_eq!(
-            view.axis_title_at(AxisSide::Bottom),
+            view.axis_title_of(AxisSide::Bottom),
             Some("Displacement (l)")
         );
     }
@@ -2702,7 +3823,7 @@ mod tests {
         assert_ne!(one, two, "each attach gets its own id");
         assert_eq!(view.legends().len(), 2, "storage keeps both as attached");
 
-        let collapsed = collapse_legends(view.legends(), view.scales(), &Theme::default().locale);
+        let collapsed = collapse_legends(view.legends(), view.scales());
         assert_eq!(collapsed.len(), 1, "compatible legends render as one");
         let LegendBody::Stack(stack) = &collapsed[0].body else {
             panic!("stack body");
@@ -2735,9 +3856,8 @@ mod tests {
                 .title("Category")
                 .key(LegendKeySpec::point().scaled("shape", "cat_shape")),
         );
-        let locale = Theme::default().locale;
         assert_eq!(
-            collapse_legends(view.legends(), view.scales(), &locale).len(),
+            collapse_legends(view.legends(), view.scales()).len(),
             1,
             "distinct scales over the same domain share one legend"
         );
@@ -2747,7 +3867,7 @@ mod tests {
             *s = scale::discrete([Value::String(std::sync::Arc::from("A"))]);
         });
         assert_eq!(
-            collapse_legends(view.legends(), view.scales(), &locale).len(),
+            collapse_legends(view.legends(), view.scales()).len(),
             2,
             "collapse re-evaluates against the current scale state"
         );
@@ -2906,7 +4026,7 @@ mod tests {
 
     #[test]
     fn a_plots_theme_override_sizes_its_patchs_chrome() {
-        use crate::plot::theme::{Length, Margin, ThemePart};
+        use crate::plot::theme::{Length, ThemePart};
 
         // A single patch in a 1×1 grid: no shared row/column tracks, so
         // the override's insets land entirely on this patch's panel.
@@ -2926,8 +4046,8 @@ mod tests {
 
         let baseline = panel_width(None);
         let inset = panel_width(Some(ThemePart {
-            plot_margin: Some(Margin::all(Length::Abs(40.0))),
-            plot_padding: Some(Margin::all(Length::Abs(40.0))),
+            margin: Some(crate::plot::theme::MarginPart::all(Length::Abs(40.0))),
+            padding: Some(crate::plot::theme::MarginPart::all(Length::Abs(40.0))),
             ..ThemePart::default()
         }));
         // 80pt of extra insets per side at 96dpi ≈ 213px total, less the
@@ -2955,6 +4075,113 @@ mod tests {
                 assert_eq!(plot_id, "a");
                 assert_eq!(channel, "x");
                 assert_eq!(scale_name, "nope");
+            }
+            other => panic!("unexpected issue: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_flags_an_unservable_scale_default() {
+        use crate::scales::value::Value;
+
+        // The panicking render case, reported instead: a range-less
+        // categorical scale, a default-less theme.
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points());
+        let issues = view.validate();
+        let scale_issues: Vec<_> = issues
+            .iter()
+            .filter(|i| matches!(i, ValidationIssue::ScaleDefaults { .. }))
+            .collect();
+        assert_eq!(scale_issues.len(), 1);
+        match scale_issues[0] {
+            ValidationIssue::ScaleDefaults {
+                plot_id,
+                channel,
+                scale_name,
+                error,
+            } => {
+                assert_eq!(plot_id, "a");
+                assert_eq!(channel, "fill");
+                assert_eq!(scale_name, "cat");
+                assert!(matches!(
+                    error,
+                    crate::plot::scale::ScaleDefaultsError::MissingDefault { .. }
+                ));
+            }
+            other => panic!("unexpected issue: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_is_quiet_when_the_theme_serves_the_default() {
+        use crate::color::rgb;
+        use crate::plot::theme::ThemeColor;
+        use crate::scales::value::Value;
+
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            ThemeColor::Fixed(rgb(1.0, 0.0, 0.0)),
+            ThemeColor::Fixed(rgb(0.0, 0.0, 1.0)),
+        ]);
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .theme(theme);
+        assert!(view.validate().is_empty());
+    }
+
+    #[test]
+    fn validate_flags_a_cross_plot_channel_conflict_once() {
+        use crate::scales::value::Value;
+
+        // Plot "a" binds the scale to fill, plot "b" to shape — a
+        // conflict no per-plot pass can see. The theme serves both
+        // kinds, so only the conflict itself can fail.
+        let shape_points = {
+            let g = PointGeom::builder()
+                .set("x", vec![0.5_f64])
+                .set("y", vec![0.5_f64])
+                .set("shape", vec!["a"])
+                .build();
+            let mut plot = crate::plot::Plot::new(&comp_two(), "b");
+            let _ = plot.add_geom(g);
+            plot.bind("shape", "cat")
+        };
+        let mut theme = Theme::default();
+        theme.scales.color.discrete = Some(vec![
+            crate::plot::theme::ThemeColor::Accent,
+            crate::plot::theme::ThemeColor::Ink,
+        ]);
+        theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+        let view = PlotComposition::new(&comp_two())
+            .add_scale("cat", scale::discrete([Value::from("a"), Value::from("b")]))
+            .with_plot(categorical_points())
+            .with_plot(shape_points)
+            .theme(theme);
+        let issues = view.validate();
+        let conflicts: Vec<_> = issues
+            .iter()
+            .filter(|i| {
+                matches!(
+                    i,
+                    ValidationIssue::ScaleDefaults {
+                        error: crate::plot::scale::ScaleDefaultsError::ConflictingChannels { .. },
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(conflicts.len(), 1, "{issues:?}");
+        match conflicts[0] {
+            ValidationIssue::ScaleDefaults {
+                plot_id,
+                scale_name,
+                ..
+            } => {
+                assert_eq!(plot_id, "b");
+                assert_eq!(scale_name, "cat");
             }
             other => panic!("unexpected issue: {other:?}"),
         }
@@ -3018,5 +4245,246 @@ mod tests {
                     .bind("fill", "cat"),
             );
         assert_eq!(view.validate(), vec![]);
+    }
+
+    fn comp_nested() -> Composition {
+        let inner = crate::composition::grid(
+            1,
+            2,
+            vec![CompPatch::new("c").into(), CompPatch::new("d").into()],
+        )
+        .id("inner");
+        beside(inner, CompPatch::new("a"))
+    }
+
+    fn view_nested() -> PlotComposition {
+        let comp = comp_nested();
+        PlotComposition::new(&comp)
+            .with_plot(crate::plot::Plot::new(&comp, "c"))
+            .with_plot(crate::plot::Plot::new(&comp, "d"))
+            .with_plot(crate::plot::Plot::new(&comp, "a"))
+    }
+
+    #[test]
+    fn nested_composition_title_resolves_its_own_band() {
+        let mut view = view_nested().title_at("inner", "Facets");
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+
+        let layout = view.last_layout.as_ref().unwrap();
+        let title = layout
+            .get("inner", crate::composition::Slot::Title)
+            .expect("nested composition title rect");
+        let c = layout.get("c", crate::composition::Slot::Panel).unwrap();
+        let d = layout.get("d", crate::composition::Slot::Panel).unwrap();
+        let a = layout.get("a", crate::composition::Slot::Panel).unwrap();
+        assert!(title.y1 > title.y0, "title row has height");
+        assert!(
+            title.x0 <= c.x0 && title.x1 >= d.x1,
+            "spans the nested grid's panels"
+        );
+        assert!(
+            title.x1 < a.x1,
+            "does not span the sibling patch outside the nested grid"
+        );
+    }
+
+    #[test]
+    fn nested_composition_axis_title_and_legend_wire_by_id() {
+        use crate::plot::chrome::legend::{Legend, LegendKeySpec};
+        use crate::scales::chrome::LegendSide;
+
+        let scale = scale::discrete(vec![
+            crate::scales::value::Value::from("a"),
+            crate::scales::value::Value::from("b"),
+        ])
+        .range_colors([
+            crate::color::Color::new([1.0, 0.0, 0.0, 1.0]),
+            crate::color::Color::new([0.0, 0.0, 1.0, 1.0]),
+        ]);
+        let mut view = view_nested().add_scale("cat", scale).axis_title_at(
+            "inner",
+            AxisSide::Bottom,
+            "Shared facets",
+        );
+        view.add_legend_at(
+            "inner",
+            Legend::new("cat")
+                .side(LegendSide::Right)
+                .key(LegendKeySpec::point().scaled("fill", "cat")),
+        );
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+
+        let layout = view.last_layout.as_ref().unwrap();
+        assert!(layout
+            .get("inner", crate::composition::Slot::AxisBottomTitle)
+            .is_some());
+        assert!(layout
+            .get("inner", crate::composition::Slot::LegendRight)
+            .is_some());
+        assert_eq!(
+            view.axis_title_for("inner", AxisSide::Bottom),
+            Some("Shared facets")
+        );
+        assert_eq!(view.legends_at("inner").len(), 1);
+        // The root's chrome was never touched.
+        assert_eq!(view.axis_title_of(AxisSide::Bottom), None);
+        assert!(view.legends().is_empty());
+    }
+
+    #[test]
+    fn chrome_targeting_an_unknown_composition_is_flagged() {
+        let view = view_nested().title_at("nope", "Lost");
+        let issues = view.validate();
+        assert!(
+            issues.iter().any(|i| matches!(
+                i,
+                ValidationIssue::UnknownChromeComposition { composition_id }
+                    if composition_id == "nope"
+            )),
+            "expected UnknownChromeComposition for `nope`; got {issues:?}"
+        );
+    }
+
+    #[test]
+    fn nested_composition_theme_override_sizes_its_chrome() {
+        use crate::plot::theme::{Element, Length, TextElement, ThemePart};
+
+        let mut plain = view_nested().title_at("inner", "Facets");
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        plain.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+        let plain_band = plain
+            .last_layout
+            .as_ref()
+            .unwrap()
+            .get("inner", crate::composition::Slot::Title)
+            .unwrap();
+
+        let mut styled = view_nested().title_at("inner", "Facets").theme_override_at(
+            "inner",
+            ThemePart {
+                title: Some(Element::Set(crate::plot::theme::TextElementPart {
+                    value: TextElement {
+                        size_pt: Some(Length::Abs(48.0)),
+                        ..TextElement::default()
+                    },
+                    clears: Vec::new(),
+                })),
+                ..ThemePart::default()
+            },
+        );
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        styled.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+        let styled_band = styled
+            .last_layout
+            .as_ref()
+            .unwrap()
+            .get("inner", crate::composition::Slot::Title)
+            .unwrap();
+
+        assert!(
+            styled_band.y1 - styled_band.y0 > plain_band.y1 - plain_band.y0 + 20.0,
+            "the override's 48pt title should reserve a much taller band: plain {:?} vs styled {:?}",
+            plain_band,
+            styled_band,
+        );
+        // The root's chrome is untouched: it holds no override and no title.
+        assert!(styled.theme_override_for(ROOT_COMPOSITION_ID).is_none());
+        assert!(styled.theme_override_for("inner").is_some());
+    }
+
+    #[test]
+    fn composition_background_reserves_and_paints_its_band() {
+        let mut bare = view_nested();
+        let mut scene_bare = crate::scene::recording::RecordingScene::default();
+        bare.render(&mut scene_bare, Size::new(800.0, 400.0), 96.0);
+
+        let mut backed = view_nested().background_at("inner");
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        backed.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+
+        let layout = backed.last_layout.as_ref().unwrap();
+        let bg = layout
+            .get("inner", crate::composition::Slot::Background)
+            .expect("composition background rect");
+        let c = layout.get("c", crate::composition::Slot::Panel).unwrap();
+        let d = layout.get("d", crate::composition::Slot::Panel).unwrap();
+        assert!(
+            bg.x0 <= c.x0 && bg.x1 >= d.x1 && bg.y0 <= c.y0 && bg.y1 >= c.y1,
+            "the band encloses the nested grid's panels"
+        );
+
+        let fills = |s: &crate::scene::recording::RecordingScene| {
+            s.ops
+                .iter()
+                .filter(|op| matches!(op, crate::scene::recording::Op::Fill { .. }))
+                .count()
+        };
+        assert!(
+            fills(&scene) > fills(&scene_bare),
+            "the composition background should add a fill"
+        );
+
+        // Clearing releases the band again.
+        let mut cleared = view_nested().background_at("inner");
+        cleared.clear_background_at("inner");
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        cleared.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+        assert!(cleared
+            .last_layout
+            .as_ref()
+            .unwrap()
+            .get("inner", crate::composition::Slot::Background)
+            .is_none());
+    }
+
+    #[test]
+    fn nested_background_paints_over_the_roots() {
+        use crate::pick::PickScope;
+        use crate::scene::recording::Op;
+
+        let mut view = view_nested().background().background_at("inner");
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(800.0, 400.0), 96.0);
+
+        // First background-region fill under each composition's scope.
+        // Patch backgrounds also sit under the root's frame (phases
+        // 1-6 share it), so only the first hit per composition
+        // identifies the composition's own band.
+        let mut stack: Vec<&PickScope> = Vec::new();
+        let mut first_fill: HashMap<&str, usize> = HashMap::new();
+        for (i, op) in scene.ops.iter().enumerate() {
+            match op {
+                Op::PushPickScope { scope } => stack.push(scope),
+                Op::PopPickScope => {
+                    stack.pop();
+                }
+                Op::Fill { .. } => {
+                    let in_background = stack
+                        .iter()
+                        .any(|s| s.kind() == "region" && s.name() == Some("background"));
+                    let comp = stack
+                        .iter()
+                        .rev()
+                        .find(|s| s.kind() == "composition")
+                        .and_then(|s| s.name());
+                    if in_background {
+                        if let Some(comp) = comp {
+                            first_fill.entry(comp).or_insert(i);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let root = *first_fill
+            .get(ROOT_COMPOSITION_ID)
+            .expect("root background fill");
+        let inner = *first_fill.get("inner").expect("inner background fill");
+        assert!(
+            root < inner,
+            "the root's background paints before the nested grid's: root op {root}, inner op {inner}"
+        );
     }
 }

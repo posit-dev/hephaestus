@@ -1,6 +1,6 @@
-//! Demonstrates `theme.geom.point.size_pt` — overriding a geom
+//! Demonstrates `theme.plot.geom.point.size_pt` — overriding a geom
 //! default through the theme. Same data drawn twice: left panel uses
-//! the default 5pt size, right panel sets `theme.geom.point.size_pt =
+//! the default 5pt size, right panel sets `theme.plot.geom.point.size_pt =
 //! 2.0` so every unbound `"size"` channel reads the smaller value at
 //! draw time.
 
@@ -10,7 +10,6 @@ use hephaestus::composition::{Composition, Patch, Span};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::theme::{PointDefaults, Theme};
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scene::SceneBuilder;
@@ -55,7 +54,7 @@ fn main() {
     let mut small_plot = Plot::new(&comp(), "small")
         .bind("x", "x_scale")
         .bind("y", "y_scale")
-        .title("theme.geom.point.size_pt = 2.0");
+        .title("theme.plot.geom.point.size_pt = 2.0");
     small_plot.add_geom(
         PointGeom::builder()
             .set("x", xs)
@@ -73,14 +72,19 @@ fn main() {
     ));
 
     // Composition theme: default everywhere. The small_plot overrides
-    // `theme.geom.point.size_pt` via a per-plot ThemePart.
-    let mut shrunk_geom = Theme::default().geom.clone();
-    shrunk_geom.point = PointDefaults {
-        size_pt: 2.0,
-        ..shrunk_geom.point
-    };
+    // `theme.plot.geom.point.size_pt` via a per-plot ThemePart — the
+    // sparse part states only the one field.
     let small_override = hephaestus::plot::theme::ThemePart {
-        geom: Some(shrunk_geom),
+        plot: Some(hephaestus::plot::theme::PlotThemePart {
+            geom: Some(hephaestus::plot::theme::GeomThemePart {
+                point: Some(hephaestus::plot::theme::PointDefaultsPart {
+                    size_pt: Some(Some(2.0)),
+                    ..hephaestus::plot::theme::PointDefaultsPart::default()
+                }),
+                ..hephaestus::plot::theme::GeomThemePart::default()
+            }),
+            ..hephaestus::plot::theme::PlotThemePart::default()
+        }),
         ..hephaestus::plot::theme::ThemePart::default()
     };
     small_plot.set_theme_override(Some(small_override));

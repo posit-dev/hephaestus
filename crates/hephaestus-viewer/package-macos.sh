@@ -18,7 +18,7 @@
 #
 # Ad-hoc is enough to see a preview locally. Distribution needs a Developer ID
 # identity and then notarization, which is a separate step this does not do —
-# see CLAUDE.md.
+# see AGENTS.md.
 
 set -euo pipefail
 cd "$(dirname "$0")"

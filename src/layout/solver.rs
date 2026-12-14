@@ -64,11 +64,12 @@ pub(super) fn solve(root: &GridNode, viewport: Size, dpi: f64) -> Layout {
 
     let has_refs = tree_has_track_refs(root);
     let has_respect_auto = tree_has_respect_with_auto_rows(root);
+    let has_nested_respect = tree_has_nested_respect(root, true);
 
     let mut widths = PassResults::default();
     let mut heights = PassResults::default();
 
-    let needs_iteration = !seeds.is_empty() || has_refs || has_respect_auto;
+    let needs_iteration = !seeds.is_empty() || has_refs || has_respect_auto || has_nested_respect;
     let iter_cap = if needs_iteration { MAX_ITER } else { 1 };
 
     for iter in 0..iter_cap.max(1) {
@@ -118,13 +119,13 @@ pub(super) fn solve(root: &GridNode, viewport: Size, dpi: f64) -> Layout {
             );
         }
 
-        if seeds.is_empty() && !has_refs && !has_respect_auto {
+        if seeds.is_empty() && !has_refs && !has_respect_auto && !has_nested_respect {
             widths = new_widths;
             heights = new_heights;
             break;
         }
 
-        let needs_stability_check = has_refs || has_respect_auto;
+        let needs_stability_check = has_refs || has_respect_auto || has_nested_respect;
         let stable = !needs_stability_check
             || (results_match(&widths, &new_widths) && results_match(&heights, &new_heights));
 
@@ -179,6 +180,8 @@ impl Band {
 /// are written once against this view and instantiated for [`Horizontal`]
 /// (columns) and [`Vertical`] (rows).
 trait AxisView {
+    /// Which axis this view resolves, for side-table lookups.
+    const AXIS: Axis;
     /// The grid's tracks along this axis.
     fn tracks(node: &GridNode) -> &[Track];
     /// The gap between adjacent tracks on this axis.
@@ -205,6 +208,7 @@ struct Horizontal;
 struct Vertical;
 
 impl AxisView for Horizontal {
+    const AXIS: Axis = Axis::Width;
     fn tracks(node: &GridNode) -> &[Track] {
         &node.cols
     }
@@ -238,6 +242,7 @@ impl AxisView for Horizontal {
 }
 
 impl AxisView for Vertical {
+    const AXIS: Axis = Axis::Height;
     fn tracks(node: &GridNode) -> &[Track] {
         &node.rows
     }
@@ -412,6 +417,19 @@ impl Resolved<'_> {
         self.heights?.tracks(idx)?.sizes.get(row).copied()
     }
 
+    /// Previous iteration's content size and allotted band for the grid
+    /// at `idx` on `axis`: the summed track sizes plus gaps, and the
+    /// band the grid was given before centering. `None` on iteration 0.
+    fn prev_content_and_band(&self, idx: NodeIdx, axis: Axis) -> Option<(f64, f64)> {
+        let band = match axis {
+            Axis::Width => self.widths?.tracks(idx)?,
+            Axis::Height => self.heights?.tracks(idx)?,
+        };
+        let total =
+            band.sizes.iter().sum::<f64>() + saturating_gap_total(band.sizes.len(), band.gap);
+        Some((total, band.band.size()))
+    }
+
     /// Look up the summed track size for a `TrackOf` reference. Returns
     /// `None` if the referenced grid hasn't been resolved yet (e.g.,
     /// iteration 0) — the caller treats this as 0.
@@ -539,6 +557,11 @@ struct TrackBand {
     gap: f64,
     /// Interval the grid occupies on this axis.
     span: Band,
+    /// Interval the grid was allotted on this axis, before its tracks
+    /// were centered within it. `band.size() - sum(sizes) - gaps` is the
+    /// slack respect left unclaimed inside the grid; the parent's
+    /// next-iteration Fr caps read it to shrink the child's band.
+    band: Band,
     /// Pixel size of one fr unit — the respected scale when `respect()` is
     /// active on this grid, otherwise the plain share of the free space.
     /// The height pass re-clamps `respect()` against the width pass's value.
@@ -569,6 +592,97 @@ impl PassResults {
 }
 
 // ─── Track resolution ────────────────────────────────────────────────────────
+
+/// Per-track Fr caps donated by child grids whose own respect left slack
+/// trapped inside their band on the previous iteration.
+///
+/// A respected sub-grid that cannot fill its allotted band centres its
+/// tracks within it — without this hook the slack would stay stranded at
+/// the child's level, and the parent's own chrome (e.g. a composition-
+/// level legend column) would be laid out against the un-shrunk band,
+/// detaching it from the child's content. The cap shrinks the spanned
+/// Fr tracks so the child's band matches its solved content size; the
+/// parent then centres the whole block — child plus the parent's chrome
+/// — as one unit, the way R `grid` centres a respected gtable in its
+/// viewport.
+///
+/// Only child grids carrying their own respect on this axis can strand
+/// slack, so only they donate. On iteration 0 there is no previous
+/// solution and every cap is `None`, reproducing the pre-fix layout;
+/// iteration 1 applies the caps and the stability check confirms.
+fn fr_caps_from_children<A: AxisView>(
+    node: &GridNode,
+    idx: NodeIdx,
+    nodes: &NodeMap,
+    auto: &[f64],
+    avail: f64,
+    dpi: f64,
+    resolved: &Resolved,
+) -> Vec<Option<f64>> {
+    let tracks = A::tracks(node);
+    let mut caps = vec![None; tracks.len()];
+    for (slot, (placement, child)) in node.children.iter().enumerate() {
+        let Node::Grid(g) = child else {
+            continue;
+        };
+        let child_respects = !matches!(g.respect, crate::layout::Respect::None);
+        if !child_respects {
+            continue;
+        }
+        let child_idx = nodes.child(idx, slot);
+        let Some((content, _band)) = resolved.prev_content_and_band(child_idx, A::AXIS) else {
+            continue;
+        };
+        // Cap unconditionally at the child's content size. When the
+        // child fills its band (its own unrespected fr tracks absorbed
+        // everything) the cap equals the tracks' natural fr share and
+        // never binds; conditioning the cap on observed slack instead
+        // oscillates, because applying the cap erases the slack it was
+        // computed from and the next iteration would lift it again.
+        let start = A::placement_start(placement).saturating_sub(1) as usize;
+        let end = (start + A::placement_span(placement).max(1) as usize).min(tracks.len());
+        if start >= end {
+            continue;
+        }
+        // The spanned tracks should sum to the child's content size.
+        // Fixed and Auto parts are already known this pass; the Fr
+        // remainder splits across the spanned Fr tracks by weight.
+        let mut non_fr = 0.0;
+        let mut fr_weight = 0.0;
+        for (i, t) in tracks.iter().enumerate().take(end).skip(start) {
+            match t {
+                Track::Fixed(l) => non_fr += length_to_px(l, dpi, avail, resolved),
+                Track::Auto => non_fr += auto.get(i).copied().unwrap_or(0.0),
+                Track::Fr(f) => fr_weight += *f,
+            }
+        }
+        if fr_weight <= 0.0 {
+            continue;
+        }
+        let fr_target = (content - non_fr).max(0.0);
+        for (i, t) in tracks.iter().enumerate().take(end).skip(start) {
+            if let Track::Fr(f) = t {
+                let cap = fr_target * *f / fr_weight;
+                caps[i] = Some(caps[i].map_or(cap, |prev: f64| prev.min(cap)));
+            }
+        }
+    }
+    caps
+}
+
+/// True when any *nested* grid in the tree carries a respect policy.
+/// Root's own respect doesn't need iteration — its slack has no parent
+/// to escape to — but a nested grid's respect means its parent may need
+/// a second pass to apply the Fr caps from [`fr_caps_from_children`].
+fn tree_has_nested_respect(node: &GridNode, is_root: bool) -> bool {
+    if !is_root && !matches!(node.respect, crate::layout::Respect::None) {
+        return true;
+    }
+    node.children.iter().any(|(_, child)| match child {
+        Node::Grid(g) => tree_has_nested_respect(g, false),
+        Node::Cell(_) => false,
+    })
+}
 
 /// The cross axis's contribution to `respect()`'s clamp.
 struct CrossRespect {
@@ -614,11 +728,15 @@ impl AxisSolution {
 ///
 /// `auto` supplies the already-measured size of each `Track::Auto` (zero
 /// elsewhere); `cross` supplies the other axis's numbers so `respect()` can
-/// clamp both axes to a shared per-fr scale.
+/// clamp both axes to a shared per-fr scale. `caps` carries the per-track
+/// Fr caps donated by child grids whose own respect left slack trapped
+/// inside their band on the previous iteration (empty when there are
+/// none); see [`fr_caps_from_children`].
 fn resolve_tracks<A: AxisView>(
     node: &GridNode,
     avail: f64,
     auto: &[f64],
+    caps: &[Option<f64>],
     cross: CrossRespect,
     dpi: f64,
     resolved: &Resolved,
@@ -680,11 +798,13 @@ fn resolve_tracks<A: AxisView>(
         0.0
     };
 
-    let sizes: Vec<f64> = tracks
+    // Fr sizes, before child-donated caps. Respected tracks keep their
+    // aspect-pinned scale throughout — they are neither capped nor
+    // recipients of redistributed slack.
+    let mut fr_sizes: Vec<f64> = tracks
         .iter()
         .enumerate()
         .map(|(i, t)| match t {
-            Track::Fixed(l) => length_to_px(l, dpi, avail, resolved),
             Track::Fr(f) => {
                 let scale = if respect_active && A::respected(node, i) {
                     resp_scale
@@ -693,6 +813,78 @@ fn resolve_tracks<A: AxisView>(
                 };
                 *f * scale
             }
+            _ => 0.0,
+        })
+        .collect();
+
+    // Apply the caps child grids donated from their trapped respect
+    // slack. A capped track shrinks to the child's content size; the
+    // freed space redistributes to uncapped, unrespected fr siblings by
+    // weight (matching how flat layouts already hand slack to flex
+    // siblings), or stays unclaimed — and becomes this grid's centering
+    // slack — when every fr track is capped or respected. Iterate:
+    // redistribution can push a sibling over its own cap.
+    for _ in 0..tracks.len() {
+        let mut pool = 0.0;
+        let mut newly_capped = false;
+        for (i, t) in tracks.iter().enumerate() {
+            if !matches!(t, Track::Fr(_)) || (respect_active && A::respected(node, i)) {
+                continue;
+            }
+            if let Some(cap) = caps.get(i).copied().flatten() {
+                if fr_sizes[i] > cap {
+                    pool += fr_sizes[i] - cap.max(0.0);
+                    fr_sizes[i] = cap.max(0.0);
+                    newly_capped = true;
+                }
+            }
+        }
+        if pool <= 1e-9 {
+            break;
+        }
+        let weight: f64 = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t {
+                Track::Fr(f)
+                    if caps
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_none_or(|c| fr_sizes[i] < c)
+                        && !(respect_active && A::respected(node, i)) =>
+                {
+                    *f
+                }
+                _ => 0.0,
+            })
+            .sum();
+        if weight <= 0.0 {
+            break;
+        }
+        for (i, t) in tracks.iter().enumerate() {
+            if let Track::Fr(f) = t {
+                let is_capped = caps
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|c| fr_sizes[i] >= c);
+                if !is_capped && !(respect_active && A::respected(node, i)) {
+                    fr_sizes[i] += pool * *f / weight;
+                }
+            }
+        }
+        if !newly_capped {
+            break;
+        }
+    }
+
+    let sizes: Vec<f64> = tracks
+        .iter()
+        .enumerate()
+        .map(|(i, t)| match t {
+            Track::Fixed(l) => length_to_px(l, dpi, avail, resolved),
+            Track::Fr(_) => fr_sizes[i],
             Track::Auto => auto[i],
         })
         .collect();
@@ -779,6 +971,74 @@ impl MinSizer for MinHeight<'_> {
     }
 }
 
+/// Whether a spanning child contributes to intrinsic sizing on this axis.
+/// A span containing an `Fr` track is skipped — the `Fr` absorbs slack at
+/// solve time, so the child fits without distorting intrinsic tracks. A
+/// span with no `Auto` track has nothing that can grow, so the contribution
+/// would be discarded anyway; skipping it saves the measurement.
+fn span_contributes(tracks: &[Track], start: usize, span: usize) -> bool {
+    let end = (start + span).min(tracks.len());
+    let spanned = &tracks[start..end];
+    !spanned.iter().any(|t| matches!(t, Track::Fr(_)))
+        && spanned.iter().any(|t| matches!(t, Track::Auto))
+}
+
+/// Distribute spanning children's deficits across the `Auto` tracks they
+/// span: a grid axis without an `Fr` track is content-sized, so a child
+/// wider than the tracks it spans grows them until it fits. Each child's
+/// deficit (its contribution minus the spanned tracks' current sizes and
+/// interior gaps) splits equally across the spanned `Auto` tracks. Children
+/// are processed in ascending span order, each seeing the sizes earlier
+/// distributions produced — the same grouping CSS grid applies.
+///
+/// Both intrinsic-size walks (`MinWalk::auto_tracks` and
+/// `NaturalWalk::axis_min`) route through here so a grid's rendered size
+/// and its `natural_size` agree. `axis` is the size the grid's tracks
+/// resolve against, when known: a spanned `Fixed` track counts at the
+/// size the solve will give it, percent terms included. Without it — an
+/// intrinsic query, where the axis is what is being measured — percent
+/// terms floor at zero.
+fn distribute_span_deficits(
+    tracks: &[Track],
+    per_track: &mut [f64],
+    gap: f64,
+    axis: Option<f64>,
+    resolved: &Resolved,
+    dpi: f64,
+    mut spanning: Vec<(usize, usize, f64)>,
+) {
+    spanning.sort_by_key(|&(start, span, _)| (span, start));
+    for (start, span, contrib) in spanning {
+        let end = (start + span).min(tracks.len());
+        if start >= end {
+            continue;
+        }
+        let current = tracks[start..end]
+            .iter()
+            .enumerate()
+            .map(|(o, t)| match t {
+                Track::Fixed(l) => length_to_px_opt(l, dpi, axis, resolved),
+                _ => per_track[start + o],
+            })
+            .sum::<f64>()
+            + gap * (end - start - 1) as f64;
+        let deficit = contrib - current;
+        if deficit <= 0.0 {
+            continue;
+        }
+        let autos = tracks[start..end]
+            .iter()
+            .filter(|t| matches!(t, Track::Auto))
+            .count();
+        let share = deficit / autos as f64;
+        for (i, t) in tracks.iter().enumerate().take(end).skip(start) {
+            if matches!(t, Track::Auto) {
+                per_track[i] += share;
+            }
+        }
+    }
+}
+
 /// The intrinsic-minimum walk. Grid results are memoized per node: within one
 /// pass the inputs are fixed, and the same grid is queried once per ancestor
 /// that has an Auto track.
@@ -809,29 +1069,49 @@ impl<'a, S: MinSizer> MinWalk<'a, S> {
 
     /// Size of every `Track::Auto` of the grid at `idx`, zero elsewhere.
     ///
-    /// Only children occupying a single track on the sized axis contribute;
-    /// a child spanning several tracks has no unambiguous track to grow.
-    fn auto_tracks(&mut self, node: &GridNode, idx: NodeIdx) -> Vec<f64> {
+    /// Single-track children size the Auto track they occupy; spanning
+    /// children distribute their deficit across the Auto tracks they span
+    /// (see [`distribute_span_deficits`]). `avail` is the size the grid is
+    /// being solved at, so percent gaps and `Fixed` tracks count as the
+    /// solve resolves them; `None` for an intrinsic query.
+    fn auto_tracks(&mut self, node: &GridNode, idx: NodeIdx, avail: Option<f64>) -> Vec<f64> {
         let tracks = S::Axis::tracks(node);
         let mut out = vec![0.0; tracks.len()];
+        let mut spanning = Vec::new();
         for (slot, (placement, child)) in node.children.iter().enumerate() {
-            if S::Axis::placement_span(placement).max(1) != 1 {
-                continue;
-            }
+            let span = S::Axis::placement_span(placement).max(1) as usize;
             let track = (S::Axis::placement_start(placement).saturating_sub(1)) as usize;
             if track >= tracks.len() {
                 continue;
             }
-            if !matches!(tracks[track], Track::Auto) {
-                continue;
-            }
             let cross = self.sizer.cross(idx, placement, self.dpi, self.resolved);
             let child_idx = self.nodes.child(idx, slot);
-            let contrib = self.child_min(child, child_idx, &placement.inset, cross);
-            if contrib > out[track] {
-                out[track] = contrib;
+            if span == 1 {
+                if !matches!(tracks[track], Track::Auto) {
+                    continue;
+                }
+                let contrib = self.child_min(child, child_idx, &placement.inset, cross);
+                if contrib > out[track] {
+                    out[track] = contrib;
+                }
+            } else if span_contributes(tracks, track, span) {
+                spanning.push((
+                    track,
+                    span,
+                    self.child_min(child, child_idx, &placement.inset, cross),
+                ));
             }
         }
+        let gap = length_to_px_opt(S::Axis::gap(node), self.dpi, avail, self.resolved);
+        distribute_span_deficits(
+            tracks,
+            &mut out,
+            gap,
+            avail,
+            self.resolved,
+            self.dpi,
+            spanning,
+        );
         out
     }
 
@@ -859,7 +1139,7 @@ impl<'a, S: MinSizer> MinWalk<'a, S> {
         }
         let gap = length_to_px_abs(S::Axis::gap(g), self.dpi, self.resolved);
         let gap_total = saturating_gap_total(S::Axis::tracks(g).len(), gap);
-        let auto = self.auto_tracks(g, idx);
+        let auto = self.auto_tracks(g, idx, None);
         let total = S::Axis::tracks(g)
             .iter()
             .enumerate()
@@ -911,10 +1191,14 @@ fn width_pass_grid(
             _ => 0.0,
         })
         .collect();
+    // The provisional pass only estimates the cross-axis per-fr for
+    // respect's clamp; child caps don't feed it (they don't change the
+    // free space, only which tracks claim it).
     let provisional = resolve_tracks::<Vertical>(
         node,
         avail_h,
         &prev_rows,
+        &[],
         CrossRespect::INACTIVE,
         dpi,
         resolved,
@@ -931,14 +1215,16 @@ fn width_pass_grid(
         },
     };
 
-    let auto = walk.auto_tracks(node, idx);
-    let solution = resolve_tracks::<Horizontal>(node, avail_w, &auto, cross, dpi, resolved);
+    let auto = walk.auto_tracks(node, idx, Some(avail_w));
+    let caps = fr_caps_from_children::<Horizontal>(node, idx, nodes, &auto, avail_w, dpi, resolved);
+    let solution = resolve_tracks::<Horizontal>(node, avail_w, &auto, &caps, cross, dpi, resolved);
     let span = solution.span(x.start, avail_w);
 
     out.grids[idx] = Some(TrackBand {
         sizes: solution.sizes.clone(),
         gap: solution.gap,
         span,
+        band: x,
         per_fr: solution.per_fr,
     });
 
@@ -996,14 +1282,16 @@ fn height_pass_grid(
         scale: gw.per_fr,
     };
 
-    let auto = walk.auto_tracks(node, idx);
-    let solution = resolve_tracks::<Vertical>(node, avail, &auto, cross, dpi, resolved);
+    let auto = walk.auto_tracks(node, idx, Some(avail));
+    let caps = fr_caps_from_children::<Vertical>(node, idx, nodes, &auto, avail, dpi, resolved);
+    let solution = resolve_tracks::<Vertical>(node, avail, &auto, &caps, cross, dpi, resolved);
     let span = solution.span(y.start, avail);
 
     out.grids[idx] = Some(TrackBand {
         sizes: solution.sizes.clone(),
         gap: solution.gap,
         span,
+        band: y,
         per_fr: solution.per_fr,
     });
 
@@ -1258,6 +1546,15 @@ fn length_to_px(l: &Extent, dpi: f64, axis_size: f64, resolved: &Resolved) -> f6
     }
 }
 
+/// Resolve `l` against `axis` when it is known, otherwise with its
+/// percent terms floored at zero.
+fn length_to_px_opt(l: &Extent, dpi: f64, axis: Option<f64>, resolved: &Resolved) -> f64 {
+    match axis {
+        Some(axis) => length_to_px(l, dpi, axis, resolved),
+        None => length_to_px_abs(l, dpi, resolved),
+    }
+}
+
 fn length_to_px_abs(l: &Extent, dpi: f64, resolved: &Resolved) -> f64 {
     match l {
         Extent::Sum { px, inches, .. } => px + inches * dpi,
@@ -1275,5 +1572,257 @@ fn length_to_px_abs(l: &Extent, dpi: f64, resolved: &Resolved) -> f64 {
         } => resolved
             .track_size(*grid, *axis, *track, *span)
             .unwrap_or(0.0),
+    }
+}
+
+// ─── Natural size ────────────────────────────────────────────────────────────
+
+/// The grid's intrinsic minimum size: `Fixed` tracks at their absolute
+/// size (a percent term floors at zero — it resolves against the axis
+/// being measured, which is what the caller is asking for), `Auto`
+/// tracks at their content minimum, and the `Fr` part at
+/// `Σf × max(minᵢ/fᵢ)` — the smallest allotment in which no `Fr` track
+/// falls below its content minimum — plus gaps. Intrinsically-sized
+/// content therefore gets its exact natural size, flexible content a
+/// truthful minimum. A child spanning into an `Fr` track contributes
+/// here what it cannot at render time (where the `Fr` simply absorbs
+/// slack): the per-fr share rises until the spanned tracks fit it. The
+/// two passes mirror the solver's — widths bottom-up, then heights at
+/// the natural widths.
+///
+/// [`Extent::TrackOf`] references resolve against the natural track
+/// sizes of the grid they name, so chrome mirrored across nested grids
+/// counts at its real size. Like the solver, that takes a fixed-point
+/// loop: each round resolves references against the previous round's
+/// tracks, starting from zero. Every quantity only grows as references
+/// do, so the loop climbs monotonically to the fixed point and stops
+/// once the tracks settle, with [`NATURAL_MAX_ITER`] guarding against
+/// reference cycles that grow without bound.
+pub(super) fn natural_size(root: &GridNode, dpi: f64) -> Size {
+    let prepared = prepare(root, dpi);
+    let rounds = if tree_has_track_refs(root) {
+        NATURAL_MAX_ITER
+    } else {
+        1
+    };
+    let mut prev: Option<(PassResults, PassResults)> = None;
+    let mut size = Size::ZERO;
+    for _ in 0..rounds {
+        let resolved = Resolved {
+            grid_index: &prepared.grid_index,
+            widths: prev.as_ref().map(|(w, _)| w),
+            heights: prev.as_ref().map(|(_, h)| h),
+        };
+        let node_count = prepared.nodes.len();
+        let mut walk = NaturalWalk {
+            nodes: &prepared.nodes,
+            seeds: &prepared.seeds,
+            resolved: &resolved,
+            dpi,
+            widths: vec![None; node_count],
+            heights: vec![None; node_count],
+            width_tracks: PassResults::new(node_count),
+            height_tracks: PassResults::new(node_count),
+        };
+        size = Size::new(walk.width(root, 0), walk.height(root, 0));
+        let (widths, heights) = (walk.width_tracks, walk.height_tracks);
+        let settled = prev
+            .as_ref()
+            .is_some_and(|(w, h)| results_match(w, &widths) && results_match(h, &heights));
+        prev = Some((widths, heights));
+        if settled {
+            break;
+        }
+    }
+    size
+}
+
+/// Round cap for [`natural_size`]'s reference loop. Generous next to the
+/// solver's [`MAX_ITER`]: a round is one memoized walk, and each level of
+/// nesting a mirrored track crosses costs a round to propagate.
+const NATURAL_MAX_ITER: usize = 16;
+
+/// Recursive intrinsic-minimum walk for [`natural_size`], memoized per
+/// node and axis like [`MinWalk`].
+struct NaturalWalk<'a> {
+    nodes: &'a NodeMap,
+    seeds: &'a Seeds,
+    resolved: &'a Resolved<'a>,
+    dpi: f64,
+    widths: Vec<Option<f64>>,
+    heights: Vec<Option<f64>>,
+    /// Natural column sizes of every grid walked, for the next round's
+    /// `TrackOf` resolution.
+    width_tracks: PassResults,
+    /// Natural row sizes of every grid walked, likewise.
+    height_tracks: PassResults,
+}
+
+impl NaturalWalk<'_> {
+    /// Intrinsic width of the grid at `idx`.
+    fn width(&mut self, node: &GridNode, idx: NodeIdx) -> f64 {
+        if let Some(w) = self.widths[idx] {
+            return w;
+        }
+        let w = self.axis_min::<Horizontal>(node, idx);
+        self.widths[idx] = Some(w);
+        w
+    }
+
+    /// Intrinsic height of the grid at `idx`.
+    fn height(&mut self, node: &GridNode, idx: NodeIdx) -> f64 {
+        if let Some(h) = self.heights[idx] {
+            return h;
+        }
+        let h = self.axis_min::<Vertical>(node, idx);
+        self.heights[idx] = Some(h);
+        h
+    }
+
+    /// One axis of [`Self::width`] / [`Self::height`]: track sizes plus
+    /// gaps. Single-track children size the track they occupy; spanning
+    /// children distribute their deficit across the Auto tracks they span —
+    /// the same rule the solver's Auto walk applies. A span crossing an
+    /// `Fr` track is exempt from that distribution (the render solve lets
+    /// the `Fr` absorb it), but the intrinsic floor must still fit the
+    /// child: the per-fr share rises until the spanned tracks do.
+    fn axis_min<A: AxisView>(&mut self, node: &GridNode, idx: NodeIdx) -> f64 {
+        let tracks = A::tracks(node);
+        let mut per_track = vec![0.0; tracks.len()];
+        let mut spanning = Vec::new();
+        let mut fr_spanning = Vec::new();
+        for (slot, (placement, child)) in node.children.iter().enumerate() {
+            let span = A::placement_span(placement).max(1) as usize;
+            let track = A::placement_start(placement).saturating_sub(1) as usize;
+            if track >= tracks.len() {
+                continue;
+            }
+            let child_idx = self.nodes.child(idx, slot);
+            if span == 1 {
+                if matches!(tracks[track], Track::Fixed(_)) {
+                    continue;
+                }
+                let contrib = self.child_min::<A>(child, child_idx, &placement.inset);
+                if contrib > per_track[track] {
+                    per_track[track] = contrib;
+                }
+            } else {
+                let contrib = self.child_min::<A>(child, child_idx, &placement.inset);
+                if span_contributes(tracks, track, span) {
+                    spanning.push((track, span, contrib));
+                } else {
+                    fr_spanning.push((track, span, contrib));
+                }
+            }
+        }
+        let gap = length_to_px_abs(A::gap(node), self.dpi, self.resolved);
+        distribute_span_deficits(
+            tracks,
+            &mut per_track,
+            gap,
+            None,
+            self.resolved,
+            self.dpi,
+            spanning,
+        );
+        // `Fixed` and `Auto` tracks take their sizes; the `Fr` part is
+        // the smallest allotment in which no `Fr` track falls below its
+        // content minimum — rendering at the natural size squeezes
+        // nothing, and the slack lands in the least-demanding `Fr`
+        // tracks, exactly where `Fr` puts it.
+        let mut non_fr = 0.0;
+        let mut fr_weight = 0.0;
+        let mut fr_max: f64 = 0.0;
+        for (i, t) in tracks.iter().enumerate() {
+            match t {
+                Track::Fixed(l) => non_fr += length_to_px_abs(l, self.dpi, self.resolved),
+                Track::Auto => non_fr += per_track[i],
+                Track::Fr(f) if *f > 0.0 => {
+                    fr_weight += *f;
+                    fr_max = fr_max.max(per_track[i] / *f);
+                }
+                Track::Fr(_) => {}
+            }
+        }
+        // A span containing an `Fr` track contributes nothing at render
+        // time — the `Fr` takes the leftover, so the child fits whatever
+        // the intrinsic tracks do. The natural size is that leftover's
+        // floor, so here the child must fit: raise the per-fr share
+        // until the spanned tracks (autos at content, frs at the share)
+        // cover it. Ascending span order, each seeing earlier raises —
+        // the same grouping `distribute_span_deficits` applies.
+        fr_spanning.sort_by_key(|&(start, span, _)| (span, start));
+        for (start, span, contrib) in fr_spanning {
+            let end = (start + span).min(tracks.len());
+            let mut current = gap * (end - start - 1) as f64;
+            let mut fr_in_span = 0.0;
+            for (o, t) in tracks[start..end].iter().enumerate() {
+                match t {
+                    Track::Fixed(l) => current += length_to_px_abs(l, self.dpi, self.resolved),
+                    Track::Auto => current += per_track[start + o],
+                    Track::Fr(f) if *f > 0.0 => {
+                        current += f * fr_max;
+                        fr_in_span += f;
+                    }
+                    Track::Fr(_) => {}
+                }
+            }
+            let deficit = contrib - current;
+            if deficit > 0.0 && fr_in_span > 0.0 {
+                fr_max += deficit / fr_in_span;
+            }
+        }
+        let sizes: Vec<f64> = tracks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| match t {
+                Track::Fixed(l) => length_to_px_abs(l, self.dpi, self.resolved),
+                Track::Auto => per_track[i],
+                Track::Fr(f) if *f > 0.0 => f * fr_max,
+                Track::Fr(_) => 0.0,
+            })
+            .collect();
+        let out = match A::AXIS {
+            Axis::Width => &mut self.width_tracks,
+            Axis::Height => &mut self.height_tracks,
+        };
+        out.grids[idx] = Some(TrackBand {
+            sizes,
+            gap,
+            span: Band::default(),
+            band: Band::default(),
+            per_fr: fr_max,
+        });
+        non_fr + fr_weight * fr_max + saturating_gap_total(tracks.len(), gap)
+    }
+
+    /// A child's contribution to its parent's track, insets included.
+    fn child_min<A: AxisView>(&mut self, child: &Node, idx: NodeIdx, inset: &Inset) -> f64 {
+        if let Some(size) = A::inset_size(inset) {
+            return length_to_px_abs(size, self.dpi, self.resolved);
+        }
+        let leading =
+            A::inset_leading(inset).map_or(0.0, |v| length_to_px_abs(v, self.dpi, self.resolved));
+        let trailing =
+            A::inset_trailing(inset).map_or(0.0, |v| length_to_px_abs(v, self.dpi, self.resolved));
+        let inner = match (A::AXIS, child) {
+            (Axis::Width, Node::Grid(g)) => self.width(g, idx),
+            (Axis::Height, Node::Grid(g)) => self.height(g, idx),
+            (Axis::Width, Node::Cell(c)) => self.leaf_width(c, idx),
+            // The allotted width at natural size is the leaf's own
+            // intrinsic width.
+            (Axis::Height, Node::Cell(c)) => c.measure.height_at(self.leaf_width(c, idx), self.dpi),
+        };
+        leading + inner + trailing
+    }
+
+    /// A leaf's intrinsic width, with the iteration seed standing in
+    /// for cells whose width depends on their height — the same
+    /// approximation the width pass makes.
+    fn leaf_width(&self, cell: &Cell, idx: NodeIdx) -> f64 {
+        match cell.measure.width_hint(self.dpi) {
+            WidthHint::Min(w) => w,
+            WidthHint::NeedsHeight { seed } => self.seeds.get(idx).unwrap_or(seed),
+        }
     }
 }

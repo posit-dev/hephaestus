@@ -115,7 +115,7 @@ impl HybridRenderer {
     }
 
     /// Build a renderer whose scene records a hit index as it is drawn,
-    /// making [`Self::pick_at`] and the other queries answerable.
+    /// making the queries on [`Self::pick_index`] answerable.
     ///
     /// Indexing costs CPU per draw call, so it is off by default.
     pub fn with_picking() -> Result<Self, BackendError> {

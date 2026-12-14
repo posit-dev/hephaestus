@@ -406,7 +406,7 @@ pub(crate) fn utf16(cp: u32) -> Vec<u16> {
 ///
 /// A variable font would otherwise embed its default instance — the
 /// wrong weight or width — because the deltas live in `gvar`. The axis
-/// values travel on the run's `FontSpec` precisely for this.
+/// values travel on the run's `FontRequest` precisely for this.
 pub(crate) fn coords_for(font_ref: &FontRef<'_>, run: &GlyphRun<'_>) -> Vec<NormalizedCoord> {
     run.source
         .map(|src| {

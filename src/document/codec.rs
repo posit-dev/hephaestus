@@ -167,8 +167,8 @@ impl Writer {
 pub(crate) struct Reader<'a> {
     buf: &'a [u8],
     pos: usize,
-    /// Registries that resolve the names a document can only refer to
-    /// indirectly — formatters and geom kinds.
+    /// Registry that resolves the names a document can only refer to
+    /// indirectly — geom kinds.
     ctx: &'a super::ReadContext,
     /// Values read from their own chunk and referenced by index
     /// afterwards. One `Arc` per entry, handed out to every reference,
@@ -623,6 +623,15 @@ impl<T: Encode> Encode for Box<T> {
     }
 }
 
+/// A borrow encodes as what it points at, so an accessor handing out
+/// `Option<&T>` writes without cloning.
+#[cfg(feature = "document-write")]
+impl<T: Encode + ?Sized> Encode for &T {
+    fn encode(&self, w: &mut Writer) {
+        (**self).encode(w);
+    }
+}
+
 #[cfg(feature = "document-read")]
 impl<T: Decode> Decode for Box<T> {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
@@ -701,6 +710,32 @@ impl<V: Decode> Decode for std::collections::HashMap<String, V> {
     }
 }
 
+/// `BTreeMap` iterates in key order already, so the deterministic-bytes
+/// rule needs no sort of its own.
+#[cfg(feature = "document-write")]
+impl<V: Encode> Encode for std::collections::BTreeMap<String, V> {
+    fn encode(&self, w: &mut Writer) {
+        w.varint(self.len() as u64);
+        for (k, v) in self {
+            k.encode(w);
+            v.encode(w);
+        }
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl<V: Decode> Decode for std::collections::BTreeMap<String, V> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let n = r.count()?;
+        let mut out = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let k = String::decode(r)?;
+            out.insert(k, V::decode(r)?);
+        }
+        Ok(out)
+    }
+}
+
 // ─── The generating macro ────────────────────────────────────────────────────
 
 /// Generate [`Encode`] / [`Decode`] for plain-data types.
@@ -752,6 +787,53 @@ impl<V: Decode> Decode for std::collections::HashMap<String, V> {
 /// variant is refused rather than approximated.
 macro_rules! impl_codec {
     () => {};
+
+    // ── framed record with an optional tail ──
+    //
+    // `..` separates the fields every same-major document carries from
+    // trailing fields a pre-existing document may end without. Each tail
+    // field must be an `Option`: its absence on the wire decodes as
+    // `None`, exactly what the older writer meant. This is the macro
+    // answer to the hand-rolled `r.pos() < end` guards on `Theme` and
+    // `GeomParts`, for records whose tail is a single optional field.
+    (
+        record $ty:ident { $($field:ident),+ , .. $($tail:ident),+ $(,)? }
+        $($rest:tt)*
+    ) => {
+        const _: () = {
+            #[allow(unused_variables, dead_code)]
+            fn every_field_listed(v: &$ty) {
+                let $ty { $($field),+ , $($tail),+ } = v;
+            }
+        };
+
+        #[cfg(feature = "document-write")]
+        impl Encode for $ty {
+            fn encode(&self, w: &mut Writer) {
+                let body = w.detached(|w| {
+                    $( self.$field.encode(w); )+
+                    $( self.$tail.encode(w); )+
+                });
+                w.bytes(&body);
+            }
+        }
+
+        #[cfg(feature = "document-read")]
+        impl Decode for $ty {
+            fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+                let len = r.count()?;
+                let end = r.pos() + len;
+                let out = $ty {
+                    $( $field: Decode::decode(r)?, )+
+                    $( $tail: if r.pos() < end { Decode::decode(r)? } else { None }, )+
+                };
+                r.skip_to(end, stringify!($ty))?;
+                Ok(out)
+            }
+        }
+
+        impl_codec! { $($rest)* }
+    };
 
     // ── generic framed record ──
     //
@@ -1128,12 +1210,13 @@ pub(crate) mod test_support {
         let geometries = w.tables().geometries().to_vec();
         let sheets = w.tables().sheets().to_vec();
         let strings = w.tables().strings().to_vec();
+        let brushes = w.tables().brushes().to_vec();
         let bytes = w.finish();
 
         let mut r = Reader::with_tables(
             &bytes,
             super::super::read::default_context(),
-            tables(geometries, sheets, strings),
+            tables(geometries, sheets, strings, brushes),
         );
         let out = T::decode(&mut r).expect("decoding what we just encoded");
         assert!(
@@ -1145,36 +1228,19 @@ pub(crate) mod test_support {
         out
     }
 
-    /// Bundle the three tables a reader resolves references through.
+    /// Bundle the tables a reader resolves references through.
     fn tables(
         geometries: Vec<std::sync::Arc<crate::scales::geometry::Geometry>>,
         sheets: Vec<std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
         strings: Vec<std::sync::Arc<str>>,
+        brushes: Vec<std::sync::Arc<crate::brush::Brush>>,
     ) -> super::super::intern::ReadTables {
         let mut t = super::super::intern::ReadTables::default();
         t.set_geometries(geometries);
         t.set_sheets(sheets);
         t.set_strings(strings);
+        t.set_brushes(brushes);
         t
-    }
-
-    /// [`roundtrip`] against a caller-supplied context, for values whose
-    /// decode resolves a name through it.
-    pub(crate) fn roundtrip_with_context<T: Encode + Decode>(
-        v: &T,
-        ctx: &super::super::ReadContext,
-    ) -> T {
-        let mut w = Writer::new();
-        v.encode(&mut w);
-        let geometries = w.tables().geometries().to_vec();
-        let sheets = w.tables().sheets().to_vec();
-        let strings = w.tables().strings().to_vec();
-        let bytes = w.finish();
-
-        let mut r = Reader::with_tables(&bytes, ctx, tables(geometries, sheets, strings));
-        let out = T::decode(&mut r).expect("decoding what we just encoded");
-        assert!(r.is_empty(), "decode left {} bytes unread", r.remaining());
-        out
     }
 
     /// [`roundtrip`] plus an equality check, for types with `PartialEq`.

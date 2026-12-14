@@ -16,9 +16,10 @@ use hephaestus::path::{FillRule, Path};
 use hephaestus::pick::{PickId, PickScope};
 use hephaestus::scene::SceneBuilder;
 use hephaestus::stroke::Stroke;
-use hephaestus::style_vocab::{FontFeatureSetting, FontVariationSetting, HAlign, Palette};
 use hephaestus::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
 use hephaestus::text::{draw_text, TextRun, TextStyle};
+use hephaestus::text::{FontFeature, FontVariation};
+use hephaestus::{HAlign, Palette};
 
 const W: f64 = 320.0;
 const H: f64 = 200.0;
@@ -974,6 +975,57 @@ fn an_image_is_embedded_once_and_referenced_per_draw() {
     assert_well_formed(&svg);
 }
 
+#[test]
+#[cfg(feature = "png")]
+fn an_image_brush_tiles_a_fill_through_a_pattern() {
+    use hephaestus::brush::{Extend, ImageBrush};
+    let mut s = scene();
+    let brush = Brush::Image(ImageBrush::new(checkerboard()).with_extend(Extend::Repeat));
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &brush,
+        None,
+        &rect_path(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        PickId::Skip,
+    );
+    let svg = encode_svg(&s);
+    assert!(
+        svg.contains(
+            "<pattern id=\"pt0\" patternUnits=\"userSpaceOnUse\" width=\"4\" height=\"4\">"
+        ),
+        "{svg}"
+    );
+    assert_eq!(
+        svg.matches("data:image/png;base64,").count(),
+        1,
+        "the payload must be written once: {svg}"
+    );
+    assert!(svg.contains("fill=\"url(#pt0)\""), "{svg}");
+    assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    assert_well_formed(&svg);
+}
+
+/// A pad or reflect sampler is more than a `<pattern>` can express, so
+/// the fill tiles and reports.
+#[test]
+#[cfg(feature = "png")]
+fn a_padding_image_brush_repeats_and_says_so() {
+    use hephaestus::brush::ImageBrush;
+    let mut s = scene();
+    let brush = Brush::Image(ImageBrush::new(checkerboard()));
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &brush,
+        None,
+        &rect_path(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        PickId::Skip,
+    );
+    assert!(s.warnings().contains(&SvgWarning::UnsupportedExtend));
+    assert_well_formed(&encode_svg(&s));
+}
+
 /// Without an encoder there is nothing to embed, so an image reports
 /// rather than drawing something wrong. Constructed by hand because the
 /// `image` module is itself gated on having a codec.
@@ -1386,11 +1438,11 @@ fn a_normal_width_says_nothing() {
 #[test]
 fn opentype_features_reach_the_element() {
     let svg = styled(TextStyle::new(12.0).features([
-        FontFeatureSetting {
+        FontFeature {
             tag: *b"tnum",
             value: 1,
         },
-        FontFeatureSetting {
+        FontFeature {
             tag: *b"liga",
             value: 0,
         },
@@ -1407,7 +1459,7 @@ fn opentype_features_reach_the_element() {
 
 #[test]
 fn variable_font_axes_reach_the_element() {
-    let svg = styled(TextStyle::new(12.0).variations([FontVariationSetting {
+    let svg = styled(TextStyle::new(12.0).variations([FontVariation {
         tag: *b"wght",
         value: 550.0,
     }]));
@@ -1419,11 +1471,11 @@ fn variable_font_axes_reach_the_element() {
 fn features_and_axes_share_one_style_attribute() {
     let svg = styled(
         TextStyle::new(12.0)
-            .features([FontFeatureSetting {
+            .features([FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }])
-            .variations([FontVariationSetting {
+            .variations([FontVariation {
                 tag: *b"wdth",
                 value: 75.0,
             }]),
@@ -1442,7 +1494,7 @@ fn features_and_axes_share_one_style_attribute() {
 
 #[test]
 fn a_tag_that_would_break_the_css_string_is_dropped() {
-    let svg = styled(TextStyle::new(12.0).features([FontFeatureSetting {
+    let svg = styled(TextStyle::new(12.0).features([FontFeature {
         tag: *b"tn'm",
         value: 1,
     }]));
@@ -1491,4 +1543,182 @@ fn a_skip_opts_out_of_hit_testing_only_outside_a_target_scope() {
     skip_fill(&mut after);
     let svg = encode_svg(&after);
     assert!(svg.contains("pointer-events=\"none\""), "{svg}");
+}
+
+// ─── Filter layers ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_blur_layer_emits_a_native_filter_def() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Blur { std_dev: 4.0 },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    assert!(
+        s.warnings().is_empty(),
+        "native emission needs no degradation: {:?}",
+        s.warnings()
+    );
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(
+        out.contains("<feGaussianBlur stdDeviation=\"4\"/>"),
+        "{out}"
+    );
+    assert!(out.contains("filter=\"url(#"), "{out}");
+    // The filter region is the clip's bounds, in user units — what
+    // keeps SVG's default band from cropping the blur.
+    assert!(out.contains("filterUnits=\"userSpaceOnUse\""), "{out}");
+}
+
+#[test]
+fn a_drop_shadow_layer_emits_fe_drop_shadow() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadow {
+            dx: 6.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(
+        out.contains("dx=\"6\" dy=\"4\" stdDeviation=\"2\" flood-color=\"#000000\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn identical_filters_share_one_def() {
+    let mut s = scene();
+    for _ in 0..2 {
+        s.push_filter_layer(
+            hephaestus::Filter::Blur { std_dev: 4.0 },
+            Affine::IDENTITY,
+            &rect_path(Rect::new(0.0, 0.0, W, H)),
+        );
+        s.fill(
+            FillRule::NonZero,
+            Affine::IDENTITY,
+            &black(),
+            None,
+            &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+            PickId::Skip,
+        );
+        s.pop_layer();
+    }
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert_eq!(
+        out.matches("<feGaussianBlur").count(),
+        1,
+        "two identical filters intern one def: {out}"
+    );
+}
+
+#[test]
+fn an_offset_layer_emits_fe_offset() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Offset { dx: 5.0, dy: 7.0 },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("<feOffset dx=\"5\" dy=\"7\"/>"), "{out}");
+}
+
+#[test]
+fn a_flood_layer_emits_fe_flood() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Flood {
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("<feFlood flood-color=\"#000000\"/>"), "{out}");
+}
+
+#[test]
+fn a_shadow_only_layer_composes_blur_offset_flood_and_composite() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadowOnly {
+            dx: 6.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("in=\"SourceAlpha\""), "{out}");
+    assert!(
+        out.contains("<feOffset in=\"b\" dx=\"6\" dy=\"4\""),
+        "{out}"
+    );
+    assert!(out.contains("<feFlood flood-color=\"#000000\""), "{out}");
+    assert!(
+        out.contains("<feComposite in=\"f\" in2=\"o\" operator=\"in\"/>"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("feDropShadow"),
+        "shadow-only must not draw the source's shadow element: {out}"
+    );
 }

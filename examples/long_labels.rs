@@ -21,7 +21,9 @@ use hephaestus::composition::{grid, Composition, Element, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::theme::{pt, Length, Margin, RectElement, Sided, Theme, ThemeColor};
+use hephaestus::plot::theme::{
+    pt, Length, Margin, PlotTheme, RectElement, Sided, Theme, ThemeColor,
+};
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scales::value::Value;
@@ -40,14 +42,17 @@ fn comp_shape() -> Composition {
 /// band and the label lines inside it read at a glance.
 fn strip_theme() -> Theme {
     Theme {
-        strip_background: Sided::new(RectElement {
-            fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.22)),
-            color: Some(ThemeColor::Ink),
-            linewidth_pt: Some(Length::Abs(0.5)),
-            corner_radius: Some(pt(3.0)),
-            ..RectElement::default()
-        }),
-        strip_padding: Margin::all(pt(5.0)),
+        plot: PlotTheme {
+            strip_background: Sided::new(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.22)),
+                color: Some(ThemeColor::Ink),
+                linewidth_pt: Some(Length::Abs(0.5)),
+                corner_radius: Some(pt(3.0)),
+                ..RectElement::default()
+            }),
+            strip_padding: Margin::all(pt(5.0)),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     }
 }

@@ -10,11 +10,11 @@
 // PDF is the right reply type rather than a convenient one: that backend
 // embeds every glyph it draws, so a preview looks right on a machine with none
 // of the plot's fonts, and Quick Look scales vector content to whatever size
-// the panel is. It scales rather than reflowing; `CLAUDE.md` explains why the
+// the panel is. It scales rather than reflowing; `AGENTS.md` explains why the
 // API leaves no other option.
 //
 // Everything that makes this *load* is in `Preview-Info.plist`, not here. See
-// `CLAUDE.md`; the short version is that `QLIsDataBasedPreview` is required
+// `AGENTS.md`; the short version is that `QLIsDataBasedPreview` is required
 // and undocumented.
 
 import Foundation

@@ -26,11 +26,13 @@ pub mod chrome;
 pub mod composition;
 pub mod diff;
 pub mod geom;
+pub mod mutator;
 pub mod pick;
 #[allow(clippy::module_inception)]
 pub mod plot;
 pub mod projection;
 pub mod scale;
+pub mod table;
 pub mod theme;
 pub mod value;
 
@@ -41,16 +43,23 @@ pub use chrome::legend::{Legend, LegendId, LegendKeySpec};
 pub use composition::{PlotComposition, ScopeEntry, ScopeKind, ValidationIssue};
 pub use diff::{diff_columns, diff_positional, KeyIndex};
 pub use geom::{
-    linetype, BSplineGeom, BuildableGeom, Channel, ChannelDecl, EllipseGeom, ExpectedOutput, Geom,
-    GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys, LineGeom, PointGeom, PolygonGeom, Raw,
-    RectGeom, RibbonBSplineGeom, RibbonGeom, ScaleResolver, SegmentGeom, WedgeGeom,
+    linetype, BSplineGeom, BuildableGeom, CatmullRomGeom, Channel, ChannelDecl, EllipseGeom,
+    ExpectedOutput, Geom, GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys, LineGeom,
+    PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom, PolygonS9Geom, Raw,
+    RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom, RibbonS9Geom, S9Geom,
+    ScaleResolver, SegmentGeom, WedgeGeom,
 };
 pub use geom::{TextFitGeom, TextGeom, TextPathGeom};
+pub use mutator::{MutatedScene, SceneMutator};
 pub use pick::{PlotPart, PlotPath};
 pub use plot::{AspectMode, GeomId, Plot};
 pub use projection::{ChromeStrategy, CustomProjection, Projection};
 pub use scale::{
-    AxisSide, BinEdgeError, FormatSpec, InputRange, LegendSide, OutputRange, Scale, ScaleRegistry,
-    ScaleTypeKind, Transform, TransformKind,
+    AxisSide, BinEdgeError, BreakTarget, InputRange, LabelSpec, LegendSide, OutputRange, Scale,
+    ScaleRegistry, ScaleTypeKind, Transform, TransformKind,
+};
+pub use table::{
+    CellAesthetic, Table, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
+    TableColumnRole, TableRow, TableRowRole,
 };
 pub use value::{DataColumn, Date, DateTime, Duration, LinetypeStep, Time, Value};

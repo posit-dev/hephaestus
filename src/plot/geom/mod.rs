@@ -26,17 +26,18 @@ use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
+use crate::brush::{Brush, Gradient, ImageBrush};
 use crate::color::Color;
 use crate::geometry::Rect;
 use crate::plot::image_registry::ImageRegistry;
 use crate::plot::scale::Scale;
-use crate::plot::value::{DataColumn, Date, DateTime, Duration, Time, Value};
+use crate::plot::value::{DataColumn, Date, DateTime, Duration, Rel, Time, Value};
 use crate::scales::geometry::Geometry;
 use crate::scene::SceneBuilder;
 use crate::shape::ShapeRegistry;
 
-pub mod bspline;
 pub(crate) mod bspline_eval;
+pub(crate) mod catmull_rom_eval;
 pub mod ellipse;
 pub mod geometry;
 pub mod image;
@@ -45,30 +46,36 @@ pub(crate) mod marks;
 pub(crate) mod outline;
 pub mod point;
 pub mod polygon;
+pub mod polygon_spline;
 pub(crate) mod project;
 pub mod rect;
 pub mod resolve;
 pub mod ribbon;
-pub mod ribbon_bspline;
+pub mod ribbon_spline;
 pub(crate) mod rich;
+pub(crate) mod s9;
+pub(crate) mod s9_eval;
 pub mod segment;
+pub mod spline_curve;
+pub(crate) mod spline_family;
 pub mod state;
 pub mod text;
 pub mod text_fit;
 pub mod text_path;
 pub mod wedge;
 
-pub use bspline::BSplineGeom;
 pub use ellipse::EllipseGeom;
 pub use geometry::GeometryGeom;
 pub use image::{ImageFit, ImageGeom};
 pub use line::LineGeom;
 pub use point::PointGeom;
 pub use polygon::PolygonGeom;
+pub use polygon_spline::{PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonS9Geom};
 pub use rect::RectGeom;
 pub use ribbon::RibbonGeom;
-pub use ribbon_bspline::RibbonBSplineGeom;
+pub use ribbon_spline::{RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonS9Geom};
 pub use segment::SegmentGeom;
+pub use spline_curve::{BSplineGeom, CatmullRomGeom, S9Geom};
 pub use state::{GeomState, KeysStrategy};
 pub use text::TextGeom;
 pub use text_fit::TextFitGeom;
@@ -184,6 +191,9 @@ impl_channel_from_vec!(Time);
 impl_channel_from_vec!(Duration);
 impl_channel_from_vec!(Geometry);
 impl_channel_from_vec!(Arc<Geometry>);
+impl_channel_from_vec!(Rel);
+impl_channel_from_vec!(Brush);
+impl_channel_from_vec!(Arc<Brush>);
 
 impl From<std::ops::Range<i64>> for Channel {
     fn from(r: std::ops::Range<i64>) -> Self {
@@ -216,6 +226,11 @@ impl_channel_from_scalar!(Time);
 impl_channel_from_scalar!(Duration);
 impl_channel_from_scalar!(Geometry);
 impl_channel_from_scalar!(Arc<Geometry>);
+impl_channel_from_scalar!(Rel);
+impl_channel_from_scalar!(Brush);
+impl_channel_from_scalar!(Gradient);
+impl_channel_from_scalar!(ImageBrush);
+impl_channel_from_scalar!(Arc<Brush>);
 
 // ── Raw<T> → Channel ──────────────────────────────────────────────────
 //
@@ -258,6 +273,9 @@ impl_channel_from_raw_vec!(Date);
 impl_channel_from_raw_vec!(DateTime);
 impl_channel_from_raw_vec!(Time);
 impl_channel_from_raw_vec!(Duration);
+impl_channel_from_raw_vec!(Rel);
+impl_channel_from_raw_vec!(Brush);
+impl_channel_from_raw_vec!(Arc<Brush>);
 
 impl From<Raw<std::ops::Range<i64>>> for Channel {
     fn from(r: Raw<std::ops::Range<i64>>) -> Self {
@@ -288,6 +306,11 @@ impl_channel_from_raw_scalar!(Date);
 impl_channel_from_raw_scalar!(DateTime);
 impl_channel_from_raw_scalar!(Time);
 impl_channel_from_raw_scalar!(Duration);
+impl_channel_from_raw_scalar!(Rel);
+impl_channel_from_raw_scalar!(Brush);
+impl_channel_from_raw_scalar!(Gradient);
+impl_channel_from_raw_scalar!(ImageBrush);
+impl_channel_from_raw_scalar!(Arc<Brush>);
 
 // ─── ChannelDecl ─────────────────────────────────────────────────────────────
 
@@ -317,6 +340,10 @@ pub enum ExpectedOutput {
     Numbers,
     /// Fill / stroke color.
     Colors,
+    /// Fill paint: a solid color, a gradient, or an image pattern. A
+    /// superset of [`ExpectedOutput::Colors`] — a color scale is a valid
+    /// binding.
+    Fills,
     /// String channel (e.g. shape name, label text).
     Strings,
     /// Dash-pattern channel (linetype).
@@ -378,8 +405,8 @@ impl<'a> ScaleResolver for DirectScaleResolver<'a> {
 /// registry, and the channel→scale resolver.
 ///
 /// Picking is driven entirely by each geom's `"pick_id"` channel: the
-/// resolved value is the 24-bit id reported by
-/// [`pick_at`](crate::backend::vello::VelloRenderer::pick_at). Unset
+/// resolved value is the id reported through
+/// [`pick_index`](crate::backend::vello::VelloRenderer::pick_index). Unset
 /// channel → `PickId::Skip` for the whole geom (no participation in
 /// no authoring id); any other resolved value → `PickId::Id(value)`, `0`
 /// included, since no id value is reserved. The context does not
@@ -404,7 +431,7 @@ pub struct GeomContext<'a> {
     /// callers that construct a context via [`Self::new`].
     pub projection: &'a crate::plot::projection::Projection,
     /// Effective theme — geoms read defaults (point size, linewidth,
-    /// fill / stroke style) from `theme.geom.*` when a channel
+    /// fill / stroke style) from `theme.plot.geom.*` when a channel
     /// binding doesn't supply the value. Defaults to a
     /// `Theme::default()` reference for callers that construct a
     /// context via [`Self::new`].
@@ -561,6 +588,8 @@ pub(crate) fn empty_datacolumn_like(col: &DataColumn) -> DataColumn {
         DataColumn::Duration(_) => DataColumn::Duration(Vec::new()),
         DataColumn::Linetype(_) => DataColumn::Linetype(Vec::new()),
         DataColumn::Geometry(_) => DataColumn::Geometry(Vec::new()),
+        DataColumn::Relative(_) => DataColumn::Relative(Vec::new()),
+        DataColumn::Brush(_) => DataColumn::Brush(Vec::new()),
     }
 }
 
@@ -597,6 +626,7 @@ pub(crate) fn empty_datacolumn_like(col: &DataColumn) -> DataColumn {
 pub struct GeomBuilder<G: BuildableGeom> {
     keys: Option<DataColumn>,
     channels: HashMap<String, Channel>,
+    filter: Option<agalma::filter::Filter>,
     _phantom: PhantomData<fn() -> G>,
 }
 
@@ -605,6 +635,7 @@ impl<G: BuildableGeom> Default for GeomBuilder<G> {
         Self {
             keys: None,
             channels: HashMap::new(),
+            filter: None,
             _phantom: PhantomData,
         }
     }
@@ -627,6 +658,7 @@ impl<G: BuildableGeom> GeomBuilder<G> {
         Self {
             keys,
             channels,
+            filter: None,
             _phantom: PhantomData,
         }
     }
@@ -645,12 +677,30 @@ impl<G: BuildableGeom> GeomBuilder<G> {
         self
     }
 
+    /// Apply a filter effect to the geom's whole draw — one filter
+    /// layer around the geom, so overlapping marks blend before the
+    /// filter runs (group semantics). A blur here is the
+    /// de-emphasis-layer pattern: context data soft behind crisp focus
+    /// data. Never a per-mark effect; there is deliberately no channel
+    /// for it.
+    pub fn filter(&mut self, filter: agalma::filter::Filter) -> &mut Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Finalise. Delegates to the geom's [`BuildableGeom::build_from`]
     /// impl, which is where geom-specific validation and defaults live.
     /// Consumes the builder via `mem::take` so it can be called through
-    /// `&mut self` (which keeps chaining off rvalues working).
+    /// `&mut self` (which keeps chaining off rvalues working). The
+    /// builder-level [`Self::filter`] is moved into the geom's state
+    /// here, so every geom honors it without per-geom code.
     pub fn build(&mut self) -> G {
-        G::build_from(std::mem::take(self))
+        let filter = self.filter.take();
+        let mut geom = G::build_from(std::mem::take(self));
+        if filter.is_some() {
+            geom.state_mut().filter = filter;
+        }
+        geom
     }
 
     /// Destructure into `(keys, channels)`. Implementations of

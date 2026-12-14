@@ -12,7 +12,7 @@
 ; not fatal: a missing thumbnail is not a reason to fail an install.
 ;
 ; UNTESTED. Nobody has run a Windows build. See
-; ../../hephaestus-explorer/CLAUDE.md.
+; ../../hephaestus-explorer/AGENTS.md.
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Registering Explorer shell extensions..."

@@ -16,7 +16,7 @@ use hephaestus::composition::{Composition, Patch, Span};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::theme::{FontFamily, Theme};
+use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom, TextGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scene::SceneBuilder;
@@ -76,7 +76,9 @@ fn main() {
     plot.add_axis(Axis::rail("y", AxisPlacement::Cartesian(AxisSide::Left)));
 
     let mut theme = Theme::default();
-    theme.text.font.family = Some(FontFamily::Named(vec!["Inter".to_string()]));
+    theme.text.font.family = Some(vec![hephaestus::text::FontFamilyEntry::Named(
+        "Inter".to_string(),
+    )]);
 
     let mut view = PlotComposition::new(&comp())
         .add_scale("x", scale::continuous(0.0..=100.0))

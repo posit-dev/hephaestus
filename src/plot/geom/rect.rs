@@ -60,24 +60,23 @@
 //! under non-linear projections should reach for `PolygonGeom`
 //! directly.
 
-use crate::brush::Brush;
 use crate::geometry::{Affine, Point, Rect};
 use crate::path::FillRule;
 use crate::primitives::{polygon as polygon_path, rect as rect_path, rounded_rect, PolygonOptions};
 use crate::scene::SceneBuilder;
 
 use super::resolve::{
-    draw_stroke_with_linetype, override_alpha, pt_to_px, resolve_angle_channel,
-    resolve_cap_channel, resolve_color_channel_or_theme, resolve_join_channel,
-    resolve_linetype_channel, resolve_number_channel, resolve_number_channel_or, resolve_pick_id,
-    resolve_position,
+    brush_override_alpha, channel_varies_per_row, draw_stroke_with_linetype, override_alpha,
+    pt_to_px, resolve_angle_channel, resolve_brush_channel_or_theme, resolve_cap_channel,
+    resolve_color_channel_or_theme, resolve_join_channel, resolve_linetype_channel,
+    resolve_number_channel, resolve_number_channel_or, resolve_pick_id, PositionMap,
 };
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext};
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
-// Style defaults (linewidth, cap, join) live on `theme.geom.rect`.
+// Style defaults (linewidth, cap, join) live on `theme.plot.geom.polygon`.
 
 /// Default band offset for `"x"`: `-0.5` so the left edge sits at the
 /// band's left side on discrete x scales. No effect on continuous scales.
@@ -104,7 +103,7 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x2_band", ExpectedOutput::Numbers),
     ("y2_band", ExpectedOutput::Numbers),
     ("corner_radius", ExpectedOutput::Numbers),
-    ("fill", ExpectedOutput::Colors),
+    ("fill", ExpectedOutput::Fills),
     ("stroke", ExpectedOutput::Colors),
     ("fill_opacity", ExpectedOutput::Numbers),
     ("stroke_opacity", ExpectedOutput::Numbers),
@@ -246,6 +245,37 @@ impl Geom for RectGeom {
         let expand_ch = channels.get("expand");
         let angle_ch = channels.get("angle");
 
+        // Loop-invariant resolves: theme fallbacks, and the linetype /
+        // cap / join whenever their channels aren't data-driven.
+        let fill_theme = ctx
+            .theme
+            .plot
+            .geom
+            .polygon
+            .fill
+            .as_ref()
+            .map(|tc| tc.resolve(&ctx.theme.palette));
+        let stroke_theme = ctx
+            .theme
+            .plot
+            .geom
+            .polygon
+            .stroke
+            .as_ref()
+            .map(|tc| tc.resolve(&ctx.theme.palette));
+        let fixed_linetype = (!channel_varies_per_row(linetype_ch))
+            .then(|| resolve_linetype_channel(linetype_ch, linetype_scale, 0));
+        let fixed_cap = (!channel_varies_per_row(cap_ch))
+            .then(|| resolve_cap_channel(cap_ch, cap_scale, 0, ctx.theme.plot.geom.polygon.cap));
+        let fixed_join = (!channel_varies_per_row(join_ch)).then(|| {
+            resolve_join_channel(join_ch, join_scale, 0, ctx.theme.plot.geom.polygon.join)
+        });
+
+        // Prepared position scales: transform constants resolved once per draw.
+        let x_pos = PositionMap::new(x_scale);
+        let x2_pos = PositionMap::new(x2_scale);
+        let y_pos = PositionMap::new(y_scale);
+        let y2_pos = PositionMap::new(y2_scale);
         for i in 0..n {
             // ── Resolve the four corner positions. ──
             let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, DEFAULT_X_BAND);
@@ -253,10 +283,10 @@ impl Geom for RectGeom {
             let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, DEFAULT_Y_BAND);
             let y2_band = resolve_number_channel_or(y2_band_ch, y2_band_scale, i, DEFAULT_Y2_BAND);
 
-            let x_frac = resolve_position(x_col.get(i), x_scale, x_band);
-            let x2_frac = resolve_position(x2_col.get(i), x2_scale, x2_band);
-            let y_frac = resolve_position(y_col.get(i), y_scale, y_band);
-            let y2_frac = resolve_position(y2_col.get(i), y2_scale, y2_band);
+            let x_frac = x_pos.map(&x_col.get(i), x_band);
+            let x2_frac = x2_pos.map(&x2_col.get(i), x2_band);
+            let y_frac = y_pos.map(&y_col.get(i), y_band);
+            let y2_frac = y2_pos.map(&y2_col.get(i), y2_band);
             if !x_frac.is_finite()
                 || !x2_frac.is_finite()
                 || !y_frac.is_finite()
@@ -326,41 +356,40 @@ impl Geom for RectGeom {
             }
 
             // ── Resolve styling. ──
-            let fill_color = override_alpha(
-                resolve_color_channel_or_theme(
-                    fill_ch,
-                    fill_scale,
-                    i,
-                    ctx.theme.geom.rect.fill.as_ref(),
-                    &ctx.theme.palette,
-                ),
+            let fill_brush = brush_override_alpha(
+                resolve_brush_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             );
             let stroke_color = override_alpha(
-                resolve_color_channel_or_theme(
-                    stroke_ch,
-                    stroke_scale,
-                    i,
-                    ctx.theme.geom.rect.stroke.as_ref(),
-                    &ctx.theme.palette,
-                ),
+                resolve_color_channel_or_theme(stroke_ch, stroke_scale, i, stroke_theme),
                 resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
             );
             let linewidth_pt = resolve_number_channel_or(
                 linewidth_ch,
                 linewidth_scale,
                 i,
-                ctx.theme.geom.rect.linewidth_pt,
+                ctx.theme
+                    .plot
+                    .geom
+                    .polygon
+                    .linewidth_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
             );
             let linewidth_px = pt_to_px(linewidth_pt, ctx.dpi);
             let corner_radius_pt =
                 resolve_number_channel_or(corner_radius_ch, corner_radius_scale, i, 0.0);
             let corner_radius_px = pt_to_px(corner_radius_pt, ctx.dpi).max(0.0);
-            let dash_pattern_pt = resolve_linetype_channel(linetype_ch, linetype_scale, i);
+            let dash_pattern = fixed_linetype
+                .clone()
+                .unwrap_or_else(|| resolve_linetype_channel(linetype_ch, linetype_scale, i));
             let dash_offset_pt =
                 resolve_number_channel_or(dash_offset_ch, dash_offset_scale, i, 0.0);
-            let cap = resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.geom.rect.cap);
-            let join = resolve_join_channel(join_ch, join_scale, i, ctx.theme.geom.rect.join);
+            let cap = fixed_cap.unwrap_or_else(|| {
+                resolve_cap_channel(cap_ch, cap_scale, i, ctx.theme.plot.geom.polygon.cap)
+            });
+            let join = fixed_join.unwrap_or_else(|| {
+                resolve_join_channel(join_ch, join_scale, i, ctx.theme.plot.geom.polygon.join)
+            });
 
             // ── Build the path. ──
             //
@@ -427,15 +456,8 @@ impl Geom for RectGeom {
                 Affine::rotate_about(-angle, rotation_centre)
             };
 
-            if let Some(fc) = fill_color {
-                scene.fill(
-                    FillRule::NonZero,
-                    xform,
-                    &Brush::Solid(fc),
-                    None,
-                    &path,
-                    pick,
-                );
+            if let Some(fb) = &fill_brush {
+                scene.fill(FillRule::NonZero, xform, fb, None, &path, pick);
             }
             if let Some(sc) = stroke_color {
                 draw_stroke_with_linetype(
@@ -445,15 +467,19 @@ impl Geom for RectGeom {
                     sc,
                     sc,
                     linewidth_px,
-                    linewidth_pt,
                     cap,
                     join,
-                    &dash_pattern_pt,
+                    &dash_pattern,
                     dash_offset_pt,
                     xform,
                     pick,
                     ctx.shapes,
-                    ctx.theme.geom.marker_outline_pt,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .marker_outline_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
                     ctx.dpi,
                 );
             }
@@ -539,6 +565,85 @@ mod tests {
             }
         }
         None
+    }
+
+    #[test]
+    fn a_constant_gradient_fill_reaches_the_scene_as_a_gradient() {
+        use crate::brush::Gradient;
+        use crate::color::Color;
+        let g = RectGeom::builder()
+            .set("x", vec![0.1_f64])
+            .set("y", vec![0.1_f64])
+            .set("x2", vec![0.4_f64])
+            .set("y2", vec![0.4_f64])
+            .set(
+                "fill",
+                Gradient::new_linear((0.0, 0.0), (10.0, 0.0))
+                    .with_stops([Color::BLACK, Color::WHITE]),
+            )
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let brush = scene.ops.iter().find_map(|op| match op {
+            Op::Fill { brush, .. } => Some(brush),
+            _ => None,
+        });
+        assert!(
+            matches!(brush, Some(crate::brush::Brush::Gradient(_))),
+            "expected a gradient brush, got {brush:?}"
+        );
+    }
+
+    #[test]
+    fn a_per_row_image_pattern_fill_flows_through_a_raw_column() {
+        use crate::brush::{Blob, Brush, Extend, Image, ImageAlphaType, ImageBrush, ImageFormat};
+        use crate::plot::geom::Raw;
+        let tile = || {
+            ImageBrush::new(Image {
+                data: Blob::from(vec![255u8, 0, 0, 255]),
+                format: ImageFormat::Rgba8,
+                alpha_type: ImageAlphaType::Alpha,
+                width: 1,
+                height: 1,
+            })
+            .with_extend(Extend::Repeat)
+        };
+        let g = RectGeom::builder()
+            .set("x", vec![0.1_f64, 0.5])
+            .set("y", vec![0.1_f64, 0.5])
+            .set("x2", vec![0.4_f64, 0.9])
+            .set("y2", vec![0.4_f64, 0.9])
+            .set(
+                "fill",
+                Raw(vec![Brush::Image(tile()), Brush::Image(tile())]),
+            )
+            .build();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+        );
+        let fills = scene
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::Fill {
+                        brush: crate::brush::Brush::Image(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(fills, 2, "one image-pattern fill per row");
     }
 
     #[test]
@@ -717,6 +822,10 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
+        theme.plot.geom.polygon.stroke = None;
         let g = RectGeom::builder()
             .set("x", vec![0.1_f64])
             .set("y", vec![0.1_f64])
@@ -728,7 +837,7 @@ mod tests {
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(GeomRect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme),
         );
         assert!(scene.ops.is_empty());
     }

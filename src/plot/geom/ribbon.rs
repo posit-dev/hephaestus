@@ -92,9 +92,9 @@ use crate::scene::SceneBuilder;
 use super::marks::{build_marks_from_column, MarkSlot};
 use super::outline::{draw_curve_outline, resolve_outline_spec, OutlineChannels, OutlineScales};
 use super::resolve::{
-    channel_color_space, channel_varies_across, override_alpha, pt_to_px, resolve_color_channel,
-    resolve_color_channel_or_theme, resolve_number_channel, resolve_number_channel_or,
-    resolve_pick_id, resolve_position, ChannelBind,
+    brush_override_alpha, channel_color_space, channel_varies_across, override_alpha, pt_to_px,
+    resolve_brush_channel_or_theme, resolve_color_channel, resolve_number_channel,
+    resolve_number_channel_or, resolve_pick_id, resolve_position, ChannelBind, PositionMap,
 };
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext, Keys};
@@ -118,7 +118,7 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("y_band", ExpectedOutput::Numbers),
     ("x2_band", ExpectedOutput::Numbers),
     ("y2_band", ExpectedOutput::Numbers),
-    ("fill", ExpectedOutput::Colors),
+    ("fill", ExpectedOutput::Fills),
     ("fill_opacity", ExpectedOutput::Numbers),
     ("pick_id", ExpectedOutput::Numbers),
     // Curve A outline.
@@ -463,26 +463,37 @@ fn draw_one_ribbon_mark(
         outline_b_scales,
     } = dc;
 
+    // Prepared position scales: transform constants resolved once per
+    // mark rather than once per row.
+    let x_pos = PositionMap::new(x_scale);
+    let y_pos = PositionMap::new(y_scale);
+
     let i0 = mark.first_row;
 
-    // Per-mark fill colour at first row, at the per-mark fill
-    // opacity. Used for both the uniform `Brush::Solid` path and as
-    // a fallback colour when building gradient stops if a row's
-    // own fill is unresolved.
-    let mark_fill = override_alpha(
-        resolve_color_channel_or_theme(
+    // Per-mark fill at first row, at the per-mark fill opacity. A
+    // solid colour feeds both the uniform path and the per-vertex
+    // gradient machinery; a gradient or image pattern always takes
+    // the uniform path — per-vertex colour stops come from colour
+    // scales, and there is no per-vertex brush interpolation.
+    let mark_fill = brush_override_alpha(
+        resolve_brush_channel_or_theme(
             fill.ch,
             fill.scale,
             i0,
-            ctx.theme.geom.ribbon.fill.as_ref(),
-            &ctx.theme.palette,
+            ctx.theme
+                .plot
+                .geom
+                .polygon
+                .fill
+                .as_ref()
+                .map(|tc| tc.resolve(&ctx.theme.palette)),
         ),
         resolve_number_channel(fill_opacity.ch, fill_opacity.scale, i0),
     );
     let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i0);
     let outline_a_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.polygon).into(),
         &outline_a_ch,
         &outline_a_scales,
         ChannelBind::default(),
@@ -491,7 +502,7 @@ fn draw_one_ribbon_mark(
     );
     let outline_b_spec = resolve_outline_spec(
         ctx,
-        (&ctx.theme.geom.ribbon).into(),
+        (&ctx.theme.plot.geom.polygon).into(),
         &outline_b_ch,
         &outline_b_scales,
         ChannelBind::default(),
@@ -540,8 +551,8 @@ fn draw_one_ribbon_mark(
         let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, 0.0);
         let x2_band = resolve_number_channel_or(x2_band_ch, x2_band_scale, i, 0.0);
         let y2_band = resolve_number_channel_or(y2_band_ch, y2_band_scale, i, 0.0);
-        let x_frac = resolve_position(x_col.get(i), x_scale, x_band);
-        let y_frac = resolve_position(y_col.get(i), y_scale, y_band);
+        let x_frac = x_pos.map(&x_col.get(i), x_band);
+        let y_frac = y_pos.map(&y_col.get(i), y_band);
         if !x_frac.is_finite() || !y_frac.is_finite() {
             continue;
         }
@@ -696,11 +707,20 @@ fn draw_one_ribbon_mark(
     // two curves with per-vertex colours, so the gradient
     // follows the band's actual sweep instead of a screen-aligned
     // axis.
-    if let Some(mark_color) = mark_fill {
-        let varies = channel_varies_across(fill.ch, fill.scale, &row_for_vertex)
-            || channel_varies_across(fill_opacity.ch, fill_opacity.scale, &row_for_vertex);
+    if let Some(mark_brush) = &mark_fill {
+        let solid = match mark_brush {
+            Brush::Solid(c) => Some(*c),
+            _ => None,
+        };
+        let varies = solid.is_some()
+            && (channel_varies_across(fill.ch, fill.scale, &row_for_vertex)
+                || channel_varies_across(fill_opacity.ch, fill_opacity.scale, &row_for_vertex));
         let axis_aligned = matches!(orientation, Orientation::Horizontal | Orientation::Vertical);
         let use_mesh = varies && (!axis_aligned || !is_linear);
+        // The gradient-stops fallback colour. Consulted only on the
+        // varying paths, which `solid.is_some()` gates — but the
+        // binding has to exist either way.
+        let mark_color = solid.unwrap_or(Color::BLACK);
 
         let row_fill = RowFill::new(fill, fill_opacity, mark_color);
         if use_mesh {
@@ -762,7 +782,7 @@ fn draw_one_ribbon_mark(
                     .map(Brush::Gradient)
                     .unwrap_or_else(|| Brush::Solid(mark_color))
             } else {
-                Brush::Solid(mark_color)
+                mark_brush.clone()
             };
             scene.fill(
                 FillRule::NonZero,
@@ -786,7 +806,12 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .point
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_a_pts,
             spec,
         );
@@ -796,7 +821,12 @@ fn draw_one_ribbon_mark(
             scene,
             ctx.shapes,
             ctx.dpi,
-            ctx.theme.geom.marker_outline_pt,
+            ctx.theme
+                .plot
+                .geom
+                .point
+                .marker_outline_pt
+                .unwrap_or(crate::plot::theme::DEFAULT_MARKER_OUTLINE_PT),
             &curve_b_pts,
             spec,
         );
@@ -1056,7 +1086,7 @@ fn resolve_optional_position(
         Channel::RawConstant(_) | Channel::RawData(_) => None,
         _ => scale_bound,
     };
-    let f = resolve_position(value, scale, band);
+    let f = resolve_position(&value, scale, band);
     if f.is_finite() {
         Some(f)
     } else {
@@ -1301,14 +1331,21 @@ mod tests {
 
     // ── Drawing ──
 
-    fn draw_and_record(mut g: RibbonGeom) -> RecordingScene {
+    fn draw_and_record(g: RibbonGeom) -> RecordingScene {
+        draw_and_record_with_theme(g, &crate::plot::theme::Theme::default())
+    }
+
+    fn draw_and_record_with_theme(
+        mut g: RibbonGeom,
+        theme: &crate::plot::theme::Theme,
+    ) -> RecordingScene {
         g.rebuild_diff_against_previous();
         let shapes = shapes();
         let scales = DirectScaleResolver::new();
         let mut scene = RecordingScene::default();
         g.draw(
             &mut scene,
-            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales),
+            &ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(theme),
         );
         scene
     }
@@ -1570,7 +1607,10 @@ mod tests {
     fn curve_b_independent_endpoint_markers() {
         // Curve A unmarked, curve B with start + end markers.
         // Expect the curve-B markers to emit additional ops above the
-        // two stroke ops (one per curve).
+        // two stroke ops (one per curve). Fill default cleared so the
+        // count is marker stamps only.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
@@ -1582,7 +1622,7 @@ mod tests {
             .set("start_marker2", "circle")
             .set("end_marker2", "circle")
             .build();
-        let scene = draw_and_record(g);
+        let scene = draw_and_record_with_theme(g, &theme);
         let strokes = scene
             .ops
             .iter()
@@ -1621,12 +1661,16 @@ mod tests {
 
     #[test]
     fn no_fill_no_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.polygon.fill = None;
+        theme.plot.geom.polygon.stroke = None;
         let g = RibbonGeom::builder()
             .set("x", Raw(vec![0.1_f64, 0.5, 0.9]))
             .set("y", Raw(vec![0.5_f64, 0.7, 0.5]))
             .set("y2", Raw(0.2_f64))
             .build();
-        let scene = draw_and_record(g);
+        let scene = draw_and_record_with_theme(g, &theme);
         assert!(scene.ops.is_empty());
     }
 

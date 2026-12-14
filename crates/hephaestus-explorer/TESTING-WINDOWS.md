@@ -193,7 +193,7 @@ Open `%TEMP%\t.png`. It should be the plot, 512 px on its longer edge.
   adapter?), not the shell extensions. Report the error; everything below will
   fail too.
 - **This works but step 8 does not** → the GPU is the surrogate problem, which
-  is the case with a known fix (`Windows.Data.Pdf`, see `CLAUDE.md`).
+  is the case with a known fix (`Windows.Data.Pdf`, see `AGENTS.md`).
 
 ---
 
@@ -303,7 +303,7 @@ question.
 | DebugView silent for a *thumbnail* | the shell is not loading the class — registration or CLSID problem |
 | DebugView silent for a *preview* | the known failure above; run 8a and 8b |
 | `initialized with N bytes` then nothing | rendering failed inside the host — almost certainly the GPU |
-| `no GPU adapter` | confirms it; see `CLAUDE.md` for the `Windows.Data.Pdf` alternative |
+| `no GPU adapter` | confirms it; see `AGENTS.md` for the `Windows.Data.Pdf` alternative |
 
 Task Manager is not a useful signal either way: a thumbnail handler is loaded
 by Explorer itself rather than a surrogate, so no `dllhost.exe` appears for
@@ -348,5 +348,5 @@ Even a partial run is useful. Most valuable first:
    tabs.
 
 Do not spend time trying to fix the shell extensions. Report where it stops;
-the failure modes are enumerated in `CLAUDE.md` under "What to check first"
+the failure modes are enumerated in `AGENTS.md` under "What to check first"
 and most of them have a known remedy.

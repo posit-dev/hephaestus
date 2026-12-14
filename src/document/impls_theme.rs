@@ -25,29 +25,32 @@ use super::codec::{Decode, Reader};
 use super::codec::{Encode, Writer};
 #[cfg(feature = "document-read")]
 use super::DocumentError;
-use std::collections::HashMap;
-
-use crate::brush::Sampling;
-use crate::plot::geom::ImageFit;
-use crate::plot::theme::legend::Direction as LegendDirection;
-use crate::plot::theme::Palette;
 use crate::plot::theme::{
-    AlignTo, AxisTheme, BarTheme, Element, FontFamily, FontFeature, FontSpec, FontStyle,
-    FontVariation, FontWeight, FontWidth, GeomTheme, ImageDefaults, KeyTheme, LegendTheme,
-    LineDefaults, LineElement, PerAxis, PerChannel, PointDefaults, RectElement, Rotation,
-    ShapeDefaults, Sided, TextDefaults, TextElement, TextFitDefaults, Theme, ThemePart,
-    TitleLocation,
+    AlignTo, Alternating, AxisTheme, BarTheme, Direction, Element, FontFeature, FontSpec,
+    FontStyle, FontVariation, FontWeight, FontWidth, GeomTheme, KeyTheme, LegendTheme,
+    LineDefaults, LineElement, LineStyle, PerAxis, PerChannel, PlotTheme, PlotThemePart,
+    PointDefaults, RectElement, RegionRules, Rotation, ShapeDefaults, Sided, TableCellTheme,
+    TableHeading, TableRules, TableTheme, TableThemePart, TextDefaults, TextElement, TextFontClear,
+    Theme, ThemePart, TitleLocation,
 };
-use crate::scales::locale::Locale;
-use crate::style_vocab::{Length, Margin};
+use crate::plot::theme::{
+    AlphaScaleDefaults, AlphaScaleDefaultsPart, ColorScaleDefaults, ColorScaleDefaultsPart,
+    LinetypeScaleDefaults, LinetypeScaleDefaultsPart, LinewidthScaleDefaults,
+    LinewidthScaleDefaultsPart, ScaleDefaults, ScaleDefaultsPart, ShapeScaleDefaults,
+    ShapeScaleDefaultsPart, SizeScaleDefaults, SizeScaleDefaultsPart,
+};
+use crate::plot::theme::{
+    AxisThemePart, BarThemePart, GeomThemePart, KeyThemePart, LegendThemePart, LineDefaultsPart,
+    LineElementClear, LineElementPart, PerAxisPart, PointDefaultsPart, RectElementClear,
+    RectElementPart, RegionRulesPart, ShapeDefaultsPart, TableCellThemePart, TableHeadingPart,
+    TableRulesPart, TextDefaultsPart, TextElementClear, TextElementPart,
+};
 use crate::text::rich::style::Direction as RichDirection;
 use crate::text::rich::{
-    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextStyleSheet, StyleDelta, StyleField,
+    FieldSet, LengthSpec, LineHeightSpec, RichMargin, RichTextSheetBase, RichTextSheetPart,
+    RichTextStyleSheet, StyleDelta, StyleField,
 };
-use crate::text::{
-    FontFamilyEntry, FontFeatureSetting, FontStyleKind, FontVariationSetting, GenericFamilyKind,
-    LineHeight, TextStyle,
-};
+use crate::text::{FontFamilyEntry, GenericFamilyKind, LineHeight, TextStyle};
 
 // ─── Cascade wrappers ────────────────────────────────────────────────────────
 
@@ -60,21 +63,12 @@ impl_codec! {
 
     record PerChannel<T> { all, by_channel }
     record Sided<T> { all, by_channel, by_channel_side }
+    record Alternating<T> { all, odd, even }
 }
 
 // ─── Fonts ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum FontFamily {
-        0 => Named(names),
-        1 => Serif,
-        2 => SansSerif,
-        3 => Mono,
-        4 => Cursive,
-        5 => Fantasy,
-        6 => SystemUi,
-    }
-
     newtype FontWeight;
 
     enum FontWidth {
@@ -105,7 +99,7 @@ impl_codec! {
 impl_codec! {
     enum AlignTo {
         0 => Panel,
-        1 => Plot,
+        1 => Edge,
     }
 
     enum Rotation {
@@ -129,10 +123,21 @@ impl_codec! {
         text_stroke,
         text_linewidth_pt,
         markdown,
+        .. filter
     }
 
-    record LineElement { color, linewidth_pt, linetype, cap, join }
-    record RectElement { fill, color, linewidth_pt, linetype, corner_radius }
+    enum LineStyle {
+        0 => Single,
+        1 => Double,
+    }
+
+    // The trailing `filter` arrived with the minor-1 bump, after the
+    // first documents were written: it sits behind `..` so a pre-filter
+    // record, which ends early, still reads — unlike the per-side border
+    // fields, which arrived with the major-3 bump and can rely on every
+    // same-major document carrying them.
+    record LineElement { color, linewidth_pt, linetype, cap, join, style, .. filter }
+    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes, style, border_styles, .. filter }
 }
 
 // ─── Axis ────────────────────────────────────────────────────────────────────
@@ -142,6 +147,8 @@ impl_codec! {
         0 => Outside,
         1 => Inside,
     }
+
+    record PerAxis { all, by_channel, by_channel_side }
 
     record AxisTheme {
         title,
@@ -154,15 +161,14 @@ impl_codec! {
         tick_gap,
         title_gap,
         title_location,
+        label_location,
     }
-
-    record PerAxis { all, by_channel, by_channel_side }
 }
 
 // ─── Legend ──────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum LegendDirection {
+    enum Direction {
         0 => Auto,
         1 => Horizontal,
         2 => Vertical,
@@ -173,29 +179,78 @@ impl_codec! {
     record LegendTheme { background, title, margin, padding, direction, axis, key, bar }
 }
 
+// ─── Table ─────────────────────────────────────────────────────────
+
+impl_codec! {
+    record TableCellTheme { text, background, padding }
+    record TableHeading { all, spanner, column_label, stub_head }
+    record RegionRules { horizontal, vertical, frame }
+    record TableRules { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
+    record TableTheme {
+        title,
+        subtitle,
+        caption,
+        heading,
+        body,
+        stub,
+        rules,
+        cell_padding,
+        footnote,
+        columns,
+        row_group,
+        summary,
+        grand_summary,
+        title_padding,
+        subtitle_padding,
+        caption_padding,
+        footnote_padding,
+        halign,
+        valign,
+        spanner_gap,
+    }
+
+    record TableThemePart {
+        title,
+        subtitle,
+        caption,
+        heading,
+        body,
+        stub,
+        rules,
+        cell_padding,
+        footnote,
+        columns,
+        row_group,
+        summary,
+        grand_summary,
+        title_padding,
+        subtitle_padding,
+        caption_padding,
+        footnote_padding,
+        halign,
+        valign,
+        spanner_gap,
+    }
+}
+
 // ─── Geom defaults ───────────────────────────────────────────────────────────
 
 impl_codec! {
-    enum ImageFit {
-        0 => Stretch,
-        1 => Contain,
-        2 => Cover,
-    }
-
-    enum Sampling {
-        0 => Nearest,
-        1 => Bilinear,
-    }
-
-    record ImageDefaults { anchor_x, anchor_y, fit, sampling, opacity }
-
-    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt }
+    record PointDefaults { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
     record LineDefaults { stroke, linewidth_pt, cap, join }
     record ShapeDefaults { fill, stroke, linewidth_pt, cap, join }
 
+    enum TextFontClear {
+        0 => Font,
+        1 => Family,
+        2 => Weight,
+        3 => Width,
+        4 => Style,
+    }
+
     record TextDefaults {
         size_pt,
-        weight,
+        font,
         fill,
         anchor_x,
         anchor_y,
@@ -210,39 +265,7 @@ impl_codec! {
         markdown,
     }
 
-    record TextFitDefaults {
-        min_font_pt,
-        max_font_pt,
-        weight,
-        fill,
-        bg_fill,
-        bg_stroke,
-        bg_linewidth_pt,
-        tracking,
-        underline,
-        strikethrough,
-        text_stroke,
-        text_linewidth_pt,
-        markdown,
-    }
-
-    record GeomTheme {
-        point,
-        line,
-        segment,
-        polygon,
-        rect,
-        ellipse,
-        wedge,
-        bspline,
-        ribbon,
-        ribbon_bspline,
-        text,
-        text_fit,
-        text_path,
-        image,
-        marker_outline_pt,
-    }
+    record GeomTheme { point, line, polygon, text }
 }
 
 // ─── Text styles ─────────────────────────────────────────────────────────────
@@ -262,17 +285,8 @@ impl_codec! {
         1 => Generic(kind),
     }
 
-    enum FontStyleKind {
-        0 => Normal,
-        1 => Italic,
-        2 => Oblique(degrees),
-    }
-
-    struct FontFeatureSetting { tag, value }
-    struct FontVariationSetting { tag, value }
-
     enum LineHeight {
-        0 => Relative(factor),
+        0 => Mult(factor),
         1 => Absolute(pt),
     }
 
@@ -369,6 +383,7 @@ impl_codec! {
         border_type,
         bullet,
         skip_inherit,
+        .. filter
     }
 }
 
@@ -449,18 +464,24 @@ impl Decode for std::sync::Arc<RichTextStyleSheet> {
 // ─── Theme ───────────────────────────────────────────────────────────────────
 
 impl_codec! {
-    record ThemeWire {
-        palette,
-        text,
-        line,
-        rect,
-        plot_title,
-        plot_subtitle,
-        plot_caption,
-        plot_text_align_to,
-        plot_background,
-        plot_margin,
-        plot_padding,
+    // ── Scale defaults: the sequences a range-less scale falls back to ──
+
+    record ColorScaleDefaults { discrete, continuous }
+    record ColorScaleDefaultsPart { discrete, continuous }
+    record ShapeScaleDefaults { discrete, continuous }
+    record ShapeScaleDefaultsPart { discrete, continuous }
+    record LinetypeScaleDefaults { discrete, continuous }
+    record LinetypeScaleDefaultsPart { discrete, continuous }
+    record AlphaScaleDefaults { discrete, continuous }
+    record AlphaScaleDefaultsPart { discrete, continuous }
+    record SizeScaleDefaults { discrete, continuous }
+    record SizeScaleDefaultsPart { discrete, continuous }
+    record LinewidthScaleDefaults { discrete, continuous }
+    record LinewidthScaleDefaultsPart { discrete, continuous }
+    record ScaleDefaults { color, shape, linetype, alpha, size, linewidth }
+    record ScaleDefaultsPart { color, shape, linetype, alpha, size, linewidth }
+
+    record PlotTheme {
         panel_background,
         panel_border,
         panel_grid_major,
@@ -474,22 +495,110 @@ impl_codec! {
         strip_text,
         strip_padding,
         geom,
-        locale,
-        rich_text,
     }
 
-    record ThemePartWire {
-        palette,
+    // ── Theme parts: the sparse mirrors a `ThemePart` carries ──
+
+    enum TextElementClear {
+        0 => Font,
+        1 => FontFamily,
+        2 => FontWeight,
+        3 => FontWidth,
+        4 => FontStyle,
+        5 => Color,
+        6 => Size,
+        7 => Align,
+        8 => Valign,
+        9 => Angle,
+        10 => Lineheight,
+        11 => Tracking,
+        12 => Underline,
+        13 => Strikethrough,
+        14 => Margin,
+        15 => TextStroke,
+        16 => TextLinewidth,
+        17 => Markdown,
+        18 => Filter,
+    }
+
+    enum LineElementClear {
+        0 => Color,
+        1 => Width,
+        2 => Linetype,
+        3 => Style,
+        4 => Cap,
+        5 => Join,
+        6 => Filter,
+    }
+
+    enum RectElementClear {
+        0 => Fill,
+        1 => Color,
+        2 => Width,
+        3 => Linetype,
+        4 => Style,
+        5 => CornerRadius,
+        6 => Filter,
+    }
+
+    record TextElementPart { value, clears }
+    record LineElementPart { value, clears }
+    record RectElementPart { value, clears }
+
+    record AxisThemePart {
+        title,
         text,
         line,
-        rect,
-        plot_title,
-        plot_subtitle,
-        plot_caption,
-        plot_text_align_to,
-        plot_background,
-        plot_margin,
-        plot_padding,
+        ticks,
+        ticks_minor,
+        tick_length,
+        tick_length_minor,
+        tick_gap,
+        title_gap,
+        title_location,
+        label_location,
+    }
+    record PerAxisPart { all, by_channel, by_channel_side }
+
+    record KeyThemePart { frame, width, height, spacing }
+    record BarThemePart { length, width, frame }
+    record LegendThemePart { background, title, margin, padding, direction, axis, key, bar }
+
+    record PointDefaultsPart { size_pt, shape, fill, stroke, stroke_width_pt, marker_outline_pt }
+    record LineDefaultsPart { stroke, linewidth_pt, cap, join }
+    record ShapeDefaultsPart { fill, stroke, linewidth_pt, cap, join }
+    record TextDefaultsPart {
+        size_pt,
+        font,
+        font_clear,
+        fill,
+        anchor_x,
+        anchor_y,
+        bg_fill,
+        bg_stroke,
+        bg_linewidth_pt,
+        tracking,
+        underline,
+        strikethrough,
+        text_stroke,
+        text_linewidth_pt,
+        markdown,
+    }
+    record GeomThemePart { point, line, polygon, text }
+
+    record TableCellThemePart { text, background, padding }
+    record TableHeadingPart { all, spanner, column_label, stub_head }
+    record RegionRulesPart { horizontal, vertical, frame }
+    record TableRulesPart { all, header, labels, stub, body, footer, row_group, summary, grand_summary }
+
+    enum RichTextSheetBase {
+        0 => Inherit,
+        1 => Default,
+        2 => Empty,
+    }
+    record RichTextSheetPart { base, entries }
+
+    record PlotThemePart {
         panel_background,
         panel_border,
         panel_grid_major,
@@ -503,329 +612,183 @@ impl_codec! {
         strip_text,
         strip_padding,
         geom,
-        locale,
-        rich_text,
     }
+
 }
 
-// ─── Theme / ThemePart ───────────────────────────────────────────────────────
-//
-// `panel_border` merged into `panel_background`: the one rect element
-// supplies both draw passes (fill beneath the grid lines, stroke over
-// them). The document format keeps the old field so documents written
-// before the merge still read — and documents written after it still
-// draw their outline in older builds:
-//
-// - A writer derives the slot from the background's stroke fields:
-//   `Blank` when no border would draw, a stroke-only `Set` otherwise.
-//   (A border the background leaves to the cascade — `linewidth_pt`
-//   `None` — is stated explicitly by the draw pass's affirmative-width
-//   rule, so the placeholder's `Blank` never hides one.)
-// - A reader folds the slot back into the background: the border's
-//   stroke fields (`color`, `linewidth_pt`, `linetype`) win where set,
-//   `Blank` forces the linewidth to 0 (the old "no border"), and
-//   `Inherit` leaves the background untouched. Fill and corner radius
-//   always stay with the background — the old border pass read its
-//   radius from there too.
-//
-// `ThemeWire` / `ThemePartWire` exist to hold that field layout; they
-// are the format, and their field order must not change.
-
-/// `Theme` as the document format lays it out: the current tree plus
-/// the retired `panel_border` slot. Field order is the format.
-#[derive(Clone)]
-struct ThemeWire {
-    palette: Palette,
-    text: TextElement,
-    line: LineElement,
-    rect: RectElement,
-    plot_title: Element<TextElement>,
-    plot_subtitle: Element<TextElement>,
-    plot_caption: Element<TextElement>,
-    plot_text_align_to: AlignTo,
-    plot_background: Element<RectElement>,
-    plot_margin: Margin,
-    plot_padding: Margin,
-    panel_background: Element<RectElement>,
-    panel_border: Element<RectElement>,
-    panel_grid_major: PerChannel<LineElement>,
-    panel_grid_minor: PerChannel<LineElement>,
-    axis: PerAxis,
-    legend: LegendTheme,
-    legend_variants: HashMap<String, LegendTheme>,
-    legend_spacing: Length,
-    legend_gap: Length,
-    strip_background: Sided<RectElement>,
-    strip_text: Sided<TextElement>,
-    strip_padding: Margin,
-    geom: GeomTheme,
-    locale: Locale,
-    rich_text: std::sync::Arc<RichTextStyleSheet>,
-}
-
-/// `ThemePart` as the document format lays it out — see [`ThemeWire`].
-#[derive(Clone)]
-struct ThemePartWire {
-    palette: Option<Palette>,
-    text: Option<TextElement>,
-    line: Option<LineElement>,
-    rect: Option<RectElement>,
-    plot_title: Option<Element<TextElement>>,
-    plot_subtitle: Option<Element<TextElement>>,
-    plot_caption: Option<Element<TextElement>>,
-    plot_text_align_to: Option<AlignTo>,
-    plot_background: Option<Element<RectElement>>,
-    plot_margin: Option<Margin>,
-    plot_padding: Option<Margin>,
-    panel_background: Option<Element<RectElement>>,
-    panel_border: Option<Element<RectElement>>,
-    panel_grid_major: Option<PerChannel<LineElement>>,
-    panel_grid_minor: Option<PerChannel<LineElement>>,
-    axis: Option<PerAxis>,
-    legend: Option<LegendTheme>,
-    legend_variants: HashMap<String, LegendTheme>,
-    legend_spacing: Option<Length>,
-    legend_gap: Option<Length>,
-    strip_background: Option<Sided<RectElement>>,
-    strip_text: Option<Sided<TextElement>>,
-    strip_padding: Option<Margin>,
-    geom: Option<GeomTheme>,
-    locale: Option<Locale>,
-    rich_text: Option<std::sync::Arc<RichTextStyleSheet>>,
-}
-
-/// What a writer puts in the `panel_border` slot: `Blank` when the
-/// background draws no outline, a stroke-only copy otherwise, so a
-/// pre-merge reader strokes the same outline the merged element would.
-#[cfg(feature = "document-write")]
-fn panel_border_placeholder(background: &Element<RectElement>) -> Element<RectElement> {
-    match background {
-        Element::Set(r) if r.linewidth_pt.is_some_and(|l| l.resolve(1.0) > 0.0) => {
-            Element::Set(RectElement {
-                color: r.color.clone(),
-                linewidth_pt: r.linewidth_pt,
-                linetype: r.linetype.clone(),
-                ..RectElement::default()
-            })
-        }
-        _ => Element::Blank,
+// `Theme` / `ThemePart` are hand-rolled rather than `record`: their
+// decode guards the trailing `scales` on the record's declared end,
+// the way `AxisTheme`'s once did for `label_location` — a document
+// written before scale defaults existed must still read, and the macro
+// form has no way to express an absent tail.
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &Theme) {
+        let Theme {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
     }
-}
-
-/// Fold a document's `panel_border` slot back into its
-/// `panel_background`. See the section comment for the rule.
-#[cfg(feature = "document-read")]
-fn migrate_panel_border(
-    background: Element<RectElement>,
-    border: Element<RectElement>,
-) -> Element<RectElement> {
-    match border {
-        Element::Inherit => background,
-        Element::Blank => match background {
-            Element::Set(mut r) => {
-                r.linewidth_pt = Some(Length::Abs(0.0));
-                Element::Set(r)
-            }
-            // `Inherit` keeps its fill semantics through the element
-            // chain; the width override materializes the "no border".
-            Element::Inherit => Element::Set(RectElement {
-                linewidth_pt: Some(Length::Abs(0.0)),
-                ..RectElement::default()
-            }),
-            Element::Blank => Element::Blank,
-        },
-        Element::Set(b) => {
-            let mut r = match background {
-                Element::Set(r) => r,
-                _ => RectElement::default(),
-            };
-            if b.color.is_some() {
-                r.color = b.color;
-            }
-            if b.linewidth_pt.is_some() {
-                r.linewidth_pt = b.linewidth_pt;
-            }
-            if b.linetype.is_some() {
-                r.linetype = b.linetype;
-            }
-            Element::Set(r)
-        }
-    }
-}
-
-/// Part-level form of [`migrate_panel_border`]: `None` means the part
-/// had no opinion, and a present border materializes the merge.
-#[cfg(feature = "document-read")]
-fn migrate_panel_border_part(
-    background: Option<Element<RectElement>>,
-    border: Option<Element<RectElement>>,
-) -> Option<Element<RectElement>> {
-    let border = border?;
-    Some(migrate_panel_border(
-        background.unwrap_or(Element::Inherit),
-        border,
-    ))
-}
-
-#[cfg(feature = "document-write")]
-impl From<&Theme> for ThemeWire {
-    fn from(t: &Theme) -> Self {
-        Self {
-            palette: t.palette,
-            text: t.text.clone(),
-            line: t.line.clone(),
-            rect: t.rect.clone(),
-            plot_title: t.plot_title.clone(),
-            plot_subtitle: t.plot_subtitle.clone(),
-            plot_caption: t.plot_caption.clone(),
-            plot_text_align_to: t.plot_text_align_to,
-            plot_background: t.plot_background.clone(),
-            plot_margin: t.plot_margin,
-            plot_padding: t.plot_padding,
-            panel_background: t.panel_background.clone(),
-            panel_border: panel_border_placeholder(&t.panel_background),
-            panel_grid_major: t.panel_grid_major.clone(),
-            panel_grid_minor: t.panel_grid_minor.clone(),
-            axis: t.axis.clone(),
-            legend: t.legend.clone(),
-            legend_variants: t.legend_variants.clone(),
-            legend_spacing: t.legend_spacing,
-            legend_gap: t.legend_gap,
-            strip_background: t.strip_background.clone(),
-            strip_text: t.strip_text.clone(),
-            strip_padding: t.strip_padding,
-            geom: t.geom.clone(),
-            locale: t.locale.clone(),
-            rich_text: t.rich_text.clone(),
-        }
-    }
-}
-
-#[cfg(feature = "document-read")]
-impl From<ThemeWire> for Theme {
-    fn from(w: ThemeWire) -> Self {
-        Self {
-            palette: w.palette,
-            text: w.text,
-            line: w.line,
-            rect: w.rect,
-            plot_title: w.plot_title,
-            plot_subtitle: w.plot_subtitle,
-            plot_caption: w.plot_caption,
-            plot_text_align_to: w.plot_text_align_to,
-            plot_background: w.plot_background,
-            plot_margin: w.plot_margin,
-            plot_padding: w.plot_padding,
-            panel_background: migrate_panel_border(w.panel_background, w.panel_border),
-            panel_grid_major: w.panel_grid_major,
-            panel_grid_minor: w.panel_grid_minor,
-            axis: w.axis,
-            legend: w.legend,
-            legend_variants: w.legend_variants,
-            legend_spacing: w.legend_spacing,
-            legend_gap: w.legend_gap,
-            strip_background: w.strip_background,
-            strip_text: w.strip_text,
-            strip_padding: w.strip_padding,
-            geom: w.geom,
-            locale: w.locale,
-            rich_text: w.rich_text,
-        }
-    }
-}
-
-#[cfg(feature = "document-write")]
-impl From<&ThemePart> for ThemePartWire {
-    fn from(p: &ThemePart) -> Self {
-        Self {
-            palette: p.palette,
-            text: p.text.clone(),
-            line: p.line.clone(),
-            rect: p.rect.clone(),
-            plot_title: p.plot_title.clone(),
-            plot_subtitle: p.plot_subtitle.clone(),
-            plot_caption: p.plot_caption.clone(),
-            plot_text_align_to: p.plot_text_align_to,
-            plot_background: p.plot_background.clone(),
-            plot_margin: p.plot_margin,
-            plot_padding: p.plot_padding,
-            panel_background: p.panel_background.clone(),
-            panel_border: p.panel_background.as_ref().map(panel_border_placeholder),
-            panel_grid_major: p.panel_grid_major.clone(),
-            panel_grid_minor: p.panel_grid_minor.clone(),
-            axis: p.axis.clone(),
-            legend: p.legend.clone(),
-            legend_variants: p.legend_variants.clone(),
-            legend_spacing: p.legend_spacing,
-            legend_gap: p.legend_gap,
-            strip_background: p.strip_background.clone(),
-            strip_text: p.strip_text.clone(),
-            strip_padding: p.strip_padding,
-            geom: p.geom.clone(),
-            locale: p.locale.clone(),
-            rich_text: p.rich_text.clone(),
-        }
-    }
-}
-
-#[cfg(feature = "document-read")]
-impl From<ThemePartWire> for ThemePart {
-    fn from(w: ThemePartWire) -> Self {
-        Self {
-            palette: w.palette,
-            text: w.text,
-            line: w.line,
-            rect: w.rect,
-            plot_title: w.plot_title,
-            plot_subtitle: w.plot_subtitle,
-            plot_caption: w.plot_caption,
-            plot_text_align_to: w.plot_text_align_to,
-            plot_background: w.plot_background,
-            plot_margin: w.plot_margin,
-            plot_padding: w.plot_padding,
-            panel_background: migrate_panel_border_part(w.panel_background, w.panel_border),
-            panel_grid_major: w.panel_grid_major,
-            panel_grid_minor: w.panel_grid_minor,
-            axis: w.axis,
-            legend: w.legend,
-            legend_variants: w.legend_variants,
-            legend_spacing: w.legend_spacing,
-            legend_gap: w.legend_gap,
-            strip_background: w.strip_background,
-            strip_text: w.strip_text,
-            strip_padding: w.strip_padding,
-            geom: w.geom,
-            locale: w.locale,
-            rich_text: w.rich_text,
-        }
-    }
-}
+};
 
 #[cfg(feature = "document-write")]
 impl Encode for Theme {
     fn encode(&self, w: &mut Writer) {
-        ThemeWire::from(self).encode(w);
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
     }
 }
 
 #[cfg(feature = "document-read")]
 impl Decode for Theme {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        ThemeWire::decode(r).map(Theme::from)
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(Theme {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // A document written before `scales` existed ends the
+                // record here; its scales fall back as they always did.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    ScaleDefaults::default()
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "Theme")?;
+        Ok(out)
     }
 }
+
+const _: () = {
+    #[allow(unused_variables, dead_code)]
+    fn every_field_listed(v: &ThemePart) {
+        let ThemePart {
+            palette,
+            scales,
+            text,
+            line,
+            rect,
+            title,
+            subtitle,
+            caption,
+            text_align_to,
+            background,
+            margin,
+            padding,
+            plot,
+            table,
+            locale,
+            rich_text,
+        } = v;
+        let _ = (scales,);
+    }
+};
 
 #[cfg(feature = "document-write")]
 impl Encode for ThemePart {
     fn encode(&self, w: &mut Writer) {
-        ThemePartWire::from(self).encode(w);
+        let body = w.detached(|w| {
+            self.palette.encode(w);
+            self.text.encode(w);
+            self.line.encode(w);
+            self.rect.encode(w);
+            self.title.encode(w);
+            self.subtitle.encode(w);
+            self.caption.encode(w);
+            self.text_align_to.encode(w);
+            self.background.encode(w);
+            self.margin.encode(w);
+            self.padding.encode(w);
+            self.plot.encode(w);
+            self.table.encode(w);
+            self.locale.encode(w);
+            self.rich_text.encode(w);
+            self.scales.encode(w);
+        });
+        w.bytes(&body);
     }
 }
 
 #[cfg(feature = "document-read")]
 impl Decode for ThemePart {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        ThemePartWire::decode(r).map(ThemePart::from)
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
+            Ok(ThemePart {
+                palette: Decode::decode(r)?,
+                text: Decode::decode(r)?,
+                line: Decode::decode(r)?,
+                rect: Decode::decode(r)?,
+                title: Decode::decode(r)?,
+                subtitle: Decode::decode(r)?,
+                caption: Decode::decode(r)?,
+                text_align_to: Decode::decode(r)?,
+                background: Decode::decode(r)?,
+                margin: Decode::decode(r)?,
+                padding: Decode::decode(r)?,
+                plot: Decode::decode(r)?,
+                table: Decode::decode(r)?,
+                locale: Decode::decode(r)?,
+                rich_text: Decode::decode(r)?,
+                // As on `Theme`: absent means no override.
+                scales: if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    None
+                },
+            })
+        })(r)?;
+        r.skip_to(end, "ThemePart")?;
+        Ok(out)
     }
 }
 
@@ -834,7 +797,25 @@ mod tests {
     use super::super::codec::test_support::{assert_roundtrip, roundtrip};
     use super::*;
     use crate::color::rgba;
-    use crate::style_vocab::{HAlign, Length, Margin, ThemeColor, VAlign};
+    use agalma::length::{Length, MarginPart};
+    use agalma::style::{HAlign, VAlign};
+
+    /// Run a theme round-trip on a thread with a stack sized for it.
+    ///
+    /// Decoding a `Theme` builds the whole ~47 kB tree by value through
+    /// nested record frames; in an unoptimized build that appetite sits
+    /// just past the default 2 MB test-thread stack. These tests spawn a
+    /// thread rather than shrink the type: a reader on a real host has
+    /// the same appetite, and the alternative — forcing the decode into
+    /// an iterative shape — is not complexity the format buys today.
+    fn big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn big-stack test thread")
+            .join()
+            .expect("big-stack test thread panicked");
+    }
 
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
@@ -842,18 +823,20 @@ mod tests {
     /// combinations of `Element::Set` / `Inherit` / `Blank`.
     #[test]
     fn every_builtin_theme_round_trips_exactly() {
-        let themes = [
-            ("default", Theme::default()),
-            ("dark", Theme::dark()),
-            ("minimal", Theme::minimal()),
-            ("classic", Theme::classic()),
-            ("bw", Theme::bw()),
-            ("void", Theme::void()),
-        ];
-        for (name, theme) in themes {
-            let out = roundtrip(&theme);
-            assert_eq!(out, theme, "{name} theme did not survive the round trip");
-        }
+        big_stack(|| {
+            let themes = [
+                ("default", Theme::default()),
+                ("dark", Theme::dark()),
+                ("minimal", Theme::minimal()),
+                ("classic", Theme::classic()),
+                ("bw", Theme::bw()),
+                ("void", Theme::void()),
+            ];
+            for (name, theme) in themes {
+                let out = roundtrip(&theme);
+                assert_eq!(out, theme, "{name} theme did not survive the round trip");
+            }
+        });
     }
 
     /// The sheet is interned, so a theme rebuilt from a document holds
@@ -862,125 +845,150 @@ mod tests {
     /// cache on every frame.
     #[test]
     fn two_themes_sharing_a_sheet_still_share_it_after_a_round_trip() {
-        let base = Theme::default();
-        let pair = vec![base.clone(), base.clone()];
-        let out = roundtrip(&pair);
-        assert!(std::sync::Arc::ptr_eq(&out[0].rich_text, &out[1].rich_text));
+        big_stack(|| {
+            let base = Theme::default();
+            let pair = vec![base.clone(), base.clone()];
+            let out = roundtrip(&pair);
+            assert!(std::sync::Arc::ptr_eq(&out[0].rich_text, &out[1].rich_text));
+        });
     }
 
     #[test]
     fn a_theme_with_overrides_round_trips() {
-        let mut theme = Theme::default();
-        theme.palette.accent = rgba(0.9, 0.1, 0.2, 1.0);
-        theme.plot_title = Element::Set(TextElement {
-            size_pt: Some(Length::Abs(18.0)),
-            align: Some(HAlign::Center),
-            valign: Some(VAlign::Top),
-            angle: Some(Rotation::Degrees(0.0)),
-            underline: Some(true),
-            markdown: Some(true),
-            margin: Some(Margin::all(Length::Abs(4.0))),
-            ..TextElement::default()
-        });
-        theme.plot_background = Element::Blank;
-        theme.legend_variants.insert(
-            "compact".to_string(),
-            LegendTheme {
-                direction: LegendDirection::Horizontal,
-                ..LegendTheme::default()
-            },
-        );
-        theme.geom.point.shape = std::sync::Arc::from("diamond");
-        theme.locale = crate::scales::locale::Locale::DE_DE;
+        big_stack(|| {
+            let mut theme = Theme::default();
+            theme.palette.accent = rgba(0.9, 0.1, 0.2, 1.0);
+            theme.title = Element::Set(TextElement {
+                size_pt: Some(Length::Abs(18.0)),
+                align: Some(HAlign::Center),
+                valign: Some(VAlign::Top),
+                angle: Some(Rotation::Degrees(0.0)),
+                underline: Some(true),
+                markdown: Some(true),
+                margin: Some(MarginPart::all(Length::Abs(4.0))),
+                ..TextElement::default()
+            });
+            theme.plot.panel_border = Element::Blank;
+            theme.plot.legend_variants.insert(
+                "compact".to_string(),
+                LegendTheme {
+                    ..LegendTheme::default()
+                },
+            );
+            theme.plot.geom.point.shape = Some(std::sync::Arc::from("diamond"));
+            theme.locale = crate::scales::locale::Locale::DE_DE;
+            theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
 
-        assert_eq!(roundtrip(&theme), theme);
+            assert_eq!(roundtrip(&theme), theme);
+        });
     }
 
     #[test]
     fn a_sparse_theme_part_round_trips() {
-        let part = ThemePart {
-            plot_title: Some(Element::Blank),
-            legend_gap: Some(Length::Rel(2.0)),
-            ..ThemePart::default()
-        };
-        assert_eq!(roundtrip(&part), part);
+        big_stack(|| {
+            let part = ThemePart {
+                title: Some(Element::Blank),
+                plot: Some(PlotThemePart {
+                    legend_gap: Some(Length::Rel(2.0)),
+                    ..PlotThemePart::default()
+                }),
+                table: Some(TableThemePart {
+                    cell_padding: Some(MarginPart::all(Length::Abs(6.0))),
+                    valign: Some(VAlign::Middle),
+                    ..TableThemePart::default()
+                }),
+                ..ThemePart::default()
+            };
+            assert_eq!(roundtrip(&part), part);
+        });
     }
 
     #[test]
     fn an_empty_theme_part_round_trips() {
-        assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+        big_stack(|| {
+            assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+        });
     }
 
-    /// A bordered panel writes its stroke into the retired
-    /// `panel_border` slot and reads back identically.
     #[test]
-    fn a_bordered_panel_round_trips() {
-        let mut theme = Theme::default();
-        if let Element::Set(bg) = &mut theme.panel_background {
-            bg.color = Some(ThemeColor::Accent);
-            bg.linewidth_pt = Some(Length::Abs(1.5));
-        }
-        assert_eq!(roundtrip(&theme), theme);
-    }
+    fn a_theme_with_scale_defaults_round_trips() {
+        big_stack(|| {
+            use crate::plot::theme::{
+                ColorScaleDefaultsPart, ScaleDefaultsPart, ShapeScaleDefaultsPart,
+            };
 
-    /// The pre-merge format's separate border element folds into the
-    /// background on read: its stroke fields win, `Blank` forces the
-    /// width to 0, `Inherit` leaves the background untouched.
-    #[test]
-    fn a_retired_panel_border_migrates_into_the_background() {
-        let base = || match Theme::default().panel_background {
-            Element::Set(r) => r,
-            _ => unreachable!("the default panel background is Set"),
-        };
-        let border = || {
-            Element::Set(RectElement {
-                color: Some(ThemeColor::Accent),
-                linewidth_pt: Some(Length::Abs(2.0)),
-                ..RectElement::default()
-            })
-        };
+            let mut theme = Theme::default();
+            theme.scales.color.discrete = Some(vec![
+                agalma::palette::ThemeColor::Accent,
+                agalma::palette::ThemeColor::named("panel"),
+            ]);
+            theme.scales.color.continuous = Some(vec![
+                agalma::palette::ThemeColor::Paper,
+                agalma::palette::ThemeColor::Ink,
+            ]);
+            theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+            theme.scales.linetype.discrete =
+                Some(vec![agalma::style::solid(), agalma::style::dashed()]);
+            theme.scales.alpha.continuous = Some(vec![0.2, 1.0]);
+            theme.scales.size.discrete = Some(vec![Length::Abs(3.0), Length::Rel(0.5)]);
+            theme.scales.linewidth.continuous = Some(vec![
+                Length::Anchored(agalma::length::LengthAnchor::LineWidth, 1.0),
+                Length::Anchored(agalma::length::LengthAnchor::LineWidth, 2.5),
+            ]);
+            assert_eq!(roundtrip(&theme), theme);
 
-        // A set border supplies the stroke; the fill stays.
-        let merged = migrate_panel_border(Element::Set(base()), border());
-        let Element::Set(r) = merged else {
-            panic!("a Set background stays Set")
-        };
-        assert_eq!(r.color, Some(ThemeColor::Accent));
-        assert_eq!(r.linewidth_pt, Some(Length::Abs(2.0)));
-        assert!(r.fill.is_some());
-
-        // Blank forces no border; Inherit changes nothing.
-        let Element::Set(r) = migrate_panel_border(Element::Set(base()), Element::Blank) else {
-            panic!("a Set background stays Set")
-        };
-        assert_eq!(r.linewidth_pt, Some(Length::Abs(0.0)));
-        let bg = Element::Set(base());
-        assert_eq!(migrate_panel_border(bg.clone(), Element::Inherit), bg);
-
-        // A blank background with a set border becomes stroke-only.
-        let Element::Set(r) = migrate_panel_border(Element::Blank, border()) else {
-            panic!("a border materializes the element")
-        };
-        assert!(r.fill.is_none());
-        assert_eq!(r.linewidth_pt, Some(Length::Abs(2.0)));
+            // The sparse mirror exercises the tri-state: keep, clear, replace.
+            let part = ThemePart {
+                scales: Some(ScaleDefaultsPart {
+                    color: Some(ColorScaleDefaultsPart {
+                        discrete: Some(None),
+                        continuous: Some(Some(vec![agalma::palette::ThemeColor::Ink])),
+                    }),
+                    shape: Some(ShapeScaleDefaultsPart {
+                        discrete: Some(Some(vec!["triangle".into()])),
+                        continuous: None,
+                    }),
+                    ..ScaleDefaultsPart::default()
+                }),
+                ..ThemePart::default()
+            };
+            assert_eq!(roundtrip(&part), part);
+        });
     }
 
     #[test]
     fn the_cascade_wrappers_round_trip_through_every_slot() {
-        assert_roundtrip(Element::<LineElement>::Inherit);
-        assert_roundtrip(Element::<LineElement>::Blank);
-        assert_roundtrip(Element::Set(LineElement {
-            linewidth_pt: Some(Length::Abs(2.0)),
-            ..LineElement::default()
-        }));
-        assert_roundtrip(PerChannel::<LineElement>::default());
-        assert_roundtrip(Sided::<RectElement>::default());
+        big_stack(|| {
+            assert_roundtrip(Element::<LineElement>::Inherit);
+            assert_roundtrip(Element::<LineElement>::Blank);
+            assert_roundtrip(Element::Set(LineElement {
+                linewidth_pt: Some(Length::Abs(2.0)),
+                ..LineElement::default()
+            }));
+            assert_roundtrip(PerChannel::<LineElement>::default());
+            assert_roundtrip(Sided::<RectElement>::default());
+            assert_roundtrip(RectElement {
+                color: Some(crate::plot::theme::ThemeColor::Ink),
+                border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
+                border_colors: Some([
+                    Some(crate::plot::theme::ThemeColor::Accent),
+                    None,
+                    None,
+                    None,
+                ]),
+                border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
+                ..RectElement::default()
+            });
+        });
     }
 
     #[test]
     fn font_descriptors_round_trip() {
         assert_roundtrip(FontSpec {
-            family: Some(FontFamily::Named(vec!["Inter".into(), "Helvetica".into()])),
+            family: Some(vec![
+                FontFamilyEntry::Named("Inter".into()),
+                FontFamilyEntry::Named("Helvetica".into()),
+            ]),
             weight: Some(FontWeight(600)),
             width: Some(FontWidth::SemiCondensed),
             style: Some(FontStyle::Oblique(12.5)),
@@ -993,15 +1001,15 @@ mod tests {
                 value: 600.0,
             }],
         });
-        for f in [
-            FontFamily::Serif,
-            FontFamily::SansSerif,
-            FontFamily::Mono,
-            FontFamily::Cursive,
-            FontFamily::Fantasy,
-            FontFamily::SystemUi,
+        for kind in [
+            GenericFamilyKind::Serif,
+            GenericFamilyKind::SansSerif,
+            GenericFamilyKind::Mono,
+            GenericFamilyKind::Cursive,
+            GenericFamilyKind::Fantasy,
+            GenericFamilyKind::SystemUi,
         ] {
-            assert_roundtrip(f);
+            assert_roundtrip(FontFamilyEntry::Generic(kind));
         }
     }
 
@@ -1015,16 +1023,16 @@ mod tests {
             ],
             weight: 700,
             width: 0.875,
-            style: FontStyleKind::Italic,
+            style: FontStyle::Italic,
             line_height: LineHeight::Absolute(14.0),
             tracking: 0.25,
             underline: true,
             strikethrough: false,
-            features: vec![FontFeatureSetting {
+            features: vec![FontFeature {
                 tag: *b"tnum",
                 value: 1,
             }],
-            variations: vec![FontVariationSetting {
+            variations: vec![FontVariation {
                 tag: *b"slnt",
                 value: -8.0,
             }],
@@ -1083,14 +1091,14 @@ mod tests {
             italic: Some(true),
             width: Some(0.9),
             size: Some(LengthSpec::Em(1.5)),
-            color: Some(crate::style_vocab::ThemeColor::Accent),
+            color: Some(agalma::palette::ThemeColor::Accent),
             tracking: Some(20.0),
             underline: Some(false),
             strikethrough: Some(true),
             baseline: Some(LengthSpec::Rem(0.3)),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Ink),
+            text_stroke: Some(agalma::palette::ThemeColor::Ink),
             text_stroke_width: Some(LengthSpec::Pt(0.5)),
-            features: Some(vec![FontFeatureSetting {
+            features: Some(vec![FontFeature {
                 tag: *b"kern",
                 value: 1,
             }]),
@@ -1111,8 +1119,8 @@ mod tests {
                 bottom: LengthSpec::Pt(0.0),
                 left: LengthSpec::Pt(0.0),
             }),
-            background: Some(crate::style_vocab::ThemeColor::Paper),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            background: Some(agalma::palette::ThemeColor::Paper),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: LengthSpec::Pt(1.0),
                 right: LengthSpec::Pt(1.0),
@@ -1123,6 +1131,12 @@ mod tests {
             border_type: Some(crate::linetype::dashed()),
             bullet: Some(vec!["•".to_string(), "◦".to_string()]),
             skip_inherit: FieldSet::of(&[StyleField::Size]),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::length::pt(2.0),
+                agalma::length::pt(3.0),
+                agalma::length::pt(1.5),
+                agalma::palette::ThemeColor::Ink,
+            )),
         };
         assert_eq!(roundtrip(&delta), delta);
     }
@@ -1137,14 +1151,16 @@ mod tests {
     /// hand-built one would.
     #[test]
     fn the_default_style_sheet_round_trips_selector_for_selector() {
-        let sheet = RichTextStyleSheet::new();
-        let mut w = Writer::new();
-        super::encode_sheet(&sheet, &mut w);
-        let bytes = w.finish();
-        let mut r = Reader::new(&bytes);
-        let out = super::decode_sheet(&mut r).expect("a well-formed sheet");
-        assert!(r.is_empty());
-        assert_eq!(out, sheet);
+        big_stack(|| {
+            let sheet = RichTextStyleSheet::new();
+            let mut w = Writer::new();
+            super::encode_sheet(&sheet, &mut w);
+            let bytes = w.finish();
+            let mut r = Reader::new(&bytes);
+            let out = super::decode_sheet(&mut r).expect("a well-formed sheet");
+            assert!(r.is_empty());
+            assert_eq!(out, sheet);
+        });
     }
 
     #[test]

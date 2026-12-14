@@ -114,8 +114,28 @@ jobs:
               --features "window,$backend,png" --all-targets -- -D warnings
           done
 
-      - name: cargo test --all-features
-        run: cargo test --all-features
+      # GPU-touching tests run one thread per binary: each test spins up its
+      # own wgpu device, and concurrent device/renderer churn against the
+      # Mesa software stack segfaults inside the Vulkan loader. Everything
+      # else keeps the default parallelism.
+      - name: cargo test --all-features, GPU tests serialised
+        run: |
+          set -o pipefail
+          gpu_tests="smoke texture_smoke window_blit mesh hybrid alpha_format rich_text geometry_geom projection_custom image_writers image_geom document_roundtrip"
+          cargo test --all-features --lib
+          for bin in $(ls tests/*.rs | xargs -n1 basename | sed 's/\.rs$//'); do
+            case " $gpu_tests " in
+              *" $bin "*) ;;
+              *) cargo test --all-features --test "$bin" ;;
+            esac
+          done
+          for t in $gpu_tests; do
+            cargo test --all-features --test "$t" -- --test-threads=1
+          done
+
+      # Broken intra-doc links are warnings by default; fail on them.
+      - name: cargo doc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features
 
   # `vello`, `vello_hybrid` and `parley` all declare 1.88, so that is the floor
   # for any build that includes them, whatever `rust-version` says. The jobs above all run on
@@ -179,7 +199,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libfontconfig1-dev
 
-      # One direction at a time, for the reason `src/document/CLAUDE.md` gives:
+      # One direction at a time, for the reason `src/document/AGENTS.md` gives:
       # a helper reachable from only one half still passes both other builds.
       - name: cargo check, one document feature at a time
         run: |
@@ -344,6 +364,11 @@ jobs:
 
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pin the version: the action resolves "latest" through a GitHub API
+          # call and silently falls back to an ancient default when that call
+          # fails, which is a build break presented as a flake.
+          version: v0.15.1
 
       # wasm-pack uses a `wasm-opt` from PATH and downloads its own copy only
       # when it finds none. That download failing is not an error to it — it
@@ -418,6 +443,11 @@ jobs:
 
       - name: Install wasm-pack
         uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          # Pin the version: the action resolves "latest" through a GitHub API
+          # call and silently falls back to an ancient default when that call
+          # fails, which is a build break presented as a flake.
+          version: v0.15.1
 
       # Same reasoning as the `client` job: wasm-pack warns rather than fails
       # when its own wasm-opt download does not arrive, and silently ships an
@@ -437,6 +467,14 @@ jobs:
       # The fixture `verify-dist.mjs` renders end to end. Unlike the canvas
       # client, this one can draw with no DOM and no GPU, so a document that
       # fails to render fails the build here rather than on a page.
+      # The fixture is a native build of the crate with default features,
+      # so it needs the same system fontconfig as the other native jobs
+      # (fontique's fontconfig-sys build script probes for it).
+      - name: Install fontconfig
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev
+
       - name: build the document fixture
         run: |
           cargo run --example document_save --features document-write

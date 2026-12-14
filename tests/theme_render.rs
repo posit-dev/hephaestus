@@ -14,7 +14,8 @@ use hephaestus::composition::{beside, Composition, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::theme::{
-    Element, Length, Locale, Palette, RectElement, Theme, ThemeColor, ThemePart,
+    Element, Length, Palette, PlotTheme, PlotThemePart, RectElement, RectElementPart, Theme,
+    ThemeColor, ThemePart,
 };
 use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -96,12 +97,15 @@ fn render_view(view: &mut PlotComposition, scene: &mut RecordingScene) {
 
 fn solid_red_panel_theme() -> Theme {
     Theme {
-        panel_background: Element::Set(RectElement {
-            fill: Some(ThemeColor::Fixed(rgb(1.0, 0.0, 0.0))),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        }),
+        plot: PlotTheme {
+            panel_background: Element::Set(RectElement {
+                fill: Some(ThemeColor::Fixed(rgb(1.0, 0.0, 0.0))),
+                color: None,
+                linewidth_pt: Some(Length::Abs(0.0)),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
         ..Theme::default()
     }
 }
@@ -109,8 +113,8 @@ fn solid_red_panel_theme() -> Theme {
 // ─── Tests ──────────────────────────────────────────────────────────────────
 
 #[test]
-fn default_theme_plot_background_uses_paper() {
-    // Default theme's plot_background is `Paper` (white at the new
+fn default_theme_background_uses_paper() {
+    // Default theme's background is `Paper` (white at the new
     // ggplot2-style defaults). The orchestrator's phase-1 patch
     // background pass must emit a white fill.
     let theme = Theme::default();
@@ -182,6 +186,27 @@ fn default_theme_grids_stroke_in_paper() {
 }
 
 #[test]
+fn root_line_color_reaches_grids() {
+    // `theme.line` is the terminal parent of every line cascade: a
+    // root line colour set on a theme whose grid slot leaves `color`
+    // unset recolours the grid lines.
+    let mut theme = Theme::default();
+    let red = Color::from_rgba8(0xff, 0, 0, 255);
+    theme.line.color = Some(ThemeColor::Fixed(red));
+    theme.plot.panel_grid_major.all = Element::Set(hephaestus::plot::theme::LineElement {
+        // Width set, colour deliberately unset — the root supplies it.
+        linewidth_pt: Some(Length::Abs(1.0)),
+        ..hephaestus::plot::theme::LineElement::default()
+    });
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+    assert!(
+        any_stroke_with_color(&scene.ops, red, 1e-4),
+        "expected grid lines drawn in the root line colour"
+    );
+}
+
+#[test]
 fn default_axis_baseline_blank_emits_no_baseline_stroke() {
     // `axis_concrete_defaults().line = Element::Blank` — the axis
     // baseline must not be stroked. With the panel border also
@@ -237,12 +262,18 @@ fn theme_override_replaces_panel_background_fill() {
         .bind("x", "x")
         .bind("y", "y")
         .theme_override(ThemePart {
-            panel_background: Some(Element::Set(RectElement {
-                fill: Some(ThemeColor::Fixed(red)),
-                color: None,
-                linewidth_pt: Some(Length::Abs(0.0)),
-                ..RectElement::default()
-            })),
+            plot: Some(PlotThemePart {
+                panel_background: Some(Element::Set(RectElementPart {
+                    value: RectElement {
+                        fill: Some(ThemeColor::Fixed(red)),
+                        color: None,
+                        linewidth_pt: Some(Length::Abs(0.0)),
+                        ..RectElement::default()
+                    },
+                    clears: Vec::new(),
+                })),
+                ..PlotThemePart::default()
+            }),
             ..ThemePart::default()
         });
     p.add_geom(
@@ -331,7 +362,7 @@ fn solid_panel_override_renders_as_one_fill() {
 
 #[test]
 fn strip_text_blank_suppresses_whole_strip() {
-    // `theme.strip_text = Sided::all_blank` → no strip emission
+    // `theme.plot.strip_text = Sided::all_blank` → no strip emission
     // even when `Plot::strip` installs a label. The theme is the
     // gate; an installed label without resolved text element is a
     // no-op.
@@ -339,20 +370,23 @@ fn strip_text_blank_suppresses_whole_strip() {
     // we can spot it cleanly if it leaks through.
     let strip_bg_color = rgb(0.9, 0.2, 0.2);
     let theme = Theme {
-        strip_text: hephaestus::plot::theme::Sided {
-            all: Element::Blank,
-            by_channel: [Element::Inherit, Element::Inherit],
-            by_channel_side: [
-                [Element::Inherit, Element::Inherit],
-                [Element::Inherit, Element::Inherit],
-            ],
+        plot: PlotTheme {
+            strip_text: hephaestus::plot::theme::Sided {
+                all: Element::Blank,
+                by_channel: [Element::Inherit, Element::Inherit],
+                by_channel_side: [
+                    [Element::Inherit, Element::Inherit],
+                    [Element::Inherit, Element::Inherit],
+                ],
+            },
+            strip_background: hephaestus::plot::theme::Sided::new(RectElement {
+                fill: Some(ThemeColor::Fixed(strip_bg_color)),
+                color: None,
+                linewidth_pt: Some(Length::Abs(0.0)),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
         },
-        strip_background: hephaestus::plot::theme::Sided::new(RectElement {
-            fill: Some(ThemeColor::Fixed(strip_bg_color)),
-            color: None,
-            linewidth_pt: Some(Length::Abs(0.0)),
-            ..RectElement::default()
-        }),
         ..Theme::default()
     };
 
@@ -386,7 +420,7 @@ fn strip_text_blank_suppresses_whole_strip() {
 
 #[test]
 fn legend_key_frame_uses_theme_swatch_color() {
-    // theme.legend.key.frame defaults to a grey92 swatch — a
+    // theme.plot.legend.key.frame defaults to a grey92 swatch — a
     // legend with a discrete key body must emit one fill per row
     // in that colour. Use `Theme::default()` and inspect.
     use hephaestus::plot::chrome::legend::{Legend, LegendKeySpec};
@@ -440,10 +474,9 @@ fn legend_key_frame_uses_theme_swatch_color() {
 #[test]
 fn locale_default_renders_decimal_point() {
     // Default locale is `Locale::EN_US` → decimal point.
-    let theme = Theme::default();
     let s = scale::continuous(0.0..=1.0);
     let breaks = s.breaks(hephaestus::scales::DEFAULT_BREAK_COUNT);
-    let labels: Vec<String> = breaks.iter().map(|v| s.format(v, &theme.locale)).collect();
+    let labels: Vec<String> = breaks.iter().map(|v| s.format(v)).collect();
     assert!(
         !labels.iter().any(|l| l.contains(',')),
         "EN_US labels must not contain decimal commas; got {labels:?}"
@@ -451,29 +484,13 @@ fn locale_default_renders_decimal_point() {
 }
 
 #[test]
-fn user_formatter_receives_locale() {
-    // A user-supplied formatter closure gets `(value, locale)` and can
-    // branch on the tag. This is the only way an axis becomes
-    // locale-aware, the built-in formatter having no rules to apply.
-    let s = scale::continuous(0.0..=1.0).with_format(|v, locale| match v {
-        hephaestus::scales::Value::Number(n) => {
-            format!(
-                "{n:.1}{}",
-                if locale.tag() == "de-DE" {
-                    " DE"
-                } else {
-                    " US"
-                }
-            )
-        }
-        other => hephaestus::plot::Scale::default_format(other, locale),
-    });
-    assert!(s
-        .format(&hephaestus::scales::Value::Number(0.5), &Locale::EN_US)
-        .ends_with(" US"));
-    assert!(s
-        .format(&hephaestus::scales::Value::Number(0.5), &Locale::DE_DE)
-        .ends_with(" DE"));
+fn a_label_spec_template_formats_axis_labels() {
+    // Custom tick labels are a `LabelSpec`: plain data, re-rendered
+    // against whatever break set the scale currently produces.
+    let mut spec = hephaestus::plot::LabelSpec::new();
+    spec.set_template("{:num %.1f}");
+    let s = scale::continuous(0.0..=1.0).with_labels(spec);
+    assert_eq!(s.format(&hephaestus::scales::Value::Number(0.5)), "0.5");
 }
 
 // ─── Chrome text outlines ───────────────────────────────────────────────────
@@ -526,7 +543,7 @@ fn default_theme_emits_no_stroked_glyph_runs() {
 fn axis_text_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.text = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.text = Element::Set(outlined_text(blue));
     let (mut view, mut scene) = single_plot_view(theme);
     render_view(&mut view, &mut scene);
     assert!(
@@ -539,7 +556,7 @@ fn axis_text_outline_reaches_the_scene() {
 fn axis_title_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.title = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.title = Element::Set(outlined_text(blue));
     // Titles only draw when set; the left title also exercises the
     // rotated branch of `draw_axis_title`.
     let template = beside(Patch::new("p"), Patch::new("__pad"));
@@ -570,7 +587,7 @@ fn axis_title_outline_reaches_the_scene() {
 fn plot_title_outline_reaches_the_scene() {
     let blue = rgb(0.0, 0.0, 1.0);
     let theme = Theme {
-        plot_title: Element::Set(outlined_text(blue)),
+        title: Element::Set(outlined_text(blue)),
         ..Theme::default()
     };
     let (mut view, mut scene) = single_plot_view(theme);
@@ -590,7 +607,7 @@ fn legend_title_outline_reaches_the_scene() {
 
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.legend.title = Element::Set(outlined_text(blue));
+    theme.plot.legend.title = Element::Set(outlined_text(blue));
 
     let template = beside(Patch::new("p"), Patch::new("__pad"));
     let mut view = PlotComposition::new(&template)
@@ -634,7 +651,7 @@ fn polar_axis_title_outline_reaches_the_scene() {
 
     let blue = rgb(0.0, 0.0, 1.0);
     let mut theme = Theme::default();
-    theme.axis.all.title = Element::Set(outlined_text(blue));
+    theme.plot.axis.all.title = Element::Set(outlined_text(blue));
 
     let template = beside(Patch::new("p"), Patch::new("__pad"));
     let mut view = PlotComposition::new(&template)
@@ -661,4 +678,160 @@ fn polar_axis_title_outline_reaches_the_scene() {
         stroked_glyph_runs_with_color(&scene.ops, blue, 1e-4) > 0,
         "themed polar axis-title outline should emit stroked glyph runs"
     );
+}
+
+/// Blanked polar angular text must draw no tick labels — and must
+/// not fall back to an unstyled ink. Counts glyph runs recorded
+/// inside `axis_tick_label` scopes.
+#[test]
+fn blanked_polar_angular_text_draws_no_tick_labels() {
+    use hephaestus::plot::chrome::axis::PolarRing;
+    use hephaestus::plot::projection::{PolarProjection, Projection};
+
+    let build = |blank: bool| {
+        let mut theme = Theme::default();
+        if blank {
+            theme.plot.axis.all.text = Element::Blank;
+        }
+        let template = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut view = PlotComposition::new(&template)
+            .theme(theme)
+            .add_scale("theta", scale::continuous(0.0..=1.0))
+            .add_scale("r", scale::continuous(0.0..=1.0));
+        let dummy: Composition = beside(Patch::new("p"), Patch::new("__pad"));
+        let mut p = Plot::new(&dummy, "p")
+            .bind("x", "theta")
+            .bind("y", "r")
+            .projection(Projection::Polar(PolarProjection::full_circle()));
+        p.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.25_f64, 0.75])
+                .set("y", vec![0.5_f64, 0.9])
+                .build(),
+        );
+        p.add_axis(Axis::rail(
+            "theta",
+            AxisPlacement::PolarAngular(PolarRing::Outer),
+        ));
+        p.add_axis(Axis::rail(
+            "r",
+            AxisPlacement::PolarRadius { theta_frac: 0.0 },
+        ));
+        view.attach_plot(p);
+        let mut scene = RecordingScene::default();
+        render_view(&mut view, &mut scene);
+        // Glyph runs whose scope stack names the tick-label part.
+        let mut runs = 0usize;
+        for (i, op) in scene.ops.iter().enumerate() {
+            if matches!(op, Op::DrawGlyphs(_))
+                && scene
+                    .scope_at(i)
+                    .iter()
+                    .any(|s| s.kind() == "part" && s.name() == Some("axis_tick_label"))
+            {
+                runs += 1;
+            }
+        }
+        runs
+    };
+    assert!(build(false) > 0, "the default theme draws angular labels");
+    assert_eq!(build(true), 0, "blanked angular text draws no labels");
+}
+
+#[test]
+fn per_side_panel_border_draws_only_the_set_sides() {
+    // A panel border with only top (2pt) and bottom (4pt) set draws
+    // exactly two horizontal chains at those widths.
+    let theme = Theme {
+        plot: PlotTheme {
+            panel_border: Element::Set(RectElement {
+                color: Some(ThemeColor::Ink),
+                border_widths_pt: Some([
+                    Some(Length::Abs(2.0)),
+                    None,
+                    Some(Length::Abs(4.0)),
+                    None,
+                ]),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
+        ..Theme::default()
+    };
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+
+    let panel_strokes: Vec<f64> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(i, op)| {
+            matches!(op, Op::Stroke { .. })
+                && scene
+                    .scope_at(*i)
+                    .iter()
+                    .any(|s| s.name() == Some("panel_outline"))
+        })
+        .filter_map(|(_, op)| match op {
+            Op::Stroke { stroke, path, .. } => {
+                let bb = hephaestus::path::bounding_box(path);
+                (bb.height() == 0.0).then_some(stroke.width)
+            }
+            _ => None,
+        })
+        .collect();
+    let pt = DPI / 72.0;
+    assert_eq!(panel_strokes.len(), 2, "top and bottom chains only");
+    assert!(panel_strokes.iter().any(|&w| (w - 2.0 * pt).abs() < 1e-9));
+    assert!(panel_strokes.iter().any(|&w| (w - 4.0 * pt).abs() < 1e-9));
+}
+
+#[test]
+fn per_side_panel_border_colors_group_into_same_style_chains() {
+    // Top red, right and bottom blue, left unset: two strokes — one
+    // red top chain and one blue chain running right → bottom, with
+    // the styles differing only in color.
+    let red = rgb(1.0, 0.0, 0.0);
+    let blue = rgb(0.0, 0.0, 1.0);
+    let theme = Theme {
+        plot: PlotTheme {
+            panel_border: Element::Set(RectElement {
+                linewidth_pt: Some(Length::Abs(1.5)),
+                border_widths_pt: Some([None, None, None, Some(Length::Abs(0.0))]),
+                border_colors: Some([
+                    Some(ThemeColor::Fixed(red)),
+                    Some(ThemeColor::Fixed(blue)),
+                    Some(ThemeColor::Fixed(blue)),
+                    None,
+                ]),
+                ..RectElement::default()
+            }),
+            ..PlotTheme::default()
+        },
+        ..Theme::default()
+    };
+    let (mut view, mut scene) = single_plot_view(theme);
+    render_view(&mut view, &mut scene);
+
+    let mut colors: Vec<hephaestus::color::Color> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(i, op)| {
+            matches!(op, Op::Stroke { .. })
+                && scene
+                    .scope_at(*i)
+                    .iter()
+                    .any(|s| s.name() == Some("panel_outline"))
+        })
+        .filter_map(|(_, op)| match op {
+            Op::Stroke {
+                brush: hephaestus::brush::Brush::Solid(c),
+                ..
+            } => Some(*c),
+            _ => None,
+        })
+        .collect();
+    colors.sort_by_key(|c| c.to_rgba8().to_u32());
+    assert_eq!(colors, vec![red, blue], "one chain per style");
 }

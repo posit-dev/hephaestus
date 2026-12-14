@@ -103,9 +103,9 @@ fn main() {
         markdown: Some(true),
         ..TextElement::default()
     };
-    theme.plot_title = Element::Set(markdown_slot.clone());
-    theme.plot_subtitle = Element::Set(markdown_slot.clone());
-    theme.plot_caption = Element::Set(markdown_slot);
+    theme.title = Element::Set(markdown_slot.clone());
+    theme.subtitle = Element::Set(markdown_slot.clone());
+    theme.caption = Element::Set(markdown_slot);
 
     let mut view = PlotComposition::new(&comp())
         .caption("Rendered by [hephaestus](https://github.com/posit-dev/hephaestus)")

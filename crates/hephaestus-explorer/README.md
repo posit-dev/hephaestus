@@ -18,5 +18,5 @@ The preview handler is the only shell integration in this repo that can
 at the new size rather than scaled.
 
 **None of this has been built or run on Windows.** It type-checks and nothing
-more. `CLAUDE.md` has the two silent-failure conversions, what the registry
+more. `AGENTS.md` has the two silent-failure conversions, what the registry
 needs, and what to check first when it does nothing.

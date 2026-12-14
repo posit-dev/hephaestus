@@ -89,22 +89,36 @@ use crate::primitives::rect as rect_path;
 use crate::scene::SceneBuilder;
 
 use super::resolve::{
-    pt_to_px, resolve_angle_channel, resolve_fit_channel, resolve_number_channel,
-    resolve_number_channel_or, resolve_pick_id, resolve_position, resolve_sampling_channel,
-    resolve_str_channel_or,
+    channel_varies_per_row, pt_to_px, resolve_angle_channel, resolve_fit_channel,
+    resolve_number_channel, resolve_number_channel_or, resolve_pick_id, resolve_position,
+    resolve_sampling_channel, resolve_str_channel_or, PositionMap,
 };
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext};
 
 // ─── Defaults ────────────────────────────────────────────────────────────────
 //
-// The band offsets are geometric rather than stylistic, so they live here
-// rather than on `theme.geom.*` — exactly as `RectGeom`'s do. Anchor, fit,
-// sampling and opacity are appearance, and live on `theme.geom.image`.
+// Every default an image falls back to lives here as a constant: the band
+// offsets are geometric rather than stylistic (exactly as `RectGeom`'s are),
+// and anchor, fit, sampling and opacity are too specialised for the theme's
+// mark archetypes to carry.
 
 /// Default band offset on every edge. Zero, so an image sits on the band's
 /// centre until told otherwise.
 const DEFAULT_BAND: f64 = 0.0;
+
+/// Box anchor when no `"anchor_x"` / `"anchor_y"` channel is bound: centred.
+const DEFAULT_ANCHOR: f64 = 0.5;
+
+/// Fit when no `"fit"` channel is bound: distort to fill the box.
+const DEFAULT_FIT: ImageFit = ImageFit::Stretch;
+
+/// Filtering when no `"sampling"` channel is bound.
+const DEFAULT_SAMPLING: crate::brush::Sampling = crate::brush::Sampling::Bilinear;
+
+/// Opacity multiplier when no `"opacity"` channel is bound: the image's own
+/// alpha, unmodified.
+const DEFAULT_OPACITY: f64 = 1.0;
 
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("image", ExpectedOutput::Strings),
@@ -134,10 +148,8 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
 // ─── Fit and sampling vocabularies ───────────────────────────────────────────
 
 /// How an image whose aspect ratio differs from its target box is scaled
-/// into it.
-///
-/// Also the type of [`ImageDefaults::fit`](crate::plot::theme::ImageDefaults::fit),
-/// which is what a row with no `"fit"` channel resolves to.
+/// into it. Also the `"fit"` channel's value type — one vocabulary shared
+/// by channel and default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageFit {
@@ -150,7 +162,7 @@ pub enum ImageFit {
 }
 
 /// The `"fit"` channel's string vocabulary. `None` for a name outside it,
-/// which falls back to the theme default — how `"cap"` and `"join"` treat
+/// which falls back to [`DEFAULT_FIT`] — how `"cap"` and `"join"` treat
 /// an unknown name too.
 pub(crate) fn fit_from_str(s: &str) -> Option<ImageFit> {
     match s {
@@ -294,12 +306,39 @@ impl Geom for ImageGeom {
         let opacity_ch = channels.get("opacity");
         let pick_id_ch = channels.get("pick_id");
 
+        // Loop-invariant resolves: the image, fit and sampling whenever
+        // their channels aren't data-driven. A constant image name that
+        // resolves to nothing skips every row, so the whole draw can bail
+        // up front.
+        let fixed_image = if channel_varies_per_row(image_ch) {
+            None
+        } else {
+            let name = resolve_str_channel_or(image_ch, image_scale, 0, "");
+            match ctx.images.resolve(name.as_ref()) {
+                Some(image) => Some(image),
+                None => return,
+            }
+        };
+        let fixed_fit = (!channel_varies_per_row(fit_ch))
+            .then(|| resolve_fit_channel(fit_ch, fit_scale, 0, DEFAULT_FIT));
+        let fixed_sampling = (!channel_varies_per_row(sampling_ch))
+            .then(|| resolve_sampling_channel(sampling_ch, sampling_scale, 0, DEFAULT_SAMPLING));
+
+        // Prepared position scales: transform constants resolved once per draw.
+        let x_pos = PositionMap::new(x_scale);
+        let y_pos = PositionMap::new(y_scale);
         for i in 0..n {
             // ── The image itself. A name that resolves to nothing draws
             // nothing, matching how PointGeom treats an unknown shape name.
-            let name = resolve_str_channel_or(image_ch, image_scale, i, "");
-            let Some(image) = ctx.images.resolve(&name) else {
-                continue;
+            let image = match &fixed_image {
+                Some(image) => image.clone(),
+                None => {
+                    let name = resolve_str_channel_or(image_ch, image_scale, i, "");
+                    match ctx.images.resolve(name.as_ref()) {
+                        Some(image) => image,
+                        None => continue,
+                    }
+                }
             };
             let img_w = f64::from(image.width);
             let img_h = f64::from(image.height);
@@ -310,8 +349,8 @@ impl Geom for ImageGeom {
             // ── Anchor position. ──
             let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, DEFAULT_BAND);
             let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, DEFAULT_BAND);
-            let x_frac = resolve_position(x_col.get(i), x_scale, x_band);
-            let y_frac = resolve_position(y_col.get(i), y_scale, y_band);
+            let x_frac = x_pos.map(&x_col.get(i), x_band);
+            let y_frac = y_pos.map(&y_col.get(i), y_band);
             if !x_frac.is_finite() || !y_frac.is_finite() {
                 continue;
             }
@@ -349,7 +388,7 @@ impl Geom for ImageGeom {
                 Some((col, scale)) => {
                     let band =
                         resolve_number_channel_or(x2_band_ch, x2_band_scale, i, DEFAULT_BAND);
-                    let f = resolve_position(col.get(i), scale, band);
+                    let f = resolve_position(&col.get(i), scale, band);
                     if !f.is_finite() {
                         continue;
                     }
@@ -361,7 +400,7 @@ impl Geom for ImageGeom {
                 Some((col, scale)) => {
                     let band =
                         resolve_number_channel_or(y2_band_ch, y2_band_scale, i, DEFAULT_BAND);
-                    let f = resolve_position(col.get(i), scale, band);
+                    let f = resolve_position(&col.get(i), scale, band);
                     if !f.is_finite() {
                         continue;
                     }
@@ -421,18 +460,10 @@ impl Geom for ImageGeom {
                 continue;
             }
 
-            let anchor_x = resolve_number_channel_or(
-                anchor_x_ch,
-                anchor_x_scale,
-                i,
-                ctx.theme.geom.image.anchor_x,
-            );
-            let anchor_y = resolve_number_channel_or(
-                anchor_y_ch,
-                anchor_y_scale,
-                i,
-                ctx.theme.geom.image.anchor_y,
-            );
+            let anchor_x =
+                resolve_number_channel_or(anchor_x_ch, anchor_x_scale, i, DEFAULT_ANCHOR);
+            let anchor_y =
+                resolve_number_channel_or(anchor_y_ch, anchor_y_scale, i, DEFAULT_ANCHOR);
 
             // A data-space extent spans anchor→far edge; an absolute one is
             // placed around the anchor by the anchor fractions.
@@ -456,7 +487,8 @@ impl Geom for ImageGeom {
             }
 
             // ── Fit the image's pixel space into the target box. ──
-            let fit = resolve_fit_channel(fit_ch, fit_scale, i, ctx.theme.geom.image.fit);
+            let fit =
+                fixed_fit.unwrap_or_else(|| resolve_fit_channel(fit_ch, fit_scale, i, DEFAULT_FIT));
             let fill_x = target.width() / img_w;
             let fill_y = target.height() / img_h;
             let (sx, sy) = match fit {
@@ -490,19 +522,11 @@ impl Geom for ImageGeom {
                 Affine::rotate_about(-angle, centre)
             };
 
-            let sampling = resolve_sampling_channel(
-                sampling_ch,
-                sampling_scale,
-                i,
-                ctx.theme.geom.image.sampling,
-            );
-            let opacity = resolve_number_channel_or(
-                opacity_ch,
-                opacity_scale,
-                i,
-                ctx.theme.geom.image.opacity,
-            )
-            .clamp(0.0, 1.0) as f32;
+            let sampling = fixed_sampling.unwrap_or_else(|| {
+                resolve_sampling_channel(sampling_ch, sampling_scale, i, DEFAULT_SAMPLING)
+            });
+            let opacity = resolve_number_channel_or(opacity_ch, opacity_scale, i, DEFAULT_OPACITY)
+                .clamp(0.0, 1.0) as f32;
             let pick = resolve_pick_id(pick_id_ch, pick_id_scale, i);
 
             // `draw_image`'s transform maps the image's own pixel space
@@ -1422,29 +1446,24 @@ mod tests {
         assert_eq!(only_image(&scene).1, Sampling::Bilinear);
     }
 
-    /// With no channel bound, `theme.geom.image` decides. An image is a
-    /// mark like any other, so sampling, opacity, fit and anchor are
-    /// themeable rather than constants buried in this file.
+    /// Sampling, opacity, fit and anchor all bind as channels. `"wide"` is
+    /// 20x10 into a square box, so `contain` letterboxes it and the anchor
+    /// decides where the slack goes — four channels observable in one draw.
     #[test]
-    fn the_theme_supplies_sampling_opacity_and_fit() {
-        // `"wide"` is 20x10 into a square box, so `contain` letterboxes it
-        // and the anchor decides where the slack goes — three theme fields
-        // observable in one draw.
+    fn the_channels_supply_sampling_opacity_fit_and_anchor() {
         let g = ImageGeom::builder()
             .set("image", "wide")
             .set("x", Raw(vec![0.0_f64]))
             .set("y", Raw(vec![0.0_f64]))
             .set("x2", Raw(vec![1.0_f64]))
             .set("y2", Raw(vec![1.0_f64]))
+            .set("sampling", "nearest")
+            .set("opacity", 0.25)
+            .set("fit", "contain")
+            .set("anchor_y", Raw(0.0_f64))
             .build();
         let (shapes, images) = (shapes(), registry());
         let resolver = DirectScaleResolver::new();
-
-        let mut theme = crate::plot::theme::Theme::default();
-        theme.geom.image.sampling = Sampling::Nearest;
-        theme.geom.image.opacity = 0.25;
-        theme.geom.image.fit = ImageFit::Contain;
-        theme.geom.image.anchor_y = 0.0;
 
         let mut scene = RecordingScene::new();
         g.draw(
@@ -1454,13 +1473,12 @@ mod tests {
                 &shapes,
                 &images,
                 &resolver,
-            )
-            .with_theme(&theme),
+            ),
         );
 
         let (transform, sampling, alpha, _) = only_image(&scene);
         assert_eq!(sampling, Sampling::Nearest);
-        assert!((alpha - 0.25).abs() < 1e-6, "themed opacity, got {alpha}");
+        assert!((alpha - 0.25).abs() < 1e-6, "channel opacity, got {alpha}");
         // Contain into a 100x100 box: 20x10 scales by 5 to 100x50, and
         // `anchor_y = 0.0` puts it against the top.
         let drawn = drawn_box(transform, 20.0, 10.0);
@@ -1468,7 +1486,7 @@ mod tests {
         assert!((drawn.height() - 50.0).abs() < 1e-6, "got {drawn:?}");
         assert!(
             (drawn.y0 - 0.0).abs() < 1e-6,
-            "themed anchor, got {drawn:?}"
+            "channel anchor, got {drawn:?}"
         );
     }
 

@@ -10,9 +10,11 @@ use crate::geometry::Affine;
 use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
-use crate::style_vocab::FontSpec;
+use agalma::text::FontRequest;
 
+pub mod mutate;
 pub mod recording;
+pub mod sketch;
 
 /// A trait for issuing draw operations against some backend.
 ///
@@ -26,6 +28,15 @@ pub trait SceneBuilder {
 
     /// Fill `path` with `brush`. `transform` applies to the path; `brush_transform`
     /// optionally transforms the brush coordinates (e.g. to rotate a gradient).
+    ///
+    /// A [`Brush::Pattern`] is tiled across the fill: the vector
+    /// backends emit a native pattern (SVG `<pattern>`, PDF tiling
+    /// pattern), and the rasterising backends replay the tile clipped
+    /// to the path (see [`crate::pattern`]). Text elements are shaped
+    /// when the tile is built — SVG keeps them as real `<text>` — and
+    /// skipped only on PDF, where a tile has no font context. (A
+    /// pattern as a *glyph* paint is the rasterising backends' one
+    /// gap — see [`Self::draw_glyphs`].)
     ///
     /// `pick_id` is the authoring layer's handle for whatever this draws.
     /// A scene that hit-tests records it; a rasteriser ignores it, and the
@@ -56,6 +67,11 @@ pub trait SceneBuilder {
     }
 
     /// Stroke `path` with `brush`. See [`Self::fill`] for `pick_id` semantics.
+    ///
+    /// A [`Brush::Pattern`] paints the stroke only on the vector
+    /// backends; the rasterising backends stroke nothing for it (a
+    /// pattern-clipped stroke is a fill of the stroked outline, which
+    /// the tile replay does not tessellate).
     fn stroke(
         &mut self,
         stroke: &crate::stroke::Stroke,
@@ -80,6 +96,11 @@ pub trait SceneBuilder {
     /// Draw a run of positioned glyphs. Shaping/layout is the caller's
     /// responsibility — this crate consumes already-placed glyphs.
     /// See [`Self::fill`] for `pick_id` semantics.
+    ///
+    /// A [`Brush::Pattern`] paints the glyphs only on the vector
+    /// backends; the rasterising backends draw nothing for it, as with
+    /// [`Self::stroke`] — the tile replay decomposes path fills, not
+    /// glyph runs.
     fn draw_glyphs(&mut self, run: &GlyphRun<'_>, pick_id: PickId);
 
     /// Draw a 2D triangle mesh with per-vertex colour. `transform`
@@ -99,8 +120,39 @@ pub trait SceneBuilder {
     /// `alpha`. Must be matched by [`Self::pop_layer`].
     fn push_layer(&mut self, blend: BlendMode, alpha: f32, transform: Affine, clip: &Path);
 
+    /// Push a layer whose contents are post-processed by `filter` before
+    /// being composited into the parent layer. `clip` (transformed by
+    /// `transform`) bounds the composited *result*, not just the layer's
+    /// contents — a drop shadow landing outside `clip` is not drawn — so
+    /// the clip needs room for the effect, not merely for the geometry.
+    /// Must be matched by [`Self::pop_layer`].
+    ///
+    /// The default body degrades to an unfiltered layer, which is what a
+    /// backend with no filter support should do: the picture loses the
+    /// effect but keeps the geometry. Backends that filter natively
+    /// override it.
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        self.warn(SceneWarning::UnsupportedFilter {
+            name: filter.kind(),
+        });
+        self.push_layer(BlendMode::NORMAL, 1.0, transform, clip);
+    }
+
     /// Pop the most recently pushed layer.
     fn pop_layer(&mut self);
+
+    /// Report a non-fatal degradation: the picture was drawn, but not as
+    /// asked. Defaults to a no-op; backends with a warning channel
+    /// override it, so a degradation surfaces the same way everywhere —
+    /// including one produced by a default method body, like an
+    /// unrenderable [`Self::push_filter_layer`].
+    ///
+    /// A recording backend does not record warnings: a warning reflects
+    /// the capability of the backend that *consumes* the draw, which a
+    /// recording cannot know until it is replayed.
+    fn warn(&mut self, warning: SceneWarning) {
+        let _ = warning;
+    }
 
     /// Push a pick scope. Every primitive issued until the matching
     /// [`Self::pop_pick_scope`] inherits it as an ancestor, so the stack at
@@ -121,6 +173,23 @@ pub trait SceneBuilder {
     /// Pop the most recently pushed pick scope. Defaults to a no-op, for the
     /// reason given on [`Self::push_pick_scope`].
     fn pop_pick_scope(&mut self) {}
+}
+
+// ---------- warnings ----------
+
+/// A non-fatal degradation reported through [`SceneBuilder::warn`].
+///
+/// Warnings say the picture was drawn but not as asked; they are never
+/// fatal and never change control flow. A backend collects them for the
+/// caller to inspect after a render or emit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SceneWarning {
+    /// A filter layer was drawn unfiltered because this backend renders
+    /// no filters. Carries the dropped filter's name.
+    UnsupportedFilter {
+        /// What the filter is called, e.g. `"blur"` or `"turbulence"`.
+        name: &'static str,
+    },
 }
 
 // ---------- glyph types ----------
@@ -258,7 +327,7 @@ pub struct TextSource<'a> {
     pub text: &'a str,
     /// How the face was asked for. [`GlyphRun::font`] is what it
     /// resolved to.
-    pub font: &'a FontSpec,
+    pub font: &'a FontRequest,
     /// Total advance along the flow axis. What an SVG `textLength`
     /// states, and the only width claim we can make that does not
     /// assume the reader resolves the same face we did.

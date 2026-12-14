@@ -49,7 +49,7 @@
 //! alignment vocabulary, gradient backgrounds, and explicit control
 //! over underline / strikethrough metrics are unimplemented.
 //!
-//! See `src/text/rich/CLAUDE.md` for the full architectural note.
+//! See `src/text/rich/AGENTS.md` for the full architectural note.
 
 pub mod anchor;
 pub mod block;
@@ -59,17 +59,28 @@ pub mod draw;
 pub mod edit;
 pub mod flat;
 mod image;
-pub mod length;
-pub mod parser;
-pub mod reduce;
 pub mod run;
 mod shape;
-pub mod style;
 mod wrap;
+
+// Parsing and the style cascade live in the `graphe` crate; wrapped in
+// modules so `rich::parser` / `rich::reduce` keep their old paths.
+pub mod parser {
+    pub use graphe::parser::*;
+}
+pub mod reduce {
+    pub use graphe::reduce::*;
+}
+
+// The style-sheet and length vocabulary lives in `agalma` alongside
+// the theme tree; re-exported as modules so `rich::style` /
+// `rich::length` keep naming them.
+pub use agalma::rich::{length, sheet, style};
 
 #[cfg(test)]
 mod tests;
 
+pub use agalma::css::css_color;
 pub use anchor::{AnchorOffsets, HAnchor, LayoutBounds, RichAnchor, VAnchor};
 pub use block::{BlockBorder, BlockPaint};
 pub use cache::{RichKey, RichShapeCache};
@@ -82,4 +93,5 @@ pub use length::{
 pub use parser::{parse, parse_with_spans, Parsed, RichEvent, Selector};
 pub use reduce::{reduce, BaselineRun, Block, BlockKind, BuiltRuns, InlineObject, InlineRun};
 pub use run::{RichBrush, RichTextRun, RichTextWidth};
-pub use style::{css_color, Direction, ResolvedStyle, RichTextStyleSheet, StyleDelta};
+pub use sheet::{RichTextSheetBase, RichTextSheetPart, RichTextStyleSheet};
+pub use style::{Direction, ResolvedStyle, StyleDelta};

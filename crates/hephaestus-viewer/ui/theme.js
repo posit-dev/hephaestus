@@ -265,7 +265,9 @@ function buildSchema() {
   function elementNode(path, label, kind, json, chain, { sided = false } = {}) {
     // The node's own element is the container's `all` slot; `json` alone
     // addresses the PerChannel / Sided struct, not an Element<>.
-    const parent = node({ path, label, kind, json: [...json, 'all'], chain });
+    // `slot`: a cascade-container slot, which the override layer must
+    // always carry (as Inherit when unset).
+    const parent = node({ path, label, kind, json: [...json, 'all'], chain, slot: true });
     for (const [chName, ch] of CHANNELS) {
       const chPath = `${path}.${chName}`;
       const chNode = node({
@@ -274,6 +276,7 @@ function buildSchema() {
         kind,
         json: [...json, 'by_channel', ch],
         chain: [path, ...chain],
+        slot: true,
       });
       parent.children.push(chNode);
       if (!sided) continue;
@@ -285,6 +288,7 @@ function buildSchema() {
             kind,
             json: [...json, 'by_channel_side', ch, side],
             chain: [chPath, path, ...chain],
+            slot: true,
           }),
         );
       }
@@ -298,11 +302,11 @@ function buildSchema() {
    * location and chain.
    */
   function perAxis(path, label, field, make) {
-    const parent = node(make(path, label, ['axis', 'all', field], []));
+    const parent = node(make(path, label, ['plot', 'axis', 'all', field], []));
     for (const [chName, ch] of CHANNELS) {
       const chPath = `${path}.${chName}`;
       const chNode = node(
-        make(chPath, `${label} · ${chName}`, ['axis', 'by_channel', ch, field], [path]),
+        make(chPath, `${label} · ${chName}`, ['plot', 'axis', 'by_channel', ch, field], [path]),
       );
       parent.children.push(chNode);
       for (const [sideName, side] of SIDES[chName]) {
@@ -311,7 +315,7 @@ function buildSchema() {
             make(
               `${chPath}.${sideName}`,
               `${label} · ${chName} ${sideName}`,
-              ['axis', 'by_channel_side', ch, side, field],
+              ['plot', 'axis', 'by_channel_side', ch, side, field],
               [chPath, path],
             ),
           ),
@@ -388,7 +392,7 @@ function buildSchema() {
     ['caption', 'Caption'],
   ]) {
     plot.children.push(
-      node({ path: `plot.${key}`, label, kind: 'text', json: [`plot_${key}`], chain: ['text'] }),
+      node({ path: `plot.${key}`, label, kind: 'text', json: [key], chain: ['text'] }),
     );
   }
   plot.children.push(
@@ -396,28 +400,28 @@ function buildSchema() {
       path: 'plot.background',
       label: 'Background',
       kind: 'rect',
-      json: ['plot_background'],
+      json: ['background'],
       chain: ['rect'],
     }),
     node({
       path: 'plot.margin',
       label: 'Margin',
       kind: 'scalar',
-      json: ['plot_margin'],
+      json: ['margin'],
       scalar: { type: 'margin' },
     }),
     node({
       path: 'plot.padding',
       label: 'Padding',
       kind: 'scalar',
-      json: ['plot_padding'],
+      json: ['padding'],
       scalar: { type: 'margin' },
     }),
     node({
       path: 'plot.text_align_to',
       label: 'Text aligned to',
       kind: 'scalar',
-      json: ['plot_text_align_to'],
+      json: ['text_align_to'],
       scalar: { type: 'enum', options: ['Panel', 'Plot'] },
     }),
   );
@@ -427,16 +431,25 @@ function buildSchema() {
   const panel = node({ path: 'panel', label: 'Panel', kind: 'section' });
   panel.children.push(
     node({
-      // One rect element: fill paints under the grid lines, the border
-      // fields stroke over them.
+      // Paints under the grid lines; its corner radius also rounds the
+      // border and the clip.
       path: 'panel.background',
-      label: 'Background & border',
+      label: 'Background',
       kind: 'rect',
-      json: ['panel_background'],
+      json: ['plot', 'panel_background'],
       chain: ['rect'],
     }),
-    elementNode('panel.grid.major', 'Major grid', 'line', ['panel_grid_major'], ['line']),
-    elementNode('panel.grid.minor', 'Minor grid', 'line', ['panel_grid_minor'], ['line']),
+    node({
+      // Strokes over the grid lines. Only the stroke fields apply: the
+      // outline takes its corner radius from the background.
+      path: 'panel.border',
+      label: 'Border',
+      kind: 'rect',
+      json: ['plot', 'panel_border'],
+      chain: ['rect'],
+    }),
+    elementNode('panel.grid.major', 'Major grid', 'line', ['plot', 'panel_grid_major'], ['line']),
+    elementNode('panel.grid.minor', 'Minor grid', 'line', ['plot', 'panel_grid_minor'], ['line']),
   );
   sections.push(panel);
 
@@ -476,49 +489,49 @@ function buildSchema() {
       path: 'legend.background',
       label: 'Background',
       kind: 'rect',
-      json: ['legend', 'background'],
+      json: ['plot', 'legend', 'background'],
       chain: ['rect'],
     }),
     node({
       path: 'legend.title',
       label: 'Title',
       kind: 'text',
-      json: ['legend', 'title'],
+      json: ['plot', 'legend', 'title'],
       chain: ['axis.title', 'text'],
     }),
     node({
       path: 'legend.margin',
       label: 'Margin',
       kind: 'scalar',
-      json: ['legend', 'margin'],
+      json: ['plot', 'legend', 'margin'],
       scalar: { type: 'margin' },
     }),
     node({
       path: 'legend.padding',
       label: 'Padding',
       kind: 'scalar',
-      json: ['legend', 'padding'],
+      json: ['plot', 'legend', 'padding'],
       scalar: { type: 'margin' },
     }),
     node({
       path: 'legend.direction',
       label: 'Direction',
       kind: 'scalar',
-      json: ['legend', 'direction'],
+      json: ['plot', 'legend', 'direction'],
       scalar: { type: 'enum', options: ['Auto', 'Horizontal', 'Vertical'] },
     }),
     node({
       path: 'legend.spacing',
       label: 'Spacing between legends',
       kind: 'scalar',
-      json: ['legend_spacing'],
+      json: ['plot', 'legend_spacing'],
       scalar: { type: 'length' },
     }),
     node({
       path: 'legend.gap',
       label: 'Panel gap',
       kind: 'scalar',
-      json: ['legend_gap'],
+      json: ['plot', 'legend_gap'],
       scalar: { type: 'length' },
     }),
   );
@@ -534,7 +547,7 @@ function buildSchema() {
         path: `legend.axis.${field}`,
         label,
         kind,
-        json: ['legend', 'axis', field],
+        json: ['plot', 'legend', 'axis', field],
         chain: [ROOT_OF[kind]],
       }),
     );
@@ -548,7 +561,7 @@ function buildSchema() {
         path: `legend.axis.${field}`,
         label,
         kind: 'scalar',
-        json: ['legend', 'axis', field],
+        json: ['plot', 'legend', 'axis', field],
         scalar: { type: 'length' },
       }),
     );
@@ -560,7 +573,7 @@ function buildSchema() {
       path: 'legend.key.frame',
       label: 'Key frame',
       kind: 'rect',
-      json: ['legend', 'key', 'frame'],
+      json: ['plot', 'legend', 'key', 'frame'],
       chain: ['rect'],
     }),
   );
@@ -574,7 +587,7 @@ function buildSchema() {
         path: `legend.key.${field}`,
         label,
         kind: 'scalar',
-        json: ['legend', 'key', field],
+        json: ['plot', 'legend', 'key', field],
         scalar: { type: 'length' },
       }),
     );
@@ -586,21 +599,21 @@ function buildSchema() {
       path: 'legend.bar.frame',
       label: 'Bar outline',
       kind: 'rect',
-      json: ['legend', 'bar', 'frame'],
+      json: ['plot', 'legend', 'bar', 'frame'],
       chain: ['rect'],
     }),
     node({
       path: 'legend.bar.length',
       label: 'Length',
       kind: 'scalar',
-      json: ['legend', 'bar', 'length'],
+      json: ['plot', 'legend', 'bar', 'length'],
       scalar: { type: 'length' },
     }),
     node({
       path: 'legend.bar.width',
       label: 'Width',
       kind: 'scalar',
-      json: ['legend', 'bar', 'width'],
+      json: ['plot', 'legend', 'bar', 'width'],
       scalar: { type: 'length' },
     }),
   );
@@ -610,15 +623,15 @@ function buildSchema() {
   // ── Strip (facet labels) ──
   const strip = node({ path: 'strip', label: 'Strip', kind: 'section' });
   strip.children.push(
-    elementNode('strip.background', 'Background', 'rect', ['strip_background'], ['rect'], {
+    elementNode('strip.background', 'Background', 'rect', ['plot', 'strip_background'], ['rect'], {
       sided: true,
     }),
-    elementNode('strip.text', 'Label', 'text', ['strip_text'], ['text'], { sided: true }),
+    elementNode('strip.text', 'Label', 'text', ['plot', 'strip_text'], ['text'], { sided: true }),
     node({
       path: 'strip.padding',
       label: 'Padding',
       kind: 'scalar',
-      json: ['strip_padding'],
+      json: ['plot', 'strip_padding'],
       scalar: { type: 'margin' },
     }),
   );
@@ -649,8 +662,8 @@ function buildSchema() {
     { key: 'linewidth_pt', label: 'Border width', type: 'number', range: [0, 10, 0.05] },
     ...CAP_JOIN,
   ];
-  // Shared by TextDefaults and TextFitDefaults: background rect, tracking,
-  // decorations, glyph outline, and the markdown switch.
+  // TextDefaults' background rect, tracking, decorations, glyph outline, and
+  // the markdown switch.
   const textExtras = [
     { key: 'bg_fill', label: 'Background', type: 'color', nullable: true },
     { key: 'bg_stroke', label: 'Background border', type: 'color', nullable: true },
@@ -672,61 +685,21 @@ function buildSchema() {
         { key: 'fill', label: 'Fill', type: 'color', nullable: true },
         { key: 'stroke', label: 'Stroke', type: 'color', nullable: true },
         { key: 'stroke_width_pt', label: 'Stroke width', type: 'number', range: [0, 10, 0.05] },
+        { key: 'marker_outline_pt', label: 'Marker outline', type: 'number', range: [0, 10, 0.05] },
       ],
     ],
     ['line', 'Line', strokeOnly],
-    ['segment', 'Segment', strokeOnly],
-    ['bspline', 'B-spline', strokeOnly],
     ['polygon', 'Polygon', fillStroke],
-    ['rect', 'Rect', fillStroke],
-    ['ellipse', 'Ellipse', fillStroke],
-    ['wedge', 'Wedge', fillStroke],
-    ['ribbon', 'Ribbon', fillStroke],
-    ['ribbon_bspline', 'Ribbon (smooth)', fillStroke],
     [
       'text',
       'Text',
       [
         { key: 'size_pt', label: 'Size', type: 'number', range: [0, 36, 0.5] },
-        { key: 'weight', label: 'Weight', type: 'weight' },
+        { key: 'font.weight', label: 'Weight', type: 'weight' },
         { key: 'fill', label: 'Fill', type: 'color', nullable: true },
         { key: 'anchor_x', label: 'Anchor x', type: 'number', range: [0, 1, 0.01] },
         { key: 'anchor_y', label: 'Anchor y', type: 'number', range: [0, 1, 0.01] },
         ...textExtras,
-      ],
-    ],
-    [
-      'text_fit',
-      'Text (fit)',
-      [
-        { key: 'min_font_pt', label: 'Min size', type: 'number' },
-        { key: 'max_font_pt', label: 'Max size', type: 'number' },
-        { key: 'weight', label: 'Weight', type: 'weight' },
-        { key: 'fill', label: 'Fill', type: 'color', nullable: true },
-        ...textExtras,
-      ],
-    ],
-    [
-      'text_path',
-      'Text (path)',
-      [
-        { key: 'size_pt', label: 'Size', type: 'number', range: [0, 36, 0.5] },
-        { key: 'weight', label: 'Weight', type: 'weight' },
-        { key: 'fill', label: 'Fill', type: 'color', nullable: true },
-        { key: 'anchor_x', label: 'Anchor x', type: 'number', range: [0, 1, 0.01] },
-        { key: 'anchor_y', label: 'Anchor y', type: 'number', range: [0, 1, 0.01] },
-        ...textExtras,
-      ],
-    ],
-    [
-      'image',
-      'Image',
-      [
-        { key: 'anchor_x', label: 'Anchor x', type: 'number', range: [0, 1, 0.01] },
-        { key: 'anchor_y', label: 'Anchor y', type: 'number', range: [0, 1, 0.01] },
-        { key: 'fit', label: 'Fit', type: 'enum', options: ['Stretch', 'Contain', 'Cover'] },
-        { key: 'sampling', label: 'Sampling', type: 'enum', options: ['Nearest', 'Bilinear'] },
-        { key: 'opacity', label: 'Opacity', type: 'number', range: [0, 1, 0.01] },
       ],
     ],
   ];
@@ -740,22 +713,13 @@ function buildSchema() {
           path: `geom.${key}.${field.key}`,
           label: field.label,
           kind: 'scalar',
-          json: ['geom', key, field.key],
+          json: ['plot', 'geom', key, ...field.key.split('.')],
           scalar: field,
         }),
       );
     }
     geom.children.push(group);
   }
-  geom.children.push(
-    node({
-      path: 'geom.marker_outline_pt',
-      label: 'Marker outline',
-      kind: 'scalar',
-      json: ['geom', 'marker_outline_pt'],
-      scalar: { type: 'number', range: [0, 10, 0.05] },
-    }),
-  );
   sections.push(geom);
 
   return { sections, byPath };
@@ -799,6 +763,37 @@ function deleteAt(obj, loc) {
       break;
     }
   }
+}
+
+/** True when a JSON value is an Element<>: Inherit, Blank or `{ Set }`. */
+function isElementValue(value) {
+  return (
+    value === 'Inherit' ||
+    value === 'Blank' ||
+    (value != null && typeof value === 'object' && !Array.isArray(value) && 'Set' in value)
+  );
+}
+
+/**
+ * The emptiest override-layer value that still deserializes as the part type
+ * at `loc`, given the document's concrete value there. Part types are sparse,
+ * with three exceptions kept here: cascade containers (PerChannel / Sided /
+ * PerAxis, recognisable by their `all` slot) need every slot present, which
+ * for an Element is `Inherit` — "keep the base" inside a container; a font is
+ * the same FontSpec in both layers; and text geom defaults need `font_clear`.
+ */
+function partSkeleton(loc, doc) {
+  const key = loc[loc.length - 1];
+  if (loc.join('.') === 'plot.geom.text') return { font_clear: [] };
+  if (key === 'font' && doc != null) return structuredClone(doc);
+  if (isElementValue(doc)) return 'Inherit';
+  if (Array.isArray(doc)) return doc.map((child, i) => partSkeleton([...loc, i], child));
+  if (doc != null && typeof doc === 'object' && 'all' in doc) {
+    return Object.fromEntries(
+      Object.entries(doc).map(([k, child]) => [k, partSkeleton([...loc, k], child)]),
+    );
+  }
+  return {};
 }
 
 /** A human name for a label field path, for placeholder affordances and
@@ -1104,7 +1099,9 @@ export class ThemePanel {
       // Patch scope edits the override layer; an absent override is an
       // empty (sparse) object, materialized per edit.
       this.theme =
-        this.scope === 'document' ? themePayload.document : (themePayload.override ?? {});
+        this.scope === 'document'
+          ? themePayload.document
+          : this.fromPart(themePayload.override ?? {});
       this.labels = labels;
     } catch {
       // No document — the panel stays empty.
@@ -1402,17 +1399,17 @@ export class ThemePanel {
     const [head, rest] = [slot.field[0], slot.field[1]];
     switch (head) {
       case 'title':
-        return ['plot_title'];
+        return ['title'];
       case 'subtitle':
-        return ['plot_subtitle'];
+        return ['subtitle'];
       case 'caption':
-        return ['plot_caption'];
+        return ['caption'];
       case 'axis': {
         const side = { bottom: [0, 0], top: [0, 1], left: [1, 0], right: [1, 1] }[rest];
-        return side ? ['axis', 'by_channel_side', side[0], side[1], 'title'] : null;
+        return side ? ['plot', 'axis', 'by_channel_side', side[0], side[1], 'title'] : null;
       }
       case 'legends':
-        return ['legend', 'title'];
+        return ['plot', 'legend', 'title'];
       default:
         return null;
     }
@@ -2118,7 +2115,7 @@ export class ThemePanel {
       }
     }
     // Patch scope only: a scalar with no chain ancestors still has the
-    // document's own value to inherit (e.g. plot_margin).
+    // document's own value to inherit (e.g. margin).
     if (this.scope !== 'document') {
       const value = getAt(this.documentTheme, node.json);
       if (value != null) return { value, source: 'document' };
@@ -2334,19 +2331,68 @@ export class ThemePanel {
     this.scheduleApply();
   }
 
+  /** Bring a patch's ThemePart JSON into the shape the editor works in,
+   *  which is the document theme's: an element part's `{ value, clears }`
+   *  becomes its bare `value`. The clears, which nothing here edits, are
+   *  kept aside for wireTheme to put back. */
+  fromPart(part) {
+    this.partClears = new Map();
+    for (const target of this.byPath.values()) {
+      if (!FIELDS_OF[target.kind] || !target.json) continue;
+      const value = getAt(part, target.json);
+      const wrapped = target.root ? value : isElementValue(value) ? value.Set : null;
+      if (wrapped == null || typeof wrapped !== 'object' || !('value' in wrapped)) continue;
+      if (wrapped.clears?.length) this.partClears.set(target.json.join('.'), wrapped.clears);
+      setAt(part, target.json, target.root ? wrapped.value : { Set: wrapped.value });
+    }
+    return part;
+  }
+
+  /** The theme JSON `set_theme` takes for the current scope: the document
+   *  theme as edited, or the inverse of fromPart for a patch override —
+   *  element bodies wrapped as parts, and every cascade-container slot
+   *  present. */
+  wireTheme() {
+    if (this.scope === 'document' || this.theme === null) return this.theme;
+    const part = structuredClone(this.theme);
+    for (const target of this.byPath.values()) {
+      if (!FIELDS_OF[target.kind] || !target.json) continue;
+      const parent = getAt(part, target.json.slice(0, -1));
+      if (parent == null || typeof parent !== 'object') continue;
+      const key = target.json[target.json.length - 1];
+      const value = parent[key];
+      if (value == null) {
+        if (target.slot) parent[key] = 'Inherit';
+        continue;
+      }
+      const clears = this.partClears?.get(target.json.join('.')) ?? [];
+      if (target.root) parent[key] = { value, clears };
+      else if (isElementValue(value) && value.Set) parent[key] = { Set: { value: value.Set, clears } };
+    }
+    return part;
+  }
+
   /** Ensure every ancestor of `loc` exists in the patch override, cloning
    *  the subtree the document theme has there. Edits always write whole
    *  leaves (an Element, a scalar), so ancestors are only ever containers —
    *  and containers with concrete fields must arrive complete or the
-   *  ThemePart fails to deserialize. */
+   *  ThemePart fails to deserialize. Everything under `plot` is the
+   *  exception: its part types are sparse, so containers there start as the
+   *  smallest shape that deserializes (see partSkeleton) rather than pinning
+   *  every sibling to the document's value. */
   materialize(loc) {
     let target = this.theme;
     for (let i = 0; i < loc.length - 1; i++) {
       const key = loc[i];
       if (target[key] == null) {
-        const docValue = getAt(this.documentTheme, loc.slice(0, i + 1));
-        target[key] =
-          docValue != null && typeof docValue === 'object' ? structuredClone(docValue) : {};
+        const prefix = loc.slice(0, i + 1);
+        const docValue = getAt(this.documentTheme, prefix);
+        if (loc[0] === 'plot') {
+          target[key] = partSkeleton(prefix, docValue);
+        } else {
+          target[key] =
+            docValue != null && typeof docValue === 'object' ? structuredClone(docValue) : {};
+        }
       }
       target = target[key];
     }
@@ -2428,7 +2474,7 @@ export class ThemePanel {
     clearTimeout(this.applyTimer);
     this.applyTimer = null;
     this.lastApply = Date.now();
-    this.onApply?.(this.theme, this.labels);
+    this.onApply?.(this.wireTheme(), this.labels);
   }
 
   /** Apply edits as a throttle, not a debounce: the first edit of a burst
@@ -2442,13 +2488,13 @@ export class ThemePanel {
     const wait = APPLY_MS - (Date.now() - this.lastApply);
     if (wait <= 0) {
       this.lastApply = Date.now();
-      this.onApply?.(this.theme, this.labels);
+      this.onApply?.(this.wireTheme(), this.labels);
       return;
     }
     this.applyTimer = setTimeout(() => {
       this.applyTimer = null;
       this.lastApply = Date.now();
-      this.onApply?.(this.theme, this.labels);
+      this.onApply?.(this.wireTheme(), this.labels);
     }, wait);
   }
 

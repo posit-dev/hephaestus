@@ -37,7 +37,7 @@
 //!   5pt `"size"` default is unchanged, so callers wanting pure band
 //!   sizing also pass `size = 0`.
 //! - `"linewidth"` — stroke width in **pt** (optional; defaults to
-//!   `theme.geom.point.stroke_width_pt`, conventionally 1pt). Sets the
+//!   `theme.plot.geom.point.stroke_width_pt`, conventionally 1pt). Sets the
 //!   width of the marker's outline stroke when `"stroke"` is bound;
 //!   the rendered stroke is constant in output pixels regardless of
 //!   the marker's `"size"`.
@@ -85,9 +85,10 @@ use crate::stroke::Stroke;
 use std::sync::Arc;
 
 use super::resolve::{
-    band_width_at, override_alpha, pt_to_px, resolve_angle_channel, resolve_color_channel_or_theme,
-    resolve_number_channel, resolve_number_channel_or, resolve_pick_id, resolve_position,
-    resolve_str_channel_or, smallest_nonzero,
+    band_width_at, brush_override_alpha, channel_varies_per_row, override_alpha, pt_to_px,
+    resolve_angle_channel, resolve_brush_channel_or_theme, resolve_color_channel_or_theme,
+    resolve_number_channel, resolve_number_channel_or, resolve_pick_id, resolve_str_channel_or,
+    smallest_nonzero, PositionMap,
 };
 use super::state::{finalize_state, require_x_and_siblings, GeomState, KeysStrategy};
 use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomContext};
@@ -95,7 +96,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 // ─── Defaults ────────────────────────────────────────────────────────────────
 
 // Style defaults — size, shape, stroke width — come from
-// `theme.geom.point` at draw time: the draw loop calls the
+// `theme.plot.geom.point` at draw time: the draw loop calls the
 // `resolve_*_or` helpers with the theme value as the fallback.
 
 /// Reference local-bbox height for built-in vector shapes (circle:
@@ -118,7 +119,7 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
     ("y_band", ExpectedOutput::Numbers),
-    ("fill", ExpectedOutput::Colors),
+    ("fill", ExpectedOutput::Fills),
     ("stroke", ExpectedOutput::Colors),
     ("fill_opacity", ExpectedOutput::Numbers),
     ("stroke_opacity", ExpectedOutput::Numbers),
@@ -241,14 +242,71 @@ impl Geom for PointGeom {
         let angle_ch = channels.get("angle");
         let pick_id_ch = channels.get("pick_id");
 
+        // Loop-invariant resolves: theme fallbacks, and the shape +
+        // linewidth whenever their channels aren't data-driven. A
+        // constant shape name that isn't in the registry skips every
+        // row, so the whole draw can bail up front.
+        let fill_theme = ctx
+            .theme
+            .plot
+            .geom
+            .point
+            .fill
+            .as_ref()
+            .map(|tc| tc.resolve(&ctx.theme.palette));
+        let stroke_theme = ctx
+            .theme
+            .plot
+            .geom
+            .point
+            .stroke
+            .as_ref()
+            .map(|tc| tc.resolve(&ctx.theme.palette));
+        let fixed_shape: Option<&Shape> = if channel_varies_per_row(shape_ch) {
+            None
+        } else {
+            let name = resolve_str_channel_or(
+                shape_ch,
+                shape_scale,
+                0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .shape
+                    .as_deref()
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
+            );
+            match ctx.shapes.get(name.as_ref()) {
+                Some(s) => Some(s),
+                None => return,
+            }
+        };
+        let fixed_linewidth_pt = (!channel_varies_per_row(linewidth_ch)).then(|| {
+            resolve_number_channel_or(
+                linewidth_ch,
+                linewidth_scale,
+                0,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .stroke_width_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+            )
+        });
+
+        // Prepared position scales: transform constants resolved once per draw.
+        let x_pos = PositionMap::new(x_scale);
+        let y_pos = PositionMap::new(y_scale);
         for i in 0..n {
             // ── Position (per row) ──
             let x_raw = x_col.get(i);
             let y_raw = y_col.get(i);
             let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
             let y_band = resolve_number_channel_or(y_band_ch, y_band_scale, i, 0.0);
-            let px_frac = resolve_position(x_raw.clone(), x_scale, x_band);
-            let py_frac = resolve_position(y_raw.clone(), y_scale, y_band);
+            let px_frac = x_pos.map(&x_raw, x_band);
+            let py_frac = y_pos.map(&y_raw, y_band);
             if !px_frac.is_finite() || !py_frac.is_finite() {
                 continue;
             }
@@ -266,47 +324,65 @@ impl Geom for PointGeom {
             }
 
             // ── Channel resolves ──
-            let fill_color = override_alpha(
-                resolve_color_channel_or_theme(
-                    fill_ch,
-                    fill_scale,
-                    i,
-                    ctx.theme.geom.point.fill.as_ref(),
-                    &ctx.theme.palette,
-                ),
+            let fill_brush = brush_override_alpha(
+                resolve_brush_channel_or_theme(fill_ch, fill_scale, i, fill_theme),
                 resolve_number_channel(fill_opacity_ch, fill_opacity_scale, i),
             );
             let stroke_color = override_alpha(
-                resolve_color_channel_or_theme(
-                    stroke_ch,
-                    stroke_scale,
-                    i,
-                    ctx.theme.geom.point.stroke.as_ref(),
-                    &ctx.theme.palette,
-                ),
+                resolve_color_channel_or_theme(stroke_ch, stroke_scale, i, stroke_theme),
                 resolve_number_channel(stroke_opacity_ch, stroke_opacity_scale, i),
             );
-            let size_pt =
-                resolve_number_channel_or(size_ch, size_scale, i, ctx.theme.geom.point.size_pt);
-            let shape_name =
-                resolve_str_channel_or(shape_ch, shape_scale, i, &ctx.theme.geom.point.shape);
+            let size_pt = resolve_number_channel_or(
+                size_ch,
+                size_scale,
+                i,
+                ctx.theme
+                    .plot
+                    .geom
+                    .point
+                    .size_pt
+                    .unwrap_or(crate::plot::theme::DEFAULT_POINT_SIZE_PT),
+            );
 
             // Glyph diameter: pt contribution + band contribution. band_px
             // is the smallest non-zero band width across x and y at the
             // row's centre (matches WedgeGeom's radius_band semantics).
+            // Skipped entirely when the row has no band contribution —
+            // the lookup walks the discrete domain.
             let size_band = resolve_number_channel_or(size_band_ch, size_band_scale, i, 0.0);
-            let x_band_px = band_width_at(x_scale, &x_raw) * panel_w;
-            let y_band_px = band_width_at(y_scale, &y_raw) * panel_h;
-            let band_px = smallest_nonzero(x_band_px, y_band_px);
+            let band_px = if size_band == 0.0 {
+                0.0
+            } else {
+                let x_band_px = band_width_at(x_scale, &x_raw) * panel_w;
+                let y_band_px = band_width_at(y_scale, &y_raw) * panel_h;
+                smallest_nonzero(x_band_px, y_band_px)
+            };
             let size_px = pt_to_px(size_pt, ctx.dpi) + size_band * band_px;
             if !size_px.is_finite() || size_px <= 0.0 {
                 continue;
             }
 
             // ── Shape lookup ──
-            let shape: &Shape = match ctx.shapes.get(&shape_name) {
+            let shape: &Shape = match fixed_shape {
                 Some(s) => s,
-                None => continue,
+                None => {
+                    let shape_name = resolve_str_channel_or(
+                        shape_ch,
+                        shape_scale,
+                        i,
+                        ctx.theme
+                            .plot
+                            .geom
+                            .point
+                            .shape
+                            .as_deref()
+                            .unwrap_or(crate::plot::theme::DEFAULT_POINT_SHAPE),
+                    );
+                    match ctx.shapes.get(shape_name.as_ref()) {
+                        Some(s) => s,
+                        None => continue,
+                    }
+                }
             };
 
             // Rotation: math CCW from the user (positive = visible
@@ -328,27 +404,27 @@ impl Geom for PointGeom {
             // `size_px` to invert the `Affine::scale(size_px)` on
             // the path — the rendered stroke is then a constant
             // width in output pixels regardless of marker size.
-            let stroke_width_pt = resolve_number_channel_or(
-                linewidth_ch,
-                linewidth_scale,
-                i,
-                ctx.theme.geom.point.stroke_width_pt,
-            );
+            let stroke_width_pt = fixed_linewidth_pt.unwrap_or_else(|| {
+                resolve_number_channel_or(
+                    linewidth_ch,
+                    linewidth_scale,
+                    i,
+                    ctx.theme
+                        .plot
+                        .geom
+                        .point
+                        .stroke_width_pt
+                        .unwrap_or(crate::plot::theme::DEFAULT_LINEWIDTH_PT),
+                )
+            });
             let stroke_width_local = pt_to_px(stroke_width_pt, ctx.dpi) / size_px;
             match shape.kind() {
                 ShapeKind::Paths { paths, style } => {
                     for sub in paths {
                         match style {
                             ShapeStyle::Fill => {
-                                if let Some(fc) = fill_color {
-                                    scene.fill(
-                                        FillRule::NonZero,
-                                        xform,
-                                        &Brush::Solid(fc),
-                                        None,
-                                        sub,
-                                        pick,
-                                    );
+                                if let Some(fb) = &fill_brush {
+                                    scene.fill(FillRule::NonZero, xform, fb, None, sub, pick);
                                 }
                                 if let Some(sc) = stroke_color {
                                     let st = Stroke::new(stroke_width_local);
@@ -370,7 +446,7 @@ impl Geom for PointGeom {
                     em_bbox,
                     em_origin,
                 } => {
-                    let Some(fc) = fill_color else { continue };
+                    let Some(fb) = &fill_brush else { continue };
                     // Normalise glyph height to the vector-shape bbox
                     // convention so vector and glyph markers at the same
                     // "size" render at comparable visual extent. The
@@ -393,13 +469,12 @@ impl Geom for PointGeom {
                         x: 0.0,
                         y: 0.0,
                     }];
-                    let brush = Brush::Solid(fc);
                     let run = GlyphRun {
                         font,
                         font_size: effective_font_size_px as f32,
                         transform: Affine::translate((px + centring_px.x, py + centring_px.y)),
                         glyph_transform: None,
-                        brush: &brush,
+                        brush: fb,
                         brush_alpha: 1.0,
                         hint: false,
                         glyphs: &glyphs,
@@ -545,7 +620,7 @@ mod tests {
 
     #[test]
     fn builder_leaves_size_and_shape_unset_for_theme_fallback() {
-        // Defaults for size + shape now come from `theme.geom.point`
+        // Defaults for size + shape now come from `theme.plot.geom.point`
         // at draw time. `build_from` no longer injects
         // `Channel::Constant(...)` for missing channels — they stay
         // absent, and the resolve helpers fall back to the theme.
@@ -671,7 +746,10 @@ mod tests {
     #[test]
     fn glyph_shape_with_no_fill_emits_nothing() {
         // Stroke channel is ignored for glyph shapes; without a fill,
-        // nothing should be emitted.
+        // nothing should be emitted. Fill default cleared so the
+        // channel-or-nothing case is exercised.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
         let mut shapes = registry();
         shapes.insert("synthetic-glyph", synthetic_glyph_shape());
         let mut g = PointGeom::builder()
@@ -682,7 +760,7 @@ mod tests {
             .build();
         g.rebuild_diff_against_previous();
         let scales = no_scales();
-        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales).with_theme(&theme);
         let mut scene = RecordingScene::default();
         g.draw(&mut scene, &c);
         assert!(
@@ -816,7 +894,7 @@ mod tests {
         assert!(by_name["y"].data_bound);
         assert!(!by_name["fill"].data_bound);
         assert_eq!(by_name["x"].expected_output, ExpectedOutput::Numbers);
-        assert_eq!(by_name["fill"].expected_output, ExpectedOutput::Colors);
+        assert_eq!(by_name["fill"].expected_output, ExpectedOutput::Fills);
         assert_eq!(by_name["shape"].expected_output, ExpectedOutput::Strings);
     }
 
@@ -964,6 +1042,9 @@ mod tests {
 
     #[test]
     fn draw_strokes_circle_when_stroke_bound() {
+        // Fill default cleared so the stroke-only case is exercised.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
         let g = PointGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -973,7 +1054,10 @@ mod tests {
         let shapes = registry();
         let resolver = no_scales();
         let mut scene = RecordingScene::default();
-        g.draw(&mut scene, &ctx(panel, &shapes, &resolver));
+        g.draw(
+            &mut scene,
+            &ctx(panel, &shapes, &resolver).with_theme(&theme),
+        );
         let (fills, strokes) = count_ops(&scene.ops);
         assert_eq!(fills, 0);
         assert!(strokes >= 1);
@@ -1434,6 +1518,10 @@ mod tests {
 
     #[test]
     fn draw_neither_fill_nor_stroke_emits_nothing() {
+        // Colour defaults cleared: the channel-or-nothing semantic.
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.geom.point.fill = None;
+        theme.plot.geom.point.stroke = None;
         let g = PointGeom::builder()
             .set("x", vec![0.5_f64])
             .set("y", vec![0.5_f64])
@@ -1442,7 +1530,10 @@ mod tests {
         let shapes = registry();
         let resolver = no_scales();
         let mut scene = RecordingScene::default();
-        g.draw(&mut scene, &ctx(panel, &shapes, &resolver));
+        g.draw(
+            &mut scene,
+            &ctx(panel, &shapes, &resolver).with_theme(&theme),
+        );
         let (fills, strokes) = count_ops(&scene.ops);
         assert_eq!(fills, 0);
         assert_eq!(strokes, 0);

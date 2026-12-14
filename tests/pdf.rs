@@ -930,6 +930,50 @@ fn a_translucent_image_gains_a_soft_mask() {
     assert_well_formed(&encode_pdf(&s));
 }
 
+#[test]
+fn an_image_brush_tiles_a_fill_through_a_tiling_pattern() {
+    use hephaestus::brush::{Extend, ImageBrush};
+    let mut s = scene();
+    let brush = Brush::Image(ImageBrush::new(checkerboard(255)).with_extend(Extend::Repeat));
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &brush,
+        None,
+        &rect_path(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        PickId::Skip,
+    );
+    let pdf = text(&encode_pdf(&s));
+    assert!(pdf.contains("/PatternType 1"), "{pdf}");
+    assert!(pdf.contains("/XStep 4"), "{pdf}");
+    assert!(pdf.contains("/Pattern cs"), "{pdf}");
+    assert_eq!(
+        pdf.matches("/Subtype /Image").count(),
+        1,
+        "the tile image is embedded once: {pdf}"
+    );
+    assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    assert_well_formed(&encode_pdf(&s));
+}
+
+/// A pad or reflect sampler is more than a tiling pattern can express,
+/// so the fill repeats and reports.
+#[test]
+fn a_padding_image_brush_repeats_and_says_so() {
+    use hephaestus::brush::ImageBrush;
+    let mut s = scene();
+    let brush = Brush::Image(ImageBrush::new(checkerboard(255)));
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &brush,
+        None,
+        &rect_path(Rect::new(0.0, 0.0, 40.0, 40.0)),
+        PickId::Skip,
+    );
+    assert!(s.warnings().contains(&PdfWarning::UnsupportedExtend));
+}
+
 // ─── Meshes ─────────────────────────────────────────────────────────────────
 
 fn triangle() -> Mesh {
@@ -1133,12 +1177,12 @@ fn to_unicode_maps_a_glyph_back_to_its_character() {
 
 #[test]
 fn a_variable_font_instance_embeds_its_own_outlines() {
-    use hephaestus::style_vocab::FontVariationSetting;
+    use hephaestus::text::FontVariation;
     let mut s = scene();
     for weight in [300.0f32, 800.0] {
         let style = TextStyle::new(12.0)
             .family("Inter")
-            .variations(vec![FontVariationSetting {
+            .variations(vec![FontVariation {
                 tag: *b"wght",
                 value: weight,
             }]);
@@ -1202,7 +1246,7 @@ fn rich(source: &str, config: PdfConfig) -> PdfScene {
         &TextStyle::new(12.0).family("Inter"),
         Color::BLACK,
         &RichTextStyleSheet::default(),
-        &hephaestus::style_vocab::Palette::default(),
+        &hephaestus::Palette::default(),
         96.0,
     );
     draw_rich_text(
@@ -1322,4 +1366,42 @@ fn an_emoji_renders_as_graphics_not_text() {
     assert!(pdf.contains("BDC"), "{pdf}");
     assert!(pdf.contains("EMC"), "{pdf}");
     assert_well_formed(&encode_pdf(&s));
+}
+
+// ─── Filter layers ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_filter_layer_degrades_with_a_warning() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    assert!(
+        s.warnings().contains(&PdfWarning::UnsupportedFilter),
+        "the dropped filter is reported: {:?}",
+        s.warnings()
+    );
+    let out = encode_pdf(&s);
+    assert!(
+        text(&out).contains("\nf\n"),
+        "the geometry still draws: {}",
+        text(&out)
+    );
 }

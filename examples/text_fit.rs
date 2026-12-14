@@ -97,6 +97,7 @@ fn render_markdown(
             .set("y", ys0.clone())
             .set("y2", ys1.clone())
             .set("stroke", rgb8(180, 180, 200))
+            .set("fill", Color::TRANSPARENT)
             .set("linewidth", 1.0_f64)
             .build(),
     );
@@ -174,6 +175,7 @@ fn render_aspect_grid(
             .set("x_band", vec![0.0_f64; 5])
             .set("x2_band", vec![0.0_f64; 5])
             .set("stroke", rgb8(160, 170, 200))
+            .set("fill", Color::TRANSPARENT)
             .set("linewidth", 1.0_f64)
             .build(),
     );
@@ -255,6 +257,7 @@ fn render_clip(
             .set("x_band", vec![0.0_f64; 2])
             .set("x2_band", vec![0.0_f64; 2])
             .set("stroke", rgb8(180, 100, 100))
+            .set("fill", Color::TRANSPARENT)
             .set("linewidth", 1.5_f64)
             .build(),
     );
@@ -358,6 +361,7 @@ fn render_justify(
             .set("x_band", vec![0.0_f64; 9])
             .set("x2_band", vec![0.0_f64; 9])
             .set("stroke", rgb8(180, 180, 200))
+            .set("fill", Color::TRANSPARENT)
             .set("linewidth", 1.0_f64)
             .build(),
     );

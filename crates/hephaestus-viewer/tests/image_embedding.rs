@@ -37,11 +37,10 @@ fn image_doc() -> (OpenDoc, PathBuf) {
     comp.set_title("![](pixel.png)");
     // Titles render markdown only when the element opts in.
     let mut theme = comp.theme_ref().clone();
-    theme.plot_title =
-        hephaestus::plot::theme::Element::Set(hephaestus::plot::theme::TextElement {
-            markdown: Some(true),
-            ..Default::default()
-        });
+    theme.title = hephaestus::plot::theme::Element::Set(hephaestus::plot::theme::TextElement {
+        markdown: Some(true),
+        ..Default::default()
+    });
     comp.set_theme(theme);
     let bytes = write_composition(&comp, &WriteOptions::new()).expect("the composition writes");
 

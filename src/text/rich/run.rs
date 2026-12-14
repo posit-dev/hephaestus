@@ -51,13 +51,15 @@ use super::image::ObjectLayout;
 use super::parser::parse_with_spans;
 use super::reduce::{reduce_with_spans, BaselineRun, Block, BlockKind, InlineRun, LinkRun};
 use super::shape::shape_run;
-use super::style::{ResolvedStyle, RichTextStyleSheet};
+use super::sheet::RichTextStyleSheet;
+use super::style::ResolvedStyle;
 use super::wrap::EdgeSpacing;
 use crate::color::Color;
 use crate::image_registry::ImageRegistry;
 use crate::layout::{Measure, WidthHint};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::TextStyle;
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 // ─── Brush newtype ──────────────────────────────────────────────────────────
 
@@ -116,6 +118,16 @@ pub(crate) struct MarkerLayout {
 pub(crate) struct BlockLayout {
     /// The parley layout shaped for this block's text.
     pub(crate) layout: parley::Layout<RichBrush>,
+    /// The color behind the block itself: the run's backdrop seen
+    /// through every enclosing container background, outermost-in.
+    /// The block's own background and its spans' paints resolve
+    /// against this; glyph ink resolves one step further, against
+    /// [`Self::glyph_backdrop`].
+    pub(crate) backdrop: Color,
+    /// The block's default glyph brush: the run's base color resolved
+    /// against [`Self::glyph_backdrop`]. Spans without an explicit
+    /// color inherit it (or re-resolve against their own chip).
+    pub(crate) brush: Color,
     /// Baseline shifts, byte ranges relative to the block-local text.
     pub(crate) baseline_shifts: Vec<BaselineRun>,
     /// Byte range in the full reduced text this block covers.
@@ -235,6 +247,14 @@ impl BlockLayout {
         let y1 = self.y_px + self.height_px + self.padding_bottom_px;
         crate::geometry::Rect::new(x0 as f64, y0 as f64, x1 as f64, y1 as f64)
     }
+
+    /// The backdrop the block's glyph ink measures against: its own
+    /// background over the boxes behind it, or those boxes directly.
+    pub(crate) fn glyph_backdrop(&self, palette: &agalma::palette::Palette) -> Color {
+        self.style.background.as_ref().map_or(self.backdrop, |bg| {
+            bg.resolve_against(palette, self.backdrop)
+        })
+    }
 }
 
 /// Run-local top and bottom of every image box in `bl`, or an empty
@@ -314,6 +334,18 @@ pub struct RichTextRun {
     /// Base brush colour captured at construction — used when re-
     /// shaping asymmetric blocks in [`Self::set_max_width`].
     pub(crate) base_brush: Color,
+    /// The colour behind the whole run, when the caller knows it — a
+    /// label's `bg_fill`, a table cell's fill. Span `ThemeColor`
+    /// values (a `Contrast` above all) resolve against the innermost
+    /// background between them and this backdrop; `None` resolves
+    /// against the palette's `paper`.
+    pub(crate) backdrop: Option<Color>,
+    /// The base text color before resolution, when the caller has it
+    /// in palette terms. Spans and blocks without an explicit `color`
+    /// re-resolve it against their own backdrop — a dark-backgrounded
+    /// div flips its body text without the stylesheet opting in.
+    /// `None` pins the base color to `base_brush` everywhere.
+    pub(crate) base_color: Option<agalma::palette::ThemeColor>,
     /// DPI captured at construction.
     pub(crate) dpi: f64,
     /// The `(width, alignment)` the blocks are currently broken to.
@@ -386,10 +418,48 @@ impl RichTextRun {
             source,
             base_style,
             base_brush,
+            None,
             sheet,
             palette,
+            None,
             dpi,
             RichTextWidth::Natural,
+            images,
+        )
+    }
+
+    /// Like [`Self::new_with_images`], with the backdrop span colors
+    /// measure themselves against: the color behind the whole run —
+    /// a label's background fill, a table cell's fill — when the
+    /// caller knows it. A [`ThemeColor::Contrast`] on a span picks
+    /// against the innermost background between the span and this
+    /// backdrop; `None` picks against the palette's `paper`.
+    ///
+    /// `base_color` is the base text color in palette terms, when the
+    /// caller has it (a theme element's color, a channel's contrast
+    /// pair). Spans and blocks without an explicit `color` re-resolve
+    /// it against their own backdrop, so a dark-backgrounded div
+    /// flips its body text; `base_brush` must be the same color
+    /// resolved against `backdrop`, and stays the answer wherever
+    /// nothing sits between the text and that backdrop. Pass `None`
+    /// to pin the base color to `base_brush` everywhere.
+    ///
+    /// [`ThemeColor::Contrast`]: agalma::palette::ThemeColor::Contrast
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_backdrop(
+        source: &str,
+        base_style: &TextStyle,
+        base_brush: Color,
+        base_color: Option<agalma::palette::ThemeColor>,
+        sheet: &RichTextStyleSheet,
+        palette: &Palette,
+        backdrop: Option<Color>,
+        dpi: f64,
+        width: RichTextWidth,
+        images: &ImageRegistry,
+    ) -> Self {
+        Self::build(
+            source, base_style, base_brush, base_color, sheet, palette, backdrop, dpi, width,
             images,
         )
     }
@@ -409,8 +479,10 @@ impl RichTextRun {
             source,
             base_style,
             base_brush,
+            None,
             sheet,
             palette,
+            None,
             dpi,
             width,
             ImageRegistry::shared_empty(),
@@ -431,7 +503,7 @@ impl RichTextRun {
         images: &ImageRegistry,
     ) -> Self {
         Self::build(
-            source, base_style, base_brush, sheet, palette, dpi, width, images,
+            source, base_style, base_brush, None, sheet, palette, None, dpi, width, images,
         )
     }
 
@@ -441,8 +513,10 @@ impl RichTextRun {
         source: &str,
         base_style: &TextStyle,
         base_brush: Color,
+        base_color: Option<agalma::palette::ThemeColor>,
         sheet: &RichTextStyleSheet,
         palette: &Palette,
+        backdrop: Option<Color>,
         dpi: f64,
         width: RichTextWidth,
         images: &ImageRegistry,
@@ -484,7 +558,9 @@ impl RichTextRun {
             text: runs.text.clone(),
             inlines: runs.inline.clone(),
         };
-        let mut r = shape_run(runs, base_style, base_brush, palette, dpi, images);
+        let mut r = shape_run(
+            runs, base_style, base_brush, base_color, palette, backdrop, dpi, images,
+        );
         r.edit = edit;
         if let RichTextWidth::Fixed(px) = width {
             r.set_max_width(px, HAlign::Start);
@@ -494,6 +570,12 @@ impl RichTextRun {
     /// Natural (unwrapped) width in pixels.
     pub fn natural_width(&self) -> f64 {
         self.natural_width_px as f64
+    }
+
+    /// Min-content width in pixels — the longest unbreakable cluster.
+    /// The lower bound any wrap width is floored at.
+    pub fn min_width(&self) -> f64 {
+        self.min_width_px as f64
     }
 
     /// Natural (unwrapped) total stacked height in pixels. Unchanged

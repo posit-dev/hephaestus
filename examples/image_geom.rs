@@ -185,6 +185,7 @@ fn main() {
                 .set("x_band", 0.0_f64)
                 .set("x2_band", 0.0_f64)
                 .set("stroke", rgb8(70, 70, 80))
+                .set("fill", Color::TRANSPARENT)
                 .set("linewidth", 1.0_f64)
                 .build(),
         );

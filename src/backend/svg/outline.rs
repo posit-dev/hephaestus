@@ -82,7 +82,7 @@ pub(crate) fn outline_d(
     let font = FontRef::from_index(data.data.as_ref(), data.index).ok()?;
     let outlines = font.outline_glyphs();
     // A variable font would otherwise render its default instance. The
-    // axis values travel on the run's `FontSpec` precisely for this.
+    // axis values travel on the run's `FontRequest` precisely for this.
     let coords: Vec<skrifa::instance::NormalizedCoord> = run
         .source
         .map(|src| {

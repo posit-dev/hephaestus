@@ -7,16 +7,18 @@ use super::flat::flatten_rich_run;
 use super::length::{pt, RichMargin};
 use super::run::*;
 use super::shape::*;
-use super::style::{RichTextStyleSheet, StyleDelta};
+use super::sheet::RichTextStyleSheet;
+use super::style::StyleDelta;
 use crate::brush::Brush;
 use crate::color::Color;
 use crate::geometry::Affine;
 use crate::layout::Measure;
 use crate::pick::PickId;
 use crate::scene::recording::{Op, RecordingScene};
-use crate::style_vocab::{HAlign, Palette};
 use crate::text::rich::anchor::RichAnchor;
 use crate::text::TextStyle;
+use agalma::palette::Palette;
+use agalma::style::HAlign;
 
 fn palette() -> Palette {
     Palette::new(
@@ -105,10 +107,10 @@ fn per_span_text_stroke_emits_outline_pass() {
     sheet.set(
         "haloed",
         crate::text::rich::style::StyleDelta {
-            color: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            color: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
                 220, 30, 30, 255,
             ))),
-            text_stroke: Some(crate::style_vocab::ThemeColor::Fixed(Color::from_rgba8(
+            text_stroke: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
                 255, 255, 255, 255,
             ))),
             text_stroke_width: Some(pt(2.0)),
@@ -152,7 +154,7 @@ fn block_level_border_does_not_double_render_as_inline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -727,7 +729,7 @@ fn rtl_blockquote_paints_right_edge_bar() {
         "block_quote",
         crate::text::rich::style::StyleDelta {
             text_direction: Some(crate::text::rich::style::Direction::Rtl),
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -763,7 +765,7 @@ fn ltr_blockquote_still_paints_left_edge_bar() {
     sheet.set(
         "block_quote",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::new(pt(0.0), pt(0.0), pt(0.0), pt(3.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -799,7 +801,7 @@ fn uniform_border_emits_single_boxed_stroke() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             ..crate::text::rich::style::StyleDelta::empty()
         },
@@ -840,7 +842,7 @@ fn adjacent_partial_borders_collapse_into_one_polyline() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(2.0),
                 right: pt(0.0),
@@ -885,7 +887,7 @@ fn partial_borders_with_mismatched_widths_stay_separate() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin {
                 top: pt(1.0),
                 right: pt(0.0),
@@ -929,7 +931,7 @@ fn dashed_border_carries_dash_pattern_through() {
     sheet.set(
         "paragraph",
         crate::text::rich::style::StyleDelta {
-            border_color: Some(crate::style_vocab::ThemeColor::Ink),
+            border_color: Some(agalma::palette::ThemeColor::Ink),
             border_width: Some(RichMargin::all(pt(1.0))),
             border_type: Some(Arc::from(vec![
                 LinetypeStep::Dash(4.0),
@@ -952,7 +954,7 @@ fn dashed_border_carries_dash_pattern_through() {
         .find_map(|p| p.border.as_ref())
         .expect("expected a border on the paragraph");
     let pattern = border
-        .linetype_pt
+        .linetype
         .as_ref()
         .expect("border_type should produce a linetype pattern");
     // Two entries (dash + gap), both positive.
@@ -1184,7 +1186,7 @@ fn base_style_font_features_reach_the_rich_shaper() {
     // width here too.
     let sheet = RichTextStyleSheet::new();
     let plain = TextStyle::new(20.0);
-    let small_caps = plain.clone().features([crate::text::FontFeatureSetting {
+    let small_caps = plain.clone().features([crate::text::FontFeature {
         tag: *b"smcp",
         value: 1,
     }]);
@@ -1245,7 +1247,7 @@ fn a_background_with_no_padding_still_blocks_margin_collapse() {
     sheet.set(
         "barrier",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::palette::ThemeColor::Accent),
             margin: Some(RichMargin::new(pt(20.0), pt(0.0), pt(20.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1290,7 +1292,7 @@ fn a_plain_string_measures_the_same_through_both_shapers() {
     // No sheet surgery: the built-in sheet leaves `base` empty, so
     // the line height on the style the caller passes is the one both
     // shapers use.
-    let style = base_style().line_height(crate::text::LineHeight::Relative(1.2));
+    let style = base_style().line_height(crate::text::LineHeight::Mult(1.2));
     let sheet = RichTextStyleSheet::new();
     let plain = crate::text::TextRun::new("Hello World", &style, 96.0);
     let rich = RichTextRun::new(
@@ -1330,7 +1332,7 @@ fn a_block_background_widens_the_ink_band() {
     sheet.set(
         "boxed",
         StyleDelta {
-            background: Some(crate::style_vocab::ThemeColor::Accent),
+            background: Some(agalma::palette::ThemeColor::Accent),
             padding: Some(RichMargin::new(pt(12.0), pt(0.0), pt(12.0), pt(0.0))),
             ..StyleDelta::empty()
         },
@@ -1564,11 +1566,12 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     use crate::geometry::Affine;
     use crate::pick::PickId;
     use crate::scene::recording::{Op, RecordingScene};
-    use crate::style_vocab::{FontStyleKind, Palette};
     use crate::text::rich::{draw_rich_text, RichAnchor, RichTextRun, RichTextStyleSheet};
     use crate::text::TextStyle;
+    use agalma::font::FontStyle;
+    use agalma::palette::Palette;
 
-    fn runs(source: &str) -> Vec<(String, u16, FontStyleKind)> {
+    fn runs(source: &str) -> Vec<(String, u16, FontStyle)> {
         let base = TextStyle::new(12.0);
         let sheet = RichTextStyleSheet::default();
         let palette = Palette::default();
@@ -1606,7 +1609,7 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     );
     assert!(
         got.iter()
-            .any(|(t, _, st)| t == "italic" && *st == FontStyleKind::Italic),
+            .any(|(t, _, st)| t == "italic" && *st == FontStyle::Italic),
         "the italic span reports italic: {got:?}"
     );
 
@@ -1615,4 +1618,446 @@ fn rich_glyph_runs_report_their_source_text_and_font() {
     let got = runs("a **b** c **d** e");
     let joined: String = got.iter().map(|(t, _, _)| t.as_str()).collect();
     assert_eq!(joined, "a b c d e");
+}
+
+#[test]
+fn an_empty_document_reserves_one_line_and_no_width() {
+    // The plain shaper reserves a line box for ""; markdown must match,
+    // and the hr placeholder must not conjure a width out of nothing.
+    let run = make("");
+    let plain = crate::text::TextRun::new("", &base_style(), 96.0);
+    assert_eq!(run.natural_width(), 0.0);
+    assert_eq!(run.natural_height(), plain.natural_height());
+}
+
+#[test]
+fn an_hr_still_stretches_to_the_surrounding_column() {
+    // The placeholder the empty-document guard must not remove: a
+    // document of only an hr takes the 20 em fallback width, and one
+    // beside text takes the text's width.
+    let only = make("---");
+    assert!(only.natural_width() > 0.0);
+    let with_text = make("word\n\n---");
+    let text = make("word");
+    assert_eq!(with_text.natural_width(), text.natural_width());
+}
+
+#[test]
+fn a_contrast_span_color_flips_with_the_run_backdrop() {
+    use agalma::palette::ThemeColor;
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "flip",
+        StyleDelta {
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
+            ..StyleDelta::empty()
+        },
+    );
+    let shape_with = |backdrop: Color| {
+        RichTextRun::new_with_backdrop(
+            "{.flip word}",
+            &base_style(),
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &sheet,
+            &palette(),
+            Some(backdrop),
+            96.0,
+            super::run::RichTextWidth::Natural,
+            crate::image_registry::ImageRegistry::shared_empty(),
+        )
+    };
+    let ink_on_white = glyph_colors(&draw(&shape_with(Color::from_rgba8(255, 255, 255, 255))));
+    let paper_on_black = glyph_colors(&draw(&shape_with(Color::from_rgba8(0, 0, 0, 255))));
+    assert_eq!(
+        ink_on_white,
+        vec![Color::from_rgba8(0, 0, 0, 255)],
+        "ink against a white backdrop"
+    );
+    assert_eq!(
+        paper_on_black,
+        vec![Color::from_rgba8(255, 255, 255, 255)],
+        "paper against a black backdrop"
+    );
+}
+
+#[test]
+fn a_contrast_span_color_flips_with_its_own_background() {
+    use agalma::palette::ThemeColor;
+    // The span's chip background — not the run's backdrop — is the
+    // innermost thing behind its glyphs.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        StyleDelta {
+            color: Some(ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper)),
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new_with_backdrop(
+        "{.chip word}",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        None,
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    assert_eq!(
+        glyph_colors(&draw(&run)),
+        vec![Color::from_rgba8(255, 255, 255, 255)],
+        "paper on the black chip, over a white run backdrop"
+    );
+}
+
+/// Every solid brush the glyph runs paint with, deduplicated.
+fn glyph_colors(scene: &RecordingScene) -> Vec<Color> {
+    let mut colors: Vec<Color> = Vec::new();
+    for op in &scene.ops {
+        if let Op::DrawGlyphs(gr) = op {
+            if let Brush::Solid(c) = &gr.brush {
+                if !colors.contains(c) {
+                    colors.push(*c);
+                }
+            }
+        }
+    }
+    colors
+}
+
+#[test]
+fn an_unset_color_flips_with_a_dark_span_background() {
+    use agalma::palette::ThemeColor;
+    // No `color` on the span: the inherited base color re-resolves
+    // against the chip, without the stylesheet opting in.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        StyleDelta {
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let base_color = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+    let run = RichTextRun::new_with_backdrop(
+        "{.chip word} plain",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        Some(base_color),
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    let mut colors = glyph_colors(&draw(&run));
+    colors.sort_by(|a, b| a.components[0].partial_cmp(&b.components[0]).unwrap());
+    assert_eq!(
+        colors,
+        vec![
+            Color::from_rgba8(0, 0, 0, 255),
+            Color::from_rgba8(255, 255, 255, 255)
+        ],
+        "paper on the black chip, ink for the plain text"
+    );
+}
+
+#[test]
+fn an_unset_color_flips_with_a_dark_block_background() {
+    use agalma::palette::ThemeColor;
+    // A fenced div with a dark background flips its whole body.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "darkbox",
+        StyleDelta {
+            background: Some(ThemeColor::Fixed(Color::from_rgba8(0, 0, 0, 255))),
+            ..StyleDelta::empty()
+        },
+    );
+    let base_color = ThemeColor::contrast(ThemeColor::Ink, ThemeColor::Paper);
+    let run = RichTextRun::new_with_backdrop(
+        ":::darkbox\ninside\n:::\n\noutside",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        Some(base_color),
+        &sheet,
+        &palette(),
+        Some(Color::from_rgba8(255, 255, 255, 255)),
+        96.0,
+        super::run::RichTextWidth::Natural,
+        crate::image_registry::ImageRegistry::shared_empty(),
+    );
+    let mut colors = glyph_colors(&draw(&run));
+    colors.sort_by(|a, b| a.components[0].partial_cmp(&b.components[0]).unwrap());
+    assert_eq!(
+        colors,
+        vec![
+            Color::from_rgba8(0, 0, 0, 255),
+            Color::from_rgba8(255, 255, 255, 255)
+        ],
+        "paper inside the dark div, ink outside it"
+    );
+}
+
+#[test]
+fn a_filtered_block_box_wraps_its_paint_in_a_filter_layer() {
+    use crate::filter::Filter;
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "code_block",
+        crate::text::rich::style::StyleDelta {
+            background: Some(agalma::palette::ThemeColor::named("panel")),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(3.0),
+                agalma::pt(3.0),
+                agalma::pt(2.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "then\n\n```\ncargo test --all\n```",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    // 96 dpi: 3pt → 4px, 2pt → 8/3 px.
+    let expected = Filter::DropShadow {
+        dx: 4.0,
+        dy: 4.0,
+        std_dev: 8.0 / 3.0,
+        color: agalma::palette::Palette::default().ink,
+    };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the box's filter layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the filter layer pops");
+    let fill = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::Fill { .. }));
+    assert!(fill, "the box's background draws inside: {:?}", scene.ops);
+    // Glyphs stay outside the box's shadow: a code block's drop
+    // shadow is the box's, not a second shadow per glyph.
+    let glyphs_after = scene.ops[pop..]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs_after, "glyphs draw after the layer: {:?}", scene.ops);
+}
+
+#[test]
+fn an_unfiltered_block_box_paints_plain() {
+    let run = make("```\nlet x = 1;\n```");
+    let scene = draw(&run);
+    assert!(
+        !scene
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+        "no filter layer without a filter: {:?}",
+        scene.ops
+    );
+}
+
+#[test]
+fn a_censored_span_blurs_its_glyphs_in_one_layer() {
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "censored",
+        crate::text::rich::style::StyleDelta {
+            color: Some(agalma::palette::ThemeColor::Accent),
+            filter: Some(agalma::filter::Filter::blur(agalma::pt(1.5))),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "before {.censored secret} after",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let expected = crate::filter::Filter::Blur { std_dev: 2.0 };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the span's blur layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the blur layer pops");
+    let glyphs = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs, "the span's glyphs blur: {:?}", scene.ops);
+}
+
+#[test]
+fn a_glowing_span_draws_halo_and_letters_together() {
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "emph",
+        crate::text::rich::style::StyleDelta {
+            color: Some(agalma::palette::ThemeColor::Accent),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(0.0),
+                agalma::pt(0.0),
+                agalma::pt(1.5),
+                agalma::palette::ThemeColor::Accent,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "a {.emph glowing} word",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let expected = crate::filter::Filter::DropShadow {
+        dx: 0.0,
+        dy: 0.0,
+        std_dev: 2.0,
+        color: palette().accent,
+    };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the glow layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the glow layer pops");
+    let glyphs = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs, "halo and letters in one layer: {:?}", scene.ops);
+}
+
+#[test]
+fn a_filter_only_span_without_color_still_fires() {
+    // If span attribution matches on byte range rather than resolved
+    // colour, a span that changes nothing but its filter still gets
+    // its effect — the limitation the old colour heuristic carried.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "censored",
+        crate::text::rich::style::StyleDelta {
+            filter: Some(agalma::filter::Filter::blur(agalma::pt(1.5))),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "before {.censored secret} after",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+    let found = scene.ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::PushFilterLayer {
+                filter: crate::filter::Filter::Blur { .. },
+                ..
+            }
+        )
+    });
+    assert!(found, "filter-only span: {:?}", scene.ops);
+}
+
+#[test]
+fn a_span_with_background_shadows_as_one_object() {
+    // Background and glyphs of a filtered span paint inside the SAME
+    // filter layer, so the shadow is of their composite — not a
+    // shadow for the chip plus a second shadow per glyph.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        crate::text::rich::style::StyleDelta {
+            background: Some(agalma::palette::ThemeColor::named("panel")),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(2.0),
+                agalma::pt(2.0),
+                agalma::pt(1.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "a {.chip boxed} span",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let pushes: Vec<usize> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            matches!(
+                op,
+                Op::PushFilterLayer {
+                    filter: crate::filter::Filter::DropShadow { .. },
+                    ..
+                }
+            )
+            .then_some(i)
+        })
+        .collect();
+    assert_eq!(
+        pushes.len(),
+        1,
+        "one layer for the fragment, not one per part: {:?}",
+        scene.ops
+    );
+    let pop = scene.ops[pushes[0]..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| pushes[0] + i)
+        .expect("the layer pops");
+    let interior = &scene.ops[pushes[0]..pop];
+    assert!(
+        interior.iter().any(|op| matches!(op, Op::Fill { .. })),
+        "the chip's background is inside: {:?}",
+        scene.ops
+    );
+    assert!(
+        interior.iter().any(|op| matches!(op, Op::DrawGlyphs(_))),
+        "the glyphs are inside with it: {:?}",
+        scene.ops
+    );
 }

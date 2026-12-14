@@ -80,3 +80,11 @@ tauri-build = { version = "2", features = [] }
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Local development: hephaestus's `serde` feature needs the sibling
+# checkouts' unreleased serde support. Mirrors the root Cargo.toml's
+# patch section; drop both once the crates.io releases catch up.
+[patch.crates-io]
+zygos = { path = "../../../zygos" }
+agalma = { path = "../../../agalma" }
+graphe = { path = "../../../graphe" }

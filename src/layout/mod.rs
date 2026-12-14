@@ -50,7 +50,7 @@ pub enum Track {
     /// Fractional share of remaining space (CSS `fr` / R grid's "null" unit).
     Fr(f64),
     /// Size to fit content via the [`Track::Auto`] min-broadcast protocol;
-    /// see the `Layout` section of `CLAUDE.md`.
+    /// see the `Layout` section of `AGENTS.md`.
     Auto,
 }
 
@@ -270,6 +270,21 @@ impl Grid {
     /// layers. It currently never returns `Err`.
     pub fn try_solve(&self, size: Size, dpi: f64) -> Result<Layout, LayoutError> {
         Ok(self.solve(size, dpi))
+    }
+
+    /// The grid's intrinsic minimum size: `Fixed` tracks at their
+    /// absolute size (percent terms floor at zero — they resolve
+    /// against the axis being measured, which is what the caller is
+    /// asking for), `Auto` tracks at their content minimum, and the
+    /// `Fr` part at `Σf × max(minᵢ/fᵢ)` — the smallest allotment in
+    /// which no `Fr` track falls below its content minimum, raised
+    /// further when a child spanning an `Fr` track needs more. Rendering
+    /// at the natural size therefore squeezes nothing; the slack lands
+    /// in the least-demanding `Fr` tracks, exactly where `Fr` puts it.
+    /// [`Extent::TrackOf`] references count at the natural size of the
+    /// tracks they name.
+    pub fn natural_size(&self, dpi: f64) -> Size {
+        solver::natural_size(&self.node, dpi)
     }
 }
 

@@ -214,11 +214,25 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
         self.inner.push_layer(blend, alpha, transform, clip);
     }
 
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        // The index answers about geometry, so a filter's blur or shadow
+        // does not widen a hit target: the clip is what clips, as with an
+        // unfiltered layer.
+        if self.enabled {
+            self.index.push_clip(transform, clip);
+        }
+        self.inner.push_filter_layer(filter, transform, clip);
+    }
+
     fn pop_layer(&mut self) {
         if self.enabled {
             self.index.pop_clip();
         }
         self.inner.pop_layer();
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        self.inner.warn(warning);
     }
 
     fn push_pick_scope(&mut self, scope: &PickScope) {

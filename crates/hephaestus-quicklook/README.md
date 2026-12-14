@@ -24,7 +24,7 @@ xcrun swiftc -O verify-thumbnail.swift -o target/verify-thumbnail
 
 `../hephaestus-viewer/package-macos.sh` builds the app with both inside it.
 
-**Read `CLAUDE.md` before changing anything here.** Three of the four things
+**Read `AGENTS.md` before changing anything here.** Three of the four things
 that make a preview extension load fail silently; a thumbnail reply's context
 has a trap in its coordinate space; and `qlmanage` verifies neither on macOS 26
 — it crashes on Apple's own extensions too. All of it is written up there, with

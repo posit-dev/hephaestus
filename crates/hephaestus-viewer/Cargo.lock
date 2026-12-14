@@ -9,6 +9,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agalma"
+version = "0.2.1"
+dependencies = [
+ "kurbo",
+ "serde",
+ "zygos",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1734,6 +1743,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphe"
+version = "0.2.1"
+dependencies = [
+ "agalma",
+ "pulldown-cmark",
+ "zygos",
+]
+
+[[package]]
 name = "gtk"
 version = "0.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1868,13 +1886,15 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "hephaestus"
-version = "0.4.1"
+version = "0.6.1"
 dependencies = [
+ "agalma",
  "bytemuck",
  "clipper2-rust",
  "flate2",
  "futures-intrusive",
  "glifo",
+ "graphe",
  "image-webp",
  "jpeg-decoder",
  "jpeg-encoder",
@@ -1883,7 +1903,6 @@ dependencies = [
  "peniko",
  "png 0.18.1",
  "pollster",
- "pulldown-cmark",
  "serde",
  "skrifa 0.44.0",
  "thiserror 2.0.20",
@@ -1891,6 +1910,7 @@ dependencies = [
  "vello_common",
  "vello_hybrid",
  "wgpu",
+ "zygos",
 ]
 
 [[package]]
@@ -6677,4 +6697,12 @@ dependencies = [
  "serde",
  "syn 3.0.5",
  "winnow 1.0.4",
+]
+
+[[package]]
+name = "zygos"
+version = "0.5.1"
+dependencies = [
+ "peniko",
+ "serde",
 ]

@@ -41,6 +41,7 @@ pub const MAX_DRAW_INFO_WORDS: u32 = 1 << 18;
 /// surface it — SVG emits `data-pick-id`.
 pub struct VelloScene {
     inner: Scene,
+    warnings: Vec<crate::scene::SceneWarning>,
 }
 
 impl VelloScene {
@@ -48,7 +49,13 @@ impl VelloScene {
     pub fn new() -> Self {
         Self {
             inner: Scene::new(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Drain the degradation warnings collected while drawing.
+    pub fn take_warnings(&mut self) -> Vec<crate::scene::SceneWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Borrow the underlying `vello::Scene` (e.g. to render it).
@@ -108,11 +115,18 @@ impl SceneBuilder for VelloScene {
         brush: &Brush,
         brush_transform: Option<Affine>,
         path: &Path,
-        _pick_id: PickId,
+        pick_id: PickId,
     ) {
+        if let Brush::Pattern(p) = brush {
+            crate::pattern::fill_tiled(self, rule, transform, p, brush_transform, path, pick_id);
+            return;
+        }
+        let Some(brush) = brush.as_peniko() else {
+            return;
+        };
         let fill_rule = convert::fill_rule(rule);
         self.inner
-            .fill(fill_rule, transform, brush, brush_transform, path);
+            .fill(fill_rule, transform, &brush, brush_transform, path);
     }
 
     fn stroke(
@@ -124,8 +138,11 @@ impl SceneBuilder for VelloScene {
         path: &Path,
         _pick_id: PickId,
     ) {
+        let Some(brush) = brush.as_peniko() else {
+            return;
+        };
         self.inner
-            .stroke(stroke, transform, brush, brush_transform, path);
+            .stroke(stroke, transform, &brush, brush_transform, path);
     }
 
     fn draw_image(
@@ -154,13 +171,16 @@ impl SceneBuilder for VelloScene {
             Some(stroke) => peniko::StyleRef::from(stroke),
             None => peniko::StyleRef::from(peniko::Fill::NonZero),
         };
+        let Some(brush) = run.brush.as_peniko() else {
+            return;
+        };
         let builder = self
             .inner
             .draw_glyphs(run.font.data())
             .font_size(run.font_size)
             .transform(run.transform)
             .glyph_transform(run.glyph_transform)
-            .brush(run.brush)
+            .brush(&brush)
             .brush_alpha(run.brush_alpha)
             .hint(run.hint);
         builder.draw(
@@ -191,6 +211,10 @@ impl SceneBuilder for VelloScene {
 
     fn pop_layer(&mut self) {
         self.inner.pop_layer();
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        self.warnings.push(warning);
     }
 }
 
@@ -271,7 +295,7 @@ impl VelloRenderer {
     }
 
     /// Build a renderer whose scene records a hit index as it is drawn,
-    /// making [`Self::pick_at`] and the other queries answerable.
+    /// making the queries on [`Self::pick_index`] answerable.
     ///
     /// Indexing costs CPU per draw call, so it is off by default.
     pub fn with_picking() -> Result<Self, BackendError> {
@@ -389,6 +413,12 @@ impl VelloRenderer {
     /// forwarded through two more layers of the same names.
     pub fn pick_index(&self) -> Option<&crate::pick::PickIndex> {
         self.scene.indexes().then(|| self.scene.index())
+    }
+
+    /// Drain the degradation warnings the scene collected while drawing —
+    /// e.g. a filter layer this backend renders without its effect.
+    pub fn take_warnings(&mut self) -> Vec<crate::scene::SceneWarning> {
+        self.scene.inner_mut().take_warnings()
     }
 }
 
@@ -548,6 +578,28 @@ mod tests {
                 PickId::Skip,
             );
         }
+    }
+
+    #[test]
+    fn a_filter_layer_degrades_to_a_plain_layer_with_a_warning() {
+        let mut scene = VelloScene::new();
+        let clip = Path::new();
+        scene.push_filter_layer(
+            crate::filter::Filter::Blur { std_dev: 3.0 },
+            Affine::IDENTITY,
+            &clip,
+        );
+        scene.pop_layer();
+
+        let warnings = scene.take_warnings();
+        assert_eq!(
+            warnings,
+            vec![crate::scene::SceneWarning::UnsupportedFilter { name: "blur" }]
+        );
+        assert!(
+            scene.take_warnings().is_empty(),
+            "taking drains the collection"
+        );
     }
 
     #[test]

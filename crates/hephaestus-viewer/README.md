@@ -90,7 +90,7 @@ cargo tauri build
 | `src/channel.rs` | the only seam between Tauri's threads and that one |
 | `src/commands.rs` | what a window can ask for |
 | `ui/` | the frontend: three ES modules, no bundler |
-| `CLAUDE.md` | why it is shaped this way — start there before changing anything |
+| `AGENTS.md` | why it is shaped this way — start there before changing anything |
 
 The short version of the shape: a `PlotComposition` is deliberately neither
 `Send` nor `Sync`, so one thread owns all of them and everything else talks to

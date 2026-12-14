@@ -20,7 +20,7 @@
 #   ./package-linux.sh appimage     # …or whichever bundle targets
 #
 # **Untested.** Nobody has run this on Linux; it is written from the config
-# schema and the freedesktop specs. See CLAUDE.md.
+# schema and the freedesktop specs. See AGENTS.md.
 
 set -euo pipefail
 cd "$(dirname "$0")"

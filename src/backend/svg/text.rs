@@ -35,10 +35,8 @@ use crate::backend::href::safe_href;
 use crate::geometry::Affine;
 use crate::pick::PickId;
 use crate::scene::{GlyphRun, TextGroup};
-use crate::style_vocab::{
-    FontFamilyEntry, FontFeatureSetting, FontSpec, FontStyleKind, FontVariationSetting,
-    GenericFamilyKind,
-};
+use agalma::font::{FontFamilyEntry, FontFeature, FontStyle, FontVariation, GenericFamilyKind};
+use agalma::text::FontRequest;
 
 /// One run held for emission, owned so a block can be assembled across
 /// several `draw_glyphs` calls.
@@ -49,7 +47,7 @@ pub(crate) struct PendingRun {
     pub y: f64,
     pub advance: f32,
     pub font_size: f32,
-    pub spec: FontSpec,
+    pub spec: FontRequest,
     pub rtl: bool,
     pub link: Option<String>,
     pub underline: bool,
@@ -300,7 +298,7 @@ impl RootFont {
 
 /// Attributes every run in a block agrees on, hoisted to the parent.
 struct Shared<'a> {
-    spec: Option<&'a FontSpec>,
+    spec: Option<&'a FontRequest>,
     font_size: f32,
     fill: Option<&'a paint::Paint>,
 }
@@ -437,7 +435,7 @@ fn write_tspan(
 /// inherits from the root, is left off.
 fn write_font_attrs(
     out: &mut String,
-    spec: &FontSpec,
+    spec: &FontRequest,
     font_size: f32,
     decimals: u8,
     root: &mut RootFont,
@@ -459,9 +457,9 @@ fn write_font_attrs(
         out.push('"');
     }
     match spec.style {
-        FontStyleKind::Normal => {}
-        FontStyleKind::Italic => out.push_str(" font-style=\"italic\""),
-        FontStyleKind::Oblique(angle) => {
+        FontStyle::Normal => {}
+        FontStyle::Italic => out.push_str(" font-style=\"italic\""),
+        FontStyle::Oblique(angle) => {
             out.push_str(" font-style=\"oblique ");
             num(out, angle as f64, 1);
             out.push_str("deg\"");
@@ -534,13 +532,13 @@ pub(crate) fn write_stretch_value(out: &mut String, width: f32, decimals: u8) {
 /// names neither, and a consumer that does not recognise an attribute
 /// ignores it silently. Nothing else on a `<text>` or `<tspan>` writes
 /// one, so there is no declaration to collide with.
-fn write_font_settings(out: &mut String, spec: &FontSpec, decimals: u8) {
-    let features: Vec<&FontFeatureSetting> = spec
+fn write_font_settings(out: &mut String, spec: &FontRequest, decimals: u8) {
+    let features: Vec<&FontFeature> = spec
         .features
         .iter()
         .filter(|f| writable_tag(&f.tag))
         .collect();
-    let variations: Vec<&FontVariationSetting> = spec
+    let variations: Vec<&FontVariation> = spec
         .variations
         .iter()
         .filter(|v| writable_tag(&v.tag))
@@ -615,7 +613,7 @@ fn write_paint_attr(out: &mut String, name: &str, p: &paint::Paint, decimals: u8
 
 /// The CSS `font-family` list for a spec, always ending in a generic so
 /// the text still resolves when nothing else does.
-pub(crate) fn family_list(spec: &FontSpec) -> String {
+pub(crate) fn family_list(spec: &FontRequest) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut has_generic = false;
     for entry in &spec.families {
@@ -663,11 +661,11 @@ fn generic_keyword(kind: GenericFamilyKind) -> &'static str {
 mod tests {
     use super::*;
 
-    fn spec(families: Vec<FontFamilyEntry>, weight: u16) -> FontSpec {
-        FontSpec {
+    fn spec(families: Vec<FontFamilyEntry>, weight: u16) -> FontRequest {
+        FontRequest {
             families,
             weight,
-            style: FontStyleKind::Normal,
+            style: FontStyle::Normal,
             width: 1.0,
             tracking: 0.0,
             size_pt: 12.0,

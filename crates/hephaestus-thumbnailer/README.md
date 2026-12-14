@@ -17,4 +17,4 @@ Windows `IThumbnailProvider` — a COM DLL, which cannot shell out.
 
 Read by GNOME Files and Thunar; **not** by KDE's Dolphin, which needs its own
 C++ plugin. `../hephaestus-viewer/package-linux.sh` builds the packages with
-both halves installed. See `CLAUDE.md`.
+both halves installed. See `AGENTS.md`.

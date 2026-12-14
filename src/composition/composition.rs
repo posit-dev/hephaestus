@@ -414,6 +414,33 @@ impl Composition {
         Element::Composition(self).try_solve(size, dpi)
     }
 
+    /// The composition's intrinsic minimum size: `Fixed` tracks at
+    /// their absolute size (percent terms floor at zero), `Auto` tracks
+    /// at their content minimum, and the `Fr` part at `Σf × max(minᵢ/fᵢ)`,
+    /// so no panel is squeezed below its content minimum. Chrome
+    /// mirrored across nested compositions counts at its full size, so
+    /// solving at this size keeps every piece of chrome on the canvas.
+    /// See [`Grid::natural_size`](crate::layout::Grid::natural_size) for
+    /// the per-track semantics.
+    ///
+    /// # Panics
+    ///
+    /// On any [`CompositionError`], like [`Self::solve`]. Use
+    /// [`Self::try_natural_size`] to inspect it instead.
+    pub fn natural_size(self, dpi: f64) -> Size {
+        match self.try_natural_size(dpi) {
+            Ok(size) => size,
+            Err(e) => panic!("composition error: {e} — use try_natural_size to handle this"),
+        }
+    }
+
+    /// Like [`Self::natural_size`] but returns an error instead of
+    /// panicking.
+    pub fn try_natural_size(self, dpi: f64) -> Result<Size, CompositionError> {
+        let (grid, _) = Element::Composition(self).build_root()?;
+        Ok(grid.natural_size(dpi))
+    }
+
     /// The first construction error recorded by the builders, if any.
     /// [`Self::try_solve`] surfaces the same thing; this reports it
     /// without solving.
@@ -441,6 +468,21 @@ impl Element {
         }
     }
 
+    /// Build this element as the root of a layout: its grid, plus the
+    /// build state holding the region map the solved layout resolves
+    /// names through. Fails on the first construction error in the
+    /// tree.
+    fn build_root(self) -> Result<(crate::layout::Grid, BuildState), CompositionError> {
+        self.check_construction()?;
+        let mut state = BuildState::new();
+        let root_id = state.alloc_id();
+        let grid = match self {
+            Element::Patch(p) => build_single_patch(p, root_id, &mut state)?,
+            Element::Composition(c) => build_composition_grid(c, root_id, &mut state, None)?,
+        };
+        Ok((grid, state))
+    }
+
     /// Solve this element as the root of a layout.
     ///
     /// # Panics
@@ -457,13 +499,7 @@ impl Element {
 
     /// Like [`Self::solve`] but returns errors instead of panicking.
     pub fn try_solve(self, size: Size, dpi: f64) -> Result<CompositionLayout, CompositionError> {
-        self.check_construction()?;
-        let mut state = BuildState::new();
-        let root_id = state.alloc_id();
-        let grid = match self {
-            Element::Patch(p) => build_single_patch(p, root_id, &mut state)?,
-            Element::Composition(c) => build_composition_grid(c, root_id, &mut state, None)?,
-        };
+        let (grid, state) = self.build_root()?;
         let layout = grid.solve(size, dpi);
         Ok(CompositionLayout {
             layout,

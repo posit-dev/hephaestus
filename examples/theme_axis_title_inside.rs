@@ -63,7 +63,7 @@ fn main() {
     // lineheight, margin) cascades through `AxisTheme.all.title` and
     // ultimately `theme.text` — no need to re-state them here.
     let mut theme = Theme::default();
-    theme.axis.by_channel_side[0][0] = AxisTheme {
+    theme.plot.axis.by_channel_side[0][0] = AxisTheme {
         title_location: Some(TitleLocation::Inside),
         title: Element::Set(TextElement {
             angle: Some(Rotation::Degrees(0.0)),
@@ -73,7 +73,7 @@ fn main() {
         }),
         ..AxisTheme::default()
     };
-    theme.axis.by_channel_side[1][0] = AxisTheme {
+    theme.plot.axis.by_channel_side[1][0] = AxisTheme {
         title_location: Some(TitleLocation::Inside),
         title: Element::Set(TextElement {
             angle: Some(Rotation::Degrees(0.0)),

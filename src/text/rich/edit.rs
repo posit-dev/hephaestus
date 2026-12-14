@@ -480,10 +480,10 @@ fn layout_for_offset(
 
 #[cfg(test)]
 mod tests {
-    use super::super::style::RichTextStyleSheet;
+    use super::super::RichTextStyleSheet;
     use super::*;
     use crate::color::Color;
-    use crate::style_vocab::Palette;
+    use crate::plot::theme::Palette;
     use crate::text::TextStyle;
 
     fn make(src: &str) -> RichTextRun {
@@ -836,10 +836,10 @@ impl RichTextRun {
 
 #[cfg(test)]
 mod move_tests {
-    use super::super::style::RichTextStyleSheet;
+    use super::super::RichTextStyleSheet;
     use super::*;
     use crate::color::Color;
-    use crate::style_vocab::Palette;
+    use crate::plot::theme::Palette;
     use crate::text::TextStyle;
 
     fn make(src: &str) -> RichTextRun {

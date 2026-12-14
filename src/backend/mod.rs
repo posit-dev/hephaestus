@@ -150,9 +150,9 @@ pub trait Renderer {
 /// pipeline, has to consult that flag and convert in its blit shader. Opaque
 /// content is unaffected — the two conventions coincide at alpha 255.
 ///
-/// **Picking.** Picking (when enabled at construction) still rasterises the
-/// parallel pick scene into the backend's own pick target and reads it back
-/// to CPU, so [`pick_at`](crate::backend::vello::VelloRenderer::pick_at)
+/// **Picking.** Picking (when enabled at construction) records a CPU-side
+/// hit index as the scene is drawn, so
+/// [`pick_index`](crate::backend::vello::VelloRenderer::pick_index)
 /// remains valid after a `render_to_texture` call.
 #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
 pub trait WgpuRenderer: Renderer {

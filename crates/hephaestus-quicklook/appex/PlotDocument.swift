@@ -15,7 +15,7 @@ import Foundation
 /// `HEPHAESTUS_QL_DIAG=1`. It exists because a sandboxed appex has almost no
 /// way to report anything: the unified log needs privileges to read, `print`
 /// goes nowhere, and a failure surfaces only as Finder showing a generic icon.
-/// The container path is in `CLAUDE.md`.
+/// The container path is in `AGENTS.md`.
 @inline(__always)
 func diag(_ message: @autoclosure () -> String) {
     #if HEP_QL_DIAG
