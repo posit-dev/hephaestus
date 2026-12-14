@@ -33,7 +33,11 @@ Concretely:
 - `FillRule` (in `path.rs`) is our own enum.
 - No conic Beziers (kurbo's `BezPath` already excludes them).
 - No stroke inside/outside alignment.
-- No filter effects (blur, drop shadow, etc.).
+- Filter effects are limited to the single-primitive set in `filter.rs`
+  (blur, drop shadow). The sparse-strips backend rasterises them and the
+  SVG backend emits native `<filter>` defs (`feGaussianBlur` /
+  `feDropShadow`); every other backend degrades a filter layer to an
+  unfiltered one with a `SceneWarning`.
 
 `backend/<name>/convert.rs` is where the restriction is enforced: it maps our restricted enums to the backend's native types. When adding a new backend, the analogous `convert.rs` is the only place the mapping lives.
 

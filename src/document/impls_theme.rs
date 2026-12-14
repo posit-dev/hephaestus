@@ -123,6 +123,7 @@ impl_codec! {
         text_stroke,
         text_linewidth_pt,
         markdown,
+        .. filter
     }
 
     enum LineStyle {
@@ -130,11 +131,13 @@ impl_codec! {
         1 => Double,
     }
 
-    record LineElement { color, linewidth_pt, linetype, cap, join, style }
-    // The per-side border fields arrived with the major-3 bump, so no
-    // same-major document can be short here and no short-record
-    // tolerance is needed — unlike `AxisTheme`, which grew mid-major.
-    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes, style, border_styles }
+    // The trailing `filter` arrived with the minor-1 bump, after the
+    // first documents were written: it sits behind `..` so a pre-filter
+    // record, which ends early, still reads — unlike the per-side border
+    // fields, which arrived with the major-3 bump and can rely on every
+    // same-major document carrying them.
+    record LineElement { color, linewidth_pt, linetype, cap, join, style, .. filter }
+    record RectElement { fill, color, linewidth_pt, linetype, corner_radius, border_widths_pt, border_colors, border_linetypes, style, border_styles, .. filter }
 }
 
 // ─── Axis ────────────────────────────────────────────────────────────────────
@@ -380,6 +383,7 @@ impl_codec! {
         border_type,
         bullet,
         skip_inherit,
+        .. filter
     }
 }
 
@@ -514,6 +518,7 @@ impl_codec! {
         15 => TextStroke,
         16 => TextLinewidth,
         17 => Markdown,
+        18 => Filter,
     }
 
     enum LineElementClear {
@@ -523,6 +528,7 @@ impl_codec! {
         3 => Style,
         4 => Cap,
         5 => Join,
+        6 => Filter,
     }
 
     enum RectElementClear {
@@ -532,6 +538,7 @@ impl_codec! {
         3 => Linetype,
         4 => Style,
         5 => CornerRadius,
+        6 => Filter,
     }
 
     record TextElementPart { value, clears }
@@ -793,24 +800,43 @@ mod tests {
     use agalma::length::{Length, MarginPart};
     use agalma::style::{HAlign, VAlign};
 
+    /// Run a theme round-trip on a thread with a stack sized for it.
+    ///
+    /// Decoding a `Theme` builds the whole ~47 kB tree by value through
+    /// nested record frames; in an unoptimized build that appetite sits
+    /// just past the default 2 MB test-thread stack. These tests spawn a
+    /// thread rather than shrink the type: a reader on a real host has
+    /// the same appetite, and the alternative — forcing the decode into
+    /// an iterative shape — is not complexity the format buys today.
+    fn big_stack(f: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(f)
+            .expect("spawn big-stack test thread")
+            .join()
+            .expect("big-stack test thread panicked");
+    }
+
     /// `Theme` derives `PartialEq` over its whole tree, so equality after
     /// a round trip covers every one of its ~180 leaf fields at once.
     /// Running it across all six builtins exercises very different
     /// combinations of `Element::Set` / `Inherit` / `Blank`.
     #[test]
     fn every_builtin_theme_round_trips_exactly() {
-        let themes = [
-            ("default", Theme::default()),
-            ("dark", Theme::dark()),
-            ("minimal", Theme::minimal()),
-            ("classic", Theme::classic()),
-            ("bw", Theme::bw()),
-            ("void", Theme::void()),
-        ];
-        for (name, theme) in themes {
-            let out = roundtrip(&theme);
-            assert_eq!(out, theme, "{name} theme did not survive the round trip");
-        }
+        big_stack(|| {
+            let themes = [
+                ("default", Theme::default()),
+                ("dark", Theme::dark()),
+                ("minimal", Theme::minimal()),
+                ("classic", Theme::classic()),
+                ("bw", Theme::bw()),
+                ("void", Theme::void()),
+            ];
+            for (name, theme) in themes {
+                let out = roundtrip(&theme);
+                assert_eq!(out, theme, "{name} theme did not survive the round trip");
+            }
+        });
     }
 
     /// The sheet is interned, so a theme rebuilt from a document holds
@@ -819,128 +845,140 @@ mod tests {
     /// cache on every frame.
     #[test]
     fn two_themes_sharing_a_sheet_still_share_it_after_a_round_trip() {
-        let base = Theme::default();
-        let pair = vec![base.clone(), base.clone()];
-        let out = roundtrip(&pair);
-        assert!(std::sync::Arc::ptr_eq(&out[0].rich_text, &out[1].rich_text));
+        big_stack(|| {
+            let base = Theme::default();
+            let pair = vec![base.clone(), base.clone()];
+            let out = roundtrip(&pair);
+            assert!(std::sync::Arc::ptr_eq(&out[0].rich_text, &out[1].rich_text));
+        });
     }
 
     #[test]
     fn a_theme_with_overrides_round_trips() {
-        let mut theme = Theme::default();
-        theme.palette.accent = rgba(0.9, 0.1, 0.2, 1.0);
-        theme.title = Element::Set(TextElement {
-            size_pt: Some(Length::Abs(18.0)),
-            align: Some(HAlign::Center),
-            valign: Some(VAlign::Top),
-            angle: Some(Rotation::Degrees(0.0)),
-            underline: Some(true),
-            markdown: Some(true),
-            margin: Some(MarginPart::all(Length::Abs(4.0))),
-            ..TextElement::default()
-        });
-        theme.plot.panel_border = Element::Blank;
-        theme.plot.legend_variants.insert(
-            "compact".to_string(),
-            LegendTheme {
-                ..LegendTheme::default()
-            },
-        );
-        theme.plot.geom.point.shape = Some(std::sync::Arc::from("diamond"));
-        theme.locale = crate::scales::locale::Locale::DE_DE;
-        theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
+        big_stack(|| {
+            let mut theme = Theme::default();
+            theme.palette.accent = rgba(0.9, 0.1, 0.2, 1.0);
+            theme.title = Element::Set(TextElement {
+                size_pt: Some(Length::Abs(18.0)),
+                align: Some(HAlign::Center),
+                valign: Some(VAlign::Top),
+                angle: Some(Rotation::Degrees(0.0)),
+                underline: Some(true),
+                markdown: Some(true),
+                margin: Some(MarginPart::all(Length::Abs(4.0))),
+                ..TextElement::default()
+            });
+            theme.plot.panel_border = Element::Blank;
+            theme.plot.legend_variants.insert(
+                "compact".to_string(),
+                LegendTheme {
+                    ..LegendTheme::default()
+                },
+            );
+            theme.plot.geom.point.shape = Some(std::sync::Arc::from("diamond"));
+            theme.locale = crate::scales::locale::Locale::DE_DE;
+            theme.plot.axis.by_channel_side[0][0].label_location = Some(TitleLocation::Inside);
 
-        assert_eq!(roundtrip(&theme), theme);
+            assert_eq!(roundtrip(&theme), theme);
+        });
     }
 
     #[test]
     fn a_sparse_theme_part_round_trips() {
-        let part = ThemePart {
-            title: Some(Element::Blank),
-            plot: Some(PlotThemePart {
-                legend_gap: Some(Length::Rel(2.0)),
-                ..PlotThemePart::default()
-            }),
-            table: Some(TableThemePart {
-                cell_padding: Some(MarginPart::all(Length::Abs(6.0))),
-                valign: Some(VAlign::Middle),
-                ..TableThemePart::default()
-            }),
-            ..ThemePart::default()
-        };
-        assert_eq!(roundtrip(&part), part);
+        big_stack(|| {
+            let part = ThemePart {
+                title: Some(Element::Blank),
+                plot: Some(PlotThemePart {
+                    legend_gap: Some(Length::Rel(2.0)),
+                    ..PlotThemePart::default()
+                }),
+                table: Some(TableThemePart {
+                    cell_padding: Some(MarginPart::all(Length::Abs(6.0))),
+                    valign: Some(VAlign::Middle),
+                    ..TableThemePart::default()
+                }),
+                ..ThemePart::default()
+            };
+            assert_eq!(roundtrip(&part), part);
+        });
     }
 
     #[test]
     fn an_empty_theme_part_round_trips() {
-        assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+        big_stack(|| {
+            assert_eq!(roundtrip(&ThemePart::default()), ThemePart::default());
+        });
     }
 
     #[test]
     fn a_theme_with_scale_defaults_round_trips() {
-        use crate::plot::theme::{
-            ColorScaleDefaultsPart, ScaleDefaultsPart, ShapeScaleDefaultsPart,
-        };
+        big_stack(|| {
+            use crate::plot::theme::{
+                ColorScaleDefaultsPart, ScaleDefaultsPart, ShapeScaleDefaultsPart,
+            };
 
-        let mut theme = Theme::default();
-        theme.scales.color.discrete = Some(vec![
-            agalma::palette::ThemeColor::Accent,
-            agalma::palette::ThemeColor::named("panel"),
-        ]);
-        theme.scales.color.continuous = Some(vec![
-            agalma::palette::ThemeColor::Paper,
-            agalma::palette::ThemeColor::Ink,
-        ]);
-        theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
-        theme.scales.linetype.discrete =
-            Some(vec![agalma::style::solid(), agalma::style::dashed()]);
-        theme.scales.alpha.continuous = Some(vec![0.2, 1.0]);
-        theme.scales.size.discrete = Some(vec![Length::Abs(3.0), Length::Rel(0.5)]);
-        theme.scales.linewidth.continuous = Some(vec![
-            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 1.0),
-            Length::Anchored(agalma::length::LengthAnchor::LineWidth, 2.5),
-        ]);
-        assert_eq!(roundtrip(&theme), theme);
+            let mut theme = Theme::default();
+            theme.scales.color.discrete = Some(vec![
+                agalma::palette::ThemeColor::Accent,
+                agalma::palette::ThemeColor::named("panel"),
+            ]);
+            theme.scales.color.continuous = Some(vec![
+                agalma::palette::ThemeColor::Paper,
+                agalma::palette::ThemeColor::Ink,
+            ]);
+            theme.scales.shape.discrete = Some(vec!["circle".into(), "square".into()]);
+            theme.scales.linetype.discrete =
+                Some(vec![agalma::style::solid(), agalma::style::dashed()]);
+            theme.scales.alpha.continuous = Some(vec![0.2, 1.0]);
+            theme.scales.size.discrete = Some(vec![Length::Abs(3.0), Length::Rel(0.5)]);
+            theme.scales.linewidth.continuous = Some(vec![
+                Length::Anchored(agalma::length::LengthAnchor::LineWidth, 1.0),
+                Length::Anchored(agalma::length::LengthAnchor::LineWidth, 2.5),
+            ]);
+            assert_eq!(roundtrip(&theme), theme);
 
-        // The sparse mirror exercises the tri-state: keep, clear, replace.
-        let part = ThemePart {
-            scales: Some(ScaleDefaultsPart {
-                color: Some(ColorScaleDefaultsPart {
-                    discrete: Some(None),
-                    continuous: Some(Some(vec![agalma::palette::ThemeColor::Ink])),
+            // The sparse mirror exercises the tri-state: keep, clear, replace.
+            let part = ThemePart {
+                scales: Some(ScaleDefaultsPart {
+                    color: Some(ColorScaleDefaultsPart {
+                        discrete: Some(None),
+                        continuous: Some(Some(vec![agalma::palette::ThemeColor::Ink])),
+                    }),
+                    shape: Some(ShapeScaleDefaultsPart {
+                        discrete: Some(Some(vec!["triangle".into()])),
+                        continuous: None,
+                    }),
+                    ..ScaleDefaultsPart::default()
                 }),
-                shape: Some(ShapeScaleDefaultsPart {
-                    discrete: Some(Some(vec!["triangle".into()])),
-                    continuous: None,
-                }),
-                ..ScaleDefaultsPart::default()
-            }),
-            ..ThemePart::default()
-        };
-        assert_eq!(roundtrip(&part), part);
+                ..ThemePart::default()
+            };
+            assert_eq!(roundtrip(&part), part);
+        });
     }
 
     #[test]
     fn the_cascade_wrappers_round_trip_through_every_slot() {
-        assert_roundtrip(Element::<LineElement>::Inherit);
-        assert_roundtrip(Element::<LineElement>::Blank);
-        assert_roundtrip(Element::Set(LineElement {
-            linewidth_pt: Some(Length::Abs(2.0)),
-            ..LineElement::default()
-        }));
-        assert_roundtrip(PerChannel::<LineElement>::default());
-        assert_roundtrip(Sided::<RectElement>::default());
-        assert_roundtrip(RectElement {
-            color: Some(crate::plot::theme::ThemeColor::Ink),
-            border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
-            border_colors: Some([
-                Some(crate::plot::theme::ThemeColor::Accent),
-                None,
-                None,
-                None,
-            ]),
-            border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
-            ..RectElement::default()
+        big_stack(|| {
+            assert_roundtrip(Element::<LineElement>::Inherit);
+            assert_roundtrip(Element::<LineElement>::Blank);
+            assert_roundtrip(Element::Set(LineElement {
+                linewidth_pt: Some(Length::Abs(2.0)),
+                ..LineElement::default()
+            }));
+            assert_roundtrip(PerChannel::<LineElement>::default());
+            assert_roundtrip(Sided::<RectElement>::default());
+            assert_roundtrip(RectElement {
+                color: Some(crate::plot::theme::ThemeColor::Ink),
+                border_widths_pt: Some([Some(Length::Abs(2.0)), None, None, None]),
+                border_colors: Some([
+                    Some(crate::plot::theme::ThemeColor::Accent),
+                    None,
+                    None,
+                    None,
+                ]),
+                border_linetypes: Some([Some(std::sync::Arc::from([])), None, None, None]),
+                ..RectElement::default()
+            });
         });
     }
 
@@ -1093,6 +1131,12 @@ mod tests {
             border_type: Some(crate::linetype::dashed()),
             bullet: Some(vec!["•".to_string(), "◦".to_string()]),
             skip_inherit: FieldSet::of(&[StyleField::Size]),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::length::pt(2.0),
+                agalma::length::pt(3.0),
+                agalma::length::pt(1.5),
+                agalma::palette::ThemeColor::Ink,
+            )),
         };
         assert_eq!(roundtrip(&delta), delta);
     }
@@ -1107,14 +1151,16 @@ mod tests {
     /// hand-built one would.
     #[test]
     fn the_default_style_sheet_round_trips_selector_for_selector() {
-        let sheet = RichTextStyleSheet::new();
-        let mut w = Writer::new();
-        super::encode_sheet(&sheet, &mut w);
-        let bytes = w.finish();
-        let mut r = Reader::new(&bytes);
-        let out = super::decode_sheet(&mut r).expect("a well-formed sheet");
-        assert!(r.is_empty());
-        assert_eq!(out, sheet);
+        big_stack(|| {
+            let sheet = RichTextStyleSheet::new();
+            let mut w = Writer::new();
+            super::encode_sheet(&sheet, &mut w);
+            let bytes = w.finish();
+            let mut r = Reader::new(&bytes);
+            let out = super::decode_sheet(&mut r).expect("a well-formed sheet");
+            assert!(r.is_empty());
+            assert_eq!(out, sheet);
+        });
     }
 
     #[test]

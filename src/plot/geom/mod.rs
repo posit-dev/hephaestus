@@ -626,6 +626,7 @@ pub(crate) fn empty_datacolumn_like(col: &DataColumn) -> DataColumn {
 pub struct GeomBuilder<G: BuildableGeom> {
     keys: Option<DataColumn>,
     channels: HashMap<String, Channel>,
+    filter: Option<agalma::filter::Filter>,
     _phantom: PhantomData<fn() -> G>,
 }
 
@@ -634,6 +635,7 @@ impl<G: BuildableGeom> Default for GeomBuilder<G> {
         Self {
             keys: None,
             channels: HashMap::new(),
+            filter: None,
             _phantom: PhantomData,
         }
     }
@@ -656,6 +658,7 @@ impl<G: BuildableGeom> GeomBuilder<G> {
         Self {
             keys,
             channels,
+            filter: None,
             _phantom: PhantomData,
         }
     }
@@ -674,12 +677,30 @@ impl<G: BuildableGeom> GeomBuilder<G> {
         self
     }
 
+    /// Apply a filter effect to the geom's whole draw — one filter
+    /// layer around the geom, so overlapping marks blend before the
+    /// filter runs (group semantics). A blur here is the
+    /// de-emphasis-layer pattern: context data soft behind crisp focus
+    /// data. Never a per-mark effect; there is deliberately no channel
+    /// for it.
+    pub fn filter(&mut self, filter: agalma::filter::Filter) -> &mut Self {
+        self.filter = Some(filter);
+        self
+    }
+
     /// Finalise. Delegates to the geom's [`BuildableGeom::build_from`]
     /// impl, which is where geom-specific validation and defaults live.
     /// Consumes the builder via `mem::take` so it can be called through
-    /// `&mut self` (which keeps chaining off rvalues working).
+    /// `&mut self` (which keeps chaining off rvalues working). The
+    /// builder-level [`Self::filter`] is moved into the geom's state
+    /// here, so every geom honors it without per-geom code.
     pub fn build(&mut self) -> G {
-        G::build_from(std::mem::take(self))
+        let filter = self.filter.take();
+        let mut geom = G::build_from(std::mem::take(self));
+        if filter.is_some() {
+            geom.state_mut().filter = filter;
+        }
+        geom
     }
 
     /// Destructure into `(keys, channels)`. Implementations of

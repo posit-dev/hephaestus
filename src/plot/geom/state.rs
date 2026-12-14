@@ -42,6 +42,12 @@ pub struct GeomState {
 
     pub(crate) dirty: bool,
     pub(crate) declared: Vec<ChannelDecl>,
+
+    /// Filter effect over the geom's whole draw, set through
+    /// [`GeomBuilder::filter`](super::GeomBuilder::filter). Wrapped as
+    /// one filter layer around the geom's draw by the plot's render
+    /// funnel — group semantics, never per mark.
+    pub(crate) filter: Option<agalma::filter::Filter>,
 }
 
 impl GeomState {
@@ -69,6 +75,7 @@ impl GeomState {
             exit: Vec::new(),
             dirty: true,
             declared,
+            filter: None,
         }
     }
 
@@ -474,6 +481,12 @@ macro_rules! impl_geom_inherents {
                 };
                 let mut b =
                     $crate::plot::GeomBuilder::from_parts(carry_keys, self.state.channels.clone());
+                // A builder-level filter lives in the geom's state, so
+                // an update re-carries it: `from_parts` sees only keys
+                // and channels.
+                if let Some(filter) = self.state.filter.clone() {
+                    b.filter(filter);
+                }
                 f(&mut b);
                 let new = b.build();
                 self.state.replace_current_with(new.state);
@@ -536,6 +549,12 @@ macro_rules! impl_geom_inherents_grouped {
                 };
                 let mut b =
                     $crate::plot::GeomBuilder::from_parts(carry_keys, self.state.channels.clone());
+                // A builder-level filter lives in the geom's state, so
+                // an update re-carries it: `from_parts` sees only keys
+                // and channels.
+                if let Some(filter) = self.state.filter.clone() {
+                    b.filter(filter);
+                }
                 f(&mut b);
                 let new = b.build();
                 self.state.replace_current_with(new.state);

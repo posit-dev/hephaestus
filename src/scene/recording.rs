@@ -52,6 +52,11 @@ pub enum Op {
         transform: Affine,
         clip: Path,
     },
+    PushFilterLayer {
+        filter: crate::filter::Filter,
+        transform: Affine,
+        clip: Path,
+    },
     PopLayer,
     PushPickScope {
         scope: PickScope,
@@ -164,6 +169,18 @@ impl PartialEq for Op {
                     clip: c2,
                 },
             ) => b1 == b2 && a1 == a2 && t1 == t2 && c1 == c2,
+            (
+                Op::PushFilterLayer {
+                    filter: f1,
+                    transform: t1,
+                    clip: c1,
+                },
+                Op::PushFilterLayer {
+                    filter: f2,
+                    transform: t2,
+                    clip: c2,
+                },
+            ) => f1 == f2 && t1 == t2 && c1 == c2,
             (Op::PopLayer, Op::PopLayer) => true,
             (Op::PushPickScope { scope: s1 }, Op::PushPickScope { scope: s2 }) => s1 == s2,
             (Op::PopPickScope, Op::PopPickScope) => true,
@@ -332,6 +349,11 @@ impl RecordingScene {
                     transform,
                     clip,
                 } => scene.push_layer(*blend, *alpha, *transform, clip),
+                Op::PushFilterLayer {
+                    filter,
+                    transform,
+                    clip,
+                } => scene.push_filter_layer(*filter, *transform, clip),
                 Op::PopLayer => scene.pop_layer(),
                 Op::PushPickScope { scope } => scene.push_pick_scope(scope),
                 Op::PopPickScope => scene.pop_pick_scope(),
@@ -438,6 +460,14 @@ impl SceneBuilder for RecordingScene {
         self.ops.push(Op::PushLayer {
             blend,
             alpha,
+            transform,
+            clip: clip.clone(),
+        });
+    }
+
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        self.ops.push(Op::PushFilterLayer {
+            filter,
             transform,
             clip: clip.clone(),
         });
@@ -666,6 +696,30 @@ mod tests {
                 assert_eq!(owned.pick_id, PickId::Skip);
             }
             other => panic!("expected a single DrawGlyphs, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn records_a_filter_layer_and_replays_it() {
+        let mut scene = RecordingScene::new();
+        let clip = square(20.0);
+        let filter = crate::filter::Filter::Blur { std_dev: 2.5 };
+        scene.push_filter_layer(filter, Affine::translate((4.0, 5.0)), &clip);
+        scene.pop_layer();
+
+        let mut out = RecordingScene::new();
+        scene.replay(&mut out);
+        assert_eq!(scene, out, "a filter layer round-trips through replay");
+        match &out.ops[..] {
+            [Op::PushFilterLayer {
+                filter: f,
+                transform,
+                ..
+            }, Op::PopLayer] => {
+                assert_eq!(*f, filter);
+                assert_eq!(*transform, Affine::translate((4.0, 5.0)));
+            }
+            other => panic!("expected PushFilterLayer + PopLayer, got {other:?}"),
         }
     }
 

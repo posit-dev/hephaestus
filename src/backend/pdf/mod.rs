@@ -85,6 +85,9 @@ pub enum PdfWarning {
     /// glyph-backed or unknown shape, or a pattern nested inside a
     /// pattern's element.
     UnsupportedPatternElement,
+    /// A filter layer was drawn without its effect. PDF's imaging model
+    /// has no filter effects; the layer's contents arrive unfiltered.
+    UnsupportedFilter,
     /// More layers were popped than were pushed.
     UnbalancedLayers,
 }
@@ -814,6 +817,14 @@ impl SceneBuilder for PdfScene {
         };
         let dec = self.config.decimals;
         Self::close_layer(frame, &mut self.targets, &mut self.res, self.size, dec);
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        match warning {
+            crate::scene::SceneWarning::UnsupportedFilter { .. } => {
+                self.warnings.note(PdfWarning::UnsupportedFilter);
+            }
+        }
     }
 }
 

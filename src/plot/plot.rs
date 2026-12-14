@@ -268,6 +268,10 @@ pub struct Plot {
     /// projections.
     clip: bool,
 
+    /// Filter effect over the plot's whole draw — chrome and geoms as
+    /// one unit. Set with [`Self::filter`]; travels in plot documents.
+    filter: Option<agalma::filter::Filter>,
+
     /// Whether every draw rebuilds each geom's enter / update / exit
     /// sets. Off by default: the triples describe how a frame's rows
     /// relate to the previous frame's, which nothing consumes yet, and
@@ -380,6 +384,7 @@ impl Plot {
             next_legend_id: 0,
             projection: crate::plot::projection::Projection::Cartesian,
             clip: true,
+            filter: None,
             track_identity: false,
             dirty: true,
             cartesian_aspect_ratio: None,
@@ -460,6 +465,26 @@ impl Plot {
     pub fn clip(mut self, clip: bool) -> Self {
         self.clip = clip;
         self
+    }
+
+    /// Apply a filter to the plot as a unit — panel, chrome and geoms
+    /// filtered together, as one image. "Blur / dim this whole subplot"
+    /// is the use; for per-element or per-geom effects prefer the theme
+    /// element's or [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s
+    /// hook, which does not reorder anything.
+    ///
+    /// Note on ordering: a filtered plot draws as a unit *after* every
+    /// unfiltered plot's phases, rather than interleaved with them —
+    /// the same group semantics ggfx's `as_group` has. Overlapping
+    /// plots should therefore not carry one.
+    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The filter set with [`Self::filter`], if any.
+    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
+        self.filter.as_ref()
     }
 
     /// Whether geoms are clipped to the projection's outline.
@@ -1265,9 +1290,59 @@ impl Plot {
                 path,
             );
         }
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         for (id, geom) in self.geoms.iter() {
             scene.push_pick_scope(&crate::plot::pick::geom_scope(*id));
-            geom.draw(scene, &ctx);
+            // A geom-level filter wraps the geom's whole draw in one
+            // filter layer — group semantics, so overlapping marks blend
+            // before the filter runs. The clip is the panel inflated by
+            // the filter's reach, since it bounds the filtered result.
+            let style_filter = geom.state().filter.clone();
+            // An inner glow is not a scene filter — it is composed from
+            // the geom's own recorded silhouette, one layer per geom.
+            if let Some(agalma::filter::Filter::Single(
+                agalma::filter::FilterPrimitive::InnerGlow {
+                    width,
+                    std_dev,
+                    color,
+                },
+            )) = &style_filter
+            {
+                crate::plot::chrome::draw_geom_inner_glow(
+                    scene,
+                    geom.as_ref(),
+                    &ctx,
+                    *width,
+                    *std_dev,
+                    color,
+                    &theme.palette,
+                    anchors,
+                    dpi,
+                );
+                scene.pop_pick_scope();
+                continue;
+            }
+            let filter = style_filter
+                .as_ref()
+                .map(|f| crate::filter::resolve_filter(f, &theme.palette, anchors, dpi));
+            match filter {
+                Some(Ok(resolved)) => {
+                    let clip = crate::geometry::Shape::to_path(
+                        &crate::filter::filter_clip(&resolved, panel),
+                        0.0,
+                    );
+                    scene.push_filter_layer(resolved, crate::geometry::Affine::IDENTITY, &clip);
+                    geom.draw(scene, &ctx);
+                    scene.pop_layer();
+                }
+                Some(Err(unsupported)) => {
+                    scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                        name: unsupported.kind,
+                    });
+                    geom.draw(scene, &ctx);
+                }
+                None => geom.draw(scene, &ctx),
+            }
             scene.pop_pick_scope();
         }
         if clip_path.is_some() {

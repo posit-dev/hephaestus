@@ -60,7 +60,15 @@ pub fn draw_rich_text(
     // Block backgrounds + borders first.
     let dpi = run.dpi;
     for paint in &run.block_paints() {
-        emit_block_paint(scene, paint, offsets, final_transform, dpi, pick_id);
+        emit_block_paint(
+            scene,
+            paint,
+            offsets,
+            final_transform,
+            dpi,
+            pick_id,
+            &run.palette,
+        );
     }
     let palette = &run.palette;
     let base_spec = crate::text::shape_common::font_spec_of(&run.base_style);
@@ -354,11 +362,63 @@ fn emit_line_glyphs(
                 || (r.style.border_color.is_some()
                     && r.style.border_width_pt.iter().any(|w| *w > 0.0))
                 || (r.style.text_stroke.is_some() && r.style.text_stroke_width_pt > 0.0)
+                || r.style.filter.is_some()
         };
         let matched: Option<&InlineRun> = inlines
             .iter()
             .find(|r| brush_matches(r) && has_decoration(r))
             .or_else(|| inlines.iter().find(brush_matches));
+
+        // A span-level filter wraps the whole line-fragment —
+        // background, border, outline, glyphs and decorations — in one
+        // filter layer, clipped to the fragment's paint rect inflated
+        // by the effect's reach. `.censored` (a blur) and `.emph` (a
+        // glow) are the canonical classes. The layer opens before the
+        // fragment's background/border emission and closes after its
+        // decorations, at the end of this loop body.
+        let span_filter = matched.and_then(|inl| inl.style.filter.as_ref()).map(|f| {
+            crate::filter::resolve_filter(f, palette, agalma::length::LengthAnchors::DEFAULT, dpi)
+        });
+        let mut opened_filter = false;
+        if let Some(inl) = matched {
+            match &span_filter {
+                Some(Ok(filter)) => {
+                    let idx = inlines.iter().position(|r| std::ptr::eq(r, inl));
+                    let left_box_x =
+                        idx.and_then(|i| inline_box_x.get(&((i as u64) * 2)).map(|(x0, _)| *x0));
+                    let right_box_x1 = idx
+                        .and_then(|i| inline_box_x.get(&((i as u64) * 2 + 1)).map(|(_, x1)| *x1));
+                    let starts_here = inl.range.start >= run_range.start;
+                    let ends_here = inl.range.end <= run_range.end;
+                    let x0 = if starts_here {
+                        left_box_x.map(|x| x + run_x_base).unwrap_or(glyph_x0)
+                    } else {
+                        glyph_x0
+                    };
+                    let x1 = if ends_here {
+                        right_box_x1.map(|x| x + run_x_base).unwrap_or(glyph_x1)
+                    } else {
+                        glyph_x1
+                    };
+                    let rect = crate::geometry::Rect::new(
+                        x0 as f64,
+                        (y_base - metrics.ascent) as f64,
+                        x1 as f64,
+                        (y_base + metrics.descent) as f64,
+                    );
+                    let clip = crate::filter::filter_clip(filter, rect);
+                    let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+                    scene.push_filter_layer(*filter, final_transform, &clip);
+                    opened_filter = true;
+                }
+                Some(Err(unsupported)) => {
+                    scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                        name: unsupported.kind,
+                    });
+                }
+                None => {}
+            }
+        }
 
         // ── Span background + border, per line-fragment. Bracketed
         //    by any InlineBox padding placeholders on this line.
@@ -586,6 +646,9 @@ fn emit_line_glyphs(
                     pick_id,
                 );
             }
+        }
+        if opened_filter {
+            scene.pop_layer();
         }
     }
 }

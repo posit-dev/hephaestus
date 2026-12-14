@@ -55,8 +55,12 @@ pub(crate) const VERSION_MAJOR: u16 = 3;
 /// Only the writer names it: a reader accepts any minor, which is what
 /// makes such a change additive. Minor 0 is the layout
 /// [`VERSION_MAJOR`] describes, with nothing added to it.
+///
+/// Minor 1 adds the trailing `filter` field on the three element records
+/// and the `Filter` variant on their clear enums, plus the framed,
+/// skippable filter vocabulary itself (`impls_filter`).
 #[cfg(feature = "document-write")]
-pub(crate) const VERSION_MINOR: u16 = 0;
+pub(crate) const VERSION_MINOR: u16 = 1;
 
 /// Container-level flags. Every bit is reserved; a reader refuses any it
 /// doesn't know, since a set bit means the body is encoded in a way it

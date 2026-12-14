@@ -27,6 +27,7 @@ use vello_hybrid::{LayersConfig, MemorySettings, RenderSettings, Resources, Scen
 use crate::backend::{convert, mesh, BackendError, MAX_TEXTURE_DIMENSION};
 use crate::blend::BlendMode;
 use crate::brush::{Brush, Image, Sampling};
+use crate::filter::Filter;
 use crate::geometry::Affine;
 use crate::mesh::Mesh;
 use crate::path::{FillRule, Path};
@@ -169,6 +170,10 @@ impl SceneBuilder for HybridScene {
 
     fn push_layer(&mut self, blend: BlendMode, alpha: f32, transform: Affine, clip: &Path) {
         self.ops.push_layer(blend, alpha, transform, clip);
+    }
+
+    fn push_filter_layer(&mut self, filter: Filter, transform: Affine, clip: &Path) {
+        self.ops.push_filter_layer(filter, transform, clip);
     }
 
     fn pop_layer(&mut self) {
@@ -420,9 +425,56 @@ impl SceneBuilder for Writer<'_> {
         );
     }
 
+    fn push_filter_layer(&mut self, filter: Filter, transform: Affine, clip: &Path) {
+        self.scene.set_transform(transform);
+        self.scene
+            .push_layer(Some(clip), None, None, None, Some(convert_filter(filter)));
+    }
+
     fn pop_layer(&mut self) {
         self.scene.pop_layer();
     }
+}
+
+/// Map our restricted [`Filter`] onto the rasteriser's filter primitives.
+/// Our enum is exactly the implemented single-primitive set, so the
+/// conversion is total.
+fn convert_filter(filter: Filter) -> vello_common::filter_effects::Filter {
+    use vello_common::filter_effects::{EdgeMode, FilterPrimitive};
+
+    let primitive = match filter {
+        Filter::Blur { std_dev } => FilterPrimitive::GaussianBlur {
+            std_deviation: std_dev,
+            edge_mode: EdgeMode::default(),
+        },
+        Filter::DropShadow {
+            dx,
+            dy,
+            std_dev,
+            color,
+        } => FilterPrimitive::DropShadow {
+            dx,
+            dy,
+            std_deviation: std_dev,
+            color,
+            edge_mode: EdgeMode::default(),
+        },
+        Filter::DropShadowOnly {
+            dx,
+            dy,
+            std_dev,
+            color,
+        } => FilterPrimitive::DropShadowOnly {
+            dx,
+            dy,
+            std_deviation: std_dev,
+            color,
+            edge_mode: EdgeMode::default(),
+        },
+        Filter::Offset { dx, dy } => FilterPrimitive::Offset { dx, dy },
+        Filter::Flood { color } => FilterPrimitive::Flood { color },
+    };
+    vello_common::filter_effects::Filter::from_primitive(primitive)
 }
 
 fn dimension(v: u32) -> Result<u16, BackendError> {

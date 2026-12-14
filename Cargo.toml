@@ -311,7 +311,7 @@ required-features = ["svg", "vello", "png"]
 # reproducer kept as a visual check.
 [[example]]
 name = "markdown_measure"
-required-features = ["svg"]
+required-features = ["svg", "vello-hybrid", "png"]
 
 # The same shape as `svg_export`, and for the same reason: the PDF and
 # the PNG come from one composition so the pair can be compared.
@@ -354,6 +354,36 @@ required-features = ["vello", "png"]
 
 [[example]]
 name = "hello_hybrid"
+required-features = ["vello-hybrid", "png"]
+
+# Filter layers (blur, drop shadow) — only the sparse-strips backend
+# renders the effects; other backends degrade to the unfiltered scene.
+[[example]]
+name = "filters"
+required-features = ["vello-hybrid", "png"]
+
+# Blur as de-emphasis: a blurred context geom behind a crisp focus
+# series, through the plot API.
+[[example]]
+name = "deemphasis"
+required-features = ["vello-hybrid", "png"]
+
+# The three filter levels side by side: whole-plot blur, geom-level
+# blur, and no filter.
+[[example]]
+name = "filter_levels"
+required-features = ["vello-hybrid", "png"]
+
+# A glow as emphasis: a zero-offset DropShadowOnly halo under the
+# focus series.
+[[example]]
+name = "glow"
+required-features = ["vello-hybrid", "png"]
+
+# Inner glow on geom marks: chiseled bars, one filter layer for the
+# whole geom.
+[[example]]
+name = "inner_glow_bars"
 required-features = ["vello-hybrid", "png"]
 
 [[example]]
@@ -761,3 +791,9 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
+
+# Joint development against the sibling checkout: the theme crate's
+# unpublished work is built from source. Remove at release time — a
+# crates.io publish cannot carry a path patch.
+[patch.crates-io]
+agalma = { path = "../agalma" }
