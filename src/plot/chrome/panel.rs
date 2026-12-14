@@ -90,7 +90,16 @@ pub(crate) fn draw_panel_chrome(
     if let Some(bg) = theme.plot.panel_background.as_set() {
         let bg = &bg.cascade(&theme.rect);
         scene.push_pick_scope(&part_scope(PlotPart::PanelBackground));
-        fill_rect_element(scene, bg, &theme.palette, &outline_path, bg_fill_rule);
+        fill_rect_element(
+            scene,
+            bg,
+            &theme.palette,
+            &outline_path,
+            bg_fill_rule,
+            panel,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+            dpi,
+        );
         scene.pop_pick_scope();
     }
 
@@ -238,12 +247,16 @@ pub(crate) fn draw_panel_outline(
     scene.pop_pick_scope();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rect_element(
     scene: &mut dyn SceneBuilder,
     rect: &RectElement,
     palette: &crate::plot::theme::Palette,
     path: &Path,
     fill_rule: FillRule,
+    bounds: Rect,
+    anchors: crate::plot::theme::LengthAnchors,
+    dpi: f64,
 ) {
     // `rect.fill` is `Option<ThemeColor>` — `None` after cascade
     // means an explicitly transparent interior (no fill drawn).
@@ -251,13 +264,16 @@ fn fill_rect_element(
         return;
     };
     let brush = Brush::Solid(fill.resolve(palette));
-    scene.fill(
+    super::fill_with_filter(
+        scene,
+        rect.filter.as_ref(),
         fill_rule,
-        Affine::IDENTITY,
         &brush,
-        None,
         path,
-        PickId::Skip,
+        bounds,
+        palette,
+        anchors,
+        dpi,
     );
 }
 

@@ -86,6 +86,11 @@ pub enum SvgWarning {
     /// A fill pattern's element was skipped: a glyph-backed or
     /// unknown shape, or a pattern nested inside a pattern's element.
     UnsupportedPatternElement,
+    /// A filter was dropped. This backend emits the scene-level filter
+    /// set natively, so the report comes from a styling-vocabulary
+    /// filter the scene level cannot express (a graph, turbulence, …),
+    /// forwarded through `SceneBuilder::warn`.
+    UnsupportedFilter,
 }
 
 /// Warnings collected during a frame, deduplicated by variant.
@@ -856,6 +861,123 @@ impl SceneBuilder for SvgScene {
         self.close_group(GroupKind::Layer, SvgWarning::UnbalancedLayers);
     }
 
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        self.flush_block();
+        self.flush_pending();
+        let dec = self.config.decimals;
+        let prefix = self.prefix().to_string();
+
+        // The clip is baked exactly as in `push_layer`; its bounds are
+        // also the filter region. The scene API hands us a clip already
+        // inflated for the filter's reach, and the region is what keeps
+        // SVG's default -10%..120% band from cropping the effect.
+        let baked: Path = if is_identity(transform) {
+            clip.clone()
+        } else {
+            transform * clip.clone()
+        };
+        let bbox = crate::path::bounding_box(&baked);
+        let region = format!(
+            "x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" filterUnits=\"userSpaceOnUse\"",
+            num_str(bbox.x0, dec),
+            num_str(bbox.y0, dec),
+            num_str(bbox.width(), dec),
+            num_str(bbox.height(), dec),
+        );
+        let body = match filter {
+            crate::filter::Filter::Blur { std_dev } => format!(
+                "<filter {region}><feGaussianBlur stdDeviation=\"{}\"/></filter>",
+                num_str(std_dev as f64, dec),
+            ),
+            crate::filter::Filter::DropShadow {
+                dx,
+                dy,
+                std_dev,
+                color,
+            } => {
+                let paint = paint::solid(color);
+                let mut el = format!(
+                    "<filter {region}><feDropShadow dx=\"{}\" dy=\"{}\" stdDeviation=\"{}\" flood-color=\"{}\"",
+                    num_str(dx as f64, dec),
+                    num_str(dy as f64, dec),
+                    num_str(std_dev as f64, dec),
+                    paint.value,
+                );
+                if let Some(a) = paint.opacity {
+                    el.push_str(&format!(" flood-opacity=\"{}\"", num_str(a as f64, 3)));
+                }
+                el.push_str("/></filter>");
+                el
+            }
+            crate::filter::Filter::DropShadowOnly {
+                dx,
+                dy,
+                std_dev,
+                color,
+            } => {
+                // No `feDropShadowOnly` exists, so the def composes it:
+                // blur the source alpha, offset, flood with the color,
+                // and keep only the intersection — the source never
+                // lands. `result` names keep the chain explicit for the
+                // editor the file is meant to be opened in.
+                let paint = paint::solid(color);
+                let mut el = format!(
+                    "<filter {region}><feGaussianBlur in=\"SourceAlpha\" stdDeviation=\"{}\" result=\"b\"/><feOffset in=\"b\" dx=\"{}\" dy=\"{}\" result=\"o\"/><feFlood flood-color=\"{}\"",
+                    num_str(std_dev as f64, dec),
+                    num_str(dx as f64, dec),
+                    num_str(dy as f64, dec),
+                    paint.value,
+                );
+                if let Some(a) = paint.opacity {
+                    el.push_str(&format!(" flood-opacity=\"{}\"", num_str(a as f64, 3)));
+                }
+                el.push_str(
+                    " result=\"f\"/><feComposite in=\"f\" in2=\"o\" operator=\"in\"/></filter>",
+                );
+                el
+            }
+            crate::filter::Filter::Offset { dx, dy } => format!(
+                "<filter {region}><feOffset dx=\"{}\" dy=\"{}\"/></filter>",
+                num_str(dx as f64, dec),
+                num_str(dy as f64, dec),
+            ),
+            crate::filter::Filter::Flood { color } => {
+                let paint = paint::solid(color);
+                let mut el = format!("<filter {region}><feFlood flood-color=\"{}\"", paint.value,);
+                if let Some(a) = paint.opacity {
+                    el.push_str(&format!(" flood-opacity=\"{}\"", num_str(a as f64, 3)));
+                }
+                el.push_str("/></filter>");
+                el
+            }
+        };
+        let id = self.defs.intern(DefKind::Filter, &body, &prefix);
+
+        self.body.push_str("<g filter=\"url(#");
+        self.body.push_str(&id);
+        self.body.push_str(")\"");
+        if !clip.elements().is_empty() {
+            let body = format!(
+                "<clipPath clipPathUnits=\"userSpaceOnUse\"><path d=\"{}\"/></clipPath>",
+                path::to_d(&baked, dec)
+            );
+            let id = self.defs.intern(DefKind::Clip, &body, &prefix);
+            self.body.push_str(" clip-path=\"url(#");
+            self.body.push_str(&id);
+            self.body.push_str(")\"");
+        }
+        self.body.push_str(" style=\"isolation:isolate\">");
+        self.groups.push(GroupKind::Layer);
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        match warning {
+            crate::scene::SceneWarning::UnsupportedFilter { .. } => {
+                self.warnings.note(SvgWarning::UnsupportedFilter);
+            }
+        }
+    }
+
     fn push_pick_scope(&mut self, scope: &PickScope) {
         if !self.config.pick_ids {
             return;
@@ -1135,4 +1257,12 @@ pub(crate) fn write_stroke_attrs_to(
             out.push('"');
         }
     }
+}
+
+/// `num`, but returning the string. For attribute fragments built
+/// before the body stream is touched (filter defs).
+fn num_str(v: f64, decimals: u8) -> String {
+    let mut s = String::new();
+    num(&mut s, v, decimals);
+    s
 }

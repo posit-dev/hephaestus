@@ -680,13 +680,16 @@ pub(super) fn paint_rect_frame(
     if paint_fill {
         if let Some(fill) = frame.fill.clone() {
             let brush = Brush::Solid(fill.resolve(palette));
-            scene.fill(
+            crate::plot::chrome::fill_with_filter(
+                scene,
+                frame.filter.as_ref(),
                 crate::path::FillRule::NonZero,
-                Affine::IDENTITY,
                 &brush,
-                None,
                 &path,
-                PickId::Skip,
+                rect,
+                palette,
+                anchors,
+                dpi,
             );
         }
     }

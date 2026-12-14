@@ -14,7 +14,7 @@ use hephaestus::composition::{grid, Element, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::mutator::{MutatorScope, Sketch};
+use hephaestus::plot::mutator::Sketch;
 use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, LineGeom, Plot, PlotComposition};
 use hephaestus::scales::chrome::AxisSide;
@@ -56,7 +56,7 @@ fn main() {
             .bind("x", "x")
             .bind("y", "y")
             .subtitle(format!("simplification: {label}"));
-        plot.add_geom(
+        let curve = plot.add_geom(
             LineGeom::builder()
                 .set("x", xs.clone())
                 .set("y", ys.clone())
@@ -64,8 +64,8 @@ fn main() {
                 .set("linewidth", 1.5_f64)
                 .build(),
         );
-        plot.set_scene_mutator(
-            MutatorScope::Geoms,
+        plot.geom_mutator(
+            curve,
             Sketch::new()
                 .with_seed(11)
                 .with_stroke_passes(1)

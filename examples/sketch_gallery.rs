@@ -14,7 +14,7 @@ use hephaestus::composition::{grid, Element, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::mutator::{MutatorScope, Sketch, SketchFill};
+use hephaestus::plot::mutator::{Sketch, SketchFill};
 use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, Plot, PlotComposition, RectGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -123,7 +123,10 @@ fn main() {
                 .bind("x", "cat")
                 .bind("y", "value")
                 .subtitle(format!("{} — {}", row.label, col.label));
-            plot.add_geom(
+            // The mutator attaches to the geom, so the axes and
+            // subtitles stay crisp — per-geom attachment is the
+            // mutator-side spelling of "marks only".
+            let bars = plot.add_geom(
                 RectGeom::builder()
                     .set("x", cats.to_vec())
                     .set("y", vec![0.0; 4])
@@ -133,8 +136,8 @@ fn main() {
                     .build(),
             );
             let fill = row.fill.spacing(col.spacing).weight(col.weight);
-            plot.set_scene_mutator(
-                MutatorScope::Geoms,
+            plot.geom_mutator(
+                bars,
                 Sketch::new()
                     .with_seed(11)
                     .with_roughness(col.roughness)

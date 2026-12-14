@@ -788,6 +788,53 @@ impl<V: Decode> Decode for std::collections::BTreeMap<String, V> {
 macro_rules! impl_codec {
     () => {};
 
+    // ── framed record with an optional tail ──
+    //
+    // `..` separates the fields every same-major document carries from
+    // trailing fields a pre-existing document may end without. Each tail
+    // field must be an `Option`: its absence on the wire decodes as
+    // `None`, exactly what the older writer meant. This is the macro
+    // answer to the hand-rolled `r.pos() < end` guards on `Theme` and
+    // `GeomParts`, for records whose tail is a single optional field.
+    (
+        record $ty:ident { $($field:ident),+ , .. $($tail:ident),+ $(,)? }
+        $($rest:tt)*
+    ) => {
+        const _: () = {
+            #[allow(unused_variables, dead_code)]
+            fn every_field_listed(v: &$ty) {
+                let $ty { $($field),+ , $($tail),+ } = v;
+            }
+        };
+
+        #[cfg(feature = "document-write")]
+        impl Encode for $ty {
+            fn encode(&self, w: &mut Writer) {
+                let body = w.detached(|w| {
+                    $( self.$field.encode(w); )+
+                    $( self.$tail.encode(w); )+
+                });
+                w.bytes(&body);
+            }
+        }
+
+        #[cfg(feature = "document-read")]
+        impl Decode for $ty {
+            fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+                let len = r.count()?;
+                let end = r.pos() + len;
+                let out = $ty {
+                    $( $field: Decode::decode(r)?, )+
+                    $( $tail: if r.pos() < end { Decode::decode(r)? } else { None }, )+
+                };
+                r.skip_to(end, stringify!($ty))?;
+                Ok(out)
+            }
+        }
+
+        impl_codec! { $($rest)* }
+    };
+
     // ── generic framed record ──
     //
     // Before the non-generic form so `Sided<T> { … }` isn't first

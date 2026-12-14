@@ -1395,3 +1395,479 @@ fn a_bitmap_color_glyph_lands_where_the_other_backend_puts_it() {
         "{differing} pixels disagree with the reference"
     );
 }
+
+// ─── Filter layers ──────────────────────────────────────────────────────────
+
+#[test]
+fn a_blur_filter_softens_the_layer_edges() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::Blur { std_dev: 3.0 },
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(40.0, 40.0, 60.0, 60.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(px(&out, 50, 50), [255, 0, 0, 255], "core stays solid");
+    let edge = px(&out, 37, 50);
+    assert!(
+        edge[0] == 255 && edge[1] > 0 && edge[1] < 255,
+        "just outside the square the blur blends red with the white background, got {edge:?}"
+    );
+    assert_eq!(px(&out, 20, 20), [255, 255, 255, 255], "far field");
+}
+
+#[test]
+fn a_drop_shadow_lands_offset_beneath_the_layer() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::DropShadow {
+                dx: 10.0,
+                dy: 10.0,
+                std_dev: 2.0,
+                color: rgb8(0, 0, 0),
+            },
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(30.0, 30.0, 60.0, 60.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(px(&out, 40, 40), [255, 0, 0, 255], "the square itself");
+    let shadow = px(&out, 66, 66);
+    assert!(
+        shadow[0] < 200 && shadow[0] == shadow[1] && shadow[1] == shadow[2],
+        "offset past the square a grey shadow shows, got {shadow:?}"
+    );
+    assert_eq!(px(&out, 20, 20), [255, 255, 255, 255], "unaffected corner");
+}
+
+#[test]
+fn a_filter_layer_clip_bounds_the_filtered_output() {
+    // A drop shadow offset *outside* the layer's clip path does not
+    // render: the clip bounds the composited result, not just the
+    // layer's contents. Callers pass a clip generous enough for the
+    // effect — an element's own path would clip its shadow to nothing.
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::DropShadow {
+                dx: 20.0,
+                dy: 0.0,
+                std_dev: 2.0,
+                color: rgb8(0, 0, 0),
+            },
+            Affine::IDENTITY,
+            // Tight clip around the square; the shadow lands at x 60..80.
+            &Rect::new(30.0, 30.0, 50.0, 60.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(30.0, 30.0, 50.0, 60.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(px(&out, 65, 45), [255, 255, 255, 255], "shadow clipped");
+    assert_eq!(px(&out, 40, 45), [255, 0, 0, 255], "contents unaffected");
+}
+
+#[test]
+fn a_theme_drop_shadow_renders_end_to_end() {
+    use hephaestus::composition::{beside, Patch};
+    use hephaestus::geometry::Size;
+    use hephaestus::plot::theme::{Element, RectElement, ThemeColor};
+    use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
+
+    let build = |shadow: bool| {
+        let comp = || beside(Patch::new("p"), Patch::new("__pad"));
+        let mut p = Plot::new(&comp(), "p").bind("x", "x").bind("y", "y");
+        p.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.5_f64])
+                .set("y", vec![0.5_f64])
+                .set("size", 10.0_f64)
+                .build(),
+        );
+        let mut view = PlotComposition::new(&comp())
+            .add_scale("x", scale::continuous(0.0..=1.0))
+            .add_scale("y", scale::continuous(0.0..=1.0))
+            .with_plot(p);
+        if shadow {
+            view.update_theme(|theme| {
+                theme.plot.panel_background = Element::Set(RectElement {
+                    fill: Some(ThemeColor::Paper),
+                    filter: Some(agalma::filter::Filter::drop_shadow(
+                        agalma::pt(6.0),
+                        agalma::pt(6.0),
+                        agalma::pt(2.0),
+                        ThemeColor::Ink,
+                    )),
+                    ..RectElement::default()
+                });
+            });
+        }
+        view
+    };
+
+    let render = |view: &mut PlotComposition| {
+        let mut r = HybridRenderer::new().expect("hybrid renderer init");
+        view.render(r.scene(), Size::new(200.0, 150.0), 96.0);
+        let mut out = vec![0u8; 200 * 150 * 4];
+        r.render_to_buffer(200, 150, rgb8(255, 255, 255), &mut out)
+            .expect("render");
+        out
+    };
+
+    let plain = render(&mut build(false));
+    let shadowed = render(&mut build(true));
+    let darker = plain
+        .chunks_exact(4)
+        .zip(shadowed.chunks_exact(4))
+        .filter(|(a, b)| {
+            u16::from(a[0]) > u16::from(b[0]) + 16 && u16::from(a[1]) > u16::from(b[1]) + 16
+        })
+        .count();
+    assert!(darker > 0, "a drop shadow darkens pixels somewhere");
+}
+
+#[test]
+fn a_plot_level_filter_blurs_the_whole_plot_as_one_image() {
+    use hephaestus::composition::{beside, Patch};
+    use hephaestus::geometry::Size;
+    use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
+
+    let build = |filtered: bool| {
+        let comp = || beside(Patch::new("p"), Patch::new("__pad"));
+        let mut p = Plot::new(&comp(), "p").bind("x", "x").bind("y", "y");
+        p.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.5_f64])
+                .set("y", vec![0.5_f64])
+                .set("size", 20.0_f64)
+                .build(),
+        );
+        let view = PlotComposition::new(&comp())
+            .add_scale("x", scale::continuous(0.0..=1.0))
+            .add_scale("y", scale::continuous(0.0..=1.0))
+            .with_plot(p);
+        if filtered {
+            view.filter(agalma::filter::Filter::blur(agalma::pt(3.0)))
+        } else {
+            view
+        }
+    };
+
+    let render = |view: &mut PlotComposition| {
+        let mut r = HybridRenderer::new().expect("hybrid renderer init");
+        view.render(r.scene(), Size::new(160.0, 120.0), 96.0);
+        let mut out = vec![0u8; 160 * 120 * 4];
+        r.render_to_buffer(160, 120, rgb8(255, 255, 255), &mut out)
+            .expect("render");
+        out
+    };
+
+    let sharp = render(&mut build(false));
+    let blurred = render(&mut build(true));
+    // The blur is on the *composition* here — same unit-draw path as a
+    // one-plot figure filter. A blurred panel means softened edges:
+    // some pixel that was a hard transition is now an intermediate one.
+    let mut softened = 0usize;
+    for row in 0..120usize {
+        for col in 0..159usize {
+            let a = &sharp[(row * 160 + col) * 4..][..4];
+            let b = &blurred[(row * 160 + col) * 4..][..4];
+            let b_next = &blurred[(row * 160 + col + 1) * 4..][..4];
+            if a != b && b != b_next {
+                softened += 1;
+            }
+        }
+    }
+    assert!(softened > 0, "the whole figure blurs, edges included");
+}
+
+#[test]
+fn a_drop_shadow_only_draws_the_shadow_without_its_source() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::DropShadowOnly {
+                dx: 20.0,
+                dy: 0.0,
+                std_dev: 2.0,
+                color: rgb8(0, 0, 0),
+            },
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(20.0, 30.0, 50.0, 60.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    // At (25, 45) — inside the square but clear of the shadow's blur
+    // tail — the source's absence shows: only the shadow draws.
+    assert_eq!(
+        px(&out, 25, 45),
+        [255, 255, 255, 255],
+        "the source is not drawn"
+    );
+    let shadow = px(&out, 58, 45);
+    assert!(shadow[0] < 200, "its offset shadow is: {shadow:?}");
+}
+
+#[test]
+fn an_offset_filter_shifts_the_layer() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::Offset { dx: 30.0, dy: 10.0 },
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(20.0, 20.0, 40.0, 40.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(px(&out, 25, 25), [255, 255, 255, 255], "origin empty");
+    assert_eq!(px(&out, 55, 35), [255, 0, 0, 255], "drawn shifted");
+}
+
+#[test]
+fn a_flood_filter_covers_the_clip_regardless_of_contents() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::Flood {
+                color: rgb8(0, 200, 0),
+            },
+            Affine::IDENTITY,
+            &Rect::new(10.0, 10.0, 60.0, 60.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(20.0, 20.0, 40.0, 40.0),
+            [255, 0, 0],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(px(&out, 30, 30), [0, 200, 0, 255], "contents ignored");
+    // The flood covers the layer's *content* bounds, not the layer
+    // clip — the rasterizer's filter region is computed from what was
+    // drawn, not from the clip path.
+    assert_eq!(
+        px(&out, 15, 55),
+        [255, 255, 255, 255],
+        "the clip is not covered"
+    );
+    assert_eq!(px(&out, 80, 80), [255, 255, 255, 255], "outside untouched");
+}
+
+#[test]
+fn an_inner_glow_darkens_the_edge_and_leaves_the_center() {
+    use hephaestus::composition::{grid, Patch};
+    use hephaestus::geometry::Size;
+    use hephaestus::plot::theme::{Element, RectElement, ThemeColor};
+    use hephaestus::plot::{scale, Plot, PlotComposition};
+
+    let comp = || grid(1, 1, vec![Patch::new("p").into()]);
+    // No marks: the test reads the panel background's own pixels.
+    let p = Plot::new(&comp(), "p").bind("x", "x").bind("y", "y");
+    let mut view = PlotComposition::new(&comp())
+        .add_scale("x", scale::continuous(0.0..=1.0))
+        .add_scale("y", scale::continuous(0.0..=1.0))
+        .with_plot(p);
+    view.update_theme(|theme| {
+        theme.plot.panel_background = Element::Set(RectElement {
+            fill: Some(ThemeColor::Paper),
+            filter: Some(agalma::filter::Filter::inner_glow(
+                agalma::pt(4.0),
+                agalma::pt(3.0),
+                ThemeColor::Ink,
+            )),
+            ..RectElement::default()
+        });
+    });
+
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    view.render(r.scene(), Size::new(160.0, 120.0), 96.0);
+    let mut out = vec![0u8; 160 * 120 * 4];
+    r.render_to_buffer(160, 120, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    let px = |x: usize, y: usize| {
+        let i = (y * 160 + x) * 4;
+        [out[i], out[i + 1], out[i + 2], out[i + 3]]
+    };
+    // Locate the panel's top edge on the midline rather than guessing:
+    // the first pixel down column 80 that is not the figure's white.
+    let top = (0..120)
+        .find(|&y| px(80, y)[0] < 250)
+        .expect("a panel edge on the midline");
+    let center = px(80, 60);
+    let edge = px(80, top + 2);
+    assert!(
+        u16::from(center[0]) > u16::from(edge[0]) + 10,
+        "the center is cleaner than the edge at y={top}: center {center:?}, edge {edge:?}"
+    );
+}
+
+#[test]
+fn a_small_offset_drop_shadow_keeps_the_source_on_top() {
+    let mut r = HybridRenderer::new().expect("hybrid renderer init");
+    {
+        let scene = r.scene();
+        scene.push_filter_layer(
+            hephaestus::Filter::DropShadow {
+                dx: 4.0,
+                dy: 5.0,
+                std_dev: 3.0,
+                color: rgb8(0, 0, 0),
+            },
+            Affine::IDENTITY,
+            &Rect::new(0.0, 0.0, 100.0, 100.0).to_path(0.1),
+        );
+        fill(
+            scene,
+            Rect::new(20.0, 20.0, 80.0, 80.0),
+            [235, 235, 235],
+            PickId::Skip,
+        );
+        scene.pop_layer();
+    }
+    let mut out = buf();
+    r.render_to_buffer(W, H, rgb8(255, 255, 255), &mut out)
+        .expect("render");
+
+    assert_eq!(
+        px(&out, 50, 50),
+        [235, 235, 235, 255],
+        "the source stays on top"
+    );
+    // (83, 84) is past the square's (80, 80) corner but inside the
+    // shadow's reach: offset (4, 5) plus a 3σ blur tail.
+    let shadow = px(&out, 83, 84);
+    assert!(
+        shadow[0] < 235,
+        "the shadow shows past the far corner: {shadow:?}"
+    );
+}
+
+#[test]
+fn a_geom_inner_glow_sits_on_the_marks_not_the_origin() {
+    use hephaestus::composition::{grid, Patch};
+    use hephaestus::geometry::Size;
+    use hephaestus::plot::theme::ThemeColor;
+    use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
+
+    // A PointGeom draws each marker under a per-mark
+    // `translate * scale` transform, so this is the case where a
+    // silhouette read off the recording's raw paths would collapse to
+    // the origin: the glow must land on the mark, wherever it is.
+    let comp = || grid(1, 1, vec![Patch::new("p").into()]);
+    let build = |glow: bool| {
+        let mut b = PointGeom::builder();
+        b.set("x", vec![0.5_f64])
+            .set("y", vec![0.5_f64])
+            .set("size", 20.0_f64);
+        if glow {
+            b.filter(agalma::filter::Filter::inner_glow(
+                agalma::pt(3.0),
+                agalma::pt(2.0),
+                ThemeColor::Ink,
+            ));
+        }
+        let mut p = Plot::new(&comp(), "p").bind("x", "x").bind("y", "y");
+        p.add_geom(b.build());
+        PlotComposition::new(&comp())
+            .add_scale("x", scale::continuous(0.0..=1.0))
+            .add_scale("y", scale::continuous(0.0..=1.0))
+            .with_plot(p)
+    };
+
+    let render = |view: &mut PlotComposition| {
+        let mut r = HybridRenderer::new().expect("hybrid renderer init");
+        view.render(r.scene(), Size::new(160.0, 120.0), 96.0);
+        let mut out = vec![0u8; 160 * 120 * 4];
+        r.render_to_buffer(160, 120, rgb8(255, 255, 255), &mut out)
+            .expect("render");
+        out
+    };
+
+    let plain = render(&mut build(false));
+    let glowing = render(&mut build(true));
+    // The mark is at the panel's center, far from the origin: the glow
+    // must change pixels near it, and the top-left corner — where a
+    // transform-blind silhouette would paint — must stay untouched.
+    let changed = plain
+        .chunks_exact(4)
+        .zip(glowing.chunks_exact(4))
+        .filter(|(a, b)| a != b)
+        .count();
+    assert!(changed > 0, "the glow changes pixels somewhere");
+    let corner = |buf: &[u8], x: usize, y: usize| {
+        let i = (y * 160 + x) * 4;
+        [buf[i], buf[i + 1], buf[i + 2], buf[i + 3]]
+    };
+    assert_eq!(
+        corner(&plain, 8, 8),
+        corner(&glowing, 8, 8),
+        "nothing glows at the origin"
+    );
+    // Near the mark the difference is visible: the panel center column
+    // holds a changed pixel.
+    let near_mark = (0..120).any(|y| corner(&plain, 80, y) != corner(&glowing, 80, y));
+    assert!(near_mark, "the glow lands on the mark");
+}

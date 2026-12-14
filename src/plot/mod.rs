@@ -50,7 +50,7 @@ pub use geom::{
     ScaleResolver, SegmentGeom, WedgeGeom,
 };
 pub use geom::{TextFitGeom, TextGeom, TextPathGeom};
-pub use mutator::MutatorScope;
+pub use mutator::{MutatedScene, SceneMutator};
 pub use pick::{PlotPart, PlotPath};
 pub use plot::{AspectMode, GeomId, Plot};
 pub use projection::{ChromeStrategy, CustomProjection, Projection};

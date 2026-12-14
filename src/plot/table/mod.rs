@@ -853,13 +853,16 @@ impl Table {
                 scene.push_pick_scope(&crate::plot::pick::region_scope(region_slot(cell.kind)));
             }
             scene.push_pick_scope(&part_scope(cell.kind.part()));
-            scene.fill(
+            crate::plot::chrome::fill_with_filter(
+                scene,
+                bg.filter.as_ref(),
                 FillRule::NonZero,
-                Affine::IDENTITY,
                 &crate::brush::Brush::Solid(fill.resolve(&theme.palette)),
-                None,
                 &path,
-                PickId::Skip,
+                rect,
+                &theme.palette,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+                dpi,
             );
             scene.pop_pick_scope();
             if self.anatomy_chrome {

@@ -36,7 +36,6 @@ use super::image_registry::ImageRegistry;
 use super::scale::{Scale, ScaleRegistry};
 use crate::scales::input::InputRange;
 
-use super::mutator::MutatorScope;
 use super::scale::AxisSide;
 use crate::composition::Patch;
 use crate::layout::Cell;
@@ -271,6 +270,10 @@ pub struct Plot {
     /// projections.
     clip: bool,
 
+    /// Filter effect over the plot's whole draw — chrome and geoms as
+    /// one unit. Set with [`Self::filter`]; travels in plot documents.
+    filter: Option<agalma::filter::Filter>,
+
     /// Whether every draw rebuilds each geom's enter / update / exit
     /// sets. Off by default: the triples describe how a frame's rows
     /// relate to the previous frame's, which nothing consumes yet, and
@@ -315,13 +318,13 @@ pub struct Plot {
     /// theme's `strip_background` / `strip_text` / `strip_padding`.
     strips: [Option<String>; 4],
 
-    /// Scene mutator applied to this plot's draw passes, with its
-    /// scope. Behind `Rc<RefCell<_>>` because most draw passes take
+    /// Scene mutator applied to everything this plot draws. Behind
+    /// `Rc<RefCell<_>>` because most draw passes take
     /// `&self` — the mutator's per-frame state still needs `&mut`, and
     /// cloning the `Rc` lets a pass wrap the scene without holding a
     /// borrow on `self` across the call. `Plot` is deliberately not
     /// `Send` / `Sync`, so this matches the geom memo caches.
-    mutator: Option<(crate::plot::mutator::MutatorScope, SharedMutator)>,
+    mutator: Option<SharedMutator>,
 
     /// Per-geom mutators, keyed by the [`GeomId`] `add_geom` returns.
     /// Applied inside the plot-level one when both are set.
@@ -415,6 +418,7 @@ impl Plot {
             next_legend_id: 0,
             projection: crate::plot::projection::Projection::Cartesian,
             clip: true,
+            filter: None,
             track_identity: false,
             dirty: true,
             cartesian_aspect_ratio: None,
@@ -497,6 +501,26 @@ impl Plot {
     pub fn clip(mut self, clip: bool) -> Self {
         self.clip = clip;
         self
+    }
+
+    /// Apply a filter to the plot as a unit — panel, chrome and geoms
+    /// filtered together, as one image. "Blur / dim this whole subplot"
+    /// is the use; for per-element or per-geom effects prefer the theme
+    /// element's or [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s
+    /// hook, which does not reorder anything.
+    ///
+    /// Note on ordering: a filtered plot draws as a unit *after* every
+    /// unfiltered plot's phases, rather than interleaved with them —
+    /// the same group semantics ggfx's `as_group` has. Overlapping
+    /// plots should therefore not carry one.
+    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The filter set with [`Self::filter`], if any.
+    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
+        self.filter.as_ref()
     }
 
     /// Whether geoms are clipped to the projection's outline.
@@ -1233,16 +1257,11 @@ impl Plot {
         dpi: f64,
         theme: &crate::plot::theme::Theme,
     ) {
-        match self.mutator_handle() {
-            Some((MutatorScope::Geoms, m)) => with_mutated(&m, scene, dpi, |s| {
-                self.draw_geoms_scoped(s, layout, registry, dpi, theme)
-            }),
-            // `Everything` wraps at the caller — the orchestrator
-            // interleaves passes across plots, so it wraps each call
-            // site, and `draw_into` / `draw_panel_into` wrap their
-            // whole run.
-            _ => self.draw_geoms_scoped(scene, layout, registry, dpi, theme),
-        }
+        // A plot-level mutator wraps at the caller — the orchestrator
+        // interleaves passes across plots, so it wraps each call
+        // site, and `draw_into` / `draw_panel_into` wrap their
+        // whole run. Per-geom mutators wrap inside, at the geom.
+        self.draw_geoms_scoped(scene, layout, registry, dpi, theme)
     }
 
     fn draw_geoms_scoped(
@@ -1322,17 +1341,73 @@ impl Plot {
                 path,
             );
         }
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         for (id, geom) in self.geoms.iter() {
             scene.push_pick_scope(&crate::plot::pick::geom_scope(*id));
-            if let Some(mutator) = self.geom_mutators.get_mut(id) {
-                let mut wrapped = crate::scene::mutate::MutatedScene::new(
-                    &mut *scene,
-                    &mut **mutator,
-                    dpi / 72.0,
+            // A geom-level mutator rewrites the geom's ops; it nests
+            // inside the geom's filter layer when both are set, so the
+            // filter post-processes the mutated geometry.
+            let mut draw_geom = |scene: &mut dyn SceneBuilder| match self.geom_mutators.get_mut(id)
+            {
+                Some(mutator) => {
+                    let mut wrapped = crate::scene::mutate::MutatedScene::new(
+                        &mut *scene,
+                        &mut **mutator,
+                        dpi / 72.0,
+                    );
+                    geom.draw(&mut wrapped, &ctx);
+                }
+                None => geom.draw(scene, &ctx),
+            };
+            // A geom-level filter wraps the geom's whole draw in one
+            // filter layer — group semantics, so overlapping marks blend
+            // before the filter runs. The clip is the panel inflated by
+            // the filter's reach, since it bounds the filtered result.
+            let style_filter = geom.state().filter.clone();
+            // An inner glow is not a scene filter — it is composed from
+            // the geom's own recorded silhouette, one layer per geom.
+            if let Some(agalma::filter::Filter::Single(
+                agalma::filter::FilterPrimitive::InnerGlow {
+                    width,
+                    std_dev,
+                    color,
+                },
+            )) = &style_filter
+            {
+                crate::plot::chrome::draw_geom_inner_glow(
+                    scene,
+                    geom.as_ref(),
+                    &ctx,
+                    *width,
+                    *std_dev,
+                    color,
+                    &theme.palette,
+                    anchors,
+                    dpi,
                 );
-                geom.draw(&mut wrapped, &ctx);
-            } else {
-                geom.draw(scene, &ctx);
+                scene.pop_pick_scope();
+                continue;
+            }
+            let filter = style_filter
+                .as_ref()
+                .map(|f| crate::filter::resolve_filter(f, &theme.palette, anchors, dpi));
+            match filter {
+                Some(Ok(resolved)) => {
+                    let clip = crate::geometry::Shape::to_path(
+                        &crate::filter::filter_clip(&resolved, panel),
+                        0.0,
+                    );
+                    scene.push_filter_layer(resolved, crate::geometry::Affine::IDENTITY, &clip);
+                    draw_geom(scene);
+                    scene.pop_layer();
+                }
+                Some(Err(unsupported)) => {
+                    scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                        name: unsupported.kind,
+                    });
+                    draw_geom(scene);
+                }
+                None => draw_geom(scene),
             }
             scene.pop_pick_scope();
         }
@@ -1342,52 +1417,40 @@ impl Plot {
         self.dirty = false;
     }
 
-    /// Route this plot's draw passes through `mutator`, which may
-    /// rewrite any draw call on its way to the backend. `scope` decides
-    /// whether the mutator sees the geoms only or everything the plot
-    /// draws; composition-level chrome is never the plot's. See
-    /// [`crate::plot::mutator`] for the built-in sketch look.
-    pub fn set_scene_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
-        &mut self,
-        scope: MutatorScope,
-        mutator: M,
-    ) {
-        self.mutator = Some((scope, Rc::new(RefCell::new(Box::new(mutator)))));
-    }
-
-    /// [`Self::set_scene_mutator`] in builder form.
-    pub fn with_scene_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
-        mut self,
-        scope: MutatorScope,
-        mutator: M,
-    ) -> Self {
-        self.set_scene_mutator(scope, mutator);
+    /// Route everything this plot draws — patch, chrome, geoms and
+    /// labels — through `mutator`, which may rewrite any draw call on
+    /// its way to the backend. Composition-level chrome is never the
+    /// plot's. The geom-level counterpart is [`Self::geom_mutator`];
+    /// see [`crate::plot::mutator`] for the built-in sketch look.
+    ///
+    /// Mirrors [`Self::filter`]: the two are the plot level of one
+    /// post-processing family, the mutator rewriting ops before
+    /// rasterisation and the filter post-processing the rasterised
+    /// result. A plot carrying both runs its mutator *inside* its
+    /// filter layer, so the filter post-processes the mutated geometry.
+    pub fn mutator<M: crate::scene::mutate::SceneMutator + 'static>(mut self, mutator: M) -> Self {
+        self.mutator = Some(Rc::new(RefCell::new(Box::new(mutator))));
         self
     }
 
-    /// Remove the mutator set with [`Self::set_scene_mutator`].
-    pub fn clear_scene_mutator(&mut self) {
+    /// Remove the mutator set with [`Self::mutator`].
+    pub fn clear_mutator(&mut self) {
         self.mutator = None;
-    }
-
-    /// The scope of this plot's mutator, when one is set.
-    pub fn mutator_scope(&self) -> Option<MutatorScope> {
-        self.mutator.as_ref().map(|(scope, _)| *scope)
     }
 
     /// This plot's mutator behind its shared handle, for the draw
     /// passes that wrap the scene with it. Cloning the `Rc` is what
     /// lets a `&mut self` pass borrow the mutator without holding a
     /// borrow on `self` across the call.
-    pub(crate) fn mutator_handle(&self) -> Option<(MutatorScope, SharedMutator)> {
+    pub(crate) fn mutator_handle(&self) -> Option<SharedMutator> {
         self.mutator.clone()
     }
 
     /// Route one geom's draw calls through `mutator`, nested inside any
-    /// plot-level mutator — the slot per-geom effects (a drop shadow on
-    /// one mark layer, say) plug into. Returns `false` when `id` names
+    /// plot-level mutator — the geom level of the attachment ladder,
+    /// where per-geom effects plug in. Returns `false` when `id` names
     /// no geom on this plot.
-    pub fn set_geom_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
+    pub fn geom_mutator<M: crate::scene::mutate::SceneMutator + 'static>(
         &mut self,
         id: GeomId,
         mutator: M,
@@ -1399,7 +1462,7 @@ impl Plot {
         true
     }
 
-    /// Remove the mutator set on `id` by [`Self::set_geom_mutator`].
+    /// Remove the mutator set on `id` by [`Self::geom_mutator`].
     /// Returns `false` when the geom had none.
     pub fn clear_geom_mutator(&mut self, id: GeomId) -> bool {
         self.geom_mutators.remove(&id).is_some()
@@ -1420,7 +1483,7 @@ impl Plot {
         theme: &crate::plot::theme::Theme,
     ) {
         match self.mutator_handle() {
-            Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| {
+            Some(m) => with_mutated(&m, scene, dpi, |s| {
                 self.draw_panel_chrome_into(s, layout, registry, dpi, theme);
                 self.draw_geoms_into(s, layout, registry, dpi, theme);
             }),
@@ -1449,7 +1512,7 @@ impl Plot {
         theme: &crate::plot::theme::Theme,
     ) {
         match self.mutator_handle() {
-            Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| {
+            Some(m) => with_mutated(&m, scene, dpi, |s| {
                 self.draw_phases(s, layout, registry, dpi, theme)
             }),
             _ => self.draw_phases(scene, layout, registry, dpi, theme),

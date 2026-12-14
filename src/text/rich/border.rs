@@ -19,6 +19,51 @@ pub(crate) fn emit_block_paint(
     outer: Affine,
     dpi: f64,
     pick_id: PickId,
+    palette: &agalma::palette::Palette,
+) {
+    let Some(filter) = paint.filter.as_ref() else {
+        emit_block_paint_plain(scene, paint, offsets, outer, dpi, pick_id);
+        return;
+    };
+    // The box's filter wraps background and border in one layer, its
+    // clip inflated by the filter's reach — a drop shadow under a
+    // code block is this path's canonical caller. An unrenderable
+    // effect degrades to the plain box with a warning, as everywhere.
+    let resolved = match crate::filter::resolve_filter(
+        filter,
+        palette,
+        agalma::length::LengthAnchors::DEFAULT,
+        dpi,
+    ) {
+        Ok(filter) => filter,
+        Err(unsupported) => {
+            scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                name: unsupported.kind,
+            });
+            emit_block_paint_plain(scene, paint, offsets, outer, dpi, pick_id);
+            return;
+        }
+    };
+    let clip_rect = crate::geometry::Rect::new(
+        paint.outer_rect.x0 - offsets.ref_x as f64,
+        paint.outer_rect.y0 - offsets.ref_y as f64,
+        paint.outer_rect.x1 - offsets.ref_x as f64,
+        paint.outer_rect.y1 - offsets.ref_y as f64,
+    );
+    let clip = crate::filter::filter_clip(&resolved, clip_rect);
+    let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+    scene.push_filter_layer(resolved, outer, &clip);
+    emit_block_paint_plain(scene, paint, offsets, outer, dpi, pick_id);
+    scene.pop_layer();
+}
+
+fn emit_block_paint_plain(
+    scene: &mut dyn SceneBuilder,
+    paint: &BlockPaint,
+    offsets: super::anchor::AnchorOffsets,
+    outer: Affine,
+    dpi: f64,
+    pick_id: PickId,
 ) {
     let rect = crate::geometry::Rect::new(
         paint.outer_rect.x0 - offsets.ref_x as f64,

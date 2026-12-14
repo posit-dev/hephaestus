@@ -1544,3 +1544,181 @@ fn a_skip_opts_out_of_hit_testing_only_outside_a_target_scope() {
     let svg = encode_svg(&after);
     assert!(svg.contains("pointer-events=\"none\""), "{svg}");
 }
+
+// ─── Filter layers ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_blur_layer_emits_a_native_filter_def() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Blur { std_dev: 4.0 },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    assert!(
+        s.warnings().is_empty(),
+        "native emission needs no degradation: {:?}",
+        s.warnings()
+    );
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(
+        out.contains("<feGaussianBlur stdDeviation=\"4\"/>"),
+        "{out}"
+    );
+    assert!(out.contains("filter=\"url(#"), "{out}");
+    // The filter region is the clip's bounds, in user units — what
+    // keeps SVG's default band from cropping the blur.
+    assert!(out.contains("filterUnits=\"userSpaceOnUse\""), "{out}");
+}
+
+#[test]
+fn a_drop_shadow_layer_emits_fe_drop_shadow() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadow {
+            dx: 6.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(
+        out.contains("dx=\"6\" dy=\"4\" stdDeviation=\"2\" flood-color=\"#000000\""),
+        "{out}"
+    );
+}
+
+#[test]
+fn identical_filters_share_one_def() {
+    let mut s = scene();
+    for _ in 0..2 {
+        s.push_filter_layer(
+            hephaestus::Filter::Blur { std_dev: 4.0 },
+            Affine::IDENTITY,
+            &rect_path(Rect::new(0.0, 0.0, W, H)),
+        );
+        s.fill(
+            FillRule::NonZero,
+            Affine::IDENTITY,
+            &black(),
+            None,
+            &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+            PickId::Skip,
+        );
+        s.pop_layer();
+    }
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert_eq!(
+        out.matches("<feGaussianBlur").count(),
+        1,
+        "two identical filters intern one def: {out}"
+    );
+}
+
+#[test]
+fn an_offset_layer_emits_fe_offset() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Offset { dx: 5.0, dy: 7.0 },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("<feOffset dx=\"5\" dy=\"7\"/>"), "{out}");
+}
+
+#[test]
+fn a_flood_layer_emits_fe_flood() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::Flood {
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("<feFlood flood-color=\"#000000\"/>"), "{out}");
+}
+
+#[test]
+fn a_shadow_only_layer_composes_blur_offset_flood_and_composite() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadowOnly {
+            dx: 6.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    let out = encode_svg(&s);
+    assert_well_formed(&out);
+    assert!(out.contains("in=\"SourceAlpha\""), "{out}");
+    assert!(
+        out.contains("<feOffset in=\"b\" dx=\"6\" dy=\"4\""),
+        "{out}"
+    );
+    assert!(out.contains("<feFlood flood-color=\"#000000\""), "{out}");
+    assert!(
+        out.contains("<feComposite in=\"f\" in2=\"o\" operator=\"in\"/>"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("feDropShadow"),
+        "shadow-only must not draw the source's shadow element: {out}"
+    );
+}

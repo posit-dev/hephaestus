@@ -11,7 +11,7 @@ use hephaestus::composition::{beside, Patch};
 use hephaestus::geometry::{Affine, Point, Size};
 use hephaestus::path::{FillRule, Path, PathEl};
 use hephaestus::pick::{PickId, PickIndexScene};
-use hephaestus::plot::mutator::{MutatorScope, Sketch, SketchFill};
+use hephaestus::plot::mutator::{Sketch, SketchFill};
 use hephaestus::plot::scale::AxisSide;
 use hephaestus::plot::{scale, Axis, AxisPlacement, LineGeom, Plot, PlotComposition};
 use hephaestus::scene::mutate::{MutatedScene, SceneMutator};
@@ -383,7 +383,7 @@ fn stroke_count(ops: &[Op]) -> usize {
 
 /// A two-plot composition, both plots drawing one stroked line. `a` gets
 /// the mutators the test asks for; `b` stays plain.
-fn fixture(scope: Option<MutatorScope>, geom_mutator: bool) -> Vec<Op> {
+fn fixture(plot_mutator: bool, geom_mutator: bool) -> Vec<Op> {
     let c = beside(Patch::new("a"), Patch::new("b"));
     let xs = vec![0.0_f64, 3.0, 6.0, 10.0];
     let ys = vec![1.0_f64, 8.0, 2.0, 9.0];
@@ -401,11 +401,11 @@ fn fixture(scope: Option<MutatorScope>, geom_mutator: bool) -> Vec<Op> {
             .build(),
     );
     a.add_axis(Axis::rail("sx", AxisPlacement::Cartesian(AxisSide::Bottom)));
-    if let Some(scope) = scope {
-        a.set_scene_mutator(scope, Sketch::new().with_seed(1));
+    if plot_mutator {
+        a = a.mutator(Sketch::new().with_seed(1));
     }
     if geom_mutator {
-        assert!(a.set_geom_mutator(line, Sketch::new().with_seed(1)));
+        assert!(a.geom_mutator(line, Sketch::new().with_seed(1)));
     }
 
     let mut b = Plot::new(&c, "b").bind("x", "sx").bind("y", "sy");
@@ -430,30 +430,26 @@ fn fixture(scope: Option<MutatorScope>, geom_mutator: bool) -> Vec<Op> {
 
 #[test]
 fn mutation_is_a_per_plot_switch() {
-    let base = stroke_count(&fixture(None, false));
-    let geoms = stroke_count(&fixture(Some(MutatorScope::Geoms), false));
-    let everything = stroke_count(&fixture(Some(MutatorScope::Everything), false));
+    let base = stroke_count(&fixture(false, false));
+    let geoms = stroke_count(&fixture(false, true));
+    let everything = stroke_count(&fixture(true, false));
 
-    assert!(geoms > base, "a sketched plot doubles its line strokes");
+    assert!(geoms > base, "a sketched geom doubles its line strokes");
     assert!(
         everything > geoms,
-        "whole-plot scope also sketches axes, grids and the panel"
+        "a whole-plot mutator also sketches axes, grids and the panel"
     );
 
     // Deterministic through the full pipeline.
-    assert_eq!(
-        fixture(Some(MutatorScope::Everything), false),
-        fixture(Some(MutatorScope::Everything), false),
-    );
+    assert_eq!(fixture(true, false), fixture(true, false));
 }
 
 #[test]
-fn a_geom_mutator_matches_plot_scope_when_it_covers_every_geom() {
-    // Plot `a` carries one geom, so sketching the geom and sketching the
-    // plot's geoms produce the same scene, op for op — the per-geom slot
-    // is what differs (it can address one geom among several).
-    assert_eq!(
-        fixture(Some(MutatorScope::Geoms), false),
-        fixture(None, true),
-    );
+fn a_geom_mutator_leaves_the_plot_chrome_alone() {
+    // Plot `a` carries one geom, so sketching the geom touches exactly
+    // the marks: the axes, grid and panel draw plain.
+    let ops = fixture(false, true);
+    let mutated = stroke_count(&ops);
+    assert!(mutated > stroke_count(&fixture(false, false)));
+    assert!(mutated < stroke_count(&fixture(true, false)));
 }

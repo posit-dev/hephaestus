@@ -33,13 +33,12 @@ use crate::geometry::Size;
 use crate::layout::{Inset, Track};
 use crate::scene::SceneBuilder;
 
-use super::mutator::MutatorScope;
 use super::plot::with_mutated;
 
 /// Run one plot's draw pass, routing through the plot's scene mutator
-/// when its scope is [`MutatorScope::Everything`]. The orchestrator
-/// interleaves passes across plots, so the whole-plot wrap happens per
-/// call site rather than around a contiguous span.
+/// when it has one. The orchestrator interleaves passes across plots,
+/// so the whole-plot wrap happens per call site rather than around a
+/// contiguous span.
 fn draw_plot_phase(
     plot: &Plot,
     scene: &mut dyn SceneBuilder,
@@ -47,7 +46,7 @@ fn draw_plot_phase(
     f: impl FnOnce(&Plot, &mut dyn SceneBuilder),
 ) {
     match plot.mutator_handle() {
-        Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
         _ => f(plot, scene),
     }
 }
@@ -60,7 +59,7 @@ fn draw_plot_phase_mut(
     f: impl FnOnce(&mut Plot, &mut dyn SceneBuilder),
 ) {
     match plot.mutator_handle() {
-        Some((MutatorScope::Everything, m)) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
         _ => f(plot, scene),
     }
 }
@@ -917,6 +916,13 @@ pub struct PlotComposition {
     last_layout: Option<CompositionLayout>,
     last_size: Option<Size>,
     last_dpi: Option<f64>,
+    /// Filter effect over the whole figure, applied as one layer around
+    /// the entire draw. Set with [`Self::filter`].
+    filter: Option<agalma::filter::Filter>,
+    /// Scene mutator wrapping the whole figure's draw — every phase of
+    /// every plot, table and piece of composition chrome. Set with
+    /// [`Self::mutator`].
+    mutator: Option<super::plot::SharedMutator>,
 }
 
 impl PlotComposition {
@@ -950,6 +956,8 @@ impl PlotComposition {
             last_layout: None,
             last_size: None,
             last_dpi: None,
+            filter: None,
+            mutator: None,
         }
     }
 
@@ -998,6 +1006,8 @@ impl PlotComposition {
             last_layout: None,
             last_size: None,
             last_dpi: None,
+            filter: None,
+            mutator: None,
         }
     }
 
@@ -1733,6 +1743,37 @@ impl PlotComposition {
         self.last_layout = None;
     }
 
+    /// Apply a filter to the whole figure — every patch, table and
+    /// piece of chrome as one image. "Blur / dim the entire figure" is
+    /// the use; for a single subplot prefer [`Plot::filter`], and for
+    /// an element or geom the theme element's or
+    /// [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s hook.
+    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The filter set with [`Self::filter`], if any.
+    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
+        self.filter.as_ref()
+    }
+
+    /// Route the whole figure's draw — every phase of every plot, table
+    /// and piece of composition chrome — through `mutator`, which may
+    /// rewrite any draw call on its way to the backend. The
+    /// composition level of the attachment ladder
+    /// [`Plot::mutator`](crate::plot::Plot::mutator) describes; the two
+    /// nest, a plot's mutator seeing only its own passes.
+    pub fn mutator<M: crate::scene::mutate::SceneMutator + 'static>(mut self, mutator: M) -> Self {
+        self.mutator = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(mutator))));
+        self
+    }
+
+    /// Remove the mutator set with [`Self::mutator`].
+    pub fn clear_mutator(&mut self) {
+        self.mutator = None;
+    }
+
     /// Render every attached plot into `scene` at the given `size` / dpi.
     /// Re-solves the layout when needed; reuses the cached solve
     /// otherwise.
@@ -1761,6 +1802,18 @@ impl PlotComposition {
     /// channel with no output range and no usable default sequence in
     /// the theme fails the render rather than silently dropping rows.
     pub fn render(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
+        // A composition-level mutator wraps the whole render, so it
+        // sees every op the figure issues — including the layer
+        // boundaries a figure filter pushes, which it forwards like
+        // any other op.
+        let mutator = self.mutator.clone();
+        match mutator {
+            Some(m) => with_mutated(&m, scene, dpi, |s| self.render_inner(s, size, dpi)),
+            None => self.render_inner(scene, size, dpi),
+        }
+    }
+
+    fn render_inner(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
         // The registry every phase sees: theme defaults materialized
         // onto bound, range-less scales. Computed once per render so
         // geoms, legends and tables agree.
@@ -1799,6 +1852,35 @@ impl PlotComposition {
             .last_layout
             .as_ref()
             .expect("layout must be cached by this point");
+
+        // A composition-level filter wraps the whole figure as one
+        // layer: resolve against the shared theme and push it around
+        // every draw phase. The clip is the frame inflated by the
+        // filter's reach, since the clip bounds the filtered result.
+        let figure_filter = self.filter.as_ref().map(|f| {
+            crate::filter::resolve_filter(
+                f,
+                &self.theme.palette,
+                crate::plot::theme::LengthAnchors::from_theme(&self.theme),
+                dpi,
+            )
+        });
+        match figure_filter {
+            Some(Ok(filter)) => {
+                let frame = crate::geometry::Rect::new(0.0, 0.0, size.width, size.height);
+                let clip = crate::geometry::Shape::to_path(
+                    &crate::filter::filter_clip(&filter, frame),
+                    0.0,
+                );
+                scene.push_filter_layer(filter, crate::geometry::Affine::IDENTITY, &clip);
+            }
+            Some(Err(unsupported)) => {
+                scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                    name: unsupported.kind,
+                });
+            }
+            None => {}
+        }
 
         // Phase 0: composition backgrounds. Behind everything else,
         // painted outer-first — the template walk is depth-first — so
@@ -1844,6 +1926,9 @@ impl PlotComposition {
         scene.push_pick_scope(&crate::plot::pick::composition_scope(&self.root_id));
 
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             draw_plot_phase(plot, scene, dpi, |p, s| {
                 p.draw_patch_background_into(s, layout, effective, dpi)
             });
@@ -1855,6 +1940,9 @@ impl PlotComposition {
         // into a neighbouring panel don't get overpainted by that
         // neighbour's panel chrome in a later step.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             draw_plot_phase(plot, scene, dpi, |p, s| {
                 p.draw_panel_chrome_into(s, layout, registry, dpi, effective)
             });
@@ -1864,6 +1952,9 @@ impl PlotComposition {
         // are meant to cross the panel boundary, so the outline, axes
         // and strips go underneath and the mark stays continuous.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             if !plot.is_clipped() {
                 draw_plot_phase(plot, scene, dpi, |p, s| {
                     p.draw_frame_into(s, layout, registry, dpi, effective)
@@ -1889,6 +1980,9 @@ impl PlotComposition {
             for plot in list.iter_mut() {
                 let effective = &plot_themes[theme_idx];
                 theme_idx += 1;
+                if plot.filter_ref().is_some() {
+                    continue;
+                }
                 draw_plot_phase_mut(plot, scene, dpi, |p, s| {
                     p.draw_geoms_into(s, layout, registry, dpi, effective)
                 });
@@ -1900,6 +1994,9 @@ impl PlotComposition {
         // is stroked over it — otherwise the cut edge sits half across
         // the line that produced it.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             if plot.is_clipped() {
                 draw_plot_phase(plot, scene, dpi, |p, s| {
                     p.draw_frame_into(s, layout, registry, dpi, effective)
@@ -1925,9 +2022,55 @@ impl PlotComposition {
         // Phase 6: every plot's labels — legends, title / subtitle /
         // caption, axis titles. Over the data, always.
         for (plot, effective) in self.plots_in_order().zip(&plot_themes) {
+            if plot.filter_ref().is_some() {
+                continue;
+            }
             draw_plot_phase(plot, scene, dpi, |p, s| {
                 p.draw_labels_into(s, layout, registry, dpi, effective)
             });
+        }
+
+        // Phase 6f: filtered plots, drawn as units. Every earlier phase
+        // skipped them (a plot filter post-processes the plot as one
+        // image, which the interleaved phases cannot express), so each
+        // one now runs its whole `draw_into` inside its filter layer.
+        // The clip is the patch's background rect inflated by the
+        // filter's reach, since the clip bounds the filtered result.
+        let mut theme_idx = 0usize;
+        for id in &self.plot_order {
+            let Some(list) = self.plots.get_mut(id) else {
+                continue;
+            };
+            for plot in list.iter_mut() {
+                let effective = &plot_themes[theme_idx];
+                theme_idx += 1;
+                let Some(style_filter) = plot.filter_ref().cloned() else {
+                    continue;
+                };
+                let anchors = crate::plot::theme::LengthAnchors::from_theme(effective);
+                let resolved =
+                    crate::filter::resolve_filter(&style_filter, &effective.palette, anchors, dpi);
+                let Some(patch_rect) =
+                    layout.get(plot.patch_id(), crate::composition::Slot::Background)
+                else {
+                    continue;
+                };
+                match resolved {
+                    Ok(filter) => {
+                        let clip = crate::filter::filter_clip(&filter, patch_rect);
+                        let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+                        scene.push_filter_layer(filter, crate::geometry::Affine::IDENTITY, &clip);
+                        plot.draw_into(scene, layout, registry, dpi, effective);
+                        scene.pop_layer();
+                    }
+                    Err(unsupported) => {
+                        scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                            name: unsupported.kind,
+                        });
+                        plot.draw_into(scene, layout, registry, dpi, effective);
+                    }
+                }
+            }
         }
         scene.pop_pick_scope();
 
@@ -1958,6 +2101,10 @@ impl PlotComposition {
                 effective.as_ref().unwrap_or(&self.theme),
             );
             scene.pop_pick_scope();
+        }
+
+        if matches!(figure_filter, Some(Ok(_))) {
+            scene.pop_layer();
         }
 
         // Clear dirty bits after a successful render.

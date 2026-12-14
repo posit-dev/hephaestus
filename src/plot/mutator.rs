@@ -1,27 +1,18 @@
-//! Scene mutation at the plot layer: per-plot and per-geom switches over
-//! the low-level [`SceneMutator`] hook.
+//! Scene mutation at the plot layer: per-plot, per-geom and
+//! per-composition switches over the low-level [`SceneMutator`] hook.
 //!
-//! A plot attaches a mutator with [`Plot::set_scene_mutator`] — or a geom
-//! with [`Plot::set_geom_mutator`] — and every draw pass routes that part
-//! of the scene through it. Composition-level chrome (figure titles,
-//! shared legends) and other plots in the composition are unaffected.
-//!
-//! [`Plot::set_scene_mutator`]: crate::plot::Plot::set_scene_mutator
-//! [`Plot::set_geom_mutator`]: crate::plot::Plot::set_geom_mutator
+//! The attachment levels mirror the filter API's
+//! ([`Plot::filter`](crate::plot::Plot::filter) and friends): a plot
+//! attaches a mutator with [`Plot::mutator`](crate::plot::Plot::mutator)
+//! — or a geom with
+//! [`Plot::geom_mutator`](crate::plot::Plot::geom_mutator), a whole
+//! figure with
+//! [`PlotComposition::mutator`](crate::plot::PlotComposition::mutator) —
+//! and every draw pass routes that part of the scene through it.
+//! Composition-level chrome and other plots are unaffected by a plot's
+//! mutator. Where a mutator and a filter attach at the same level, the
+//! mutator wraps inside the filter layer, so the filter post-processes
+//! the mutated geometry.
 
 pub use crate::scene::mutate::{MutatedScene, SceneMutator};
 pub use crate::scene::sketch::{Sketch, SketchFill};
-
-/// How much of a plot's drawing its scene mutator sees.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MutatorScope {
-    /// Geom marks only; axes, grids, panel and labels stay untouched.
-    /// Text inside geoms still passes through unchanged — that is the
-    /// mutator's choice, not the scope's.
-    #[default]
-    Geoms,
-    /// Everything the plot draws: patch background, panel chrome, frame,
-    /// geoms and labels. Composition-level chrome is not the plot's and
-    /// is never affected.
-    Everything,
-}

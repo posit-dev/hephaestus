@@ -40,10 +40,15 @@ cargo clippy --all-features --all-targets -- -D warnings # treat warnings as err
 cargo fmt                                                # rustfmt; always run before declaring a task done
 
 cargo run --example hello                                # renders examples/hello.png — visual sanity check
+cargo run --example filters --no-default-features --features vello-hybrid,png  # filter layers: drop shadows + blur
+cargo run --example deemphasis --no-default-features --features vello-hybrid,png  # geom-level blur as de-emphasis
+cargo run --example filter_levels --no-default-features --features vello-hybrid,png  # plot vs geom vs no filter, side by side
+cargo run --example glow --no-default-features --features vello-hybrid,png  # a zero-offset DropShadowOnly halo as emphasis
+cargo run --example inner_glow_bars --no-default-features --features vello-hybrid,png  # inner glow on geom marks: chiseled bars
 cargo run --example svg_export --features svg            # one plot as both SVG and PNG, for side-by-side review
 cargo run --example table --features svg                 # a table beside a plot, as both SVG and PNG
 cargo run --example pdf_export --features pdf,vello,png  # the same plot as both PDF and PNG
-cargo run --example markdown_measure --features svg      # markdown table with a rowspanned cell, sized to content
+cargo run --example markdown_measure --features svg,vello-hybrid,png  # markdown table with a rowspanned cell, sized to content; plus a filtered variant as SVG and PNG
 cargo run --example theme_gallery                        # every built-in theme against one plot-plus-table composition
 cargo run --example table_anatomy                        # an anatomy-chrome table beside a fully-chromed plot, at natural size
 cargo run --example sketch                               # a plain plot beside its sketched twin, through the scene mutator
@@ -139,7 +144,7 @@ The core types and traits compile with `--no-default-features` (no wgpu pulled i
 The following belong in higher layers or other crates and should not land here:
 
 - **Animation runtime** — picking reports hits (see `src/AGENTS.md`) and the `window` feature delivers them to an event handler, but tweening states and animation scheduling live in the host.
-- **Filter effects** — blur, drop shadow, etc. Outside the Vello-∩-Blend2D intersection that governs the scene API.
+- **Filter effects beyond the `filter.rs` set** — filter graphs, color matrices, turbulence, etc. `SceneBuilder::push_filter_layer` covers blur and drop shadow only, and only the sparse-strips backend renders them (other backends degrade to an unfiltered layer). Anything richer lives in the host.
 - **Font selection / loading at the `SceneBuilder` level** — the scene API consumes already-positioned glyphs. Shaping and font discovery live in the `text` module (parley-backed); a host that wants its own shaper can replace it behind the `TextRun` / `draw_text` surface.
 
 The `plot/` module is in-scope: it is the high-level layer inside this crate that builds on the low-level surface. Out-of-scope means "not in this crate", not "not in this layer".
@@ -208,6 +213,7 @@ See `crates/hephaestus-wasm/AGENTS.md` for the npm side in detail.
 
 ## Where to look next
 
+- **`docs/filters.md`** — filter effects end to end: the three levels (vocabulary, conversion, scene enum), the per-backend support matrix, and the rules for adding primitives.
 - **`src/backend/svg/AGENTS.md`** — the vector backend: why text is `textLength` rather than per-glyph positions, and what degrades.
 - **`src/backend/pdf/AGENTS.md`** — the fixed vector backend: why the embedded font is synthesized rather than sliced, the pattern-matrix trap, and why this is the first backend that draws a mesh correctly.
 - **`src/AGENTS.md`** — code architecture: API levels, two-trait split, intersection-of-backends rule, picking model, module map.

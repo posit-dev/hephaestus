@@ -15,7 +15,7 @@ Four stages, each consuming the previous stage's output and nothing else. The fi
 
 The style vocabulary the cascade resolves lives in `agalma` alongside the theme tree — `rich::length`'s four-way `LengthSpec` model, `rich::style`'s `StyleDelta` / `ResolvedStyle`, `rich::sheet`'s `RichTextStyleSheet`, and `css::css_color` — re-exported here as `rich::length` / `rich::style` / `rich::sheet` and flat `css_color`.
 
-Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `block.rs` (block paints), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
+Supporting files: `image.rs` (image tags — resolution, box sizing, the placeholder), `block.rs` (block paints; a `StyleDelta::filter` on the block wraps the box's background and border in one filter layer — glyphs stay outside, so a code block's drop shadow is the box's, not a shadow per glyph), `anchor.rs` (`RichAnchor` positioning), `cache.rs` (`RichShapeCache`), `flat.rs` (flattening, below), `tests.rs` (shape / wrap / draw tests).
 
 ## Flattening: what survives leaving the box
 

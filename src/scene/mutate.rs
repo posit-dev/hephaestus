@@ -7,8 +7,18 @@
 //! before it reaches the wrapped scene. A mutator may rewrite arguments,
 //! drop an op, or emit more ops than it received — the sketch mutator in
 //! [`crate::scene::sketch`] duplicates every stroke, which is where the
-//! hand-drawn look comes from. The same slot serves drop shadows,
-//! recolouring, filtering, or instrumentation.
+//! hand-drawn look comes from. The same slot serves recolouring,
+//! path effects, or instrumentation.
+//!
+//! Post-processing happens at two points, and the two APIs are one
+//! family: a mutator rewrites what gets drawn *before* rasterisation
+//! (geometry and paint, identical on every backend, vector output
+//! included); a filter layer ([`SceneBuilder::push_filter_layer`])
+//! post-processes what was drawn *after* rasterisation, which needs a
+//! backend that can execute it. A mutator cannot blur; a filter cannot
+//! jitter a path. Where both attach at the same level — a plot, say —
+//! the mutator wraps *inside* the filter layer, so the filter
+//! post-processes the mutated geometry.
 //!
 //! The wrapped scene is usually a [`PickIndexScene`](crate::pick::PickIndexScene),
 //! so a mutator's rewritten geometry is what the hit index records —
@@ -105,6 +115,23 @@ pub trait SceneMutator {
         pick_id: PickId,
     ) {
         sink.draw_mesh(mesh, transform, pick_id);
+    }
+
+    /// Rewrite or forward a [`SceneBuilder::push_filter_layer`] call.
+    /// The filter is raster post-processing a mutator cannot reproduce,
+    /// so the useful rewrites are swapping in a different filter or
+    /// degrading deliberately — forwarding the contents as a plain
+    /// [`Self::push_layer`] — rather than imitating the effect. A
+    /// mutator that forwards this must forward the matching
+    /// [`Self::pop_layer`].
+    fn push_filter_layer(
+        &mut self,
+        sink: &mut dyn SceneBuilder,
+        filter: crate::filter::Filter,
+        transform: Affine,
+        clip: &Path,
+    ) {
+        sink.push_filter_layer(filter, transform, clip);
     }
 
     /// Rewrite or forward a [`SceneBuilder::push_layer`] call. A mutator
@@ -238,6 +265,11 @@ impl SceneBuilder for MutatedScene<'_> {
             .push_layer(self.sink, blend, alpha, transform, clip);
     }
 
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        self.mutator
+            .push_filter_layer(self.sink, filter, transform, clip);
+    }
+
     fn pop_layer(&mut self) {
         self.mutator.pop_layer(self.sink);
     }
@@ -248,5 +280,12 @@ impl SceneBuilder for MutatedScene<'_> {
 
     fn pop_pick_scope(&mut self) {
         self.mutator.pop_pick_scope(self.sink);
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        // A mutator rewrites draw calls, not the backend's capability
+        // reports — a degradation the sink announces belongs to the
+        // caller's warning channel exactly as if no mutator sat between.
+        self.sink.warn(warning);
     }
 }

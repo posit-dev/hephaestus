@@ -197,7 +197,7 @@ zygos = "0.5.1"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2"
+agalma = "0.2.1"
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -311,7 +311,7 @@ required-features = ["svg", "vello", "png"]
 # reproducer kept as a visual check.
 [[example]]
 name = "markdown_measure"
-required-features = ["svg"]
+required-features = ["svg", "vello-hybrid", "png"]
 
 # The same shape as `svg_export`, and for the same reason: the PDF and
 # the PNG come from one composition so the pair can be compared.
@@ -370,6 +370,36 @@ required-features = ["vello", "png"]
 
 [[example]]
 name = "hello_hybrid"
+required-features = ["vello-hybrid", "png"]
+
+# Filter layers (blur, drop shadow) — only the sparse-strips backend
+# renders the effects; other backends degrade to the unfiltered scene.
+[[example]]
+name = "filters"
+required-features = ["vello-hybrid", "png"]
+
+# Blur as de-emphasis: a blurred context geom behind a crisp focus
+# series, through the plot API.
+[[example]]
+name = "deemphasis"
+required-features = ["vello-hybrid", "png"]
+
+# The three filter levels side by side: whole-plot blur, geom-level
+# blur, and no filter.
+[[example]]
+name = "filter_levels"
+required-features = ["vello-hybrid", "png"]
+
+# A glow as emphasis: a zero-offset DropShadowOnly halo under the
+# focus series.
+[[example]]
+name = "glow"
+required-features = ["vello-hybrid", "png"]
+
+# Inner glow on geom marks: chiseled bars, one filter layer for the
+# whole geom.
+[[example]]
+name = "inner_glow_bars"
 required-features = ["vello-hybrid", "png"]
 
 [[example]]

@@ -69,3 +69,4 @@ wasm-opt = [
     "--enable-mutable-globals",
     "--enable-multivalue",
 ]
+

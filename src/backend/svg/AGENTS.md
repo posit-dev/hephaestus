@@ -63,7 +63,7 @@ Each is reported through `SvgScene::warnings()`, deduplicated by variant, and ea
 
 ### Why `Compose` is not expressible, which is *not* "filters are out of scope"
 
-`src/AGENTS.md` puts filter effects outside the **authoring surface**. That says nothing about what this emitter may use internally — `<filter>` is entirely available here, the same way the vello backend is free to use compute shaders nobody authors against.
+`push_filter_layer` *is* in the authoring surface, and this backend emits it natively: a `<filter>` def (`feGaussianBlur` / `feDropShadow`, interned and deduped like any other def) plus a `<g filter="url(#…)">` for the layer's contents. The def's `x`/`y`/`width`/`height` is the layer clip's bounds with `filterUnits="userSpaceOnUse"` — the clip arrives already inflated for the filter's reach, which is what keeps SVG's default -10%..120% region band from cropping a blur. What follows is about *compositing*, a different thing that SVG genuinely cannot do.
 
 The actual blocker is narrower: **an SVG filter cannot see its backdrop.** `feComposite` and `feBlend` combine two *filter inputs*, and `push_layer` needs to composite against what was already painted beneath. SVG 1.1 specified `BackgroundImage` / `BackgroundAlpha` for exactly this, no implementation ever shipped them, and Filter Effects 1 removed them.
 

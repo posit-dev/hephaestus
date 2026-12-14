@@ -1803,3 +1803,261 @@ fn an_unset_color_flips_with_a_dark_block_background() {
         "paper inside the dark div, ink outside it"
     );
 }
+
+#[test]
+fn a_filtered_block_box_wraps_its_paint_in_a_filter_layer() {
+    use crate::filter::Filter;
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "code_block",
+        crate::text::rich::style::StyleDelta {
+            background: Some(agalma::palette::ThemeColor::named("panel")),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(3.0),
+                agalma::pt(3.0),
+                agalma::pt(2.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "then\n\n```\ncargo test --all\n```",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    // 96 dpi: 3pt → 4px, 2pt → 8/3 px.
+    let expected = Filter::DropShadow {
+        dx: 4.0,
+        dy: 4.0,
+        std_dev: 8.0 / 3.0,
+        color: agalma::palette::Palette::default().ink,
+    };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the box's filter layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the filter layer pops");
+    let fill = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::Fill { .. }));
+    assert!(fill, "the box's background draws inside: {:?}", scene.ops);
+    // Glyphs stay outside the box's shadow: a code block's drop
+    // shadow is the box's, not a second shadow per glyph.
+    let glyphs_after = scene.ops[pop..]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs_after, "glyphs draw after the layer: {:?}", scene.ops);
+}
+
+#[test]
+fn an_unfiltered_block_box_paints_plain() {
+    let run = make("```\nlet x = 1;\n```");
+    let scene = draw(&run);
+    assert!(
+        !scene
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+        "no filter layer without a filter: {:?}",
+        scene.ops
+    );
+}
+
+#[test]
+fn a_censored_span_blurs_its_glyphs_in_one_layer() {
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "censored",
+        crate::text::rich::style::StyleDelta {
+            color: Some(agalma::palette::ThemeColor::Accent),
+            filter: Some(agalma::filter::Filter::blur(agalma::pt(1.5))),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "before {.censored secret} after",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let expected = crate::filter::Filter::Blur { std_dev: 2.0 };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the span's blur layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the blur layer pops");
+    let glyphs = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs, "the span's glyphs blur: {:?}", scene.ops);
+}
+
+#[test]
+fn a_glowing_span_draws_halo_and_letters_together() {
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "emph",
+        crate::text::rich::style::StyleDelta {
+            color: Some(agalma::palette::ThemeColor::Accent),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(0.0),
+                agalma::pt(0.0),
+                agalma::pt(1.5),
+                agalma::palette::ThemeColor::Accent,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "a {.emph glowing} word",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let expected = crate::filter::Filter::DropShadow {
+        dx: 0.0,
+        dy: 0.0,
+        std_dev: 2.0,
+        color: palette().accent,
+    };
+    let push = scene
+        .ops
+        .iter()
+        .position(|op| matches!(op, Op::PushFilterLayer { filter, .. } if *filter == expected))
+        .unwrap_or_else(|| panic!("expected the glow layer: {:?}", scene.ops));
+    let pop = scene.ops[push..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| push + i)
+        .expect("the glow layer pops");
+    let glyphs = scene.ops[push..pop]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(glyphs, "halo and letters in one layer: {:?}", scene.ops);
+}
+
+#[test]
+fn a_filter_only_span_without_color_still_fires() {
+    // If span attribution matches on byte range rather than resolved
+    // colour, a span that changes nothing but its filter still gets
+    // its effect — the limitation the old colour heuristic carried.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "censored",
+        crate::text::rich::style::StyleDelta {
+            filter: Some(agalma::filter::Filter::blur(agalma::pt(1.5))),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "before {.censored secret} after",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+    let found = scene.ops.iter().any(|op| {
+        matches!(
+            op,
+            Op::PushFilterLayer {
+                filter: crate::filter::Filter::Blur { .. },
+                ..
+            }
+        )
+    });
+    assert!(found, "filter-only span: {:?}", scene.ops);
+}
+
+#[test]
+fn a_span_with_background_shadows_as_one_object() {
+    // Background and glyphs of a filtered span paint inside the SAME
+    // filter layer, so the shadow is of their composite — not a
+    // shadow for the chip plus a second shadow per glyph.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "chip",
+        crate::text::rich::style::StyleDelta {
+            background: Some(agalma::palette::ThemeColor::named("panel")),
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(2.0),
+                agalma::pt(2.0),
+                agalma::pt(1.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..crate::text::rich::style::StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "a {.chip boxed} span",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let pushes: Vec<usize> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| {
+            matches!(
+                op,
+                Op::PushFilterLayer {
+                    filter: crate::filter::Filter::DropShadow { .. },
+                    ..
+                }
+            )
+            .then_some(i)
+        })
+        .collect();
+    assert_eq!(
+        pushes.len(),
+        1,
+        "one layer for the fragment, not one per part: {:?}",
+        scene.ops
+    );
+    let pop = scene.ops[pushes[0]..]
+        .iter()
+        .position(|op| matches!(op, Op::PopLayer))
+        .map(|i| pushes[0] + i)
+        .expect("the layer pops");
+    let interior = &scene.ops[pushes[0]..pop];
+    assert!(
+        interior.iter().any(|op| matches!(op, Op::Fill { .. })),
+        "the chip's background is inside: {:?}",
+        scene.ops
+    );
+    assert!(
+        interior.iter().any(|op| matches!(op, Op::DrawGlyphs(_))),
+        "the glyphs are inside with it: {:?}",
+        scene.ops
+    );
+}

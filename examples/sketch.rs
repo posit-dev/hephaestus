@@ -1,7 +1,7 @@
 //! The hand-drawn look: one plot rendered plain beside the same plot
-//! routed through the sketch scene mutator with `MutatorScope::Everything`,
-//! so marks, grid, axes and panel all take the hand. The bars use the
-//! hachure fill, the signature rough.js treatment.
+//! routed through the sketch scene mutator (`Plot::mutator`), so marks,
+//! grid, axes and panel all take the hand. The bars use the hachure
+//! fill, the signature rough.js treatment.
 //!
 //! ```sh
 //! cargo run --example sketch
@@ -14,7 +14,7 @@ use hephaestus::composition::{beside, Patch};
 use hephaestus::geometry::Size;
 use hephaestus::image::PngCompression;
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::mutator::{MutatorScope, Sketch, SketchFill};
+use hephaestus::plot::mutator::{Sketch, SketchFill};
 use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, LineGeom, Plot, PlotComposition, RectGeom};
 use hephaestus::scales::chrome::AxisSide;
@@ -73,8 +73,7 @@ fn main() {
             .set("linewidth", 2.0_f64)
             .build(),
     );
-    sketched.set_scene_mutator(
-        MutatorScope::Everything,
+    sketched = sketched.mutator(
         Sketch::new()
             .with_seed(11)
             .with_fill(SketchFill::hachure().connected(true)),
@@ -98,7 +97,7 @@ fn main() {
             scale::discrete(cats.map(hephaestus::plot::Value::from)),
         )
         .add_scale("value", scale::continuous(0.0..=16.0))
-        .title("One switch, one plot: `set_scene_mutator`")
+        .title("One switch, one plot: `Plot::mutator`")
         .with_plot(plain)
         .with_plot(sketched);
 

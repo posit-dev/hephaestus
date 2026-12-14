@@ -368,6 +368,10 @@ pub(crate) struct GeomParts {
     pub(crate) kind: String,
     pub(crate) keys: Option<crate::scales::value::DataColumn>,
     pub(crate) channels: HashMap<String, Channel>,
+    /// The geom-level filter, when the geom carries one. Travels as
+    /// configuration; whether a reader's renderer honors it is a
+    /// rendering question, answered at draw time.
+    pub(crate) filter: Option<agalma::filter::Filter>,
 }
 
 #[cfg(feature = "document-write")]
@@ -377,6 +381,7 @@ impl Encode for GeomParts {
             self.kind.encode(w);
             self.keys.encode(w);
             self.channels.encode(w);
+            self.filter.encode(w);
         });
     }
 }
@@ -384,13 +389,24 @@ impl Encode for GeomParts {
 #[cfg(feature = "document-read")]
 impl Decode for GeomParts {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        super::codec::read_record(r, "GeomParts", |r| {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = (|r: &mut Reader<'_>| {
             Ok(GeomParts {
                 kind: String::decode(r)?,
                 keys: Option::decode(r)?,
                 channels: HashMap::decode(r)?,
+                // A pre-filter record ends here; the tail reads as no
+                // filter, exactly what the older writer meant.
+                filter: if r.pos() < end {
+                    Option::decode(r)?
+                } else {
+                    None
+                },
             })
-        })
+        })(r)?;
+        r.skip_to(end, "GeomParts")?;
+        Ok(out)
     }
 }
 
@@ -404,7 +420,9 @@ impl GeomParts {
                 .ok_or_else(|| DocumentError::UnknownGeom {
                     kind: self.kind.clone(),
                 })?;
-        Ok(factory(self.keys, self.channels))
+        let mut geom = factory(self.keys, self.channels);
+        geom.state_mut().filter = self.filter;
+        Ok(geom)
     }
 }
 
@@ -425,6 +443,7 @@ pub(crate) fn geom_parts(g: &dyn crate::plot::Geom) -> Option<GeomParts> {
             crate::plot::Keys::Positional(_) => None,
         },
         channels: state.channels.clone(),
+        filter: state.filter.clone(),
     })
 }
 
@@ -515,6 +534,8 @@ impl Encode for Plot {
             // validation pass, so skipping it here can't silently drop one.
             let parts: Vec<GeomParts> = self.geoms().filter_map(|(_, g)| geom_parts(g)).collect();
             parts.encode(w);
+
+            self.filter_ref().encode(w);
         });
     }
 }
@@ -535,7 +556,9 @@ pub(crate) fn decode_plot(
     r: &mut Reader<'_>,
     composition: &crate::composition::Composition,
 ) -> Result<Box<Plot>, DocumentError> {
-    super::codec::read_record(r, "Plot", |r| {
+    let len = r.count()?;
+    let end = r.pos() + len;
+    let plot = (|r: &mut Reader<'_>| {
         let patch_id = String::decode(r)?;
         let mut plot = new_plot(composition, &patch_id)?;
 
@@ -607,8 +630,18 @@ pub(crate) fn decode_plot(
             plot.add_boxed_geom(geom);
         }
 
+        // The plot filter trails the geoms; a pre-filter document ends
+        // the record here and reads as unfiltered.
+        if r.pos() < end {
+            if let Some(filter) = Option::<agalma::filter::Filter>::decode(r)? {
+                plot = step(plot, |p| p.filter(filter));
+            }
+        }
+
         Ok(plot)
-    })
+    })(r)?;
+    r.skip_to(end, "Plot")?;
+    Ok(plot)
 }
 
 /// Construct the plot [`decode_plot`] assembles, already on the heap.
