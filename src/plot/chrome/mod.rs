@@ -2,7 +2,7 @@
 //!
 //! Scales are pure value mappers that live in [`crate::scales`]; this
 //! module provides their visual rendering against
-//! [`SceneBuilder`](crate::scene::SceneBuilder).
+//! [`SceneBuilder`].
 
 pub mod axis;
 pub mod legend;
