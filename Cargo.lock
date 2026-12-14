@@ -26,9 +26,9 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "agalma"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37a729c30f0588661953b37bae890c260b6bd43882af9c64dc5af73dd32e66ec"
+checksum = "8fe4cc400dae95d79a5a4949bfe254aa6a2ac7e11359a5b9280ec0a77bdcc845"
 dependencies = [
  "kurbo",
  "serde_yaml",

@@ -104,8 +104,39 @@ pub trait SceneBuilder {
     /// `alpha`. Must be matched by [`Self::pop_layer`].
     fn push_layer(&mut self, blend: BlendMode, alpha: f32, transform: Affine, clip: &Path);
 
+    /// Push a layer whose contents are post-processed by `filter` before
+    /// being composited into the parent layer. `clip` (transformed by
+    /// `transform`) bounds the composited *result*, not just the layer's
+    /// contents — a drop shadow landing outside `clip` is not drawn — so
+    /// the clip needs room for the effect, not merely for the geometry.
+    /// Must be matched by [`Self::pop_layer`].
+    ///
+    /// The default body degrades to an unfiltered layer, which is what a
+    /// backend with no filter support should do: the picture loses the
+    /// effect but keeps the geometry. Backends that filter natively
+    /// override it.
+    fn push_filter_layer(&mut self, filter: crate::filter::Filter, transform: Affine, clip: &Path) {
+        self.warn(SceneWarning::UnsupportedFilter {
+            name: filter.kind(),
+        });
+        self.push_layer(BlendMode::NORMAL, 1.0, transform, clip);
+    }
+
     /// Pop the most recently pushed layer.
     fn pop_layer(&mut self);
+
+    /// Report a non-fatal degradation: the picture was drawn, but not as
+    /// asked. Defaults to a no-op; backends with a warning channel
+    /// override it, so a degradation surfaces the same way everywhere —
+    /// including one produced by a default method body, like an
+    /// unrenderable [`Self::push_filter_layer`].
+    ///
+    /// A recording backend does not record warnings: a warning reflects
+    /// the capability of the backend that *consumes* the draw, which a
+    /// recording cannot know until it is replayed.
+    fn warn(&mut self, warning: SceneWarning) {
+        let _ = warning;
+    }
 
     /// Push a pick scope. Every primitive issued until the matching
     /// [`Self::pop_pick_scope`] inherits it as an ancestor, so the stack at
@@ -126,6 +157,23 @@ pub trait SceneBuilder {
     /// Pop the most recently pushed pick scope. Defaults to a no-op, for the
     /// reason given on [`Self::push_pick_scope`].
     fn pop_pick_scope(&mut self) {}
+}
+
+// ---------- warnings ----------
+
+/// A non-fatal degradation reported through [`SceneBuilder::warn`].
+///
+/// Warnings say the picture was drawn but not as asked; they are never
+/// fatal and never change control flow. A backend collects them for the
+/// caller to inspect after a render or emit.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SceneWarning {
+    /// A filter layer was drawn unfiltered because this backend renders
+    /// no filters. Carries the dropped filter's name.
+    UnsupportedFilter {
+        /// What the filter is called, e.g. `"blur"` or `"turbulence"`.
+        name: &'static str,
+    },
 }
 
 // ---------- glyph types ----------

@@ -19,6 +19,7 @@ pub use zygos::color;
 pub mod composition;
 #[cfg(any(feature = "document-read", feature = "document-write"))]
 pub mod document;
+pub mod filter;
 pub mod geometry;
 #[cfg(any(feature = "png", feature = "jpeg", feature = "tiff", feature = "webp"))]
 pub mod image;
@@ -68,6 +69,7 @@ pub use agalma::style::{HAlign, VAlign};
 pub use blend::{BlendMode, Compose, Mix};
 pub use brush::{Brush, Sampling};
 pub use color::{lerp_color, rgb, rgb8, rgba, Color, ColorSpace};
+pub use filter::Filter;
 pub use geometry::{Affine, Point, Rect, Size, Vec2};
 pub use image_registry::ImageRegistry;
 pub use layout::{

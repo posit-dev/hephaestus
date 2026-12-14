@@ -41,6 +41,7 @@ pub const MAX_DRAW_INFO_WORDS: u32 = 1 << 18;
 /// surface it — SVG emits `data-pick-id`.
 pub struct VelloScene {
     inner: Scene,
+    warnings: Vec<crate::scene::SceneWarning>,
 }
 
 impl VelloScene {
@@ -48,7 +49,13 @@ impl VelloScene {
     pub fn new() -> Self {
         Self {
             inner: Scene::new(),
+            warnings: Vec::new(),
         }
+    }
+
+    /// Drain the degradation warnings collected while drawing.
+    pub fn take_warnings(&mut self) -> Vec<crate::scene::SceneWarning> {
+        std::mem::take(&mut self.warnings)
     }
 
     /// Borrow the underlying `vello::Scene` (e.g. to render it).
@@ -204,6 +211,10 @@ impl SceneBuilder for VelloScene {
 
     fn pop_layer(&mut self) {
         self.inner.pop_layer();
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        self.warnings.push(warning);
     }
 }
 
@@ -403,6 +414,12 @@ impl VelloRenderer {
     pub fn pick_index(&self) -> Option<&crate::pick::PickIndex> {
         self.scene.indexes().then(|| self.scene.index())
     }
+
+    /// Drain the degradation warnings the scene collected while drawing —
+    /// e.g. a filter layer this backend renders without its effect.
+    pub fn take_warnings(&mut self) -> Vec<crate::scene::SceneWarning> {
+        self.scene.inner_mut().take_warnings()
+    }
 }
 
 impl Renderer for VelloRenderer {
@@ -561,6 +578,28 @@ mod tests {
                 PickId::Skip,
             );
         }
+    }
+
+    #[test]
+    fn a_filter_layer_degrades_to_a_plain_layer_with_a_warning() {
+        let mut scene = VelloScene::new();
+        let clip = Path::new();
+        scene.push_filter_layer(
+            crate::filter::Filter::Blur { std_dev: 3.0 },
+            Affine::IDENTITY,
+            &clip,
+        );
+        scene.pop_layer();
+
+        let warnings = scene.take_warnings();
+        assert_eq!(
+            warnings,
+            vec![crate::scene::SceneWarning::UnsupportedFilter { name: "blur" }]
+        );
+        assert!(
+            scene.take_warnings().is_empty(),
+            "taking drains the collection"
+        );
     }
 
     #[test]

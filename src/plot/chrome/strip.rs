@@ -563,13 +563,16 @@ fn paint_strip_background(
 ) {
     if let Some(fill) = bg.fill.clone() {
         let brush = Brush::Solid(fill.resolve(&theme.palette));
-        scene.fill(
+        crate::plot::chrome::fill_with_filter(
+            scene,
+            bg.filter.as_ref(),
             FillRule::NonZero,
-            Affine::IDENTITY,
             &brush,
-            None,
             path,
-            PickId::Skip,
+            area,
+            &theme.palette,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+            dpi,
         );
     }
     // A border exists only where the element sets both width and

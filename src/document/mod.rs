@@ -30,6 +30,7 @@ pub(crate) mod codec;
 pub(crate) mod fonts;
 pub(crate) mod images;
 pub(crate) mod impls_core;
+pub(crate) mod impls_filter;
 pub(crate) mod impls_plot;
 pub(crate) mod impls_scale;
 pub(crate) mod impls_table;
@@ -240,6 +241,7 @@ pub fn write_composition(
             comp.chrome[id].encode(w);
         }
         comp.chrome_order.encode(w);
+        comp.filter_ref().encode(w);
     });
     let plots = w.detached(|w| {
         w.varint(comp.plot_order.len() as u64);
@@ -539,7 +541,7 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
         crate::plot::ScaleRegistry::decode(&mut r)?
     };
 
-    let (template, chrome, chrome_order) = {
+    let (template, chrome, chrome_order, figure_filter) = {
         let body = required(&chunks, wire::CHUNK_COMPOSITION)?;
         let mut r = Reader::with_tables(body, ctx, interned.clone());
         let template = crate::plot::composition::CompositionTemplate::decode(&mut r)?;
@@ -553,7 +555,14 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
             );
         }
         let order = Vec::<String>::decode(&mut r)?;
-        (template, chrome, order)
+        // The figure filter trails the section; a pre-filter document
+        // ends the chunk here and reads as unfiltered.
+        let filter = if r.is_empty() {
+            None
+        } else {
+            Option::<agalma::filter::Filter>::decode(&mut r)?
+        };
+        (template, chrome, order, filter)
     };
 
     // The bare composition exists only so each plot's patch id can be
@@ -582,6 +591,9 @@ pub fn read_document(bytes: &[u8], ctx: &ReadContext) -> Result<ReadDocument, Do
         chrome,
         chrome_order,
     );
+    if let Some(filter) = figure_filter {
+        composition = composition.filter(filter);
+    }
 
     // Shapes come last: every registry they add to already holds the
     // built-ins, so this inserts rather than replaces. An absent chunk

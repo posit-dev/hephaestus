@@ -1367,3 +1367,41 @@ fn an_emoji_renders_as_graphics_not_text() {
     assert!(pdf.contains("EMC"), "{pdf}");
     assert_well_formed(&encode_pdf(&s));
 }
+
+// ─── Filter layers ─────────────────────────────────────────────────────────
+
+#[test]
+fn a_filter_layer_degrades_with_a_warning() {
+    let mut s = scene();
+    s.push_filter_layer(
+        hephaestus::Filter::DropShadow {
+            dx: 4.0,
+            dy: 4.0,
+            std_dev: 2.0,
+            color: Color::BLACK,
+        },
+        Affine::IDENTITY,
+        &rect_path(Rect::new(0.0, 0.0, W, H)),
+    );
+    s.fill(
+        FillRule::NonZero,
+        Affine::IDENTITY,
+        &black(),
+        None,
+        &rect_path(Rect::new(10.0, 10.0, 50.0, 50.0)),
+        PickId::Skip,
+    );
+    s.pop_layer();
+
+    assert!(
+        s.warnings().contains(&PdfWarning::UnsupportedFilter),
+        "the dropped filter is reported: {:?}",
+        s.warnings()
+    );
+    let out = encode_pdf(&s);
+    assert!(
+        text(&out).contains("\nf\n"),
+        "the geometry still draws: {}",
+        text(&out)
+    );
+}

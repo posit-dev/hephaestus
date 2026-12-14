@@ -22,6 +22,8 @@ pub(crate) enum DefKind {
     Pattern,
     /// An `<image>` referenced by `<use>`.
     Image,
+    /// A `<filter>`.
+    Filter,
 }
 
 impl DefKind {
@@ -33,6 +35,7 @@ impl DefKind {
             DefKind::RadialGradient => "rg",
             DefKind::Pattern => "pt",
             DefKind::Image => "im",
+            DefKind::Filter => "f",
         }
     }
 }

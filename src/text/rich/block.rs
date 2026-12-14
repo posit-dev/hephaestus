@@ -39,6 +39,11 @@ pub struct BlockPaint {
     pub border: Option<BlockBorder>,
     /// Uniform corner radius in pixels. `0.0` = square corners.
     pub corner_radius: f32,
+    /// Filter effect over the box — background and border together,
+    /// from the block's `StyleDelta::filter`. Glyphs are not covered:
+    /// they draw in a later pass, and a code block's drop shadow wants
+    /// the box, not a second shadow per glyph.
+    pub filter: Option<agalma::filter::Filter>,
 }
 
 /// Border descriptor on a [`BlockPaint`]. Per-side widths let a
@@ -153,6 +158,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             background: bg,
             border,
             corner_radius,
+            filter: container.style.filter.clone(),
         });
     }
 
@@ -184,6 +190,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             background: bg,
             border,
             corner_radius,
+            filter: d.filter.clone(),
         });
     }
 
