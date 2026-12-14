@@ -25,6 +25,17 @@ the unfiltered draw with a warning, never to an error or a wrong color.
    backends that render it override, backends that don't take the
    default body (plain layer + `SceneWarning::UnsupportedFilter`).
 
+Filters are one half of the post-processing family; scene mutators
+(`scene::mutate`) are the other. A mutator rewrites the op stream —
+geometry and paint — *before* rasterisation, so it works identically on
+every backend including the vector ones and cannot express a blur; a
+filter post-processes the rasterised *result*, so it needs a backend
+that can execute it and cannot rewrite a path. The two attach at the
+same levels with the same naming (`mutator(…)` beside `filter(…)` on
+geoms, plots and the composition); where both attach at the same level,
+the mutator nests inside the filter layer, so the filter
+post-processes the mutated geometry.
+
 Attachment points at level 1: theme elements (`filter` on text / line /
 rect elements, YAML `filter:` key), rich-text block boxes
 (`StyleDelta::filter` — markdown code blocks, callout divs, any block

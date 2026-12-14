@@ -32,6 +32,37 @@ use crate::composition::{spacer, Composition, CompositionLayout, Element, Patch,
 use crate::geometry::Size;
 use crate::layout::{Inset, Track};
 use crate::scene::SceneBuilder;
+
+use super::plot::with_mutated;
+
+/// Run one plot's draw pass, routing through the plot's scene mutator
+/// when it has one. The orchestrator interleaves passes across plots,
+/// so the whole-plot wrap happens per call site rather than around a
+/// contiguous span.
+fn draw_plot_phase(
+    plot: &Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
+
+/// [`draw_plot_phase`] for the passes that need `&mut Plot`.
+fn draw_plot_phase_mut(
+    plot: &mut Plot,
+    scene: &mut dyn SceneBuilder,
+    dpi: f64,
+    f: impl FnOnce(&mut Plot, &mut dyn SceneBuilder),
+) {
+    match plot.mutator_handle() {
+        Some(m) => with_mutated(&m, scene, dpi, |s| f(plot, s)),
+        _ => f(plot, scene),
+    }
+}
 use crate::shape::ShapeRegistry;
 
 use super::plot::Plot;
@@ -888,6 +919,10 @@ pub struct PlotComposition {
     /// Filter effect over the whole figure, applied as one layer around
     /// the entire draw. Set with [`Self::filter`].
     filter: Option<agalma::filter::Filter>,
+    /// Scene mutator wrapping the whole figure's draw — every phase of
+    /// every plot, table and piece of composition chrome. Set with
+    /// [`Self::mutator`].
+    mutator: Option<super::plot::SharedMutator>,
 }
 
 impl PlotComposition {
@@ -922,6 +957,7 @@ impl PlotComposition {
             last_size: None,
             last_dpi: None,
             filter: None,
+            mutator: None,
         }
     }
 
@@ -971,6 +1007,7 @@ impl PlotComposition {
             last_size: None,
             last_dpi: None,
             filter: None,
+            mutator: None,
         }
     }
 
@@ -1706,6 +1743,37 @@ impl PlotComposition {
         self.last_layout = None;
     }
 
+    /// Apply a filter to the whole figure — every patch, table and
+    /// piece of chrome as one image. "Blur / dim the entire figure" is
+    /// the use; for a single subplot prefer [`Plot::filter`], and for
+    /// an element or geom the theme element's or
+    /// [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s hook.
+    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
+        self.filter = Some(filter);
+        self
+    }
+
+    /// The filter set with [`Self::filter`], if any.
+    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
+        self.filter.as_ref()
+    }
+
+    /// Route the whole figure's draw — every phase of every plot, table
+    /// and piece of composition chrome — through `mutator`, which may
+    /// rewrite any draw call on its way to the backend. The
+    /// composition level of the attachment ladder
+    /// [`Plot::mutator`](crate::plot::Plot::mutator) describes; the two
+    /// nest, a plot's mutator seeing only its own passes.
+    pub fn mutator<M: crate::scene::mutate::SceneMutator + 'static>(mut self, mutator: M) -> Self {
+        self.mutator = Some(std::rc::Rc::new(std::cell::RefCell::new(Box::new(mutator))));
+        self
+    }
+
+    /// Remove the mutator set with [`Self::mutator`].
+    pub fn clear_mutator(&mut self) {
+        self.mutator = None;
+    }
+
     /// Render every attached plot into `scene` at the given `size` / dpi.
     /// Re-solves the layout when needed; reuses the cached solve
     /// otherwise.
@@ -1733,22 +1801,19 @@ impl PlotComposition {
     /// On a [`ScaleDefaultsError`](crate::plot::scale::ScaleDefaultsError): a scale bound to a visual
     /// channel with no output range and no usable default sequence in
     /// the theme fails the render rather than silently dropping rows.
-    /// Apply a filter to the whole figure — every patch, table and
-    /// piece of chrome as one image. "Blur / dim the entire figure" is
-    /// the use; for a single subplot prefer [`Plot::filter`], and for
-    /// an element or geom the theme element's or
-    /// [`GeomBuilder::filter`](crate::plot::GeomBuilder::filter)'s hook.
-    pub fn filter(mut self, filter: agalma::filter::Filter) -> Self {
-        self.filter = Some(filter);
-        self
-    }
-
-    /// The filter set with [`Self::filter`], if any.
-    pub fn filter_ref(&self) -> Option<&agalma::filter::Filter> {
-        self.filter.as_ref()
-    }
-
     pub fn render(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
+        // A composition-level mutator wraps the whole render, so it
+        // sees every op the figure issues — including the layer
+        // boundaries a figure filter pushes, which it forwards like
+        // any other op.
+        let mutator = self.mutator.clone();
+        match mutator {
+            Some(m) => with_mutated(&m, scene, dpi, |s| self.render_inner(s, size, dpi)),
+            None => self.render_inner(scene, size, dpi),
+        }
+    }
+
+    fn render_inner(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
         // The registry every phase sees: theme defaults materialized
         // onto bound, range-less scales. Computed once per render so
         // geoms, legends and tables agree.
@@ -1864,7 +1929,9 @@ impl PlotComposition {
             if plot.filter_ref().is_some() {
                 continue;
             }
-            plot.draw_patch_background_into(scene, layout, effective, dpi);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_patch_background_into(s, layout, effective, dpi)
+            });
         }
 
         // Phase 2: panel chromes. Every plot paints its projection
@@ -1876,7 +1943,9 @@ impl PlotComposition {
             if plot.filter_ref().is_some() {
                 continue;
             }
-            plot.draw_panel_chrome_into(scene, layout, registry, dpi, effective);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_panel_chrome_into(s, layout, registry, dpi, effective)
+            });
         }
 
         // Phase 3: the frames of plots that don't clip. Their geoms
@@ -1887,7 +1956,9 @@ impl PlotComposition {
                 continue;
             }
             if !plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1912,7 +1983,9 @@ impl PlotComposition {
                 if plot.filter_ref().is_some() {
                     continue;
                 }
-                plot.draw_geoms_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase_mut(plot, scene, dpi, |p, s| {
+                    p.draw_geoms_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1925,7 +1998,9 @@ impl PlotComposition {
                 continue;
             }
             if plot.is_clipped() {
-                plot.draw_frame_into(scene, layout, registry, dpi, effective);
+                draw_plot_phase(plot, scene, dpi, |p, s| {
+                    p.draw_frame_into(s, layout, registry, dpi, effective)
+                });
             }
         }
 
@@ -1950,7 +2025,9 @@ impl PlotComposition {
             if plot.filter_ref().is_some() {
                 continue;
             }
-            plot.draw_labels_into(scene, layout, registry, dpi, effective);
+            draw_plot_phase(plot, scene, dpi, |p, s| {
+                p.draw_labels_into(s, layout, registry, dpi, effective)
+            });
         }
 
         // Phase 6f: filtered plots, drawn as units. Every earlier phase

@@ -51,6 +51,9 @@ cargo run --example pdf_export --features pdf,vello,png  # the same plot as both
 cargo run --example markdown_measure --features svg,vello-hybrid,png  # markdown table with a rowspanned cell, sized to content; plus a filtered variant as SVG and PNG
 cargo run --example theme_gallery                        # every built-in theme against one plot-plus-table composition
 cargo run --example table_anatomy                        # an anatomy-chrome table beside a fully-chromed plot, at natural size
+cargo run --example sketch                               # a plain plot beside its sketched twin, through the scene mutator
+cargo run --example sketch_gallery                       # the sketch mutator's fill styles × settings, one bar plot per cell
+cargo run --example sketch_simplify                      # one dense curve at growing simplification tolerances
 cargo check --no-default-features --features document-read,svg  # renderer-free: document in, SVG out
 cargo check --no-default-features --features document-read,pdf  # …and document in, PDF out
 cargo run --example image_formats --features jpeg,tiff,webp  # all four raster writers

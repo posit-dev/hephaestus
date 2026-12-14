@@ -12,7 +12,9 @@ use crate::path::{FillRule, Path};
 use crate::pick::{PickId, PickScope};
 use agalma::text::FontRequest;
 
+pub mod mutate;
 pub mod recording;
+pub mod sketch;
 
 /// A trait for issuing draw operations against some backend.
 ///

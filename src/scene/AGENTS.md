@@ -20,6 +20,10 @@ Every method is **self-contained** — no persistent "current transform" or "cur
 
 The trait deliberately consumes already-positioned glyphs — shaping and line-breaking are out of scope. The optional `text` module provides the parley-backed shaper used by chrome and the text geoms; the scene API itself does not require it.
 
+## Mutation
+
+`mutate.rs` is the official hook for rewriting draw calls before they reach the scene beneath: `SceneMutator` mirrors the trait surface (plus the sink, `&mut dyn SceneBuilder`), forwards unchanged by default, and may rewrite, drop, or expand any op; `MutatedScene` is the borrow-based adapter that routes a scene's ops through one. It sits *above* the scene — usually a `PickIndexScene` — so it works identically on every backend and the hit index records the mutated geometry. Mutators and `push_filter_layer` are the two halves of one post-processing family: a mutator rewrites geometry and paint *before* rasterisation (identical on every backend, vector included), a filter layer post-processes the rasterised *result* (backend-executed, degrading elsewhere) — a mutator cannot blur, a filter cannot jitter a path. `sketch.rs` is the built-in consumer: a rough.js-style hand-drawn look (jittered multi-pass strokes, bowed segments, optional hachure / cross-hatch fills as separate lines or one connected zigzag, a simplification tolerance for dense paths), deterministic per seed and configured in points so it is dpi-invariant. The plot layer exposes mutators at the geom / plot / composition levels, mirroring the filter API's attachment points — see `src/plot/mutator.rs`.
+
 ## Conventions
 
 - **Adding a method on `SceneBuilder` requires adding an `Op` variant in `recording.rs`.** The recording backend is exhaustive over the trait surface; that exhaustiveness is what validates the trait shape (if recording is awkward, the trait is wrong) and what lets future SVG / PDF emitters be one `match` over `Op`. Skipping this step breaks the recording backend and downstream emitters.
