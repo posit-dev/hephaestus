@@ -197,7 +197,7 @@ zygos = "0.5.1"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2"
+agalma = "0.2.1"
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -791,9 +791,3 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
-
-# Joint development against the sibling checkout: the theme crate's
-# unpublished work is built from source. Remove at release time — a
-# crates.io publish cannot carry a path patch.
-[patch.crates-io]
-agalma = { path = "../agalma" }

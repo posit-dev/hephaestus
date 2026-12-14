@@ -70,8 +70,3 @@ wasm-opt = [
     "--enable-multivalue",
 ]
 
-# Same joint-development link as the main workspace: hephaestus's
-# unpublished agalma work is built from the sibling checkout. A
-# dependency's own patch table is inert, so this workspace repeats it.
-[patch.crates-io]
-agalma = { path = "../../../agalma" }
