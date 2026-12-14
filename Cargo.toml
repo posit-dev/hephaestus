@@ -348,6 +348,22 @@ required-features = ["vello", "png"]
 name = "table_anatomy"
 required-features = ["vello", "png"]
 
+# A plain plot beside its sketched twin through the scene mutator.
+[[example]]
+name = "sketch"
+required-features = ["vello", "png"]
+
+# The sketch mutator's fill styles against roughness, bowing and spacing
+# settings, one bar plot per cell.
+[[example]]
+name = "sketch_gallery"
+required-features = ["vello", "png"]
+
+# One dense curve at growing simplification tolerances.
+[[example]]
+name = "sketch_simplify"
+required-features = ["vello", "png"]
+
 [[example]]
 name = "axis_title_inside"
 required-features = ["vello", "png"]
