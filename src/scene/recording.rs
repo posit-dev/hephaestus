@@ -75,6 +75,8 @@ pub struct OwnedGlyphRun {
     pub brush_alpha: f32,
     pub hint: bool,
     pub glyphs: Vec<Glyph>,
+    /// See [`super::GlyphRun::normalized_coords`].
+    pub normalized_coords: Vec<i16>,
     /// `None` means fill the glyph outlines; `Some(stroke)` means
     /// stroke them.
     pub style: Option<crate::stroke::Stroke>,
@@ -332,6 +334,7 @@ impl RecordingScene {
                             brush_alpha: run.brush_alpha,
                             hint: run.hint,
                             glyphs: &run.glyphs,
+                            normalized_coords: &run.normalized_coords,
                             style: run.style.as_ref(),
                             source,
                         },
@@ -432,6 +435,7 @@ impl SceneBuilder for RecordingScene {
             brush_alpha: run.brush_alpha,
             hint: run.hint,
             glyphs: run.glyphs.to_vec(),
+            normalized_coords: run.normalized_coords.to_vec(),
             style: run.style.cloned(),
             source: run.source.map(|src| {
                 Box::new(OwnedTextSource {
@@ -647,6 +651,7 @@ mod tests {
             brush_alpha: 0.75,
             hint: true,
             glyphs: &glyphs,
+            normalized_coords: &[],
             style: Some(&stroke),
             source: None,
         };
@@ -684,6 +689,7 @@ mod tests {
             brush_alpha: 1.0,
             hint: false,
             glyphs: &[],
+            normalized_coords: &[],
             style: None,
             source: None,
         };
@@ -821,6 +827,7 @@ mod tests {
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: &[],
                 style: None,
                 source: None,
             };
@@ -854,6 +861,7 @@ mod tests {
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: &[],
                 style: None,
                 source: None,
             };

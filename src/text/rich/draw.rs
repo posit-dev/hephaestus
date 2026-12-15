@@ -605,6 +605,7 @@ fn emit_line_glyphs(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: prun.normalized_coords(),
                 style: Some(os),
                 // Decorations belong to the fill pass below, which
                 // draws them; repeating them here would double the rule.
@@ -628,6 +629,7 @@ fn emit_line_glyphs(
             brush_alpha: 1.0,
             hint: false,
             glyphs: &glyphs,
+            normalized_coords: prun.normalized_coords(),
             style: None,
             source,
         };

@@ -342,6 +342,7 @@ impl SceneBuilder for TransformAdapter<'_> {
             brush_alpha: run.brush_alpha,
             hint: run.hint,
             glyphs: run.glyphs,
+            normalized_coords: run.normalized_coords,
             style: run.style,
             source: run.source,
         };
