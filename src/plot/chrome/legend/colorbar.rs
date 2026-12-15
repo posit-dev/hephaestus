@@ -218,6 +218,7 @@ pub(super) fn render_binned_stack_body(
             paint.outline.as_ref(),
             Affine::IDENTITY,
             PickId::Skip,
+            paint.filter.as_ref(),
         );
     }
 
@@ -427,6 +428,7 @@ pub(super) fn render_colorbar_body(
             paint.outline.as_ref(),
             Affine::IDENTITY,
             PickId::Skip,
+            paint.filter.as_ref(),
         );
     }
 

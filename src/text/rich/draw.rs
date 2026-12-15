@@ -75,128 +75,363 @@ pub fn draw_rich_text(
     let offsets = bounds.resolve(anchor);
     let final_transform = Affine::translate((x, y)) * transform;
 
-    // Block backgrounds + borders first.
+    // Block backgrounds + borders first — the unfiltered ones. A
+    // filtered block's paint waits for its glyphs: the two draw as one
+    // unit inside the block's filter layer.
     let dpi = run.dpi;
-    for paint in &run.block_paints() {
-        emit_block_paint(
-            scene,
-            paint,
-            offsets,
-            final_transform,
-            dpi,
-            pick_id,
-            &run.palette,
-        );
-    }
-    let palette = &run.palette;
     let base_spec = crate::text::shape_common::font_spec_of(&run.base_style);
     let group = run.group.for_placement(x, y, transform);
-    // Glyphs.
     let blocks = run.blocks.borrow();
-    for bl in blocks.iter() {
-        let block_x = bl.left_px;
-        let block_y = bl.y_px;
-        emit_marker(
-            scene,
-            bl,
-            palette,
-            run.base_brush,
-            offsets,
-            final_transform,
-            dpi,
-            pick_id,
-            &base_spec,
-            group,
+    let paints = run.block_paints();
+    let groups = block_filter_groups(run, &blocks, &paints);
+    for paint in &paints {
+        // A paint inside a filtered block draws in its group's layer;
+        // only group-free paints draw here.
+        if paint_owner(&groups, paint.leaf_range).is_some() {
+            continue;
+        }
+        emit_block_paint(scene, paint, offsets, final_transform, dpi, pick_id);
+    }
+    let ctx = RichDrawCtx {
+        offsets,
+        final_transform,
+        pick_id,
+        dpi,
+        base_spec: &base_spec,
+        group,
+    };
+    emit_block_range(
+        scene,
+        run,
+        &blocks,
+        &paints,
+        &groups,
+        0,
+        blocks.len(),
+        ctx,
+        None,
+    );
+}
+
+/// Everything `draw_rich_text` threads through to the per-block
+/// emission, bundled so the recursive group walk stays readable.
+#[derive(Clone, Copy)]
+struct RichDrawCtx<'a> {
+    offsets: super::anchor::AnchorOffsets,
+    final_transform: Affine,
+    pick_id: PickId,
+    dpi: f64,
+    base_spec: &'a crate::text::FontRequest,
+    group: crate::scene::TextGroup,
+}
+
+/// A block-level filter's span of coverage: the leaf blocks it wraps
+/// (its own paint, markers and glyphs included), the effect, and the
+/// run-local bounds the layer's clip inflates from.
+struct BlockFilterGroup<'a> {
+    range: (usize, usize),
+    filter: &'a agalma::filter::Filter,
+    bounds: crate::geometry::Rect,
+    /// A leaf's own group, as opposed to a container's — the tie-break
+    /// when a container and its single leaf cover the same range: the
+    /// leaf's paint and glyphs take the inner layer.
+    is_leaf: bool,
+}
+
+/// `outer` covers `inner` — the group-containment test on leaf ranges.
+fn covers(outer: (usize, usize), inner: (usize, usize)) -> bool {
+    outer.0 <= inner.0 && inner.1 <= outer.1
+}
+
+/// The group a paint draws in: the innermost one covering its leaves,
+/// the leaf group winning an exact-range tie against a container's.
+fn paint_owner<'g>(
+    groups: &'g [BlockFilterGroup<'g>],
+    range: (usize, usize),
+) -> Option<&'g BlockFilterGroup<'g>> {
+    groups
+        .iter()
+        .filter(|g| covers(g.range, range))
+        .min_by_key(|g| (g.range.1 - g.range.0, !g.is_leaf))
+}
+
+/// The filtered blocks of a run: every container whose style carries a
+/// filter spans the leaf blocks it contains, every filtered leaf spans
+/// itself. Containers come first so that, where a container and a leaf
+/// cover the same single block, the container's layer wraps the leaf's.
+fn block_filter_groups<'a>(
+    run: &'a RichTextRun,
+    blocks: &'a [BlockLayout],
+    paints: &[super::block::BlockPaint],
+) -> Vec<BlockFilterGroup<'a>> {
+    // The clip base for a span of leaves: the blocks' own outer rects,
+    // unioned with any paint boxes covering them.
+    let bounds_of = |range: (usize, usize)| {
+        let mut bounds: Option<crate::geometry::Rect> = None;
+        let mut grow = |r: crate::geometry::Rect| {
+            bounds = Some(match bounds {
+                Some(b) => b.union(r),
+                None => r,
+            });
+        };
+        for bl in &blocks[range.0..=range.1] {
+            grow(bl.outer_rect());
+        }
+        for paint in paints {
+            if covers(range, paint.leaf_range) {
+                grow(paint.outer_rect);
+            }
+        }
+        bounds.unwrap_or(crate::geometry::Rect::ZERO)
+    };
+    let mut groups = Vec::new();
+    for container in &run.containers {
+        let Some(filter) = container.style.filter.as_ref() else {
+            continue;
+        };
+        let leaves: Vec<usize> = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, bl)| {
+                bl.text_range.start >= container.range.start
+                    && bl.text_range.end <= container.range.end
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some((&first, &last)) = leaves.first().zip(leaves.last()) else {
+            continue;
+        };
+        let range = (first, last);
+        groups.push(BlockFilterGroup {
+            range,
+            filter,
+            bounds: bounds_of(range),
+            is_leaf: false,
+        });
+    }
+    for (i, bl) in blocks.iter().enumerate() {
+        let Some(filter) = bl.style.filter.as_ref() else {
+            continue;
+        };
+        groups.push(BlockFilterGroup {
+            range: (i, i),
+            filter,
+            bounds: bounds_of((i, i)),
+            is_leaf: true,
+        });
+    }
+    groups
+}
+
+/// Emit leaf blocks `lo..hi`, wrapping each filtered block's paint,
+/// markers and glyphs in one filter layer. Unfiltered paints nested
+/// inside a group draw in the group's recording, ahead of its glyphs.
+#[allow(clippy::too_many_arguments)]
+fn emit_block_range(
+    scene: &mut dyn SceneBuilder,
+    run: &RichTextRun,
+    blocks: &[BlockLayout],
+    paints: &[super::block::BlockPaint],
+    groups: &[BlockFilterGroup],
+    lo: usize,
+    hi: usize,
+    ctx: RichDrawCtx,
+    // The group this call is emitting, so the scan skips it — only
+    // strictly nested groups open new layers.
+    enclosing: Option<usize>,
+) {
+    let palette = &run.palette;
+    let mut i = lo;
+    while i < hi {
+        let found = groups
+            .iter()
+            .enumerate()
+            .find(|(index, g)| Some(*index) != enclosing && g.range.0 == i);
+        let Some((group_index, group)) = found else {
+            emit_block_contents(scene, run, &blocks[i], palette, ctx);
+            i += 1;
+            continue;
+        };
+        // The group's whole content — its paint, any nested unfiltered
+        // paints, markers and glyphs — records once and replays inside
+        // the filter's layer, so the effect takes the block as a unit.
+        let mut recording = crate::scene::recording::RecordingScene::new();
+        for paint in paints {
+            // Only the paints this group owns draw here — a nested
+            // group's wait for that group's layer, and a paint no
+            // group owns has already drawn unfiltered.
+            let Some(owner) = paint_owner(groups, paint.leaf_range) else {
+                continue;
+            };
+            if !std::ptr::eq(owner, group) {
+                continue;
+            }
+            super::border::emit_block_paint_plain(
+                &mut recording,
+                paint,
+                ctx.offsets,
+                ctx.final_transform,
+                ctx.dpi,
+                ctx.pick_id,
+            );
+        }
+        emit_block_range(
+            &mut recording,
+            run,
+            blocks,
+            paints,
+            groups,
+            group.range.0,
+            group.range.1 + 1,
+            ctx,
+            Some(group_index),
         );
-        if let Some(cont_layout) = &bl.continuation_layout {
-            if let Some(first_line) = bl.layout.lines().next() {
-                emit_line_glyphs(
-                    scene,
-                    first_line,
-                    block_x,
-                    block_y,
-                    bl.first_line_shift_px,
-                    bl.is_rtl,
-                    &bl.baseline_shifts,
-                    &bl.source_inlines,
-                    &bl.objects,
-                    palette,
-                    bl.brush,
-                    run.base_color.as_ref(),
-                    bl.glyph_backdrop(palette),
-                    dpi,
-                    offsets,
-                    final_transform,
-                    pick_id,
-                    SourceCtx {
-                        text: &bl.source_text,
-                        base: &base_spec,
-                        group,
-                        links: &bl.source_links,
-                    },
+        match crate::filter::resolve_filter(
+            group.filter,
+            palette,
+            agalma::length::LengthAnchors::DEFAULT,
+            ctx.dpi,
+        ) {
+            Ok(resolved) => {
+                let clip_rect = crate::geometry::Rect::new(
+                    group.bounds.x0 - ctx.offsets.ref_x as f64,
+                    group.bounds.y0 - ctx.offsets.ref_y as f64,
+                    group.bounds.x1 - ctx.offsets.ref_x as f64,
+                    group.bounds.y1 - ctx.offsets.ref_y as f64,
                 );
+                let clip = crate::filter::filter_clip(&resolved, clip_rect);
+                let clip = crate::geometry::Shape::to_path(&clip, 0.0);
+                scene.push_filter_layer(resolved, ctx.final_transform, &clip);
+                recording.replay(scene);
+                scene.pop_layer();
             }
-            let cont_y = block_y + bl.first_line_height_px;
-            for line in cont_layout.lines() {
-                emit_line_glyphs(
-                    scene,
-                    line,
-                    block_x,
-                    cont_y,
-                    bl.continuation_shift_px,
-                    bl.is_rtl,
-                    &bl.continuation_baseline_shifts,
-                    &bl.continuation_inlines,
-                    &bl.continuation_objects,
-                    palette,
-                    bl.brush,
-                    run.base_color.as_ref(),
-                    bl.glyph_backdrop(palette),
-                    dpi,
-                    offsets,
-                    final_transform,
-                    pick_id,
-                    SourceCtx {
-                        text: &bl.continuation_text,
-                        base: &base_spec,
-                        group,
-                        links: &bl.continuation_links,
-                    },
-                );
+            Err(unsupported) => {
+                scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
+                    name: unsupported.kind,
+                });
+                recording.replay(scene);
             }
-        } else {
-            for (line_index, line) in bl.layout.lines().enumerate() {
-                let per_line_shift = if line_index == 0 {
-                    bl.first_line_shift_px
-                } else {
-                    bl.continuation_shift_px
-                };
-                emit_line_glyphs(
-                    scene,
-                    line,
-                    block_x,
-                    block_y,
-                    per_line_shift,
-                    bl.is_rtl,
-                    &bl.baseline_shifts,
-                    &bl.source_inlines,
-                    &bl.objects,
-                    palette,
-                    bl.brush,
-                    run.base_color.as_ref(),
-                    bl.glyph_backdrop(palette),
-                    dpi,
-                    offsets,
-                    final_transform,
-                    pick_id,
-                    SourceCtx {
-                        text: &bl.source_text,
-                        base: &base_spec,
-                        group,
-                        links: &bl.source_links,
-                    },
-                );
-            }
+        }
+        i = group.range.1 + 1;
+    }
+}
+
+/// One leaf block's markers and glyph lines — the body
+/// [`draw_rich_text`] runs per block, extracted so filtered blocks can
+/// record it for replay inside their filter layer.
+fn emit_block_contents(
+    scene: &mut dyn SceneBuilder,
+    run: &RichTextRun,
+    bl: &BlockLayout,
+    palette: &crate::plot::theme::Palette,
+    ctx: RichDrawCtx,
+) {
+    let (offsets, final_transform, pick_id, dpi) =
+        (ctx.offsets, ctx.final_transform, ctx.pick_id, ctx.dpi);
+    let base_spec = ctx.base_spec;
+    let group = ctx.group;
+    let block_x = bl.left_px;
+    let block_y = bl.y_px;
+    emit_marker(
+        scene,
+        bl,
+        palette,
+        run.base_brush,
+        offsets,
+        final_transform,
+        dpi,
+        pick_id,
+        base_spec,
+        group,
+    );
+    if let Some(cont_layout) = &bl.continuation_layout {
+        if let Some(first_line) = bl.layout.lines().next() {
+            emit_line_glyphs(
+                scene,
+                first_line,
+                block_x,
+                block_y,
+                bl.first_line_shift_px,
+                bl.is_rtl,
+                &bl.baseline_shifts,
+                &bl.source_inlines,
+                &bl.objects,
+                palette,
+                bl.brush,
+                run.base_color.as_ref(),
+                bl.glyph_backdrop(palette),
+                dpi,
+                offsets,
+                final_transform,
+                pick_id,
+                SourceCtx {
+                    text: &bl.source_text,
+                    base: base_spec,
+                    group,
+                    links: &bl.source_links,
+                },
+            );
+        }
+        let cont_y = block_y + bl.first_line_height_px;
+        for line in cont_layout.lines() {
+            emit_line_glyphs(
+                scene,
+                line,
+                block_x,
+                cont_y,
+                bl.continuation_shift_px,
+                bl.is_rtl,
+                &bl.continuation_baseline_shifts,
+                &bl.continuation_inlines,
+                &bl.continuation_objects,
+                palette,
+                bl.brush,
+                run.base_color.as_ref(),
+                bl.glyph_backdrop(palette),
+                dpi,
+                offsets,
+                final_transform,
+                pick_id,
+                SourceCtx {
+                    text: &bl.continuation_text,
+                    base: base_spec,
+                    group,
+                    links: &bl.continuation_links,
+                },
+            );
+        }
+    } else {
+        for (line_index, line) in bl.layout.lines().enumerate() {
+            let per_line_shift = if line_index == 0 {
+                bl.first_line_shift_px
+            } else {
+                bl.continuation_shift_px
+            };
+            emit_line_glyphs(
+                scene,
+                line,
+                block_x,
+                block_y,
+                per_line_shift,
+                bl.is_rtl,
+                &bl.baseline_shifts,
+                &bl.source_inlines,
+                &bl.objects,
+                palette,
+                bl.brush,
+                run.base_color.as_ref(),
+                bl.glyph_backdrop(palette),
+                dpi,
+                offsets,
+                final_transform,
+                pick_id,
+                SourceCtx {
+                    text: &bl.source_text,
+                    base: base_spec,
+                    group,
+                    links: &bl.source_links,
+                },
+            );
         }
     }
 }

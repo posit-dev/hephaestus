@@ -1036,15 +1036,23 @@ impl Table {
                     ),
                 );
             }
-            draw_run.draw(
-                scene,
-                x,
-                y,
-                &crate::brush::Brush::Solid(cell.color),
-                cell.outline.as_ref(),
-                Affine::IDENTITY,
-                PickId::Skip,
-            );
+            let draw = |scene: &mut dyn SceneBuilder| {
+                draw_run.draw(
+                    scene,
+                    x,
+                    y,
+                    &crate::brush::Brush::Solid(cell.color),
+                    cell.outline.as_ref(),
+                    Affine::IDENTITY,
+                    PickId::Skip,
+                );
+            };
+            // The cell's own rect bounds the layer's clip, inflated by
+            // the effect's reach inside `wrap`.
+            match &cell.filter {
+                Some(filter) => filter.wrap(scene, rect, draw),
+                None => draw(scene),
+            }
             if item.is_some() {
                 scene.pop_pick_scope();
             }
@@ -2720,6 +2728,7 @@ impl TableCell {
                 valign: VAlign::Middle,
                 color: crate::color::Color::TRANSPARENT,
                 outline: None,
+                filter: None,
                 padding_px,
             };
         };
@@ -2772,6 +2781,7 @@ impl TableCell {
             valign,
             color,
             outline,
+            filter: crate::plot::chrome::ElementFilterCtx::new(el.filter.as_ref(), theme, dpi),
             padding_px,
         }
     }
@@ -2793,6 +2803,8 @@ struct StyledCell {
     valign: VAlign,
     color: crate::color::Color,
     outline: Option<crate::plot::chrome::text::TextOutline>,
+    /// The text element's filter, with its draw context.
+    filter: Option<crate::plot::chrome::ElementFilterCtx>,
     /// Cell padding in pixels, `(top, right, bottom, left)` — raw,
     /// before the descender rebalance [`adjusted_v_padding`] applies
     /// at measure and draw time.
@@ -3267,6 +3279,7 @@ impl InnerGrid {
                 valign: styled.valign,
                 color: styled.color,
                 outline: styled.outline,
+                filter: styled.filter,
                 padding_px: styled.padding_px,
             });
         }
@@ -3343,6 +3356,7 @@ struct SolvedCell {
     valign: VAlign,
     color: crate::color::Color,
     outline: Option<crate::plot::chrome::text::TextOutline>,
+    filter: Option<crate::plot::chrome::ElementFilterCtx>,
     padding_px: (f64, f64, f64, f64),
     kind: TableCellKind,
 }

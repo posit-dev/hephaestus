@@ -39,11 +39,13 @@ pub struct BlockPaint {
     pub border: Option<BlockBorder>,
     /// Uniform corner radius in pixels. `0.0` = square corners.
     pub corner_radius: f32,
-    /// Filter effect over the box — background and border together,
-    /// from the block's `StyleDelta::filter`. Glyphs are not covered:
-    /// they draw in a later pass, and a code block's drop shadow wants
-    /// the box, not a second shadow per glyph.
+    /// Filter effect over the whole block — box and glyphs together,
+    /// from the block's `StyleDelta::filter`.
     pub filter: Option<agalma::filter::Filter>,
+    /// The leaf blocks (indices into `RichTextRun`'s block list) the
+    /// box covers: one for a leaf's own paint, the contained run of
+    /// leaves for a container's.
+    pub leaf_range: (usize, usize),
 }
 
 /// Border descriptor on a [`BlockPaint`]. Per-side widths let a
@@ -98,9 +100,10 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
         }
         // Union rect over every leaf whose range is contained in this
         // container's range.
-        let leaves: Vec<&BlockLayout> = blocks
+        let leaves: Vec<(usize, &BlockLayout)> = blocks
             .iter()
-            .filter(|bl| {
+            .enumerate()
+            .filter(|(_, bl)| {
                 bl.text_range.start >= container.range.start
                     && bl.text_range.end <= container.range.end
             })
@@ -112,7 +115,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
         let mut y0 = f32::INFINITY;
         let mut x1 = f32::NEG_INFINITY;
         let mut y1 = f32::NEG_INFINITY;
-        for bl in &leaves {
+        for (_, bl) in &leaves {
             let r = bl.outer_rect();
             x0 = x0.min(r.x0 as f32);
             y0 = y0.min(r.y0 as f32);
@@ -125,7 +128,8 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
         // Rtl the container's `.left` / `.right` padding +
         // border_width are start / end sides, swapped to physical by
         // `swap_lr`.
-        let is_rtl = leaves.first().map(|bl| bl.is_rtl).unwrap_or(false);
+        let is_rtl = leaves.first().map(|(_, bl)| bl.is_rtl).unwrap_or(false);
+        let leaf_range = (leaves[0].0, leaves[leaves.len() - 1].0);
         // Inflate outward by the container's own padding.
         let pad = swap_lr(container.style.padding_pt, is_rtl);
         x0 -= px(pad[3]);
@@ -159,11 +163,12 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             border,
             corner_radius,
             filter: container.style.filter.clone(),
+            leaf_range,
         });
     }
 
     // Then leaves.
-    for bl in blocks.iter() {
+    for (leaf_index, bl) in blocks.iter().enumerate() {
         let d = &bl.style;
         if !has_paint(&d.background, &d.border_color) {
             continue;
@@ -191,6 +196,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             border,
             corner_radius,
             filter: d.filter.clone(),
+            leaf_range: (leaf_index, leaf_index),
         });
     }
 

@@ -809,38 +809,48 @@ impl CompositionChrome {
             scene.push_pick_scope(&crate::plot::pick::part_scope(
                 crate::plot::pick::PlotPart::AxisTitle,
             ));
-            if matches!(el.markdown, Some(true)) {
-                crate::plot::chrome::text::draw_axis_title_markdown(
-                    scene,
-                    title,
-                    &style,
-                    color.resolve(&theme.palette),
-                    &theme.palette,
-                    &theme.rich_text,
-                    images,
-                    dpi,
-                    rect,
-                    side,
-                    angle,
-                );
-            } else {
-                let run = TextRun::new(title, &style, dpi);
-                let outline = crate::plot::chrome::text::text_outline_from(
-                    &el,
-                    &theme.palette,
-                    dpi,
-                    crate::plot::theme::LengthAnchors::from_theme(theme),
-                );
-                draw_axis_title(
-                    scene,
-                    &run,
-                    rect,
-                    side,
-                    &Brush::Solid(color.resolve(&theme.palette)),
-                    outline.as_ref(),
-                    angle,
-                );
-            }
+            crate::plot::chrome::with_element_filter(
+                scene,
+                el.filter.as_ref(),
+                rect,
+                &theme.palette,
+                crate::plot::theme::LengthAnchors::from_theme(theme),
+                dpi,
+                |scene| {
+                    if matches!(el.markdown, Some(true)) {
+                        crate::plot::chrome::text::draw_axis_title_markdown(
+                            scene,
+                            title,
+                            &style,
+                            color.resolve(&theme.palette),
+                            &theme.palette,
+                            &theme.rich_text,
+                            images,
+                            dpi,
+                            rect,
+                            side,
+                            angle,
+                        );
+                    } else {
+                        let run = TextRun::new(title, &style, dpi);
+                        let outline = crate::plot::chrome::text::text_outline_from(
+                            &el,
+                            &theme.palette,
+                            dpi,
+                            crate::plot::theme::LengthAnchors::from_theme(theme),
+                        );
+                        draw_axis_title(
+                            scene,
+                            &run,
+                            rect,
+                            side,
+                            &Brush::Solid(color.resolve(&theme.palette)),
+                            outline.as_ref(),
+                            angle,
+                        );
+                    }
+                },
+            );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }

@@ -17,7 +17,7 @@
 
 use crate::brush::Brush;
 use crate::color::{rgb, Color};
-use crate::geometry::{Affine, Point};
+use crate::geometry::{Affine, Point, Rect};
 use crate::pick::PickId;
 use crate::plot::chrome::panel::stroke_segment_styled;
 use crate::plot::chrome::text::{ChromeRun, RichChrome};
@@ -142,6 +142,14 @@ pub(crate) struct AxisChromeStyle {
     /// element opts in, in which case labels shape through the rich
     /// pipeline and `text_outline` is carried on the sheet instead.
     pub rich: Option<RichChrome>,
+    /// The baseline element's filter, with its draw context.
+    pub line_filter: Option<crate::plot::chrome::ElementFilterCtx>,
+    /// The tick elements' filters, with their draw context.
+    pub tick_filter: Option<crate::plot::chrome::ElementFilterCtx>,
+    /// The minor-tick element's filter, with its draw context.
+    pub minor_tick_filter: Option<crate::plot::chrome::ElementFilterCtx>,
+    /// The tick-label element's filter, with its draw context.
+    pub text_filter: Option<crate::plot::chrome::ElementFilterCtx>,
     pub draw_labels: bool,
     /// Which side of the baseline the tick-label rail sits on.
     /// `Inside` flips the rail into the panel; tick direction is
@@ -277,6 +285,41 @@ impl AxisChromeStyle {
             text_brush,
             text_outline,
             rich,
+            line_filter: crate::plot::chrome::ElementFilterCtx::new(
+                resolved
+                    .line
+                    .as_ref()
+                    .map(|el| el.cascade(&theme.line))
+                    .as_ref()
+                    .and_then(|el| el.filter.as_ref()),
+                theme,
+                dpi,
+            ),
+            tick_filter: crate::plot::chrome::ElementFilterCtx::new(
+                resolved
+                    .ticks
+                    .as_ref()
+                    .map(|el| el.cascade(&theme.line))
+                    .as_ref()
+                    .and_then(|el| el.filter.as_ref()),
+                theme,
+                dpi,
+            ),
+            minor_tick_filter: crate::plot::chrome::ElementFilterCtx::new(
+                resolved
+                    .ticks_minor
+                    .as_ref()
+                    .map(|el| el.cascade(&theme.line))
+                    .as_ref()
+                    .and_then(|el| el.filter.as_ref()),
+                theme,
+                dpi,
+            ),
+            text_filter: crate::plot::chrome::ElementFilterCtx::new(
+                resolved.text.as_ref().and_then(|el| el.filter.as_ref()),
+                theme,
+                dpi,
+            ),
             draw_labels,
             label_location: resolved.label_location,
         }
@@ -564,17 +607,32 @@ pub(crate) fn draw_linear_axis_at(
 ) {
     let (tx, ty) = tick_direction;
 
+    // The filter clip for a stroke group: the axis span extended along
+    // the tick direction, inflated by the stroke's own width.
+    let stroke_bounds = |tick_len: f64, stroke_w: f64| {
+        let mut b = Rect::from_points(start, end);
+        b = b.union_pt(Point::new(start.x + tick_len * tx, start.y + tick_len * ty));
+        b = b.union_pt(Point::new(end.x + tick_len * tx, end.y + tick_len * ty));
+        b.inflate(stroke_w / 2.0, stroke_w / 2.0)
+    };
+
     // Baseline.
     if let Some(brush) = &style.line_brush {
         scene.push_pick_scope(&part_scope(PlotPart::AxisLine));
-        stroke_segment_styled(
-            scene,
-            &style.line_stroke,
-            style.line_style,
-            brush,
-            start,
-            end,
-        );
+        let draw = |scene: &mut dyn SceneBuilder| {
+            stroke_segment_styled(
+                scene,
+                &style.line_stroke,
+                style.line_style,
+                brush,
+                start,
+                end,
+            );
+        };
+        match &style.line_filter {
+            Some(filter) => filter.wrap(scene, stroke_bounds(0.0, style.line_stroke.width), draw),
+            None => draw(scene),
+        }
         scene.pop_pick_scope();
     }
 
@@ -584,25 +642,37 @@ pub(crate) fn draw_linear_axis_at(
         // same part, and one group per tick would nest the SVG output two
         // deep for nothing.
         scene.push_pick_scope(&part_scope(PlotPart::AxisMinorTick));
-        for &(break_index, frac) in minors {
-            if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
-                continue;
+        let draw = |scene: &mut dyn SceneBuilder| {
+            for &(break_index, frac) in minors {
+                if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
+                    continue;
+                }
+                let pos = lerp(start, end, frac);
+                let tick_end = Point::new(
+                    pos.x + style.minor_tick_length_px * tx,
+                    pos.y + style.minor_tick_length_px * ty,
+                );
+                scene.push_pick_scope(&item_scope(break_index as u32));
+                stroke_segment_styled(
+                    scene,
+                    &style.minor_stroke,
+                    style.minor_style,
+                    brush,
+                    pos,
+                    tick_end,
+                );
+                scene.pop_pick_scope();
             }
-            let pos = lerp(start, end, frac);
-            let tick_end = Point::new(
-                pos.x + style.minor_tick_length_px * tx,
-                pos.y + style.minor_tick_length_px * ty,
-            );
-            scene.push_pick_scope(&item_scope(break_index as u32));
-            stroke_segment_styled(
+        };
+        // The ticks blur or shadow as one group, the way the element
+        // styles them.
+        match &style.minor_tick_filter {
+            Some(filter) if !minors.is_empty() => filter.wrap(
                 scene,
-                &style.minor_stroke,
-                style.minor_style,
-                brush,
-                pos,
-                tick_end,
-            );
-            scene.pop_pick_scope();
+                stroke_bounds(style.minor_tick_length_px, style.minor_stroke.width),
+                draw,
+            ),
+            _ => draw(scene),
         }
         scene.pop_pick_scope();
     }
@@ -630,14 +700,24 @@ pub(crate) fn draw_linear_axis_at(
         if let Some(tick_brush) = &style.tick_brush {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            stroke_segment_styled(
-                scene,
-                &style.tick_stroke,
-                style.tick_style,
-                tick_brush,
-                pos,
-                tick_end,
-            );
+            let draw = |scene: &mut dyn SceneBuilder| {
+                stroke_segment_styled(
+                    scene,
+                    &style.tick_stroke,
+                    style.tick_style,
+                    tick_brush,
+                    pos,
+                    tick_end,
+                );
+            };
+            match &style.tick_filter {
+                Some(filter) => filter.wrap(
+                    scene,
+                    stroke_bounds(style.tick_length_px, style.tick_stroke.width),
+                    draw,
+                ),
+                None => draw(scene),
+            }
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
@@ -657,6 +737,7 @@ pub(crate) fn draw_linear_axis_at(
                 style.rich.as_ref(),
                 AxisLabelAt { anchor, direction },
                 dpi,
+                style.text_filter.as_ref(),
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -698,6 +779,8 @@ pub(crate) fn draw_axis_label(
     rich: Option<&RichChrome>,
     at: AxisLabelAt,
     dpi: f64,
+    // The tick-label element's filter, honored around the draw.
+    filter: Option<&crate::plot::chrome::ElementFilterCtx>,
 ) {
     let run = ChromeRun::shape(text, style, dpi, rich);
     // Tick labels draw on one line, so the anchoring width is the
@@ -729,7 +812,16 @@ pub(crate) fn draw_axis_label(
 
     let x = label_cx - label_w * 0.5;
     let y = label_cy - cap_h * 0.5 - cap_top_offset;
-    run.draw(scene, x, y, brush, outline, Affine::IDENTITY, PickId::Skip);
+    run.draw(
+        scene,
+        x,
+        y,
+        brush,
+        outline,
+        Affine::IDENTITY,
+        PickId::Skip,
+        filter,
+    );
 }
 
 fn lerp(a: Point, b: Point, t: f64) -> Point {
@@ -817,6 +909,7 @@ mod tests {
             None,
             AxisLabelAt { anchor, direction },
             DPI,
+            None,
         );
         scene
     }
@@ -850,8 +943,65 @@ mod tests {
             Some(&ctx),
             AxisLabelAt { anchor, direction },
             DPI,
+            None,
         );
         scene
+    }
+
+    /// Filters on the axis's elements wrap each part — baseline, ticks,
+    /// labels — in its own filter layer.
+    #[test]
+    fn filtered_axis_elements_wrap_each_part_in_a_filter_layer() {
+        use crate::plot::theme::{Element, LineElement, TextElement};
+        use crate::scene::recording::Op;
+
+        let blur = || agalma::filter::Filter::blur(agalma::length::Length::Abs(2.0));
+        let mut theme = crate::plot::theme::Theme::default();
+        theme.plot.axis.all.line = Element::Set(LineElement {
+            filter: Some(blur()),
+            ..Default::default()
+        });
+        theme.plot.axis.all.ticks = Element::Set(LineElement {
+            filter: Some(blur()),
+            ..Default::default()
+        });
+        theme.plot.axis.all.text = Element::Set(TextElement {
+            filter: Some(blur()),
+            ..Default::default()
+        });
+
+        let resolved = theme.resolved_axis(0, 0);
+        let style = AxisChromeStyle::from_resolved(
+            &resolved,
+            &theme,
+            DPI,
+            11.0,
+            &crate::image_registry::no_images(),
+        );
+        let majors = [AxisTick {
+            break_index: 0,
+            frac: 0.5,
+            label: "5".to_string(),
+        }];
+        let mut scene = RecordingScene::default();
+        draw_linear_axis_at(
+            &mut scene,
+            Point::new(0.0, 10.0),
+            Point::new(100.0, 10.0),
+            (0.0, 1.0),
+            &majors,
+            &[],
+            &style,
+            DPI,
+        );
+        let layers = scene
+            .draw_ops()
+            .filter(|op| matches!(op, Op::PushFilterLayer { .. }))
+            .count();
+        assert_eq!(
+            layers, 3,
+            "baseline, tick and label each take a filter layer"
+        );
     }
 
     fn glyph_count(scene: &RecordingScene) -> usize {

@@ -559,6 +559,8 @@ pub(super) struct LegendTextPaint {
     /// in, in which case the outline rides on the sheet rather than
     /// on a separate pass.
     pub(super) rich: Option<crate::plot::chrome::text::RichChrome>,
+    /// The element's filter, with its draw context.
+    pub(super) filter: Option<crate::plot::chrome::ElementFilterCtx>,
 }
 
 /// Resolved per-legend text styling. Each slot is `None` when the
@@ -646,6 +648,7 @@ pub(super) fn legend_text_styles(
                 crate::plot::theme::LengthAnchors::from_theme(theme),
             ),
             rich: crate::plot::chrome::text::rich_chrome_for(&merged, theme, dpi, images),
+            filter: crate::plot::chrome::ElementFilterCtx::new(merged.filter.as_ref(), theme, dpi),
         }
     };
     let (title, label) = legend_text_elements(lt, &theme.text);
@@ -856,6 +859,7 @@ fn render_stack_body(
             paint.outline.as_ref(),
             Affine::IDENTITY,
             PickId::Skip,
+            paint.filter.as_ref(),
         );
         scene.pop_pick_scope();
     }
@@ -940,6 +944,7 @@ fn render_stack_body(
                     direction: (1.0, 0.0),
                 },
                 dpi,
+                paint.filter.as_ref(),
             );
             scene.pop_pick_scope();
         }
