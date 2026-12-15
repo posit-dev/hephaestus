@@ -382,7 +382,10 @@ impl SceneBuilder for Writer<'_> {
                 .scene
                 .glyph_run(self.resources, run.font.data())
                 .font_size(run.font_size)
-                .hint(run.hint);
+                .hint(run.hint)
+                // glifo's NormalizedCoord is i16 by definition — the same
+                // F2Dot14 bits the scene type carries.
+                .normalized_coords(run.normalized_coords);
             if let Some(gt) = run.glyph_transform {
                 builder = builder.glyph_transform(gt);
             }

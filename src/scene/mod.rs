@@ -52,6 +52,20 @@ pub trait SceneBuilder {
         pick_id: PickId,
     );
 
+    /// Record where a retained rich-text run was placed, so a host
+    /// that edits text in place can find the very layout the user is
+    /// looking at. `to_device` maps run-local coordinates to device
+    /// pixels (the anchor and caller transform already folded in).
+    ///
+    /// Default: ignore — drawing is unaffected. Only scene wrappers
+    /// that build a pick index override this.
+    fn record_rich_label(
+        &mut self,
+        _run: &std::rc::Rc<crate::text::rich::RichTextRun>,
+        _to_device: Affine,
+    ) {
+    }
+
     /// Stroke `path` with `brush`. See [`Self::fill`] for `pick_id` semantics.
     ///
     /// A [`Brush::Pattern`] paints the stroke only on the vector
@@ -370,6 +384,14 @@ pub struct GlyphRun<'a> {
     /// If true, the backend may apply hinting where supported.
     pub hint: bool,
     pub glyphs: &'a [Glyph],
+    /// Normalized variation coordinates locating the instance of a variable
+    /// font this run was shaped at: F2Dot14 bits, one per axis the face
+    /// declares — exactly parley's `Run::normalized_coords`, which is where
+    /// the text module reads them. Empty for a non-variable face or the
+    /// default instance. Raster backends forward them to their glyph
+    /// pipelines; a backend emitting text as text reads the axis settings
+    /// off `source` instead.
+    pub normalized_coords: &'a [i16],
     /// Render style. `None` (default) fills the glyph outlines; `Some(stroke)`
     /// strokes them along the outline with the given pen. Used for outlined
     /// text — typically paired with a separate filled pass on top.
