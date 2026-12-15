@@ -59,6 +59,9 @@ pub struct Axis {
     scale_name: Option<String>,
     placement: AxisPlacement,
     title: Option<String>,
+    /// Stand-in text shown (greyed, italic, underlined) while the title
+    /// is unset — viewer chrome, never document state.
+    title_placeholder: Option<String>,
     /// Handle minted when the axis is attached to a plot. `None` while
     /// the axis is still free-standing — the caller holds the [`AxisId`]
     /// that [`Plot::add_axis`](crate::plot::Plot::add_axis) returns, and
@@ -100,6 +103,7 @@ impl Axis {
             scale_name: Some(scale_name.into()),
             placement,
             title: None,
+            title_placeholder: None,
             id: None,
         }
     }
@@ -113,6 +117,7 @@ impl Axis {
             scale_name: None,
             placement,
             title: Some(title.into()),
+            title_placeholder: None,
             id: None,
         }
     }
@@ -151,6 +156,28 @@ impl Axis {
     /// The axis title, or `None` when the axis carries no title.
     pub fn title_ref(&self) -> Option<&str> {
         self.title.as_deref()
+    }
+
+    /// Replace or clear the axis's title after construction.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
+    }
+
+    /// Set or clear the stand-in text drawn while the axis has no title.
+    /// A placeholder participates in layout exactly like the real title
+    /// but renders greyed, italic and underlined; it is viewer chrome,
+    /// never written to a document.
+    pub fn set_title_placeholder(&mut self, text: Option<String>) {
+        self.title_placeholder = text;
+    }
+
+    /// The title text to render, and whether it is the placeholder
+    /// stand-in rather than a real title.
+    pub(crate) fn title_or_placeholder(&self) -> Option<(&str, bool)> {
+        self.title
+            .as_deref()
+            .map(|t| (t, false))
+            .or_else(|| self.title_placeholder.as_deref().map(|t| (t, true)))
     }
 }
 

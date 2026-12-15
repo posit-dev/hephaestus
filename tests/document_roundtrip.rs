@@ -443,6 +443,43 @@ fn a_label_spec_round_trips_whole() {
     assert_eq!(scale.format(&Value::Number(50.0)), "50%");
 }
 
+/// Placeholder stand-ins are viewer chrome, never document content: a
+/// composition carrying them encodes to exactly the bytes of one that
+/// isn't, so nothing ghost-painted can leak into a file or follow the
+/// plot to another viewer.
+#[test]
+fn placeholders_never_enter_the_document() {
+    let plain = write_composition(&build(), &WriteOptions::new()).expect("a writable plot");
+
+    let mut ghosted = build();
+    ghosted.set_title_placeholder(Some("Title".to_string()));
+    ghosted.set_subtitle_placeholder(Some("Subtitle".to_string()));
+    ghosted.set_caption_placeholder(Some("Caption".to_string()));
+    ghosted.set_axis_title_placeholder(AxisSide::Bottom, Some("axis".to_string()));
+    ghosted.set_legend_title_placeholder(0, Some("key".to_string()));
+    ghosted.update_plot("scatter", |plot| {
+        plot.set_title_placeholder(Some("plot title".to_string()));
+        plot.set_axis_title_placeholder(AxisSide::Left, Some("value".to_string()));
+    });
+    let ghost_bytes = write_composition(&ghosted, &WriteOptions::new()).expect("a writable plot");
+
+    assert_eq!(
+        plain, ghost_bytes,
+        "a placeholder changed the encoded document"
+    );
+
+    // …and the reader's side of the same guarantee: decoding fills the
+    // stand-in slots empty, so a reloaded composition draws no ghost.
+    let mut reloaded =
+        read_composition(&ghost_bytes, &ReadContext::new()).expect("a readable document");
+    let mut original = build();
+    assert_eq!(
+        draw_calls(&mut original, 800, 600),
+        draw_calls(&mut reloaded, 800, 600),
+        "a placeholder survived the round trip into the reloaded scene"
+    );
+}
+
 /// A truncated document reports where it ran out rather than panicking.
 #[test]
 fn a_truncated_document_is_reported_not_panicked_on() {

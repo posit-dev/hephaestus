@@ -344,6 +344,11 @@ impl_codec! {
         theme_variant,
         merge,
     }
+    skip {
+        // Viewer chrome: the stand-in drawn while the title is unset is
+        // editing state, not document content.
+        title_placeholder,
+    }
 }
 
 // ─── Geoms ───────────────────────────────────────────────────────────────────
@@ -481,6 +486,13 @@ impl_codec! {
         next_legend_id,
         theme_override,
         background,
+    }
+    skip {
+        // Viewer chrome, as on `Legend`.
+        title_placeholder,
+        subtitle_placeholder,
+        caption_placeholder,
+        axis_title_placeholders,
     }
 }
 

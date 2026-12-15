@@ -872,6 +872,49 @@ macro_rules! impl_codec {
         impl_codec! { $($rest)* }
     };
 
+    // ── framed record with named fields plus unsaved fields ──
+    //
+    // `skip { … }` names fields that live on the struct but never enter
+    // the document — viewer-state slots like placeholder stand-ins. The
+    // completeness check still covers them; decode fills them with
+    // `Default`, and encode writes nothing for them.
+    (
+        record $ty:ident { $($field:ident),+ $(,)? } skip { $($skip:ident),+ $(,)? }
+        $($rest:tt)*
+    ) => {
+        const _: () = {
+            #[allow(unused_variables, dead_code)]
+            fn every_field_listed(v: &$ty) {
+                let $ty { $($field),+, $($skip),+ } = v;
+            }
+        };
+
+        #[cfg(feature = "document-write")]
+        impl Encode for $ty {
+            fn encode(&self, w: &mut Writer) {
+                let body = w.detached(|w| { $( self.$field.encode(w); )+ });
+                w.bytes(&body);
+            }
+        }
+
+        #[cfg(feature = "document-read")]
+        impl Decode for $ty {
+            fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+                let len = r.count()?;
+                let end = r.pos() + len;
+                #[allow(clippy::needless_update)]
+                let out = $ty {
+                    $( $field: Decode::decode(r)?, )+
+                    $($skip: Default::default(),)+
+                };
+                r.skip_to(end, stringify!($ty))?;
+                Ok(out)
+            }
+        }
+
+        impl_codec! { $($rest)* }
+    };
+
     // ── framed record with named fields ──
     (
         record $ty:ident { $($field:ident),+ $(,)? }

@@ -683,6 +683,25 @@ pub(crate) fn inset_title_rect(rect: Rect, side: AxisSide, gap_px: f64) -> Rect 
     }
 }
 
+/// Restyle a resolved text element as a placeholder — the ghost of the
+/// label an empty slot would hold: greyed, italic and underlined, so a
+/// stand-in never reads as real ink. The grey is a palette mix, so it
+/// follows theme inversion. Works on the plain and the markdown draw
+/// path alike, since both resolve through the element.
+pub(crate) fn placeholder_text_el(
+    el: &crate::plot::theme::TextElement,
+) -> crate::plot::theme::TextElement {
+    let mut el = el.clone();
+    el.color = Some(crate::ThemeColor::mix(
+        crate::ThemeColor::Paper,
+        crate::ThemeColor::Ink,
+        0.45,
+    ));
+    el.underline = Some(true);
+    el.font.style = Some(crate::plot::theme::FontStyle::Italic);
+    el
+}
+
 /// Build the `Cell` for a cartesian axis title slot. Vertical sides
 /// (Left/Right) wrap the shaped run in a [`RotatedAxisTitleMeasure`]
 /// so the slot's column width reflects the rotated text's footprint
@@ -696,12 +715,18 @@ pub(crate) fn axis_title_cell(
     theme: &crate::plot::theme::Theme,
     dpi: f64,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    placeholder: bool,
 ) -> Cell {
     let (ch, side_idx) = crate::plot::chrome::axis::axis_side_to_channel_side(side);
     let resolved = theme.resolved_axis(ch, side_idx);
     let root_pt = crate::plot::chrome::root_text_pt(theme);
     let Some(el) = resolved.title else {
         return Cell::empty();
+    };
+    let el = if placeholder {
+        placeholder_text_el(&el)
+    } else {
+        el
     };
     let style = text_style_from(
         &el,
@@ -1216,6 +1241,29 @@ mod tests {
             .expect("markdown is on")
     }
 
+    /// The placeholder restyle greys, italicizes and underlines — a
+    /// stand-in never reads as real ink, on either draw pipeline.
+    #[test]
+    fn placeholder_styling_greys_italicizes_underlines() {
+        let el = TextElement::default();
+        let ph = placeholder_text_el(&el);
+        assert_eq!(ph.underline, Some(true));
+        assert!(matches!(
+            ph.font.style,
+            Some(crate::plot::theme::FontStyle::Italic)
+        ));
+        let grey = ph
+            .color
+            .expect("placeholder sets a color")
+            .resolve(&crate::Palette::default());
+        for c in &grey.components[0..3] {
+            assert!(
+                *c > 0.01 && *c < 0.99,
+                "placeholder grey sits between paper and ink, got {grey:?}"
+            );
+        }
+    }
+
     /// The axis-title slot reservation carries the theme's title gap
     /// on its near edge, so an outside title never sits flush against
     /// the axis chrome.
@@ -1229,6 +1277,7 @@ mod tests {
             &Theme::default(),
             DPI,
             &crate::image_registry::no_images(),
+            false,
         );
         let mut flush_theme = Theme::default();
         flush_theme.plot.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
@@ -1238,6 +1287,7 @@ mod tests {
             &flush_theme,
             DPI,
             &crate::image_registry::no_images(),
+            false,
         );
 
         let gap_px = crate::plot::chrome::linear_axis::TITLE_GAP_PT * DPI / 72.0;
@@ -1323,6 +1373,59 @@ mod tests {
             "baselines differ: {} vs {}",
             plain.baseline_offset(),
             rich.baseline_offset()
+        );
+    }
+
+    /// `title_gap` reserves room between the rail's labels and the
+    /// title: the slot's panel-facing thickness grows by exactly the
+    /// gap, whichever the orientation.
+    #[test]
+    fn the_axis_title_gap_grows_its_slot() {
+        use crate::layout::WidthHint;
+        use crate::plot::theme::Length;
+
+        let images = crate::image_registry::no_images();
+        let base = Theme::default();
+        let mut wide = base.clone();
+        wide.plot.axis.all.title_gap = Some(Length::Abs(30.0));
+
+        let expect = crate::plot::chrome::linear_axis::pt_to_px(30.0, DPI)
+            - crate::plot::chrome::linear_axis::pt_to_px(
+                crate::plot::theme::DEFAULT_TITLE_GAP_PT,
+                DPI,
+            );
+
+        // Horizontal side: the gap adds to the title row's height.
+        let height = |theme: &Theme| {
+            axis_title_cell("Mileage", AxisSide::Bottom, theme, DPI, &images, false)
+                .into_measure()
+                .height_at(200.0, DPI)
+        };
+        let gained = height(&wide) - height(&base);
+        assert!(
+            (gained - expect).abs() < 1e-9,
+            "bottom title slot grew by {gained}, expected {expect}"
+        );
+
+        // Vertical side: the gap adds to the title column's width.
+        let width = |theme: &Theme| match axis_title_cell(
+            "Mileage",
+            AxisSide::Left,
+            theme,
+            DPI,
+            &images,
+            false,
+        )
+        .into_measure()
+        .width_hint(DPI)
+        {
+            WidthHint::Min(w) => w,
+            other => panic!("axis title columns are height-independent, got {other:?}"),
+        };
+        let gained = width(&wide) - width(&base);
+        assert!(
+            (gained - expect).abs() < 1e-9,
+            "left title slot grew by {gained}, expected {expect}"
         );
     }
 }

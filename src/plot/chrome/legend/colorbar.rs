@@ -144,8 +144,12 @@ pub(super) fn render_binned_stack_body(
     root_pt: f64,
 ) {
     let palette = &theme.palette;
+    let (title_text, is_title_placeholder) = match legend.title_or_placeholder() {
+        Some((t, ph)) => (Some(t), ph),
+        None => (None, false),
+    };
+    let styles = legend_text_styles(lt, theme, dpi, root_pt, images, is_title_placeholder);
     let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
-    let styles = legend_text_styles(lt, theme, dpi, root_pt, images);
     let domain = match registry.get(&legend.domain_scale) {
         Some(s) => s,
         None => return,
@@ -170,7 +174,7 @@ pub(super) fn render_binned_stack_body(
 
     let padding = measure.padding_px;
     let [_, pad_r, pad_b, pad_l] = padding;
-    let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
+    let title_gap = if title_text.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
         0.0
@@ -204,7 +208,7 @@ pub(super) fn render_binned_stack_body(
         measure.title_w_px,
         bar_thickness,
     );
-    if let (Some(title), Some(paint)) = (&legend.title, &styles.title) {
+    if let (Some(title), Some(paint)) = (title_text, &styles.title) {
         let run = ChromeRun::shape(title, &paint.style, dpi, paint.rich.as_ref());
         run.draw(
             scene,
@@ -371,8 +375,12 @@ pub(super) fn render_colorbar_body(
     root_pt: f64,
 ) {
     let palette = &theme.palette;
+    let (title_text, is_title_placeholder) = match legend.title_or_placeholder() {
+        Some((t, ph)) => (Some(t), ph),
+        None => (None, false),
+    };
+    let styles = legend_text_styles(lt, theme, dpi, root_pt, images, is_title_placeholder);
     let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
-    let styles = legend_text_styles(lt, theme, dpi, root_pt, images);
     let domain = match registry.get(&legend.domain_scale) {
         Some(s) => s,
         None => return,
@@ -390,7 +398,7 @@ pub(super) fn render_colorbar_body(
 
     let padding = measure.padding_px;
     let [_, pad_r, pad_b, pad_l] = padding;
-    let title_gap = if legend.title.is_some() && measure.title_h_px > 0.0 {
+    let title_gap = if title_text.is_some() && measure.title_h_px > 0.0 {
         measure.row_gap_px
     } else {
         0.0
@@ -409,7 +417,7 @@ pub(super) fn render_colorbar_body(
         bar_thickness_px,
     );
 
-    if let (Some(title), Some(paint)) = (&legend.title, &styles.title) {
+    if let (Some(title), Some(paint)) = (title_text, &styles.title) {
         let run = ChromeRun::shape(title, &paint.style, dpi, paint.rich.as_ref());
         run.draw(
             scene,

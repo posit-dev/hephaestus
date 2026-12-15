@@ -151,6 +151,9 @@ impl LegendKeySpec {
 pub struct Legend {
     pub(crate) side: LegendSide,
     pub(crate) title: Option<String>,
+    /// Stand-in text shown (greyed, italic, underlined) while the title
+    /// is unset — viewer chrome, never document state.
+    pub(crate) title_placeholder: Option<String>,
     /// Scale whose `breaks()` drive the legend's tick / label
     /// positions.
     pub(crate) domain_scale: String,
@@ -279,6 +282,7 @@ impl Legend {
         Self {
             side: LegendSide::Right,
             title: None,
+            title_placeholder: None,
             domain_scale: domain_scale.into(),
             body: LegendBody::Stack(StackBody {
                 keys: Vec::new(),
@@ -298,6 +302,7 @@ impl Legend {
         Self {
             side: LegendSide::Right,
             title: None,
+            title_placeholder: None,
             domain_scale: domain_scale.into(),
             body: LegendBody::Colorbar(ColorbarSpec::default()),
             open_lower: false,
@@ -324,6 +329,29 @@ impl Legend {
     pub fn title(mut self, t: impl Into<String>) -> Self {
         self.title = Some(t.into());
         self
+    }
+    /// The legend title, or `None` when the legend carries none.
+    pub fn title_ref(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+    /// Replace or clear the legend title after construction.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
+    }
+    /// Set or clear the stand-in text shown while the legend has no
+    /// title. A placeholder participates in layout exactly like the real
+    /// title but renders greyed, italic and underlined; it is viewer
+    /// chrome, never written to a document.
+    pub fn set_title_placeholder(&mut self, text: Option<String>) {
+        self.title_placeholder = text;
+    }
+    /// The title text to render, and whether it is the placeholder
+    /// stand-in rather than a real title.
+    pub(crate) fn title_or_placeholder(&self) -> Option<(&str, bool)> {
+        self.title
+            .as_deref()
+            .map(|t| (t, false))
+            .or_else(|| self.title_placeholder.as_deref().map(|t| (t, true)))
     }
     /// Append a key to a [`LegendBody::Stack`] legend. No-op on
     /// colorbar legends.
