@@ -370,6 +370,14 @@ pub struct GlyphRun<'a> {
     /// If true, the backend may apply hinting where supported.
     pub hint: bool,
     pub glyphs: &'a [Glyph],
+    /// Normalized variation coordinates locating the instance of a variable
+    /// font this run was shaped at: F2Dot14 bits, one per axis the face
+    /// declares — exactly parley's `Run::normalized_coords`, which is where
+    /// the text module reads them. Empty for a non-variable face or the
+    /// default instance. Raster backends forward them to their glyph
+    /// pipelines; a backend emitting text as text reads the axis settings
+    /// off `source` instead.
+    pub normalized_coords: &'a [i16],
     /// Render style. `None` (default) fills the glyph outlines; `Some(stroke)`
     /// strokes them along the outline with the given pen. Used for outlined
     /// text — typically paired with a separate filled pass on top.

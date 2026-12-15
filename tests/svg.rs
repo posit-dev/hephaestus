@@ -1128,6 +1128,7 @@ fn a_run_with_no_source_text_is_drawn_as_outlines_not_dropped() {
             brush_alpha: 1.0,
             hint: false,
             glyphs: &glyphs,
+            normalized_coords: &[],
             style: None,
             source: None,
         },
