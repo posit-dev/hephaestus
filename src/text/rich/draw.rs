@@ -26,23 +26,6 @@ use agalma::text::FontRequest;
 
 // ─── Draw ───────────────────────────────────────────────────────────────────
 
-/// Emit the shaped [`RichTextRun`] into `scene` at `(x, y)`.
-///
-/// `anchor` picks the point on the laid-out run that coincides with
-/// `(x, y)`. `transform` composes around that anchor.
-///
-/// Draw order per glyph run: span background/border (from any
-/// overlapping `StyleDelta` with `background` / `border_*`) →
-/// per-span outline stroke (from `text_stroke` +
-/// `text_stroke_width`) → fill glyphs → text decorations
-/// (underline / strikethrough). A caller who wants an outline on
-/// every glyph regardless of source styles should set `text_stroke`
-/// on the sheet class that governs the block (e.g. `paragraph`, a
-/// custom container class).
-///
-/// Block-level paints (backgrounds, borders on paragraphs /
-/// containers) are emitted before any of the above via
-/// [`RichTextRun::block_paints`].
 /// The run-local → device-px transform [`draw_rich_text`] places
 /// `run` with, for hosts that retain the run (see
 /// [`SceneBuilder::record_rich_label`]) and need to hit-test or paint
@@ -61,6 +44,23 @@ pub fn rich_text_to_device(
         * Affine::translate((-offsets.ref_x as f64, -offsets.ref_y as f64))
 }
 
+/// Emit the shaped [`RichTextRun`] into `scene` at `(x, y)`.
+///
+/// `anchor` picks the point on the laid-out run that coincides with
+/// `(x, y)`. `transform` composes around that anchor.
+///
+/// Draw order per glyph run: span background/border (from any
+/// overlapping `StyleDelta` with `background` / `border_*`) →
+/// per-span outline stroke (from `text_stroke` +
+/// `text_stroke_width`) → fill glyphs → text decorations
+/// (underline / strikethrough). A caller who wants an outline on
+/// every glyph regardless of source styles should set `text_stroke`
+/// on the sheet class that governs the block (e.g. `paragraph`, a
+/// custom container class).
+///
+/// Block-level paints (backgrounds, borders on paragraphs /
+/// containers) are emitted before any of the above via
+/// [`RichTextRun::block_paints`].
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rich_text(
     scene: &mut dyn SceneBuilder,
@@ -605,6 +605,7 @@ fn emit_line_glyphs(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: prun.normalized_coords(),
                 style: Some(os),
                 // Decorations belong to the fill pass below, which
                 // draws them; repeating them here would double the rule.
@@ -628,6 +629,7 @@ fn emit_line_glyphs(
             brush_alpha: 1.0,
             hint: false,
             glyphs: &glyphs,
+            normalized_coords: prun.normalized_coords(),
             style: None,
             source,
         };

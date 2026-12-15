@@ -892,6 +892,7 @@ fn draw_radius_title(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: std::slice::from_ref(&stamp),
+                normalized_coords: g_glyph.normalized_coords.as_ref(),
                 style: Some(&o.stroke),
                 source: None,
             };
@@ -906,6 +907,7 @@ fn draw_radius_title(
             brush_alpha: 1.0,
             hint: false,
             glyphs: std::slice::from_ref(&stamp),
+            normalized_coords: g_glyph.normalized_coords.as_ref(),
             style: None,
             source: None,
         };
@@ -1082,6 +1084,7 @@ fn draw_angular_title(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: std::slice::from_ref(&stamp),
+                normalized_coords: gph.normalized_coords.as_ref(),
                 style: Some(&o.stroke),
                 source: None,
             };
@@ -1096,6 +1099,7 @@ fn draw_angular_title(
             brush_alpha: 1.0,
             hint: false,
             glyphs: std::slice::from_ref(&stamp),
+            normalized_coords: gph.normalized_coords.as_ref(),
             style: None,
             source: None,
         };

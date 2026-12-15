@@ -571,6 +571,10 @@ pub struct LaidGlyph {
     pub advance: f32,
     pub font: Font,
     pub font_size: f32,
+    /// The instance coordinates of the glyph run this glyph came from —
+    /// see [`crate::scene::GlyphRun::normalized_coords`]. Shared with the
+    /// run's other glyphs behind one allocation.
+    pub normalized_coords: std::rc::Rc<[i16]>,
 }
 
 /// Walk `run`'s laid-out lines and yield every glyph as a [`LaidGlyph`].
@@ -587,6 +591,7 @@ pub fn run_layout_glyphs(run: &TextRun) -> Vec<LaidGlyph> {
             let prun = gr.run();
             let font = Font::from_data(prun.font().clone());
             let font_size = prun.font_size();
+            let coords: std::rc::Rc<[i16]> = prun.normalized_coords().into();
             for g in gr.positioned_glyphs() {
                 out.push(LaidGlyph {
                     id: g.id,
@@ -595,6 +600,7 @@ pub fn run_layout_glyphs(run: &TextRun) -> Vec<LaidGlyph> {
                     advance: g.advance,
                     font: font.clone(),
                     font_size,
+                    normalized_coords: coords.clone(),
                 });
             }
         }
@@ -867,6 +873,7 @@ pub fn draw_text<S: SceneBuilder + ?Sized>(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: prun.normalized_coords(),
                 style: None,
                 source,
             };
@@ -968,6 +975,7 @@ pub fn draw_text_outline<S: SceneBuilder + ?Sized>(
                 brush_alpha: 1.0,
                 hint: false,
                 glyphs: &glyphs,
+                normalized_coords: prun.normalized_coords(),
                 style: Some(stroke),
                 source,
             };
