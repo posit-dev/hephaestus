@@ -43,6 +43,24 @@ use agalma::text::FontRequest;
 /// Block-level paints (backgrounds, borders on paragraphs /
 /// containers) are emitted before any of the above via
 /// [`RichTextRun::block_paints`].
+/// The run-local → device-px transform [`draw_rich_text`] places
+/// `run` with, for hosts that retain the run (see
+/// [`SceneBuilder::record_rich_label`]) and need to hit-test or paint
+/// a cursor against the very layout on screen. Call it after the
+/// run's final `set_max_width`, with the same arguments the draw uses.
+pub fn rich_text_to_device(
+    run: &RichTextRun,
+    x: f64,
+    y: f64,
+    anchor: RichAnchor,
+    transform: Affine,
+) -> Affine {
+    let offsets = run.layout_bounds().resolve(anchor);
+    Affine::translate((x, y))
+        * transform
+        * Affine::translate((-offsets.ref_x as f64, -offsets.ref_y as f64))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn draw_rich_text(
     scene: &mut dyn SceneBuilder,

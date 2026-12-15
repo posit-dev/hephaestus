@@ -399,6 +399,87 @@ impl Table {
         &self.cells
     }
 
+    /// The text of the first cell filling `slot`, when one exists.
+    pub fn slot_text(&self, slot: TableTextSlot) -> Option<&str> {
+        self.cells
+            .iter()
+            .find(|cell| slot.matches(&cell.kind))
+            .map(|cell| cell.text.as_str())
+    }
+
+    /// Set the text of the first cell filling `slot`. True when such a
+    /// cell exists. A slot is one cell by convention; where a kind
+    /// legitimately repeats (several footnote rows), the first fills
+    /// the slot and the rest are untouched.
+    pub fn set_slot_text(&mut self, slot: TableTextSlot, text: &str) -> bool {
+        match self.cells.iter_mut().find(|cell| slot.matches(&cell.kind)) {
+            Some(cell) => {
+                cell.text = text.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The column-label cells, as `(grid column, text)` pairs in column
+    /// order.
+    pub fn column_labels(&self) -> Vec<(u16, &str)> {
+        let mut labels: Vec<(u16, &str)> = self
+            .cells
+            .iter()
+            .filter(|cell| matches!(cell.kind, TableCellKind::ColumnLabel))
+            .map(|cell| (cell.col, cell.text.as_str()))
+            .collect();
+        labels.sort_by_key(|(col, _)| *col);
+        labels
+    }
+
+    /// Set the text of the topmost column-label cell at grid column
+    /// `col`. True when such a cell exists.
+    pub fn set_column_label(&mut self, col: u16, text: &str) -> bool {
+        self.set_kind_at_col(TableCellKind::ColumnLabel, col, text)
+    }
+
+    /// The spanner cells, as `(grid column, text)` pairs in column
+    /// order, keyed by the column each spanner starts at.
+    pub fn spanner_labels(&self) -> Vec<(u16, &str)> {
+        let mut labels: Vec<(u16, &str)> = self
+            .cells
+            .iter()
+            .filter(|cell| matches!(cell.kind, TableCellKind::Spanner))
+            .map(|cell| (cell.col, cell.text.as_str()))
+            .collect();
+        labels.sort_by_key(|(col, _)| *col);
+        labels
+    }
+
+    /// Set the text of the spanner cell starting at grid column `col`.
+    /// True when such a cell exists.
+    pub fn set_spanner(&mut self, col: u16, text: &str) -> bool {
+        self.set_kind_at_col(TableCellKind::Spanner, col, text)
+    }
+
+    /// Set the text of the topmost cell of `kind` starting at grid
+    /// column `col`. True when such a cell exists.
+    fn set_kind_at_col(&mut self, kind: TableCellKind, col: u16, text: &str) -> bool {
+        let mut target: Option<usize> = None;
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.kind == kind && cell.col == col {
+                let better = target.is_none_or(|t| cell.row < self.cells[t].row);
+                if better {
+                    target = Some(index);
+                }
+            }
+        }
+        match target {
+            Some(index) => {
+                self.cells[index].text = text.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
     /// The grid-column structural blessings (may be shorter than the
     /// derived column count).
     pub fn columns(&self) -> &[TableColumn] {
@@ -923,13 +1004,38 @@ impl Table {
                 scene.push_pick_scope(&crate::plot::pick::region_scope(region_slot(cell.kind)));
             }
             scene.push_pick_scope(&part_scope(cell.kind.part()));
-            if let Some(item) = cell.kind.item() {
+            // A column label's or spanner's item is its grid column, so
+            // a pick — and an in-place editing session — names the
+            // column.
+            let item = match cell.kind {
+                TableCellKind::ColumnLabel | TableCellKind::Spanner => Some(u32::from(cell.col)),
+                _ => cell.kind.item(),
+            };
+            if let Some(item) = item {
                 scene.push_pick_scope(&item_scope(item));
             }
             let draw_run = match wrapped {
                 Some(run) => run,
                 None => text.natural_ref(),
             };
+            // Retain a markdown cell's placement so an in-place editor
+            // can find the very layout on screen, exactly as the plot
+            // chrome's labels do.
+            if let CellTextRef::Rich(run) = &draw_run {
+                scene.record_rich_label(
+                    run,
+                    crate::text::rich::rich_text_to_device(
+                        run,
+                        x,
+                        y,
+                        crate::text::rich::RichAnchor {
+                            h: crate::text::rich::HAnchor::Left,
+                            v: crate::text::rich::VAnchor::Top,
+                        },
+                        Affine::IDENTITY,
+                    ),
+                );
+            }
             draw_run.draw(
                 scene,
                 x,
@@ -939,7 +1045,7 @@ impl Table {
                 Affine::IDENTITY,
                 PickId::Skip,
             );
-            if cell.kind.item().is_some() {
+            if item.is_some() {
                 scene.pop_pick_scope();
             }
             scene.pop_pick_scope();
@@ -2081,6 +2187,36 @@ impl Table {
 /// table theme, re-exported here.
 pub use agalma::theme::TableCellKind;
 
+/// The free-text slots of a table — the cells that read as titles
+/// rather than as data, addressable for in-place label editing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableTextSlot {
+    /// The table's title.
+    Title,
+    /// The table's subtitle.
+    Subtitle,
+    /// The table's caption.
+    Caption,
+    /// A footnote.
+    Footnote,
+    /// The corner cell above the stub column.
+    StubHead,
+}
+
+impl TableTextSlot {
+    /// True when a cell of `kind` fills this slot.
+    fn matches(&self, kind: &TableCellKind) -> bool {
+        matches!(
+            (self, kind),
+            (Self::Title, TableCellKind::Title)
+                | (Self::Subtitle, TableCellKind::Subtitle)
+                | (Self::Caption, TableCellKind::Caption)
+                | (Self::Footnote, TableCellKind::Footnote)
+                | (Self::StubHead, TableCellKind::StubHead)
+        )
+    }
+}
+
 /// Pick reporting for [`TableCellKind`]. The kind enum lives in
 /// `agalma`, which cannot name [`PlotPart`], so the mapping rides on
 /// an extension trait.
@@ -2577,6 +2713,7 @@ impl TableCell {
             return StyledCell {
                 kind: self.kind,
                 row: self.row,
+                col: self.col,
                 text: None,
                 background,
                 align: HAlign::Start,
@@ -2623,6 +2760,7 @@ impl TableCell {
         StyledCell {
             kind: self.kind,
             row: self.row,
+            col: self.col,
             text: Some(std::rc::Rc::new(CellText::shape(
                 &self.text,
                 &style,
@@ -2645,6 +2783,8 @@ struct StyledCell {
     kind: TableCellKind,
     /// The grid row the cell's top edge sits in.
     row: u16,
+    /// The grid column the cell's left edge sits in.
+    col: u16,
     /// `None` when the cascade hid the cell's text — the background
     /// and padding still occupy their space.
     text: Option<std::rc::Rc<CellText>>,
@@ -3119,6 +3259,7 @@ impl InnerGrid {
             cells.push(SolvedCell {
                 kind: styled.kind,
                 row: styled.row,
+                col: styled.col,
                 rect,
                 text: styled.text,
                 background: styled.background,
@@ -3194,6 +3335,8 @@ struct SolvedCell {
     rect: Rect,
     /// The grid row the cell's top edge sits in.
     row: u16,
+    /// The grid column the cell's left edge sits in.
+    col: u16,
     text: Option<std::rc::Rc<CellText>>,
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,
