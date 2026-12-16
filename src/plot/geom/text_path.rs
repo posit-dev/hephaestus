@@ -181,6 +181,9 @@ struct Stamp {
     font: Font,
     font_size: f32,
     color: Color,
+    /// The instance coordinates of the glyph run the glyph came from —
+    /// see [`crate::scene::GlyphRun::normalized_coords`].
+    normalized_coords: std::rc::Rc<[i16]>,
 }
 
 /// One underline or strikethrough rule over a span of the label,
@@ -672,6 +675,7 @@ impl Geom for TextPathGeom {
                         font: g.font.clone(),
                         font_size: g.font_size,
                         color: g.color,
+                        normalized_coords: g.normalized_coords.clone(),
                     })
                     .collect();
                 let rules: Vec<Rule> = flat
@@ -715,6 +719,7 @@ impl Geom for TextPathGeom {
                         font: g.font.clone(),
                         font_size: g.font_size,
                         color: fill_color,
+                        normalized_coords: g.normalized_coords.clone(),
                     })
                     .collect();
                 let rules: Vec<Rule> = run_layout_rules(&run)
@@ -884,6 +889,7 @@ impl Geom for TextPathGeom {
                         brush_alpha: 1.0,
                         hint: false,
                         glyphs: std::slice::from_ref(&glyph),
+                        normalized_coords: g.normalized_coords.as_ref(),
                         style: Some(stroke),
                         source: None,
                     };
@@ -898,6 +904,7 @@ impl Geom for TextPathGeom {
                     brush_alpha: 1.0,
                     hint: false,
                     glyphs: std::slice::from_ref(&glyph),
+                    normalized_coords: g.normalized_coords.as_ref(),
                     style: None,
                     source: None,
                 };

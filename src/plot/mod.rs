@@ -60,6 +60,6 @@ pub use scale::{
 };
 pub use table::{
     CellAesthetic, Table, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
-    TableColumnRole, TableRow, TableRowRole,
+    TableColumnRole, TableRow, TableRowRole, TableTextSlot,
 };
 pub use value::{DataColumn, Date, DateTime, Duration, LinetypeStep, Time, Value};

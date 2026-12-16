@@ -263,7 +263,8 @@ pub fn named_region_scope(name: &str) -> PickScope {
 /// scope replaces `plot` in the grammar: `composition → table →
 /// region → part → item`, where the item index is the cell's 0-based
 /// ordinal within its section (body row for body and stub cells,
-/// summary row for summary cells); heading and free-text cells carry
+/// summary row for summary cells), or the cell's grid column for a
+/// column label or spanner; other heading and free-text cells carry
 /// no item.
 pub fn table_scope(patch_id: &str) -> PickScope {
     PickScope::group(kind::TABLE).with_name(patch_id)
@@ -409,6 +410,11 @@ impl<'a> PlotPath<'a> {
     /// Ordinal within the part: break index, legend row, key index.
     pub fn item(&self) -> Option<u32> {
         self.0.find(kind::ITEM).and_then(|s| s.index())
+    }
+
+    /// The table the hit belongs to, named by its patch id.
+    pub fn table(&self) -> Option<&'a str> {
+        self.0.find(kind::TABLE).and_then(|s| s.name())
     }
 }
 

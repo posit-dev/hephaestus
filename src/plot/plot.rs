@@ -1469,27 +1469,15 @@ impl Plot {
                 scene.pop_pick_scope();
                 continue;
             }
-            let filter = style_filter
-                .as_ref()
-                .map(|f| crate::filter::resolve_filter(f, &theme.palette, anchors, dpi));
-            match filter {
-                Some(Ok(resolved)) => {
-                    let clip = crate::geometry::Shape::to_path(
-                        &crate::filter::filter_clip(&resolved, panel),
-                        0.0,
-                    );
-                    scene.push_filter_layer(resolved, crate::geometry::Affine::IDENTITY, &clip);
-                    draw_geom(scene);
-                    scene.pop_layer();
-                }
-                Some(Err(unsupported)) => {
-                    scene.warn(crate::scene::SceneWarning::UnsupportedFilter {
-                        name: unsupported.kind,
-                    });
-                    draw_geom(scene);
-                }
-                None => draw_geom(scene),
-            }
+            crate::plot::chrome::with_element_filter(
+                scene,
+                style_filter.as_ref(),
+                panel,
+                &theme.palette,
+                anchors,
+                dpi,
+                |scene| draw_geom(scene),
+            );
             scene.pop_pick_scope();
         }
         if clip_path.is_some() {
@@ -2681,32 +2669,42 @@ impl Plot {
                         scene.push_pick_scope(&crate::plot::pick::part_scope(
                             crate::plot::pick::PlotPart::AxisTitle,
                         ));
-                        if markdown {
-                            let fill_col = color.resolve(&theme.palette);
-                            draw_axis_title_markdown(
-                                scene,
-                                title,
-                                &style,
-                                fill_col,
-                                &theme.palette,
-                                &theme.rich_text,
-                                &self.images,
-                                dpi,
-                                rect,
-                                side,
-                                angle,
-                            );
-                        } else {
-                            draw_axis_title(
-                                scene,
-                                &TextRun::new(title, &style, dpi),
-                                rect,
-                                side,
-                                &brush,
-                                outline.as_ref(),
-                                angle,
-                            );
-                        }
+                        crate::plot::chrome::with_element_filter(
+                            scene,
+                            el.filter.as_ref(),
+                            rect,
+                            &theme.palette,
+                            crate::plot::theme::LengthAnchors::from_theme(theme),
+                            dpi,
+                            |scene| {
+                                if markdown {
+                                    let fill_col = color.resolve(&theme.palette);
+                                    draw_axis_title_markdown(
+                                        scene,
+                                        title,
+                                        &style,
+                                        fill_col,
+                                        &theme.palette,
+                                        &theme.rich_text,
+                                        &self.images,
+                                        dpi,
+                                        rect,
+                                        side,
+                                        angle,
+                                    );
+                                } else {
+                                    draw_axis_title(
+                                        scene,
+                                        &TextRun::new(title, &style, dpi),
+                                        rect,
+                                        side,
+                                        &brush,
+                                        outline.as_ref(),
+                                        angle,
+                                    );
+                                }
+                            },
+                        );
                         scene.pop_pick_scope();
                         scene.pop_pick_scope();
                         scene.pop_pick_scope();

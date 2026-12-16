@@ -602,8 +602,42 @@ impl ChromeRun {
     /// carries its outline on the sheet's `base` selector (see
     /// [`rich_chrome_for`]), so the rich pipeline has already emitted
     /// it by the time the glyphs paint.
+    ///
+    /// `filter` honors the theme element's filter (see
+    /// [`ElementFilterCtx`]); the layer clips to the label's own bounds
+    /// in the frame `transform` establishes, inflated by the effect's
+    /// reach.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw(
+        &self,
+        scene: &mut dyn SceneBuilder,
+        x: f64,
+        y: f64,
+        brush: &crate::brush::Brush,
+        outline: Option<&TextOutline>,
+        transform: crate::geometry::Affine,
+        pick_id: crate::pick::PickId,
+        filter: Option<&crate::plot::chrome::ElementFilterCtx>,
+    ) {
+        let Some(filter) = filter else {
+            return self.draw_unfiltered(scene, x, y, brush, outline, transform, pick_id);
+        };
+        // The clip bounds the label's ink in scene space: its local box
+        // carried corner-by-corner through the frame's transform.
+        let local = Rect::new(x, y, x + self.width(), y + self.line_box_height());
+        let corner = |px: f64, py: f64| transform * crate::geometry::Point::new(px, py);
+        let mut bounds = Rect::from_points(corner(local.x0, local.y0), corner(local.x1, local.y1));
+        bounds = bounds.union_pt(corner(local.x1, local.y0));
+        bounds = bounds.union_pt(corner(local.x0, local.y1));
+        filter.wrap(scene, bounds, |scene| {
+            self.draw_unfiltered(scene, x, y, brush, outline, transform, pick_id);
+        });
+    }
+
+    /// The label's draw with no filter handling — the body
+    /// [`ChromeRun::draw`] wraps in a filter layer when given one.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_unfiltered(
         &self,
         scene: &mut dyn SceneBuilder,
         x: f64,
@@ -865,6 +899,41 @@ pub(crate) fn draw_text_element_in_rect(
     sheet: Option<&std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
     // Register the slot's image tags resolve against, ignored when the
     // slot is not markdown.
+    images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+) {
+    // A filter on the element wraps the whole draw — glyph fill,
+    // outline pass, decorations — in one filter layer, clipped to the
+    // slot inflated by the effect's reach.
+    crate::plot::chrome::with_element_filter(
+        scene,
+        el.filter.as_ref(),
+        rect,
+        palette,
+        anchors,
+        dpi,
+        |scene| {
+            draw_text_element_unfiltered(
+                scene, text, el, rect, palette, parent_pt, anchors, dpi, pick_id, sheet, images,
+            );
+        },
+    );
+}
+
+/// The text element's draw with no filter handling — the body
+/// [`draw_text_element_in_rect`] wraps in a filter layer when the
+/// element carries one.
+#[allow(clippy::too_many_arguments)]
+fn draw_text_element_unfiltered(
+    scene: &mut dyn SceneBuilder,
+    text: &str,
+    el: &crate::plot::theme::TextElement,
+    rect: Rect,
+    palette: &crate::plot::theme::Palette,
+    parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+    dpi: f64,
+    pick_id: crate::pick::PickId,
+    sheet: Option<&std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) {
     use crate::brush::Brush;
@@ -1230,6 +1299,99 @@ mod tests {
         };
         rich_chrome_for(&el, theme, DPI, &crate::image_registry::no_images())
             .expect("markdown is on")
+    }
+
+    /// An element carrying a filter draws inside a filter layer; one
+    /// carrying none draws without.
+    #[test]
+    fn a_filtered_text_element_draws_inside_a_filter_layer() {
+        use crate::scene::recording::{Op, RecordingScene};
+
+        let draw = |filter: Option<agalma::filter::Filter>| {
+            let el = TextElement {
+                filter,
+                ..Default::default()
+            };
+            let mut scene = RecordingScene::new();
+            draw_text_element_in_rect(
+                &mut scene,
+                "Subtitle",
+                &el,
+                Rect::new(0.0, 0.0, 200.0, 40.0),
+                &crate::Palette::default(),
+                11.0,
+                crate::plot::theme::LengthAnchors::DEFAULT,
+                DPI,
+                crate::pick::PickId::Skip,
+                None,
+                &crate::image_registry::no_images(),
+            );
+            scene
+        };
+
+        let blurred = draw(Some(agalma::filter::Filter::blur(
+            agalma::length::Length::Abs(2.0),
+        )));
+        assert!(
+            blurred
+                .draw_ops()
+                .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+            "a blur on the element opens a filter layer"
+        );
+
+        let plain = draw(None);
+        assert!(
+            !plain
+                .draw_ops()
+                .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+            "no filter, no filter layer"
+        );
+    }
+
+    /// A ChromeRun given a filter context draws inside a filter layer;
+    /// given none, it draws bare.
+    #[test]
+    fn a_chrome_run_with_a_filter_context_draws_inside_a_filter_layer() {
+        use crate::scene::recording::{Op, RecordingScene};
+
+        let theme = Theme::default();
+        let style = TextStyle::new(11.0);
+        let run = ChromeRun::shape("0.5", &style, DPI, None);
+        let filter = crate::plot::chrome::ElementFilterCtx::new(
+            Some(&agalma::filter::Filter::blur(agalma::length::Length::Abs(
+                2.0,
+            ))),
+            &theme,
+            DPI,
+        );
+        let brush = crate::brush::Brush::Solid(crate::color::Color::BLACK);
+
+        let draw = |filter: Option<&crate::plot::chrome::ElementFilterCtx>| {
+            let mut scene = RecordingScene::new();
+            run.draw(
+                &mut scene,
+                0.0,
+                0.0,
+                &brush,
+                None,
+                crate::geometry::Affine::IDENTITY,
+                crate::pick::PickId::Skip,
+                filter,
+            );
+            scene
+        };
+        assert!(
+            draw(filter.as_ref())
+                .draw_ops()
+                .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+            "a filter context opens a filter layer"
+        );
+        assert!(
+            !draw(None)
+                .draw_ops()
+                .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+            "no filter context, no filter layer"
+        );
     }
 
     /// The placeholder restyle greys, italicizes and underlines — a

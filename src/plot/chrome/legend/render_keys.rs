@@ -544,6 +544,7 @@ fn render_point(
                     brush_alpha: 1.0,
                     hint: false,
                     glyphs: &glyphs,
+                    normalized_coords: &[],
                     style: None,
                     source: None,
                 };
@@ -879,6 +880,9 @@ fn render_text(
         outline.as_ref(),
         xform,
         PickId::Skip,
+        // Text keys are geom-styled; there is no theme element behind
+        // them to take a filter from.
+        None,
     );
 }
 

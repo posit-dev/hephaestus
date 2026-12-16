@@ -216,14 +216,27 @@ pub fn draw_angular_axis(
         if let Some(minor_brush) = chrome_style.minor_brush.as_ref() {
             scene.push_pick_scope(&part_scope(PlotPart::AxisMinorTick));
             scene.push_pick_scope(&item_scope(break_index as u32));
-            crate::plot::chrome::panel::stroke_segment_styled(
-                scene,
-                &chrome_style.minor_stroke,
-                chrome_style.minor_style,
-                minor_brush,
-                on_ring,
-                tick_end,
-            );
+            let draw = |scene: &mut dyn SceneBuilder| {
+                crate::plot::chrome::panel::stroke_segment_styled(
+                    scene,
+                    &chrome_style.minor_stroke,
+                    chrome_style.minor_style,
+                    minor_brush,
+                    on_ring,
+                    tick_end,
+                );
+            };
+            match &chrome_style.minor_tick_filter {
+                Some(filter) => filter.wrap(
+                    scene,
+                    Rect::from_points(on_ring, tick_end).inflate(
+                        chrome_style.minor_stroke.width / 2.0,
+                        chrome_style.minor_stroke.width / 2.0,
+                    ),
+                    draw,
+                ),
+                None => draw(scene),
+            }
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
@@ -253,14 +266,25 @@ pub fn draw_angular_axis(
         {
             scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
             scene.push_pick_scope(&item);
-            crate::plot::chrome::panel::stroke_segment_styled(
-                scene,
-                tick_stroke,
-                chrome_style.tick_style,
-                tick_brush,
-                on_ring,
-                tick_end,
-            );
+            let draw = |scene: &mut dyn SceneBuilder| {
+                crate::plot::chrome::panel::stroke_segment_styled(
+                    scene,
+                    tick_stroke,
+                    chrome_style.tick_style,
+                    tick_brush,
+                    on_ring,
+                    tick_end,
+                );
+            };
+            match &chrome_style.tick_filter {
+                Some(filter) => filter.wrap(
+                    scene,
+                    Rect::from_points(on_ring, tick_end)
+                        .inflate(tick_stroke.width / 2.0, tick_stroke.width / 2.0),
+                    draw,
+                ),
+                None => draw(scene),
+            }
             scene.pop_pick_scope();
             scene.pop_pick_scope();
         }
@@ -286,6 +310,7 @@ pub fn draw_angular_axis(
                     direction: (rx, ry),
                 },
                 dpi,
+                chrome_style.text_filter.as_ref(),
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -868,49 +893,76 @@ fn draw_radius_title(
         .resolve(palette);
     let brush = Brush::Solid(title_color);
     let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi, anchors);
-    for g_glyph in &glyphs {
-        let y_above_baseline = g_glyph.y as f64 - baseline_ref;
-        let xform = Affine::translate(Vec2::new(origin_x, origin_y))
-            * Affine::rotate(theta_spoke)
-            * Affine::translate(Vec2::new(g_glyph.x as f64, perp_offset + y_above_baseline));
-        let stamp = Glyph {
-            id: g_glyph.id,
-            x: 0.0,
-            y: 0.0,
-        };
-        // Text-on-path stamps one run per glyph, each with its own
-        // transform, so the outline duplicates that run rather than
-        // going through `draw_text_outline` (which re-walks the layout
-        // and would emit un-rotated per-line runs).
-        if let Some(o) = &outline {
-            let stroke_run = GlyphRun {
-                font: &g_glyph.font,
-                font_size: g_glyph.font_size,
-                transform: xform,
-                glyph_transform: None,
-                brush: &o.brush,
-                brush_alpha: 1.0,
-                hint: false,
-                glyphs: std::slice::from_ref(&stamp),
-                style: Some(&o.stroke),
-                source: None,
-            };
-            scene.draw_glyphs(&stroke_run, PickId::Skip);
-        }
-        let glyph_run = GlyphRun {
-            font: &g_glyph.font,
-            font_size: g_glyph.font_size,
-            transform: xform,
-            glyph_transform: None,
-            brush: &brush,
-            brush_alpha: 1.0,
-            hint: false,
-            glyphs: std::slice::from_ref(&stamp),
-            style: None,
-            source: None,
-        };
-        scene.draw_glyphs(&glyph_run, PickId::Skip);
-    }
+    // The title's own ink bounds the filter layer's clip: the title
+    // sits outside the panel, so the panel rect would clip it away.
+    // The rotated body spans `0..title_w` along the spoke and ±title_h
+    // around the baseline offset — generous, and the clip is inflated
+    // by the filter's reach on top.
+    let base = Affine::translate(Vec2::new(origin_x, origin_y)) * Affine::rotate(theta_spoke);
+    let local = Rect::new(0.0, perp_offset - title_h, title_w, perp_offset + title_h);
+    let mut bounds = Rect::from_points(
+        base * Point::new(local.x0, local.y0),
+        base * Point::new(local.x1, local.y1),
+    );
+    bounds = bounds.union_pt(base * Point::new(local.x1, local.y0));
+    bounds = bounds.union_pt(base * Point::new(local.x0, local.y1));
+    crate::plot::chrome::with_element_filter(
+        scene,
+        title_el.filter.as_ref(),
+        bounds,
+        palette,
+        anchors,
+        dpi,
+        |scene| {
+            for g_glyph in &glyphs {
+                let y_above_baseline = g_glyph.y as f64 - baseline_ref;
+                let xform = base
+                    * Affine::translate(Vec2::new(
+                        g_glyph.x as f64,
+                        perp_offset + y_above_baseline,
+                    ));
+                let stamp = Glyph {
+                    id: g_glyph.id,
+                    x: 0.0,
+                    y: 0.0,
+                };
+                // Text-on-path stamps one run per glyph, each with its own
+                // transform, so the outline duplicates that run rather than
+                // going through `draw_text_outline` (which re-walks the layout
+                // and would emit un-rotated per-line runs).
+                if let Some(o) = &outline {
+                    let stroke_run = GlyphRun {
+                        font: &g_glyph.font,
+                        font_size: g_glyph.font_size,
+                        transform: xform,
+                        glyph_transform: None,
+                        brush: &o.brush,
+                        brush_alpha: 1.0,
+                        hint: false,
+                        glyphs: std::slice::from_ref(&stamp),
+                        normalized_coords: g_glyph.normalized_coords.as_ref(),
+                        style: Some(&o.stroke),
+                        source: None,
+                    };
+                    scene.draw_glyphs(&stroke_run, PickId::Skip);
+                }
+                let glyph_run = GlyphRun {
+                    font: &g_glyph.font,
+                    font_size: g_glyph.font_size,
+                    transform: xform,
+                    glyph_transform: None,
+                    brush: &brush,
+                    brush_alpha: 1.0,
+                    hint: false,
+                    glyphs: std::slice::from_ref(&stamp),
+                    normalized_coords: g_glyph.normalized_coords.as_ref(),
+                    style: None,
+                    source: None,
+                };
+                scene.draw_glyphs(&glyph_run, PickId::Skip);
+            }
+        },
+    );
 }
 
 /// Render an angular axis title curving along an arc just past the
@@ -1028,8 +1080,6 @@ fn draw_angular_title(
     // bbox-preservation rebasing — that would shift the baseline
     // by `ascent - descent` (radially inward for top-of-circle
     // titles) and steal back the `title_gap` we just budgeted.
-    let _ = ascent_px;
-    let _ = descent_px;
     let effective_vjust = 0.0;
 
     let title_color = title_el
@@ -1040,67 +1090,97 @@ fn draw_angular_title(
         .resolve(palette);
     let brush = Brush::Solid(title_color);
     let outline = crate::plot::chrome::text::text_outline_from(title_el, palette, dpi, anchors);
-    for gph in &glyphs {
-        let half_advance = gph.advance as f64 * 0.5;
-        let d_glyph = hjust_shift + gph.x as f64 + half_advance;
-        if !d_glyph.is_finite() || d_glyph < 0.0 || d_glyph > path_length {
-            continue;
-        }
-        let d_sample = if flipped {
-            path_length - d_glyph
-        } else {
-            d_glyph
-        };
-        let sample = match sampler.sample_at(d_sample) {
-            Some(s) => s,
-            None => continue,
-        };
-        let tangent = if flipped {
-            -sample.tangent
-        } else {
-            sample.tangent
-        };
-        let theta = tangent.y.atan2(tangent.x);
-        let y_above_baseline = gph.y as f64 - baseline_ref;
-        let xform = Affine::translate(Vec2::new(sample.point.x, sample.point.y))
-            * Affine::rotate(theta)
-            * Affine::translate(Vec2::new(-half_advance, effective_vjust + y_above_baseline));
-        let stamp = Glyph {
-            id: gph.id,
-            x: 0.0,
-            y: 0.0,
-        };
-        // One run per glyph along the arc, so the outline duplicates
-        // this run under the same per-glyph transform.
-        if let Some(o) = &outline {
-            let stroke_run = GlyphRun {
-                font: &gph.font,
-                font_size: gph.font_size,
-                transform: xform,
-                glyph_transform: None,
-                brush: &o.brush,
-                brush_alpha: 1.0,
-                hint: false,
-                glyphs: std::slice::from_ref(&stamp),
-                style: Some(&o.stroke),
-                source: None,
-            };
-            scene.draw_glyphs(&stroke_run, PickId::Skip);
-        }
-        let glyph_run = GlyphRun {
-            font: &gph.font,
-            font_size: gph.font_size,
-            transform: xform,
-            glyph_transform: None,
-            brush: &brush,
-            brush_alpha: 1.0,
-            hint: false,
-            glyphs: std::slice::from_ref(&stamp),
-            style: None,
-            source: None,
-        };
-        scene.draw_glyphs(&glyph_run, PickId::Skip);
+    // The title's own ink bounds the filter layer's clip: the arc runs
+    // outside the panel, so the panel rect would clip the title away.
+    // The arc's bbox covers the baseline path; the text height covers
+    // the ink above and below it, and the clip is inflated by the
+    // filter's reach on top.
+    let mut bounds: Option<Rect> = None;
+    for p in &points {
+        bounds = Some(match bounds {
+            Some(b) => b.union_pt(*p),
+            None => Rect::from_points(*p, *p),
+        });
     }
+    let bounds = bounds
+        .unwrap_or(Rect::ZERO)
+        .inflate(ascent_px + descent_px, ascent_px + descent_px);
+    crate::plot::chrome::with_element_filter(
+        scene,
+        title_el.filter.as_ref(),
+        bounds,
+        palette,
+        anchors,
+        dpi,
+        |scene| {
+            for gph in &glyphs {
+                let half_advance = gph.advance as f64 * 0.5;
+                let d_glyph = hjust_shift + gph.x as f64 + half_advance;
+                if !d_glyph.is_finite() || d_glyph < 0.0 || d_glyph > path_length {
+                    continue;
+                }
+                let d_sample = if flipped {
+                    path_length - d_glyph
+                } else {
+                    d_glyph
+                };
+                let sample = match sampler.sample_at(d_sample) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                let tangent = if flipped {
+                    -sample.tangent
+                } else {
+                    sample.tangent
+                };
+                let theta = tangent.y.atan2(tangent.x);
+                let y_above_baseline = gph.y as f64 - baseline_ref;
+                let xform = Affine::translate(Vec2::new(sample.point.x, sample.point.y))
+                    * Affine::rotate(theta)
+                    * Affine::translate(Vec2::new(
+                        -half_advance,
+                        effective_vjust + y_above_baseline,
+                    ));
+                let stamp = Glyph {
+                    id: gph.id,
+                    x: 0.0,
+                    y: 0.0,
+                };
+                // One run per glyph along the arc, so the outline duplicates
+                // this run under the same per-glyph transform.
+                if let Some(o) = &outline {
+                    let stroke_run = GlyphRun {
+                        font: &gph.font,
+                        font_size: gph.font_size,
+                        transform: xform,
+                        glyph_transform: None,
+                        brush: &o.brush,
+                        brush_alpha: 1.0,
+                        hint: false,
+                        glyphs: std::slice::from_ref(&stamp),
+                        normalized_coords: gph.normalized_coords.as_ref(),
+                        style: Some(&o.stroke),
+                        source: None,
+                    };
+                    scene.draw_glyphs(&stroke_run, PickId::Skip);
+                }
+                let glyph_run = GlyphRun {
+                    font: &gph.font,
+                    font_size: gph.font_size,
+                    transform: xform,
+                    glyph_transform: None,
+                    brush: &brush,
+                    brush_alpha: 1.0,
+                    hint: false,
+                    glyphs: std::slice::from_ref(&stamp),
+                    normalized_coords: gph.normalized_coords.as_ref(),
+                    style: None,
+                    source: None,
+                };
+                scene.draw_glyphs(&glyph_run, PickId::Skip);
+            }
+        },
+    );
 }
 
 // ─── Tests ───────────────────────────────────────────────────────────────────
@@ -1272,5 +1352,95 @@ mod tests {
             with_title.right_px,
             titleless.right_px
         );
+    }
+
+    /// A filtered polar title's layer clip comes from the title's own
+    /// bounds — the titles draw outside the panel, so a panel-derived
+    /// clip would cut them off entirely.
+    #[test]
+    fn a_filtered_polar_title_draws_inside_its_layer_clip() {
+        use crate::plot::theme::{Element, TextElement};
+        use crate::scene::recording::{Op, RecordingScene};
+
+        let mut theme = Theme::default();
+        theme.plot.axis.all.title = Element::Set(TextElement {
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::length::Length::Abs(3.0),
+                agalma::length::Length::Abs(3.0),
+                agalma::length::Length::Abs(1.0),
+                crate::plot::theme::ThemeColor::Ink,
+            )),
+            ..Default::default()
+        });
+
+        let polar = PolarProjection::full_circle();
+        let panel = Rect::new(50.0, 50.0, 250.0, 250.0);
+        let images = crate::image_registry::no_images();
+        let scale =
+            Scale::new(crate::plot::scale::ScaleTypeKind::Continuous).domain_continuous(0.0, 1.0);
+
+        // Both title placements sit outside the panel.
+        let mut radius_scene = RecordingScene::new();
+        draw_radius_axis(
+            &mut radius_scene,
+            panel,
+            &polar,
+            &scale,
+            0.0,
+            DPI,
+            Some("radius"),
+            &theme,
+            &images,
+        );
+        let mut angular_scene = RecordingScene::new();
+        draw_angular_axis(
+            &mut angular_scene,
+            panel,
+            &polar,
+            &scale,
+            AngularRing::Outer,
+            DPI,
+            Some("angular"),
+            &theme,
+            &images,
+        );
+
+        for scene in [&radius_scene, &angular_scene] {
+            let mut clips: Vec<Rect> = Vec::new();
+            let mut glyphs_in_layer = 0;
+            let mut glyphs_outside = 0;
+            for op in scene.draw_ops() {
+                match op {
+                    Op::PushFilterLayer { clip, .. } => {
+                        clips.push(crate::path::bounding_box(clip));
+                    }
+                    Op::PushLayer { .. } => clips.push(Rect::ZERO),
+                    Op::PopLayer => {
+                        clips.pop();
+                    }
+                    Op::DrawGlyphs(run) => {
+                        if let Some(clip) = clips.last() {
+                            for glyph in &run.glyphs {
+                                glyphs_in_layer += 1;
+                                let p = run.transform * Point::new(glyph.x as f64, glyph.y as f64);
+                                let inside = p.x >= clip.x0
+                                    && p.x <= clip.x1
+                                    && p.y >= clip.y0
+                                    && p.y <= clip.y1;
+                                if !inside {
+                                    glyphs_outside += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(glyphs_in_layer > 0, "the title draws inside its layer");
+            assert_eq!(
+                glyphs_outside, 0,
+                "every title glyph falls inside the layer's clip"
+            );
+        }
     }
 }

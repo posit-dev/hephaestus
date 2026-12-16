@@ -538,6 +538,50 @@ pub(crate) fn stroke_rect_sides_with_radius(
 ) {
     use crate::plot::theme::rect_concrete_defaults;
     let rect = &rect.cascade(root);
+    let draw = |scene: &mut dyn SceneBuilder| {
+        stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
+    };
+    // A filter on the rect wraps its border; the layer clip is the
+    // element's area plus the widest border's outer half.
+    match crate::plot::chrome::ElementFilterCtx::from_parts(
+        rect.filter.as_ref(),
+        palette,
+        anchors,
+        dpi,
+    ) {
+        Some(filter) => {
+            let pt_to_px = dpi / 72.0;
+            let defaults = rect_concrete_defaults();
+            let max_w = rect
+                .side_widths_pt()
+                .map(|w| {
+                    w.or(defaults.linewidth_pt)
+                        .map(|l| l.resolve(anchors.line_width_pt, anchors) * pt_to_px)
+                        .unwrap_or(0.0)
+                })
+                .into_iter()
+                .fold(0.0_f64, f64::max);
+            filter.wrap(scene, area.inflate(max_w / 2.0, max_w / 2.0), draw);
+        }
+        None => draw(scene),
+    }
+}
+
+/// [`stroke_rect_sides_with_radius`] with no filter handling — the
+/// body it wraps in a filter layer when the rect carries one.
+#[allow(clippy::too_many_arguments)]
+fn stroke_rect_sides_unfiltered(
+    scene: &mut dyn SceneBuilder,
+    rect: &RectElement,
+    root: &RectElement,
+    palette: &crate::plot::theme::Palette,
+    area: Rect,
+    radius_px: f64,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) {
+    use crate::plot::theme::rect_concrete_defaults;
+    let rect = &rect.cascade(root);
     let defaults = rect_concrete_defaults();
     let pt_to_px = dpi / 72.0;
     // `side_widths_pt` already falls back to `linewidth_pt`; the
@@ -721,6 +765,12 @@ fn draw_grid_lines<F>(
             stroke_from_line_element(el, root, dpi, anchors),
             resolve_color(el),
             style_of(el),
+            crate::plot::chrome::ElementFilterCtx::from_parts(
+                el.filter.as_ref(),
+                palette,
+                anchors,
+                dpi,
+            ),
         )
     });
     let major_resolved = major.map(|el| {
@@ -728,10 +778,37 @@ fn draw_grid_lines<F>(
             stroke_from_line_element(el, root, dpi, anchors),
             resolve_color(el),
             style_of(el),
+            crate::plot::chrome::ElementFilterCtx::from_parts(
+                el.filter.as_ref(),
+                palette,
+                anchors,
+                dpi,
+            ),
         )
     });
 
-    if let Some((stroke, brush, style)) = &minor_resolved {
+    // A grid line's filter wraps its own stroke: the lines never
+    // overlap, so per-line layers read the same as one group layer.
+    let draw_line = |scene: &mut dyn SceneBuilder,
+                     stroke: &Stroke,
+                     style: crate::plot::theme::LineStyle,
+                     brush: &Brush,
+                     filter: Option<&crate::plot::chrome::ElementFilterCtx>,
+                     path: &Path| {
+        let draw = |scene: &mut dyn SceneBuilder| {
+            stroke_path_styled(scene, stroke, style, brush, path);
+        };
+        match filter {
+            Some(filter) => filter.wrap(
+                scene,
+                crate::path::bounding_box(path).inflate(stroke.width / 2.0, stroke.width / 2.0),
+                draw,
+            ),
+            None => draw(scene),
+        }
+    };
+
+    if let Some((stroke, brush, style, filter)) = &minor_resolved {
         scene.push_pick_scope(&part_scope_for_channel(PlotPart::GridMinor, channel));
         // `enumerate` before the guards, so the ordinal addresses the
         // scale's own break list — see the note in `chrome::axis::draw`.
@@ -749,13 +826,13 @@ fn draw_grid_lines<F>(
             };
             if let Some(path) = path_at(frac) {
                 scene.push_pick_scope(&item_scope(break_index as u32));
-                stroke_path_styled(scene, stroke, *style, brush, &path);
+                draw_line(scene, stroke, *style, brush, filter.as_ref(), &path);
                 scene.pop_pick_scope();
             }
         }
         scene.pop_pick_scope();
     }
-    if let Some((stroke, brush, style)) = &major_resolved {
+    if let Some((stroke, brush, style, filter)) = &major_resolved {
         scene.push_pick_scope(&part_scope_for_channel(PlotPart::GridMajor, channel));
         for (break_index, v) in scale.breaks_for_extent(axis_len_pt).into_iter().enumerate() {
             if matches!(v, Value::Null) {
@@ -767,7 +844,7 @@ fn draw_grid_lines<F>(
             };
             if let Some(path) = path_at(frac) {
                 scene.push_pick_scope(&item_scope(break_index as u32));
-                stroke_path_styled(scene, stroke, *style, brush, &path);
+                draw_line(scene, stroke, *style, brush, filter.as_ref(), &path);
                 scene.pop_pick_scope();
             }
         }
@@ -845,16 +922,29 @@ fn draw_custom_graticules(
             .collect();
         let line_refs: Vec<&[Point]> = resolved_px.iter().map(|l| l.as_slice()).collect();
         let clipped = crate::primitives::clip_polylines_to_polygon(&line_refs, &outline_refs);
-        for poly in &clipped {
-            if poly.len() < 2 {
-                continue;
+        let draw = |scene: &mut dyn SceneBuilder| {
+            for poly in &clipped {
+                if poly.len() < 2 {
+                    continue;
+                }
+                let mut path = Path::new();
+                path.move_to(poly[0]);
+                for p in &poly[1..] {
+                    path.line_to(*p);
+                }
+                stroke_path_styled(scene, &stroke, style, &brush, &path);
             }
-            let mut path = Path::new();
-            path.move_to(poly[0]);
-            for p in &poly[1..] {
-                path.line_to(*p);
-            }
-            stroke_path_styled(scene, &stroke, style, &brush, &path);
+        };
+        // A bucket's graticules blur or shadow as one group, clipped
+        // against the panel they are drawn inside.
+        match crate::plot::chrome::ElementFilterCtx::from_parts(
+            el.filter.as_ref(),
+            palette,
+            anchors,
+            dpi,
+        ) {
+            Some(filter) => filter.wrap(scene, panel, draw),
+            None => draw(scene),
         }
     };
 

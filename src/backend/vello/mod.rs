@@ -182,7 +182,10 @@ impl SceneBuilder for VelloScene {
             .glyph_transform(run.glyph_transform)
             .brush(&brush)
             .brush_alpha(run.brush_alpha)
-            .hint(run.hint);
+            .hint(run.hint)
+            // vello's NormalizedCoord is i16 by definition — the same
+            // F2Dot14 bits the scene type carries.
+            .normalized_coords(run.normalized_coords);
         builder.draw(
             style,
             run.glyphs.iter().map(|g| vello::Glyph {

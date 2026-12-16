@@ -11,7 +11,9 @@ use hephaestus::geometry::Size;
 use hephaestus::plot::theme::{
     Element, LineElement, RectElement, TableCellTheme, TableTheme, ThemeColor,
 };
-use hephaestus::plot::{PlotComposition, Table, TableCell, TableCellAesthetic, TableCellKind};
+use hephaestus::plot::{
+    PlotComposition, Table, TableCell, TableCellAesthetic, TableCellKind, TableTextSlot,
+};
 use hephaestus::scene::recording::{Op, RecordingScene};
 
 /// Render the composition and keep the recorded ops.
@@ -4382,4 +4384,87 @@ fn no_vertical_rule_crosses_a_group_label_band() {
             );
         }
     }
+}
+
+#[test]
+fn text_slots_and_column_labels_read_and_write() {
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut table = Table::new(&comp(), "summary")
+        .cells(fixture())
+        .stub_column(0);
+
+    assert_eq!(
+        table.slot_text(TableTextSlot::Title),
+        Some("Ticker summary")
+    );
+    assert_eq!(
+        table.slot_text(TableTextSlot::Caption),
+        Some("Source: simulated")
+    );
+    assert_eq!(table.slot_text(TableTextSlot::Footnote), None);
+    assert_eq!(table.slot_text(TableTextSlot::StubHead), Some("Ticker"));
+    assert_eq!(
+        table.column_labels(),
+        vec![(1, "Close"), (2, "Change"), (3, "Volume")]
+    );
+    assert_eq!(table.spanner_labels(), vec![(1, "Session")]);
+
+    assert!(table.set_slot_text(TableTextSlot::Title, "Edited"));
+    assert!(table.set_slot_text(TableTextSlot::StubHead, "Symbol"));
+    assert!(!table.set_slot_text(TableTextSlot::Footnote, "n/a"));
+    assert!(table.set_column_label(2, "Δ day"));
+    assert!(!table.set_column_label(9, "n/a"));
+    assert!(table.set_spanner(1, "Trading session"));
+    assert!(!table.set_spanner(9, "n/a"));
+
+    assert_eq!(table.slot_text(TableTextSlot::Title), Some("Edited"));
+    assert_eq!(table.slot_text(TableTextSlot::StubHead), Some("Symbol"));
+    assert_eq!(
+        table.column_labels(),
+        vec![(1, "Close"), (2, "Δ day"), (3, "Volume")]
+    );
+    assert_eq!(table.spanner_labels(), vec![(1, "Trading session")]);
+}
+
+#[test]
+fn column_labels_carry_their_grid_column_as_pick_item() {
+    let mut comp = build();
+    let mut scene = RecordingScene::new();
+    comp.render(&mut scene, Size::new(700.0, 400.0), 96.0);
+
+    // Every glyph run drawn inside a column-label part scope carries an
+    // item scope with the cell's grid column — the address an in-place
+    // label editor edits by.
+    let mut seen = Vec::new();
+    for (i, op) in scene.ops.iter().enumerate() {
+        if !matches!(op, Op::DrawGlyphs(_)) {
+            continue;
+        }
+        let stack = scene.scope_at(i);
+        let is_label = stack.iter().any(|s| {
+            s.kind() == "part"
+                && matches!(s.name(), Some("table_column_label") | Some("table_spanner"))
+        });
+        if is_label {
+            let part = stack
+                .iter()
+                .find(|s| s.kind() == "part")
+                .and_then(|s| s.name());
+            let item = stack
+                .iter()
+                .find(|s| s.kind() == "item")
+                .and_then(|s| s.index());
+            seen.push((part, item));
+        }
+    }
+    // Draw order: the spanner (col 1), then the three column labels.
+    assert_eq!(
+        seen,
+        vec![
+            (Some("table_spanner"), Some(1)),
+            (Some("table_column_label"), Some(1)),
+            (Some("table_column_label"), Some(2)),
+            (Some("table_column_label"), Some(3)),
+        ]
+    );
 }

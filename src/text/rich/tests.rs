@@ -1852,12 +1852,25 @@ fn a_filtered_block_box_wraps_its_paint_in_a_filter_layer() {
         .iter()
         .any(|op| matches!(op, Op::Fill { .. }));
     assert!(fill, "the box's background draws inside: {:?}", scene.ops);
-    // Glyphs stay outside the box's shadow: a code block's drop
-    // shadow is the box's, not a second shadow per glyph.
-    let glyphs_after = scene.ops[pop..]
+    // The block's glyphs ride in the same layer: the filter takes the
+    // whole block — box and text — as one unit.
+    let glyphs_inside = scene.ops[push..pop]
         .iter()
         .any(|op| matches!(op, Op::DrawGlyphs(_)));
-    assert!(glyphs_after, "glyphs draw after the layer: {:?}", scene.ops);
+    assert!(
+        glyphs_inside,
+        "glyphs draw inside the layer: {:?}",
+        scene.ops
+    );
+    // The earlier, unfiltered paragraph stays outside it.
+    let glyphs_before = scene.ops[..push]
+        .iter()
+        .any(|op| matches!(op, Op::DrawGlyphs(_)));
+    assert!(
+        glyphs_before,
+        "the unfiltered block draws ahead of the layer: {:?}",
+        scene.ops
+    );
 }
 
 #[test]
@@ -2059,5 +2072,149 @@ fn a_span_with_background_shadows_as_one_object() {
         interior.iter().any(|op| matches!(op, Op::DrawGlyphs(_))),
         "the glyphs are inside with it: {:?}",
         scene.ops
+    );
+}
+
+/// A block-level filter takes the whole block as one unit: the box and
+/// the glyphs ride inside the same filter layer.
+#[test]
+fn a_filtered_block_wraps_its_paint_and_glyphs_in_one_layer() {
+    use crate::scene::recording::Op;
+
+    let mut sheet = RichTextStyleSheet::empty();
+    sheet.set(
+        "paragraph",
+        StyleDelta {
+            background: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
+                240, 240, 240, 255,
+            ))),
+            filter: Some(agalma::filter::Filter::blur(agalma::length::Length::Abs(
+                2.0,
+            ))),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "a filtered block",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let mut depth = 0;
+    let mut layers = 0;
+    let mut glyphs_inside = 0;
+    let mut fills_inside = 0;
+    for op in scene.draw_ops() {
+        match op {
+            Op::PushFilterLayer { .. } => {
+                depth += 1;
+                layers += 1;
+            }
+            Op::PopLayer => depth -= 1,
+            Op::DrawGlyphs(_) if depth > 0 => glyphs_inside += 1,
+            Op::Fill { .. } if depth > 0 => fills_inside += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(layers, 1, "one filter layer for the block");
+    assert!(fills_inside > 0, "the background paints inside the layer");
+    assert!(glyphs_inside > 0, "the glyphs draw inside the layer");
+}
+
+/// A filtered block's layer wraps its own paint only: a sibling
+/// block's background draws once, unfiltered, ahead of the layer —
+/// not a second time inside it.
+#[test]
+fn a_filtered_block_does_not_re_draw_a_siblings_paint_inside_its_layer() {
+    use crate::scene::recording::Op;
+
+    let mut sheet = RichTextStyleSheet::empty();
+    sheet.set(
+        "paragraph",
+        StyleDelta {
+            background: Some(agalma::palette::ThemeColor::Fixed(Color::from_rgba8(
+                240, 240, 240, 255,
+            ))),
+            ..StyleDelta::empty()
+        },
+    );
+    sheet.set(
+        "filtered",
+        StyleDelta {
+            filter: Some(agalma::filter::Filter::blur(agalma::length::Length::Abs(
+                2.0,
+            ))),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "plain paragraph\n\n:::filtered\ninside block\n:::",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    let mut depth = 0;
+    let mut fills_outside = 0;
+    let mut fills_inside = 0;
+    for op in scene.draw_ops() {
+        match op {
+            Op::PushFilterLayer { .. } | Op::PushLayer { .. } => depth += 1,
+            Op::PopLayer => depth -= 1,
+            Op::Fill { .. } if depth > 0 => fills_inside += 1,
+            Op::Fill { .. } => fills_outside += 1,
+            _ => {}
+        }
+    }
+    // Two backgrounds exist (plain paragraph, filtered block); each
+    // paints exactly once.
+    assert_eq!(fills_outside, 1, "the plain block paints once, outside");
+    assert_eq!(fills_inside, 1, "the filtered block paints once, inside");
+}
+
+/// An unrenderable block filter degrades to the unfiltered block with
+/// a warning, as everywhere else.
+#[test]
+fn an_unsupported_block_filter_draws_unfiltered_with_a_warning() {
+    use crate::scene::recording::Op;
+
+    let mut sheet = RichTextStyleSheet::empty();
+    sheet.set(
+        "paragraph",
+        StyleDelta {
+            filter: Some(agalma::filter::Filter::Single(
+                agalma::filter::FilterPrimitive::ColorMatrix {
+                    values: Box::new([0.0; 20]),
+                },
+            )),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        "still drawn",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+
+    assert!(
+        !scene
+            .draw_ops()
+            .any(|op| matches!(op, Op::PushFilterLayer { .. })),
+        "no filter layer for an unsupported effect"
+    );
+    assert!(
+        scene.draw_ops().any(|op| matches!(op, Op::DrawGlyphs(_))),
+        "the block still draws"
     );
 }

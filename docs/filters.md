@@ -37,11 +37,14 @@ the mutator nests inside the filter layer, so the filter
 post-processes the mutated geometry.
 
 Attachment points at level 1: theme elements (`filter` on text / line /
-rect elements, YAML `filter:` key), rich-text block boxes
-(`StyleDelta::filter` — markdown code blocks, callout divs, any block
-with a background or border; the box paints inside one filter layer,
-glyphs deliberately outside it — a code block's drop shadow is the
-box's, not a second shadow per glyph), rich-text **inline spans** (same
+rect elements, YAML `filter:` key — honored at every draw site: titles
+and tick labels, legend text, table cells, axis lines and ticks, grid
+lines, panel and legend borders, via `plot::chrome::with_element_filter`
+and the `ElementFilterCtx` a flattened style carries to its draw site),
+rich-text blocks (`StyleDelta::filter` — markdown code blocks, callout
+divs; the whole block — background, border, markers and glyphs — records
+once and replays inside one filter layer, so the effect takes the block
+as a unit), rich-text **inline spans** (same
 field on an inline class — `.censored` blurring a word, `.emph` glowing
 letters; each line-fragment paints its glyphs inside one filter layer,
 clipped to the fragment's box inflated by the effect's reach),

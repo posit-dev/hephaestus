@@ -45,6 +45,10 @@ pub struct RichFlatGlyph {
     pub font_size: f32,
     /// Resolved glyph colour.
     pub color: Color,
+    /// The instance coordinates of the glyph run this glyph came from —
+    /// see [`crate::scene::GlyphRun::normalized_coords`]. Shared with the
+    /// run's other glyphs behind one allocation.
+    pub normalized_coords: std::rc::Rc<[i16]>,
 }
 
 /// One underline or strikethrough rule over a span of the flattened
@@ -125,6 +129,7 @@ pub fn flatten_rich_run(run: &RichTextRun) -> RichFlatText {
                     baseline_shift_for_range(&bl.baseline_shifts, &prun.text_range()),
                     run.dpi,
                 );
+                let coords: std::rc::Rc<[i16]> = prun.normalized_coords().into();
                 for g in gr.positioned_glyphs() {
                     out.glyphs.push(RichFlatGlyph {
                         id: g.id,
@@ -134,6 +139,7 @@ pub fn flatten_rich_run(run: &RichTextRun) -> RichFlatText {
                         font: font.clone(),
                         font_size,
                         color,
+                        normalized_coords: coords.clone(),
                     });
                 }
                 let x0 = segment_start + gr.offset();
