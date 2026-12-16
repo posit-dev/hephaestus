@@ -410,7 +410,7 @@ check('the rich-text editor covers every StyleDelta field it does not deliberate
   const start = source.indexOf('const RICH_TEXT_FIELDS');
   const block = source.slice(start, source.indexOf('];', start));
   const covered = new Set([...block.matchAll(/key: '([a-z_]+)'/g)].map((m) => m[1]));
-  const omitted = new Set(['features', 'skip_inherit']);
+  const omitted = new Set(['skip_inherit']);
   const styleDeltaFields = [
     'family',
     'weight',
@@ -438,6 +438,7 @@ check('the rich-text editor covers every StyleDelta field it does not deliberate
     'border_radius',
     'border_type',
     'bullet',
+    'filter',
     'skip_inherit',
   ];
   for (const field of styleDeltaFields) {
@@ -446,6 +447,51 @@ check('the rich-text editor covers every StyleDelta field it does not deliberate
       `StyleDelta.${field} is neither editable in RICH_TEXT_FIELDS nor deliberately omitted`,
     );
   }
+});
+
+check('the sidebar sections follow the theme YAML document order', () => {
+  // The theme tree is a learning aid for hand-authoring theme files: its
+  // top-level sections are the file's top-level keys in the file's order
+  // (palette, scales, the root elements — with the markdown stylesheet —
+  // the chrome keys, then plot and table), and `plot` nests what the file
+  // nests there. Reordering either breaks the carryover.
+  const source = read('ui/theme.js');
+  assert(
+    source.includes('sections.push(palette, scales, roots, chrome, plot, table)'),
+    'the top-level section order no longer mirrors the YAML document',
+  );
+  assert(
+    source.includes('plot.children.push(panel, axis, legend, strip, geom)'),
+    'the plot section no longer nests panel / axis / legend / strip / geom',
+  );
+});
+
+check('the color picker re-binds to its chip across re-renders', () => {
+  // The picker lives outside the tree so an edit's re-render can't destroy
+  // it, and its commits re-read the chip the key finds in the fresh tree —
+  // the two halves of that contract are the chip carrying data-color-key
+  // and the picker never holding value/commit closures of its own.
+  const source = read('ui/theme.js');
+  assert(
+    source.includes('chip.dataset.colorKey = opts.key'),
+    'color chips no longer carry the data-color-key the picker re-finds them by',
+  );
+  assert(
+    source.includes('chip._ctl.commit(trailSet(chip._ctl.value, this.picker.trail, next))'),
+    'picker commits no longer re-read the fresh chip’s value and commit',
+  );
+  // editor() plus the per-side borders editor, which fieldRow invokes
+// directly; editor()'s own `return this.sidesEditor(` dispatch is not a
+// call site.
+const editorCalls = source.match(/(?<!return )this\.(editor|sidesEditor)\(/g) ?? [];
+  const keyedCalls = source.match(/key: `(field|rich|named|seq|scalar):/g) ?? [];
+  // Call sites whose field set provably excludes the chip-edited types mark
+  // themselves `// no-chip`.
+  const noChipCalls = source.match(/\/\/ no-chip/g) ?? [];
+  assert(
+    editorCalls.length === keyedCalls.length + noChipCalls.length,
+    `${editorCalls.length - keyedCalls.length - noChipCalls.length} editor() call site(s) pass no chip key`,
+  );
 });
 
 // ─── Reporting ──────────────────────────────────────────────────────────────

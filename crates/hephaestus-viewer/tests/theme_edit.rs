@@ -480,3 +480,218 @@ fn a_patch_scope_injects_placeholders_onto_its_own_plot() {
 
     let _ = std::fs::remove_file(path);
 }
+
+/// Run `f` on a thread with a large stack: reading a document back
+/// deserializes the theme tree, whose serde recursion overflows a test
+/// thread's default stack in debug builds.
+fn big_stack(f: impl FnOnce() + Send + 'static) {
+    std::thread::Builder::new()
+        .stack_size(32 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn")
+        .join()
+        .expect("no panic");
+}
+
+/// A document whose content is a table, built and written in-code so the
+/// table-label seam has a fixture without a new binary file.
+fn table_doc(path: PathBuf) -> OpenDoc {
+    use hephaestus::composition::{beside, Patch};
+    use hephaestus::document::{write_composition, WriteOptions};
+    use hephaestus::plot::{PlotComposition, Table, TableCell, TableCellKind};
+
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    use TableCellKind::*;
+    let cells = vec![
+        TableCell::new(Title, 0, 0, "Ticker summary").span(1, 3),
+        TableCell::new(Spanner, 1, 1, "Session").span(1, 2),
+        TableCell::new(StubHead, 2, 0, "Ticker"),
+        TableCell::new(ColumnLabel, 2, 1, "Close"),
+        TableCell::new(ColumnLabel, 2, 2, "Change"),
+        TableCell::new(Stub { row: 0 }, 3, 0, "ACME"),
+        TableCell::new(Body { row: 0 }, 3, 1, "72.41"),
+        TableCell::new(Body { row: 0 }, 3, 2, "+1.2%"),
+        TableCell::new(Caption, 4, 0, "Source: simulated").span(1, 3),
+    ];
+    let table = Table::new(&comp(), "summary").cells(cells).stub_column(0);
+    let view = PlotComposition::new(&comp())
+        .theme(Theme::minimal())
+        .with_table(table);
+    let bytes = write_composition(&view, &WriteOptions::new()).expect("a table is writable");
+    OpenDoc::open(TabId(1), path, bytes, false).expect("the document reads")
+}
+
+#[test]
+fn table_labels_round_trip_through_the_labels_json() {
+    big_stack(table_labels_round_trip_body);
+}
+
+fn table_labels_round_trip_body() {
+    use hephaestus_viewer::render::doc::LabelEdits;
+
+    let mut doc = table_doc(fixture_path());
+    let json = doc.labels_json();
+    assert_eq!(json["tables"][0]["patch"], serde_json::json!("summary"));
+    assert_eq!(
+        json["tables"][0]["title"],
+        serde_json::json!("Ticker summary")
+    );
+    assert_eq!(
+        json["tables"][0]["columns"]["1"],
+        serde_json::json!("Close")
+    );
+
+    // An edit through the same JSON the sidebar sends lands on the cells,
+    // the title slot and the column headers alike.
+    let edits = LabelEdits::from_json(&serde_json::json!({
+        "tables": [{
+            "patch": "summary",
+            "title": "Edited",
+            "caption": "Source: simulated",
+            "stub_head": "Symbol",
+            "columns": { "1": "Last", "2": "Δ day" },
+            "spanners": { "1": "Trading session" }
+        }]
+    }))
+    .expect("labels JSON parses");
+    doc.set_labels_for(None, edits).expect("the edit applies");
+
+    let json = doc.labels_json();
+    assert_eq!(json["tables"][0]["title"], serde_json::json!("Edited"));
+    assert_eq!(json["tables"][0]["stub_head"], serde_json::json!("Symbol"));
+    assert_eq!(json["tables"][0]["columns"]["1"], serde_json::json!("Last"));
+    assert_eq!(
+        json["tables"][0]["columns"]["2"],
+        serde_json::json!("Δ day")
+    );
+    assert_eq!(
+        json["tables"][0]["spanners"]["1"],
+        serde_json::json!("Trading session")
+    );
+}
+
+#[test]
+fn table_labels_surface_as_editable_slots() {
+    big_stack(table_labels_surface_body);
+}
+
+fn table_labels_surface_body() {
+    let mut doc = table_doc(fixture_path());
+    record_frame(&mut doc, 640, 400, 96.0);
+    let slots = doc.label_slots_css().expect("a frame is recorded");
+    let fields: Vec<_> = slots
+        .labels
+        .iter()
+        .map(|slot| serde_json::Value::from(slot.field.clone()))
+        .collect();
+    for want in [
+        serde_json::json!(["tables", 0, "title"]),
+        serde_json::json!(["tables", 0, "caption"]),
+        serde_json::json!(["tables", 0, "stub_head"]),
+        serde_json::json!(["tables", 0, "spanners", "1"]),
+        serde_json::json!(["tables", 0, "columns", "1"]),
+        serde_json::json!(["tables", 0, "columns", "2"]),
+    ] {
+        assert!(fields.contains(&want), "missing editable slot {want}");
+    }
+    // Body cells are data, not labels: no slot addresses them.
+    assert!(
+        !fields
+            .iter()
+            .any(|f| f.get(2).and_then(|k| k.as_str()) == Some("cells")),
+        "body cells must not be editable slots"
+    );
+}
+
+/// A document that is a single bare plot with one axis: the case the
+/// document-scope placeholder routing used to divert onto the plot.
+fn single_plot_doc() -> (OpenDoc, PathBuf) {
+    use hephaestus::composition::{beside, Patch};
+    use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
+    use hephaestus::plot::{Plot, PlotComposition};
+    use hephaestus::scales::chrome::AxisSide;
+
+    let layout = beside(Patch::new("only"), Patch::new("spare"));
+    let mut plot = Plot::new(&layout, "only").title("Plot title");
+    plot.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)));
+    let mut comp = PlotComposition::new(&layout);
+    comp.attach_plot(plot);
+    let bytes =
+        hephaestus::document::write_composition(&comp, &hephaestus::document::WriteOptions::new())
+            .expect("the composition writes");
+
+    let path = std::env::temp_dir().join(format!("hephaestus-test-{}.hep", std::process::id()));
+    let doc = OpenDoc::open(TabId(3), path.clone(), bytes, false).expect("the document reads");
+    (doc, path)
+}
+
+#[test]
+fn document_placeholders_stay_on_the_composition_grid() {
+    big_stack(|| {
+        let (mut doc, _path) = single_plot_doc();
+        doc.set_label_placeholders(Some(None));
+        record_frame(&mut doc, 800, 600, 96.0);
+        let slots = doc.label_slots_css().expect("a fresh frame has slots");
+
+        // Every placeholder belongs to the document scope — even the
+        // bottom axis title, although the single plot could hold it.
+        let placeholders: Vec<_> = slots
+            .labels
+            .iter()
+            .filter(|slot| slot.placeholder)
+            .collect();
+        assert!(!placeholders.is_empty());
+        assert!(
+            placeholders.iter().all(|slot| slot.scope.is_none()),
+            "document placeholders must not route onto the plot"
+        );
+        // All four axis sides get one, drawn through the composition
+        // chrome's slots — including bottom, whose plot has the axis.
+        for side in ["left", "right", "bottom", "top"] {
+            assert!(
+                placeholders
+                    .iter()
+                    .any(|slot| slot.field
+                        == vec![serde_json::json!("axis"), serde_json::json!(side)]),
+                "missing the {side} axis title placeholder"
+            );
+        }
+    });
+}
+
+#[test]
+fn plot_labels_are_patch_scope_not_document_scope() {
+    big_stack(|| {
+        let (mut doc, _path) = single_plot_doc();
+
+        // The plot's own title is not the document scope's: the document
+        // scope holds composition chrome only.
+        let json = doc.labels_json();
+        assert!(json["title"].is_null());
+
+        // On canvas the drawn title surfaces under its patch's scope.
+        record_frame(&mut doc, 800, 600, 96.0);
+        let slots = doc.label_slots_css().expect("a fresh frame has slots");
+        let title = slots
+            .labels
+            .iter()
+            .find(|slot| slot.text.as_deref() == Some("Plot title"))
+            .expect("the drawn title is a slot");
+        assert_eq!(title.scope.as_deref(), Some("only"));
+
+        // A document-scope title edit lands on the composition chrome and
+        // leaves the plot's own title alone.
+        let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
+            "title": "Document title",
+        }))
+        .unwrap();
+        doc.set_labels_for(None, edits).unwrap();
+        assert_eq!(doc.comp.title_ref(), Some("Document title"));
+        assert_eq!(
+            doc.comp
+                .plot("only")
+                .and_then(hephaestus::plot::Plot::title_ref),
+            Some("Plot title")
+        );
+    });
+}

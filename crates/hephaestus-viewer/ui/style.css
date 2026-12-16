@@ -537,6 +537,8 @@ button {
 /* A sidebar in the window's own flex row: opening it narrows the stage, and
    the canvas's ResizeObserver asks for a new frame at the new size. */
 #theme-panel {
+  /* The color picker positions itself against the panel. */
+  position: relative;
   flex: 0 0 300px;
   /* An explicit floor, replacing the automatic minimum a flex item gets
      from its content — wide tree rows otherwise push the panel wider and
@@ -639,12 +641,66 @@ button {
   --depth: 0;
 }
 
+/* Top-level sections are collapsible panels rather than tree rows: a title
+   bar with its chevron at the right edge — pointing right when collapsed,
+   down when open — instead of the tree's left disclosure triangle. */
+.tnode-top {
+  margin-top: 12px;
+}
+
+.tnode-top:first-child {
+  margin-top: 0;
+}
+
+/* The same title treatment at every depth: indentation alone carries the
+   hierarchy, so a group title is small-caps and dim however deep it sits. */
+.tnode-top > .tnode-head,
+.tnode-section > .tnode-head {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.tnode-top > .tnode-head .tnode-twist,
+.tnode-section > .tnode-head .tnode-twist {
+  order: 3;
+  flex-basis: 10px;
+}
+
+/* The trailing chevron points down when the section is collapsed and up
+   when it is open — the expander convention; a trailing *right* chevron
+   reads as navigation, not expansion. Specificity must beat the tree's own
+   open/closed twist rules below, or the collapsed state's border-width
+   zeroes the chevron out. */
+.tnode.tnode-top > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-top[closed] > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section[closed] > .tnode-head .tnode-twist.expandable::before {
+  border: none;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--ink-dim);
+  border-bottom: 1.5px solid var(--ink-dim);
+  transform: rotate(225deg);
+  transition: transform 120ms ease;
+}
+
+.tnode.tnode-top[closed] > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section[closed] > .tnode-head .tnode-twist.expandable::before {
+  transform: rotate(45deg);
+}
+
 .tnode-head {
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 2px 8px 2px calc(8px + var(--depth) * 14px);
   cursor: default;
+  position: relative;
 }
 
 .tnode-head:hover {
@@ -709,6 +765,28 @@ button {
 .tnode-badge.set {
   color: var(--ink);
   border-color: var(--ink-dim);
+}
+
+/* The eye toggles the element's Blank state; Set versus Inherit is implicit
+   in the fields. Dimmed and crossed out when the slot is hidden. */
+.tnode-eye {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: none;
+  padding: 1px 2px;
+  border-radius: 3px;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.tnode-eye:hover {
+  color: var(--ink);
+}
+
+.tnode-eye.off {
+  opacity: 0.5;
 }
 
 .tnode-body {
@@ -778,51 +856,468 @@ button {
   flex: 0 0 44px;
 }
 
+/* The rotation editor's mode select stays compact — content width and a
+   smaller face — so the dial's readout keeps its room. */
+.field .combo > select.rot {
+  flex: 0 0 auto;
+  width: auto;
+  font-size: 11px;
+}
+
 /* Slider + number combo: the slider takes the slack, the number stays
    fixed-width for exact or out-of-range values. */
 .field .combo > input[type='number'] {
   flex: 0 0 60px;
 }
 
-/* Mix editor: endpoint pickers on one row, fraction slider + space below. */
-.field .combo:has(> .mix) {
-  flex-wrap: wrap;
+/* ─── Color chips and the picker ───────────────────────────────────────── */
+
+/* A color field's inline presence: swatch plus summary, opening the
+   picker. Quiet until hovered, like the inherited-value buttons. */
+/* Sized to its content, not the cell: a full-width chip's hover band would
+   run to the row's end and read as underlining the override toggle beside
+   it. Clicks still land on the whole chip, just not on empty row space. */
+.color-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
-.field .combo > .mix {
-  flex: 1 1 100%;
+.color-chip:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+/* Text-only chips (lengths, features, variations) carry no swatch, so no
+   left padding — their text shares the left edge of the inherited-value
+   rows beside them. An empty one reads exactly like those rows' "—". */
+.len-chip {
+  padding-left: 0;
+}
+
+.color-sum.empty {
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.color-sum {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The color well: a checkerboard reads transparency through the fill. */
+.color-sw {
+  position: relative;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--field-edge);
+  border-radius: 4px;
+  overflow: hidden;
+  background: conic-gradient(#0003 25%, #0000 0 50%, #0003 0 75%, #0000 0) 0 0 / 8px 8px;
+}
+
+.color-sw-fill {
+  position: absolute;
+  inset: 0;
+}
+
+/* "None" and "unresolvable" states of the well. */
+.color-sw.none .color-sw-fill {
+  background: linear-gradient(
+    to top right,
+    transparent 44%,
+    var(--ink-dim) 46%,
+    var(--ink-dim) 54%,
+    transparent 56%
+  );
+}
+
+.color-sw.unknown .color-sw-fill::after {
+  content: '?';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ink-dim);
+  font-size: 10px;
+}
+
+/* The picker: one floating panel under the chip that opened it, outside
+   the tree so an edit's re-render never destroys it mid-gesture. */
+/* Capped so a long list (a font's full feature set) scrolls inside the
+   panel rather than running off the window. */
+.tpick {
+  position: absolute;
+  right: 8px;
+  z-index: 30;
+  width: 252px;
+  max-height: min(320px, calc(100% - 16px));
+  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--field-edge);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
 }
 
-.field .mix-row {
+.tpick-head {
   display: flex;
-  gap: 4px;
   align-items: center;
+  gap: 6px;
 }
 
-.field .mix-row > .combo,
-.field .mix-row input[type='range'] {
+/* The mode strip: Color / Blend / Contrast. Same language as the panel
+   tabs up top. */
+.tpick-tabs {
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.tpick-tabs button {
+  flex: 1 1 auto;
+  padding: 2px 0;
+  border: 0;
+  background: var(--control);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tpick-tabs button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+.tpick-tabs button[aria-selected='true'] {
+  background: color-mix(in srgb, #0a64d2 18%, var(--control));
+  background: color-mix(in srgb, AccentColor 18%, var(--control));
+}
+
+.tpick-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tpick-back,
+.tpick-close {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.tpick-back:hover,
+.tpick-close:hover {
+  color: var(--ink);
+}
+
+/* The palette grid: anchors, then the named colors. */
+.tpick-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(22px, 1fr));
+  gap: 4px;
+}
+
+.tpick-swatch {
+  display: grid;
+  place-items: stretch;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.tpick-swatch .color-sw {
+  width: 100%;
+  height: 20px;
+}
+
+.tpick-swatch.chosen .color-sw {
+  outline: 2px solid color-mix(in srgb, #0a64d2 70%, transparent);
+  outline: 2px solid color-mix(in srgb, AccentColor 70%, transparent);
+  outline-offset: 1px;
+}
+
+.tpick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Fixed-width label column: stacked rows' controls share one left edge
+   regardless of how long each label is. */
+.tpick-row > label {
+  flex: 0 0 52px;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* Sliders take the whole row less their readout — the point of the
+   picker's width. */
+.tpick-slider input[type='range'] {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.field .mix-arrow,
-.field .mix-value {
+.tpick-value,
+.tpick-hex {
+  flex: 0 0 auto;
+  min-width: 34px;
+  text-align: right;
   color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.tpick-note {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* A StyleDelta field row in the rich-text picker: longer labels than the
+   color frames, the editor sharing the row with the set/unset toggle. */
+.tpick-field > label {
+  flex-basis: 84px;
+}
+
+.tpick-field .tpick-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+
+.tpick-field > .inherited {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The set/unset toggle pins to the row's end even when the field's editor
+   (a bare checkbox, say) doesn't grow to fill the space before it. */
+.tpick-field > input.override {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* Margin and padding edit as four sub-rows; give the grid the row's
+   remaining width. */
+.tpick-field > div {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* A drill-in row for a nested color: same anatomy as a tree chip, boxed. */
+.tpick-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tpick-chip:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.tpick-chip > label {
+  flex: 0 0 auto;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.tpick-chip .color-sum {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tpick-chevron {
+  flex: 0 0 auto;
+  color: var(--ink-dim);
+}
+
+.tpick-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.tpick-actions > button {
+  flex: 1 1 auto;
+}
+
+/* ─── Linetype chips and presets ───────────────────────────────────────── */
+
+/* The drawn dash sample, on a chip or in the picker's preset grid. */
+.dash-preview {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  color: var(--ink);
+}
+
+/* Presets sit two to a row, boxed like drill-in chips. */
+.tpick-dashes {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.tpick-dashes .tpick-swatch {
+  padding: 5px 4px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+}
+
+.tpick-dashes .tpick-swatch.chosen {
+  outline: 2px solid color-mix(in srgb, #0a64d2 70%, transparent);
+  outline: 2px solid color-mix(in srgb, AccentColor 70%, transparent);
+  outline-offset: 1px;
+}
+
+.tpick-dashes .dash-preview {
+  width: 100%;
+  justify-content: center;
+}
+
+/* A custom pattern's draw/gap unit: the kind select stays narrow and
+   the value fields — dash length, marker name or glyph, gap — share the
+   row's remaining width. */
+.tpick-row input[type='number'],
+.tpick-row input[type='text'] {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.tpick-row select.unit {
+  flex: 0 0 auto;
+}
+
+/* A plain select in a row (an anchor, a blend space) fills like an input;
+   only the compact .unit selects in the linetype rows keep content width. */
+.tpick-row > select:not(.unit) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* Feature and variation-axis rows in the font pickers: checkbox, name,
+   then the control sharing the row's remaining width. */
+.tpick-feature,
+.tpick-axis {
+  gap: 8px;
+}
+
+.tpick-tag {
+  font-family: ui-monospace, monospace;
   font-size: 11px;
   flex: 0 0 auto;
 }
 
-.field .mix-value {
-  min-width: 30px;
-  text-align: right;
+.tpick-feature-name {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpick-feature input[type='number'] {
+  flex: 0 0 52px;
+}
+
+.tpick-axis-name {
+  flex: 0 0 76px;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpick-axis input[type='range'] {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.tpick-axis input[type='number'] {
+  flex: 0 0 60px;
 }
 
 .field .inherited {
   color: var(--ink-dim);
   font-size: 11px;
+}
+
+/* The rotation editor's circular angle selector. */
+.angle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.angle-dial {
+  display: block;
+  cursor: pointer;
+  touch-action: none;
+  flex: 0 0 auto;
+}
+
+.angle-ring {
+  fill: none;
+  stroke: var(--ink-dim);
+  stroke-width: 1;
+  opacity: 0.6;
+}
+
+.angle-arm {
+  stroke: AccentColor;
+  stroke-width: 1.5;
+}
+
+.angle-handle {
+  fill: AccentColor;
+}
+
+/* Room for three digits and the degree sign without shifting the dial. */
+.angle-value {
+  font-size: 11px;
+  color: var(--ink-dim);
+  min-width: 30px;
 }
 
 /* The inherited value doubles as an override affordance (it's a <button>). */
@@ -848,19 +1343,32 @@ button.inherited:hover {
   display: none;
 }
 
-/* Rich-text stylesheet: selector boxes nest inside the section body, with a
-   hairline to set each apart. Open state rides the same [closed] attribute
-   and twist glyph as schema nodes. */
-.tsel {
-  border: 1px solid var(--field-edge);
-  border-radius: 6px;
-  overflow: hidden;
-}
-
 .tsel-remove {
   flex: 0 0 auto;
   font-size: 10px;
   padding: 0 6px;
+}
+
+/* A sequence entry's index is a digit or two, not a field name — the
+   row's width belongs to the entry's editor. */
+.field.tseq {
+  grid-template-columns: 18px 1fr auto;
+}
+
+/* A named color's removal: a quiet ×, so the chip gets the row's width. */
+.tnamed-remove {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.tnamed-remove:hover {
+  color: var(--ink);
 }
 
 /* The add-selector row: a growing name input next to the button. */

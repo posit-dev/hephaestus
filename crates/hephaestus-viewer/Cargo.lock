@@ -1922,6 +1922,7 @@ dependencies = [
  "notify-debouncer-full",
  "serde",
  "serde_json",
+ "skrifa 0.44.0",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",

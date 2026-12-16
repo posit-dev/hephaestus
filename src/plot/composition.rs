@@ -2691,8 +2691,11 @@ mod tests {
         assert_eq!(plot.axis_title_at(AxisSide::Bottom), None);
         plot.set_axis_title(AxisSide::Bottom, Some("shared x".to_string()));
         assert_eq!(plot.axis_title_at(AxisSide::Bottom), Some("shared x"));
-        // No axis on Top: setting one is a no-op rather than a new axis.
-        plot.set_axis_title(AxisSide::Top, Some("ignored".to_string()));
+        // No axis on Top: the title grows a rail-less axis to hold it —
+        // the annotation path — and clearing removes it again.
+        plot.set_axis_title(AxisSide::Top, Some("annotated".to_string()));
+        assert_eq!(plot.axis_title_at(AxisSide::Top), Some("annotated"));
+        plot.set_axis_title(AxisSide::Top, None);
         assert_eq!(plot.axis_title_at(AxisSide::Top), None);
         plot.set_axis_title(AxisSide::Bottom, None);
         assert_eq!(plot.axis_title_at(AxisSide::Bottom), None);

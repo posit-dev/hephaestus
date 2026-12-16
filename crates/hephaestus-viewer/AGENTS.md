@@ -583,14 +583,23 @@ Same bargain as `crates/hephaestus-wasm/verify-dist.mjs`: a crude static check
 against finding out from a user. It was verified to *fail* on each of those,
 which is the only thing that makes a passing run mean anything.
 
-### The icons are generated, and crude
+### The icons
 
-`icons/` was produced by a script, not drawn: a rounded slate square with three
-bars, which reads at 16 px. `.icns` and `.ico` are assembled by embedding the
-PNGs, which both formats have allowed for many years. `generate_context!`
-**opens the first PNG in `bundle.icon` at compile time**, so a missing icon is
-a build failure rather than a bundling one. Replace them with `cargo tauri
-icon <source.png>`, which regenerates the whole set.
+`icons/icon.svg` is the master. To regenerate after changing it:
+
+```sh
+rsvg-convert -w 1024 -h 1024 icons/icon.svg -o icons/icon-source.png
+rsvg-convert -w 16 -h 16 icon.svg -o icons/16x16.png
+cargo tauri icon icons/icon-source.png
+```
+
+`cargo tauri icon` regenerates the PNG set, `.icns` and `.ico` from the
+1024 px master — both container formats embed PNGs, which they have allowed
+for many years — and also emits `android/` and `ios/` trees, which this
+desktop-only app does not use; delete them. The 16 px PNG is rendered from the
+SVG directly rather than downscaled, since the command stops at 32 px.
+`generate_context!` **opens the first PNG in `bundle.icon` at compile time**,
+so a missing icon is a build failure rather than a bundling one.
 
 ## Not built yet
 

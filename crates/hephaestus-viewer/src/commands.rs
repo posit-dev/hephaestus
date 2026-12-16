@@ -378,6 +378,98 @@ pub async fn list_fonts() -> Vec<String> {
     names
 }
 
+/// One variation axis of a family, for the sidebar's axes picker.
+#[derive(serde::Serialize)]
+pub struct AxisInfo {
+    /// The 4-byte axis tag (`wght`, `opsz`, …).
+    tag: String,
+    /// A display name for the registered tags, the tag itself otherwise.
+    name: String,
+    /// Axis minimum / default / maximum.
+    min: f32,
+    default: f32,
+    max: f32,
+}
+
+/// What the sidebar's font pickers need to know about a family: its
+/// variable axes and the layout feature tags its GSUB/GPOS tables carry.
+/// Both empty for a family the machine does not have, and for a generic
+/// category — there is no concrete face to interrogate.
+#[derive(serde::Serialize, Default)]
+pub struct FontInfo {
+    /// Variation axes, in the font's own order.
+    axes: Vec<AxisInfo>,
+    /// Feature tags, sorted and deduplicated across GSUB and GPOS.
+    features: Vec<String>,
+}
+
+/// A 4-byte OpenType tag as its ASCII string.
+fn tag_string(tag: skrifa::raw::types::Tag) -> String {
+    String::from_utf8_lossy(&tag.into_bytes()).into_owned()
+}
+
+/// Interrogate a named family for the sidebar's features and axes pickers.
+/// Reads the first face of the family — axes and features are a property
+/// of the family as far as a theme is concerned.
+///
+/// Window-independent, like [`list_fonts`]: this is a fact about a font on
+/// the machine, not about any document.
+#[tauri::command]
+pub async fn font_info(family: String) -> FontInfo {
+    use skrifa::raw::TableProvider;
+    use skrifa::MetadataProvider;
+
+    let Some((data, index)) = hephaestus::text::font_faces_for_family(&family)
+        .into_iter()
+        .next()
+    else {
+        return FontInfo::default();
+    };
+    let Ok(font) = skrifa::FontRef::from_index(&data, index) else {
+        return FontInfo::default();
+    };
+    let axes = font
+        .axes()
+        .iter()
+        .map(|axis| {
+            let tag = tag_string(axis.tag());
+            let name = match tag.as_str() {
+                "wght" => "Weight".to_owned(),
+                "wdth" => "Width".to_owned(),
+                "opsz" => "Optical size".to_owned(),
+                "ital" => "Italic".to_owned(),
+                "slnt" => "Slant".to_owned(),
+                "GRAD" => "Grade".to_owned(),
+                _ => tag.clone(),
+            };
+            AxisInfo {
+                tag,
+                name,
+                min: axis.min_value(),
+                default: axis.default_value(),
+                max: axis.max_value(),
+            }
+        })
+        .collect();
+    let mut features = Vec::new();
+    fn collect(out: &mut Vec<String>, list: skrifa::raw::tables::layout::FeatureList<'_>) {
+        out.extend(
+            list.feature_records()
+                .iter()
+                .map(|record| tag_string(record.feature_tag())),
+        );
+    }
+    if let Ok(list) = font.gsub().and_then(|table| table.feature_list()) {
+        collect(&mut features, list);
+    }
+    if let Ok(list) = font.gpos().and_then(|table| table.feature_list()) {
+        collect(&mut features, list);
+    }
+    features.sort();
+    features.dedup();
+    FontInfo { axes, features }
+}
+
 /// Replace this window's document's theme with what the sidebar edited.
 ///
 /// `theme` is a full theme encoded as JSON, built by re-serializing

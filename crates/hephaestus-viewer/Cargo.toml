@@ -49,6 +49,9 @@ tauri = { version = "2", features = [] }
 # System font enumeration for the theme sidebar's family picker. The same
 # version parley uses, so it adds nothing to the tree.
 fontique = "0.9"
+# Reading a family's variation axes and layout features for the sidebar's
+# font pickers. The same version hephaestus uses, so it adds nothing either.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }

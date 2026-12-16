@@ -12,7 +12,7 @@ use hephaestus::pick::PickIndexScene;
 use hephaestus::plot::pick::{theme_channel_side, theme_path, PlotPart, PlotPath};
 use hephaestus::plot::scale::AxisSide;
 use hephaestus::plot::theme::{Theme, ThemePart};
-use hephaestus::plot::{AxisPlacement, Plot, PlotComposition};
+use hephaestus::plot::{Plot, PlotComposition, TableTextSlot};
 use hephaestus::scene::recording::RecordingScene;
 
 use crate::channel::{FrameSpec, TabId};
@@ -102,6 +102,7 @@ fn sentinel_for(pointer: &str) -> &'static str {
 fn slot_identity(
     path: &PlotPath,
     legend_index: &HashMap<String, usize>,
+    table_index: &HashMap<String, usize>,
 ) -> Option<(Option<String>, serde_json::Value)> {
     let part = path.part()?;
     let plot_scope = match path.plot() {
@@ -116,6 +117,12 @@ fn slot_identity(
         Some((1, _)) => Some("right"),
         _ => None,
     };
+    // Table labels belong to the document scope, wherever the table is
+    // drawn — like legend titles, addressed by attach order.
+    let table_field = |key: &str| {
+        let index = *table_index.get(path.table()?)?;
+        Some((None, serde_json::json!(["tables", index, key])))
+    };
     match part {
         PlotPart::Title => Some((plot_scope?, serde_json::json!(["title"]))),
         PlotPart::Subtitle => Some((plot_scope?, serde_json::json!(["subtitle"]))),
@@ -129,6 +136,29 @@ fn slot_identity(
         PlotPart::LegendTitle => {
             let index = *legend_index.get(path.scale()?)?;
             Some((None, serde_json::json!(["legends", index, "title"])))
+        }
+        PlotPart::TableTitle => table_field("title"),
+        PlotPart::TableSubtitle => table_field("subtitle"),
+        PlotPart::TableCaption => table_field("caption"),
+        PlotPart::TableFootnote => table_field("footnote"),
+        PlotPart::TableColumnLabel => {
+            let index = *table_index.get(path.table()?)?;
+            // The item a column-label cell carries is its grid column.
+            let col = path.item()?;
+            Some((
+                None,
+                serde_json::json!(["tables", index, "columns", col.to_string()]),
+            ))
+        }
+        PlotPart::TableStubHead => table_field("stub_head"),
+        PlotPart::TableSpanner => {
+            let index = *table_index.get(path.table()?)?;
+            // A spanner's item is the grid column it starts at.
+            let col = path.item()?;
+            Some((
+                None,
+                serde_json::json!(["tables", index, "spanners", col.to_string()]),
+            ))
         }
         _ => None,
     }
@@ -214,28 +244,68 @@ pub struct LabelEdits {
     pub axis_titles: [Option<String>; 4],
     /// One entry per composition legend, in attach order.
     pub legend_titles: Vec<Option<String>>,
+    /// One entry per composition table, in attach order. Like legend
+    /// titles, table labels belong to the document scope wherever the
+    /// table is drawn.
+    pub table_labels: Vec<TableLabelEdits>,
+}
+
+/// One table's editable text: the free-text slots a plot's title /
+/// subtitle / caption parallel, plus the column headers that parallel
+/// axis titles.
+#[derive(Clone, Default)]
+pub struct TableLabelEdits {
+    /// The patch the table is attached to.
+    pub patch: String,
+    pub title: Option<String>,
+    pub subtitle: Option<String>,
+    pub caption: Option<String>,
+    pub footnote: Option<String>,
+    /// The corner cell above the stub column.
+    pub stub_head: Option<String>,
+    /// Column headers by grid column. Sparse: only columns carrying a
+    /// label cell appear.
+    pub columns: std::collections::BTreeMap<u16, Option<String>>,
+    /// Spanners by the grid column each starts at.
+    pub spanners: std::collections::BTreeMap<u16, Option<String>>,
 }
 
 impl LabelEdits {
-    /// Read the labels a document shows: the root chrome's value where it
-    /// carries one, the single plot's own where the chrome is silent.
+    /// Read the labels a document shows at document scope: the composition
+    /// chrome's own values. A plot's labels are the patch scope's content
+    /// and stay out of the document scope — the composition grid is the
+    /// one authority on what is figure-level.
     pub fn read(comp: &PlotComposition) -> Self {
-        let plot = comp.single_plot();
-        let shown = |chrome: Option<&str>, plot: Option<&str>| chrome.or(plot).map(str::to_string);
         Self {
-            title: shown(comp.title_ref(), plot.and_then(Plot::title_ref)),
-            subtitle: shown(comp.subtitle_ref(), plot.and_then(Plot::subtitle_ref)),
-            caption: shown(comp.caption_ref(), plot.and_then(Plot::caption_ref)),
-            axis_titles: TITLE_SIDES.map(|side| {
-                shown(
-                    comp.axis_title_ref(side),
-                    plot.and_then(|p| p.axis_title_at(side)),
-                )
-            }),
+            title: comp.title_ref().map(str::to_string),
+            subtitle: comp.subtitle_ref().map(str::to_string),
+            caption: comp.caption_ref().map(str::to_string),
+            axis_titles: TITLE_SIDES.map(|side| comp.axis_title_ref(side).map(str::to_string)),
             legend_titles: comp
                 .legend_labels()
                 .into_iter()
                 .map(|(_, _, title)| title.map(str::to_string))
+                .collect(),
+            table_labels: comp
+                .tables()
+                .map(|(patch, table)| TableLabelEdits {
+                    patch: patch.to_string(),
+                    title: table.slot_text(TableTextSlot::Title).map(str::to_string),
+                    subtitle: table.slot_text(TableTextSlot::Subtitle).map(str::to_string),
+                    caption: table.slot_text(TableTextSlot::Caption).map(str::to_string),
+                    footnote: table.slot_text(TableTextSlot::Footnote).map(str::to_string),
+                    stub_head: table.slot_text(TableTextSlot::StubHead).map(str::to_string),
+                    columns: table
+                        .column_labels()
+                        .into_iter()
+                        .map(|(col, text)| (col, Some(text.to_string())))
+                        .collect(),
+                    spanners: table
+                        .spanner_labels()
+                        .into_iter()
+                        .map(|(col, text)| (col, Some(text.to_string())))
+                        .collect(),
+                })
                 .collect(),
         }
     }
@@ -250,6 +320,7 @@ impl LabelEdits {
             caption: plot.caption_ref().map(str::to_string),
             axis_titles: TITLE_SIDES.map(|side| plot.axis_title_at(side).map(str::to_string)),
             legend_titles: Vec::new(),
+            table_labels: Vec::new(),
         }
     }
 
@@ -313,104 +384,105 @@ impl LabelEdits {
                 .collect::<Result<_, ViewerError>>()?,
             _ => return Err(err()),
         };
+        let table_labels = match value.get("tables") {
+            None | Some(serde_json::Value::Null) => Vec::new(),
+            Some(serde_json::Value::Array(rows)) => rows
+                .iter()
+                .map(|row| {
+                    // Rows arrive as `{patch, title, …, columns}` objects;
+                    // the patch names the table, the rest are the edits.
+                    let Some(serde_json::Value::String(patch)) = row.get("patch") else {
+                        return Err(err());
+                    };
+                    let col_map = |key: &str| -> Result<
+                        std::collections::BTreeMap<u16, Option<String>>,
+                        ViewerError,
+                    > {
+                        let mut out = std::collections::BTreeMap::new();
+                        if let Some(cols) = row.get(key) {
+                            let Some(map) = cols.as_object() else {
+                                return Err(err());
+                            };
+                            for (col, slot) in map {
+                                let Ok(col) = col.parse::<u16>() else {
+                                    return Err(err());
+                                };
+                                out.insert(col, text(Some(slot))?);
+                            }
+                        }
+                        Ok(out)
+                    };
+                    Ok(TableLabelEdits {
+                        patch: patch.clone(),
+                        title: text(row.get("title"))?,
+                        subtitle: text(row.get("subtitle"))?,
+                        caption: text(row.get("caption"))?,
+                        footnote: text(row.get("footnote"))?,
+                        stub_head: text(row.get("stub_head"))?,
+                        columns: col_map("columns")?,
+                        spanners: col_map("spanners")?,
+                    })
+                })
+                .collect::<Result<_, ViewerError>>()?,
+            _ => return Err(err()),
+        };
         Ok(Self {
             title: text(value.get("title"))?,
             subtitle: text(value.get("subtitle"))?,
             caption: text(value.get("caption"))?,
             axis_titles,
             legend_titles,
+            table_labels,
         })
     }
 
-    /// Replay the edits onto `comp`, routing each label the way
-    /// [`Self::read`] resolved it: the root chrome's slot where the chrome
-    /// carries one, the single plot's own label otherwise. Deterministic
-    /// on the composition's structure alone, so the on-screen composition
-    /// and the fresh one a save replays onto route identically.
+    /// Replay the edits onto `comp`. Document-scope labels are composition
+    /// chrome, always: the composition grid is the one authority on where a
+    /// figure-level label sits, and a single plot's own labels belong to
+    /// the patch scope ([`Self::apply_to_plot`]). Deterministic on the
+    /// composition's structure alone, so the on-screen composition and the
+    /// fresh one a save replays onto route identically.
     pub fn apply_to(&self, comp: &mut PlotComposition) {
-        fn route(
-            comp: &mut PlotComposition,
-            value: &Option<String>,
-            use_plot: impl Fn(&PlotComposition) -> bool,
-            set_chrome: impl Fn(&mut PlotComposition, Option<String>),
-            set_plot: impl Fn(&mut Plot, Option<String>),
-        ) {
-            if use_plot(comp) {
-                if let Some(plot) = comp.single_plot_mut() {
-                    set_plot(plot, value.clone());
-                    return;
-                }
-            }
-            set_chrome(comp, value.clone());
+        match &self.title {
+            Some(text) => comp.set_title(text),
+            None => comp.clear_title(),
         }
-
-        fn put_chrome(
-            set: impl Fn(&mut PlotComposition, String),
-            clear: impl Fn(&mut PlotComposition),
-        ) -> impl Fn(&mut PlotComposition, Option<String>) {
-            move |comp, value| match value {
-                Some(text) => set(comp, text),
-                None => clear(comp),
-            }
+        match &self.subtitle {
+            Some(text) => comp.set_subtitle(text),
+            None => comp.clear_subtitle(),
         }
-
-        fn put_plot(
-            set: impl Fn(&mut Plot, String),
-            clear: impl Fn(&mut Plot),
-        ) -> impl Fn(&mut Plot, Option<String>) {
-            move |plot, value| match value {
-                Some(text) => set(plot, text),
-                None => clear(plot),
-            }
+        match &self.caption {
+            Some(text) => comp.set_caption(text),
+            None => comp.clear_caption(),
         }
-
-        route(
-            comp,
-            &self.title,
-            |c| c.title_ref().is_none() && c.single_plot().is_some(),
-            put_chrome(PlotComposition::set_title, PlotComposition::clear_title),
-            put_plot(Plot::set_title, Plot::clear_title),
-        );
-        route(
-            comp,
-            &self.subtitle,
-            |c| c.subtitle_ref().is_none() && c.single_plot().is_some(),
-            put_chrome(
-                PlotComposition::set_subtitle,
-                PlotComposition::clear_subtitle,
-            ),
-            put_plot(Plot::set_subtitle, Plot::clear_subtitle),
-        );
-        route(
-            comp,
-            &self.caption,
-            |c| c.caption_ref().is_none() && c.single_plot().is_some(),
-            put_chrome(PlotComposition::set_caption, PlotComposition::clear_caption),
-            put_plot(Plot::set_caption, Plot::clear_caption),
-        );
         for (side, value) in TITLE_SIDES.into_iter().zip(&self.axis_titles) {
-            route(
-                comp,
-                value,
-                // A plot with no axis on this side couldn't hold the title —
-                // it would vanish rather than move.
-                |c| {
-                    c.axis_title_ref(side).is_none()
-                        && c.single_plot().is_some_and(|plot| {
-                            plot.axes().iter().any(|axis| {
-                                matches!(
-                                    axis.placement(),
-                                    AxisPlacement::Cartesian(s) if s == side
-                                )
-                            })
-                        })
-                },
-                move |c, v| c.set_axis_title(side, v),
-                move |p, v| p.set_axis_title(side, v),
-            );
+            comp.set_axis_title(side, value.clone());
         }
         for (index, title) in self.legend_titles.iter().enumerate() {
             comp.set_legend_title(index, title.clone());
+        }
+        for table in &self.table_labels {
+            comp.update_table(&table.patch, |t| {
+                // Table labels live in cells rather than in optional
+                // chrome slots, so "unset" writes an empty cell rather
+                // than clearing anything.
+                let cells = [
+                    (TableTextSlot::Title, &table.title),
+                    (TableTextSlot::Subtitle, &table.subtitle),
+                    (TableTextSlot::Caption, &table.caption),
+                    (TableTextSlot::Footnote, &table.footnote),
+                    (TableTextSlot::StubHead, &table.stub_head),
+                ];
+                for (slot, value) in cells {
+                    t.set_slot_text(slot, value.as_deref().unwrap_or(""));
+                }
+                for (col, value) in &table.columns {
+                    t.set_column_label(*col, value.as_deref().unwrap_or(""));
+                }
+                for (col, value) in &table.spanners {
+                    t.set_spanner(*col, value.as_deref().unwrap_or(""));
+                }
+            });
         }
     }
 }
@@ -661,12 +733,34 @@ impl OpenDoc {
             .zip(&edits.axis_titles)
             .map(|(side, title)| (side_name(side).to_string(), serde_json::json!(title)))
             .collect::<serde_json::Map<_, _>>();
+        let tables: Vec<_> = edits
+            .table_labels
+            .iter()
+            .map(|table| {
+                let col_map = |map: &std::collections::BTreeMap<u16, Option<String>>| {
+                    map.iter()
+                        .map(|(col, text)| (col.to_string(), serde_json::json!(text)))
+                        .collect::<serde_json::Map<_, _>>()
+                };
+                serde_json::json!({
+                    "patch": table.patch,
+                    "title": table.title,
+                    "subtitle": table.subtitle,
+                    "caption": table.caption,
+                    "footnote": table.footnote,
+                    "stub_head": table.stub_head,
+                    "columns": col_map(&table.columns),
+                    "spanners": col_map(&table.spanners),
+                })
+            })
+            .collect();
         serde_json::json!({
             "title": edits.title,
             "subtitle": edits.subtitle,
             "caption": edits.caption,
             "axis": axis,
             "legends": legends,
+            "tables": tables,
         })
     }
 
@@ -800,22 +894,18 @@ impl OpenDoc {
                 for index in 0..self.comp.legend_labels().len() {
                     self.comp.set_legend_title_placeholder(index, None);
                 }
-                // Document-scope placeholders route onto the single plot
-                // when the chrome is silent, exactly like real edits.
-                if let Some(plot) = self.comp.single_plot_mut() {
-                    clear_plot(plot);
-                }
             }
             Some(patch) => self.comp.update_plot(&patch, clear_plot),
         }
     }
 
     /// Fill the placeholder scope's unset label slots with stand-in text.
-    /// The fill routes exactly like a real edit ([`LabelEdits::apply_to`]
-    /// / [`LabelEdits::apply_to_plot`]) — a placeholder lands where the
-    /// user's text later will, including no-op'ing on an axis side no axis
-    /// sits on — but writes the composition's placeholder slots, so no
-    /// real label string is ever borrowed for a stand-in.
+    /// Document-scope stand-ins always land on the composition chrome's own
+    /// slots — the composition grid is the one authority on where a
+    /// figure-level label sits — while patch-scope stand-ins land on the
+    /// patch's plot, where [`LabelEdits::apply_to_plot`] routes its edits.
+    /// The fill writes the composition's placeholder slots, so no real
+    /// label string is ever borrowed for a stand-in.
     fn inject_placeholders(&mut self) {
         let Some(scope) = self.placeholder_scope.clone() else {
             return;
@@ -876,61 +966,29 @@ impl OpenDoc {
         };
         self.injected = injected;
 
-        // Route each stand-in exactly where `LabelEdits::apply_to` would
-        // route the real edit.
+        // Document-scope stand-ins always land on the composition chrome's
+        // own slots: the composition grid is the one authority on where a
+        // figure-level label sits, and it stays put as patches come and go.
+        // Patch-scope stand-ins are the patch's plot's own labels.
         match &scope {
             None => {
-                let single = self.comp.single_plot().is_some();
-                for (value, chrome_set, plot_set, use_plot) in [
+                for (value, chrome_set) in [
                     (
                         title,
                         PlotComposition::set_title_placeholder
                             as fn(&mut PlotComposition, Option<String>),
-                        Plot::set_title_placeholder as fn(&mut Plot, Option<String>),
-                        self.comp.title_ref().is_none(),
                     ),
-                    (
-                        subtitle,
-                        PlotComposition::set_subtitle_placeholder,
-                        Plot::set_subtitle_placeholder,
-                        self.comp.subtitle_ref().is_none(),
-                    ),
-                    (
-                        caption,
-                        PlotComposition::set_caption_placeholder,
-                        Plot::set_caption_placeholder,
-                        self.comp.caption_ref().is_none(),
-                    ),
+                    (subtitle, PlotComposition::set_subtitle_placeholder),
+                    (caption, PlotComposition::set_caption_placeholder),
                 ] {
-                    let Some(text) = value else { continue };
-                    if single && use_plot {
-                        if let Some(plot) = self.comp.single_plot_mut() {
-                            plot_set(plot, Some(text));
-                            continue;
-                        }
+                    if value.is_some() {
+                        chrome_set(&mut self.comp, value);
                     }
-                    chrome_set(&mut self.comp, Some(text));
                 }
                 for (side, value) in TITLE_SIDES.into_iter().zip(axis) {
-                    let Some(text) = value else { continue };
-                    // Mirror `apply_to`: route to the plot only when it has
-                    // a cartesian axis on this side to hold the title.
-                    let plot_has_side = self.comp.single_plot().is_some_and(|plot| {
-                        plot.axes().iter().any(|a| {
-                            matches!(
-                                a.placement(),
-                                hephaestus::plot::chrome::axis::AxisPlacement::Cartesian(s)
-                                    if s == side
-                            )
-                        })
-                    });
-                    if self.comp.axis_title_ref(side).is_none() && plot_has_side {
-                        if let Some(plot) = self.comp.single_plot_mut() {
-                            plot.set_axis_title_placeholder(side, Some(text));
-                            continue;
-                        }
+                    if value.is_some() {
+                        self.comp.set_axis_title_placeholder(side, value);
                     }
-                    self.comp.set_axis_title_placeholder(side, Some(text));
                 }
                 for (index, text) in legends.into_iter().enumerate() {
                     if text.is_some() {
@@ -1008,6 +1066,12 @@ impl OpenDoc {
             .into_iter()
             .map(|(i, scale, _)| (scale.to_string(), i))
             .collect();
+        let table_index: HashMap<String, usize> = self
+            .comp
+            .tables()
+            .enumerate()
+            .map(|(i, (id, _))| (id.to_string(), i))
+            .collect();
 
         // Walk the frame once: label parts become editable slots, unioned
         // per scope+field — one label is often several glyph runs.
@@ -1015,7 +1079,7 @@ impl OpenDoc {
         let mut bounds: HashMap<(Option<String>, String), Rect> = HashMap::new();
         for (raw, rect) in pick.scene.index().scan() {
             let path = PlotPath::new(raw);
-            let Some((scope, field)) = slot_identity(&path, &legend_index) else {
+            let Some((scope, field)) = slot_identity(&path, &legend_index, &table_index) else {
                 continue;
             };
             let key = (scope.clone(), field.to_string());
@@ -1028,7 +1092,6 @@ impl OpenDoc {
                 .or_insert(rect);
         }
 
-        let single_patch = self.single_patch_id();
         let labels = order
             .into_iter()
             .filter_map(|(scope, field)| {
@@ -1037,15 +1100,11 @@ impl OpenDoc {
                 let pointer = field_pointer(&field);
                 // A placeholder is a slot we injected into this scope. The
                 // scope is part of the match — a patch's real title and the
-                // document's injected one share the `/title` pointer. One
-                // carve-out: in a single-patch document the document
-                // scope's labels route onto the plot, so they surface
-                // under the patch's scope.
-                let slot_scope = scope.clone();
-                let placeholder = self.injected.iter().any(|(scope, p)| {
-                    *p == pointer
-                        && (scope == &slot_scope || (scope.is_none() && slot_scope == single_patch))
-                });
+                // document's injected one share the `/title` pointer.
+                let placeholder = self
+                    .injected
+                    .iter()
+                    .any(|(s, p)| *p == pointer && *s == scope);
                 let text = if placeholder {
                     Some(sentinel_for(&pointer).to_string())
                 } else {
@@ -1062,22 +1121,6 @@ impl OpenDoc {
             .collect();
 
         Some(LabelSlots { labels })
-    }
-
-    /// The document's only patch's id, when there is exactly one — the
-    /// scope a document-scope label surfaces under when it routes onto the
-    /// single plot.
-    fn single_patch_id(&self) -> Option<String> {
-        let patches: Vec<_> = self
-            .comp
-            .scope_tree()
-            .into_iter()
-            .filter(|entry| entry.kind == hephaestus::plot::ScopeKind::Patch)
-            .collect();
-        match patches.as_slice() {
-            [only] => Some(only.id.clone()),
-            _ => None,
-        }
     }
 
     /// Error when `patch` names no patch in the composition's scope tree.
@@ -1242,10 +1285,15 @@ impl OpenDoc {
             .into_iter()
             .map(|(i, scale, _)| (scale.to_string(), i))
             .collect();
+        let table_index: HashMap<String, usize> = comp
+            .tables()
+            .enumerate()
+            .map(|(i, (id, _))| (id.to_string(), i))
+            .collect();
         let want = (session.scope.clone(), session.field.clone());
         for (path, run, to_device) in pick.scene.rich_labels() {
             let path = PlotPath::new(path);
-            let Some(identity) = slot_identity(&path, &legend_index) else {
+            let Some(identity) = slot_identity(&path, &legend_index, &table_index) else {
                 continue;
             };
             if identity.0 == want.0 && identity.1 == serde_json::Value::from(want.1.clone()) {

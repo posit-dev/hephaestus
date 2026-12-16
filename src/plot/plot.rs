@@ -879,8 +879,29 @@ impl Plot {
             )
         }) {
             axis.set_title_placeholder(text);
-            self.dirty = true;
+        } else if text.is_some() {
+            // No axis on the side: a title-only axis holds the stand-in,
+            // the same annotation path a title typed into it would take.
+            // A projection mismatch (cartesian side on a polar plot)
+            // simply draws nothing.
+            let mut axis = crate::plot::chrome::axis::Axis::title_only(
+                "",
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(side),
+            );
+            axis.set_title(None);
+            axis.set_title_placeholder(text);
+            let _ = self.try_add_axis(axis);
         }
+        self.drop_empty_title_only_axes();
+        self.dirty = true;
+    }
+
+    /// Remove rail-less axes that carry neither a title nor a
+    /// placeholder — the husk a cleared placeholder or title leaves
+    /// behind would still occupy its slot.
+    fn drop_empty_title_only_axes(&mut self) {
+        self.axes
+            .retain(|axis| axis.scale_name().is_some() || axis.title_or_placeholder().is_some());
     }
 
     /// The text a label slot renders, and whether it is the placeholder
@@ -1677,9 +1698,13 @@ impl Plot {
             .and_then(|axis| axis.title_ref())
     }
 
-    /// Set or clear the title of the cartesian axis placed on `side`.
-    /// Flips the plot's dirty flag when such an axis exists; a side with
-    /// no cartesian axis is a no-op.
+    /// Set or clear the title of the cartesian axis placed on `side`. A
+    /// side with no axis grows a rail-less axis to hold the title — the
+    /// bare title band [`Axis::title_only`] draws, usable for
+    /// annotations. Clearing such a title removes the axis again. Flips
+    /// the plot's dirty flag.
+    ///
+    /// [`Axis::title_only`]: crate::plot::chrome::axis::Axis::title_only
     pub fn set_axis_title(&mut self, side: AxisSide, text: Option<String>) {
         if let Some(axis) = self.axes.iter_mut().find(|axis| {
             matches!(
@@ -1688,8 +1713,14 @@ impl Plot {
             )
         }) {
             axis.set_title(text);
-            self.dirty = true;
+        } else if let Some(text) = text {
+            let _ = self.try_add_axis(crate::plot::chrome::axis::Axis::title_only(
+                text,
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(side),
+            ));
         }
+        self.drop_empty_title_only_axes();
+        self.dirty = true;
     }
 
     /// Remove all attached axes.

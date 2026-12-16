@@ -113,6 +113,7 @@ pub fn run() {
             commands::label_edit_end,
             commands::set_label_placeholders,
             commands::list_fonts,
+            commands::font_info,
             commands::set_theme,
             commands::set_labels,
             commands::pick_theme_element,
