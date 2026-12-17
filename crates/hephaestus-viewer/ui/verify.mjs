@@ -13,7 +13,7 @@
 // Run with `node ui/verify.mjs` from the crate root.
 
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -447,6 +447,168 @@ check('the rich-text editor covers every StyleDelta field it does not deliberate
       `StyleDelta.${field} is neither editable in RICH_TEXT_FIELDS nor deliberately omitted`,
     );
   }
+});
+
+check('the labels list shows only the active scope', () => {
+  // label_slots answers every scope's drawn labels — the overlay needs
+  // them, since clicking one switches scope — but an unfiltered sidebar
+  // list reads as a patch owning its neighbor's title ("reading" listed
+  // under the trend chart). renderLabelsList must filter to this.scope.
+  const source = read('ui/theme.js');
+  const body = source.slice(
+    source.indexOf('renderLabelsList(slots) {'),
+    source.indexOf('sessionPointer(event, slot) {'),
+  );
+  assert(
+    body.includes("this.scope === 'document' ? null : this.scope") &&
+      body.includes('(slot.scope ?? null) !== active'),
+    'renderLabelsList no longer filters the list to the active scope',
+  );
+});
+
+check('the scope highlight survives a frame in flight', () => {
+  // scope_rect answers null while an edit's replacement frame is in
+  // flight (the pick index was dropped, the new one not yet recorded).
+  // updateHighlight must keep its last geometry on a null answer —
+  // hiding instead blinks the dim off and on once per keystroke during
+  // label editing, whose every op writes through.
+  const source = read('ui/theme.js');
+  const body = source.slice(
+    source.indexOf('async updateHighlight()'),
+    source.indexOf('snapshot() {'),
+  );
+  const hides = body.match(/this\.highlight\.hidden = true/g) ?? [];
+  assert(
+    body.includes('if (!rect) return;') && hides.length === 1,
+    'updateHighlight hides the dimming on a null scope_rect again',
+  );
+});
+
+check('a press inside the format bar never ends the label session', () => {
+  // WebKit's stepper takes the size field's focus without making it the
+  // active element, so a spinner click blurs the session input with
+  // document.activeElement outside the bar — which the blur handler
+  // reads as clicking away, ending the session and dropping the
+  // selection. The handler must also yield to a tracked pointer press
+  // that began inside the bar.
+  const source = read('ui/theme.js');
+  const body = source.slice(
+    source.indexOf("input.addEventListener('blur'"),
+    source.indexOf('async handleEditClick'),
+  );
+  assert(
+    body.includes('this.barPointerDown') && source.includes('barPointerDown = true'),
+    'the blur handler ends the session on a format-bar press again',
+  );
+});
+
+check('the label colour names match the markdown parser’s set', () => {
+  // The label colour picker offers CSS colour names because a markdown
+  // colour span resolves exactly agalma's css_color table — a name the
+  // parser rejects would be a swatch that applies nothing, and a name
+  // it adds would never be offered. Keep the two in lockstep.
+  const source = read('ui/theme.js');
+  // The table lives in the agalma sibling checkout, which CI does not
+  // have — the check is a no-op there rather than a false alarm.
+  const cssPath = join(root, '../../../agalma/src/css.rs');
+  if (!existsSync(cssPath)) return;
+  const css = readFileSync(cssPath, 'utf8');
+  const arms = css.slice(css.indexOf('match n.as_str()'), css.indexOf('_ => None'));
+  const rust = new Set([...arms.matchAll(/"([a-z]+)"/g)].map((m) => m[1]));
+  const jsSection = source.slice(
+    source.indexOf('const CSS_COLOR_NAMES'),
+    source.indexOf('];', source.indexOf('const CSS_COLOR_NAMES')),
+  );
+  const js = new Set([...jsSection.matchAll(/'([a-z]+)'/g)].map((m) => m[1]));
+  const missing = [...rust].filter((n) => !js.has(n));
+  const extra = [...js].filter((n) => !rust.has(n));
+  assert(
+    missing.length === 0 && extra.length === 0,
+    `CSS_COLOR_NAMES drifts from css_color: missing ${missing}, extra ${extra}`,
+  );
+});
+
+check('the label colour popover offers the palette as @ spellings', () => {
+  // A `{@name …}` span resolves against the theme palette at render
+  // time, so the label colour popover offers the palette the theme
+  // picker's way — a swatch grid — but commits the `@name` spelling.
+  // The seam has three parts, and each fails silently: the grid gone
+  // leaves no way to apply a palette colour, a `.name` spelling would
+  // look up the style sheet instead, and a session that stops
+  // recognising `@` heads would render the source literally.
+  const source = read('ui/theme.js');
+  const start = source.indexOf('labelColorPickerBody(box');
+  const body = source.slice(start, start + 4000);
+  assert(body.includes('tpick-swatches'), 'label color popover lost its palette swatch grid');
+  assert(body.includes('`@${name}`'), 'palette swatches no longer commit `@name` spellings');
+  assert(
+    body.includes("mousedown', (event) => event.preventDefault()"),
+    'a palette swatch press must keep focus on the session input, or the blur ends the session before the commit lands',
+  );
+  assert(
+    source.includes('function paletteSpellingHex'),
+    'no @-spelling resolution for the swatches and the worn tint',
+  );
+  const session = read('src/render/session.rs');
+  assert(
+    session.includes("strip_prefix('@')"),
+    'the session no longer recognises an @ palette colour head',
+  );
+  // The render-time resolution lives in the graphe sibling checkout,
+  // which CI does not have — the check is a no-op there rather than a
+  // false alarm.
+  const graphePath = join(root, '../../../graphe/src/parser.rs');
+  if (existsSync(graphePath)) {
+    assert(
+      readFileSync(graphePath, 'utf8').includes("strip_prefix('@')"),
+      'graphe no longer parses an @ palette colour selector',
+    );
+  }
+});
+
+check('the class menu’s reserved selectors match agalma’s sheet', () => {
+  // The class menu offers the style sheet's *custom* classes, computed
+  // as its entries minus RESERVED_SHEET_KEYS — a reserved name the list
+  // misses would be offered as if custom, and a name reserved in agalma
+  // but absent here would hide a genuinely custom class. Keep the two
+  // in lockstep.
+  const source = read('ui/theme.js');
+  // The reserved set lives in the agalma sibling checkout, which CI
+  // does not have — the check is a no-op there rather than a false alarm.
+  const sheetPath = join(root, '../../../agalma/src/rich/sheet.rs');
+  if (!existsSync(sheetPath)) return;
+  const sheet = readFileSync(sheetPath, 'utf8');
+  const rust = new Set(
+    [...sheet.matchAll(/^\s*"([a-z_0-9]+)",$/gm)].map((m) => m[1]),
+  );
+  const jsSection = source.slice(
+    source.indexOf('const RESERVED_SHEET_KEYS'),
+    source.indexOf(']);', source.indexOf('const RESERVED_SHEET_KEYS')),
+  );
+  const js = new Set([...jsSection.matchAll(/'([a-z_0-9]+)'/g)].map((m) => m[1]));
+  const missing = [...rust].filter((n) => !js.has(n));
+  const extra = [...js].filter((n) => !rust.has(n));
+  assert(
+    missing.length === 0 && extra.length === 0,
+    `RESERVED_SHEET_KEYS drifts from agalma's sheet: missing ${missing}, extra ${extra}`,
+  );
+});
+
+check('the class section reads the document sheet, not the scope override', () => {
+  // In a patch scope `this.theme` is the sparse override, which starts
+  // empty — a class list built from it shows nothing the moment the
+  // user clicks into a patch's label. The sheet is document-global, so
+  // syncClassSection must read `this.documentTheme` (layering any
+  // override entries on top).
+  const source = read('ui/theme.js');
+  const body = source.slice(
+    source.indexOf('syncClassSection() {'),
+    source.indexOf('setBarEnabled(on) {'),
+  );
+  assert(
+    body.includes('this.documentTheme'),
+    'syncClassSection reads the scope theme again — the list empties in a patch scope',
+  );
 });
 
 check('the sidebar sections follow the theme YAML document order', () => {

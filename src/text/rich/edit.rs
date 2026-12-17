@@ -912,6 +912,22 @@ mod move_tests {
     }
 
     #[test]
+    fn word_range_covers_the_word_from_any_offset_inside_it() {
+        let run = make("hello brave world");
+        // "brave" spans 6..11: start, middle and last grapheme all
+        // report the whole word, as a double-click anywhere on it must.
+        for off in [6usize, 8, 10] {
+            let (a, b) = run
+                .edit_word_range(RichTextPos {
+                    block: 0,
+                    offset: off,
+                })
+                .unwrap();
+            assert_eq!((a.offset, b.offset), (6, 11), "from offset {off}");
+        }
+    }
+
+    #[test]
     fn word_movement_crosses_words() {
         let run = make("foo bar");
         let landed = run.edit_move(
@@ -943,19 +959,41 @@ impl RichTextRun {
         let Some(bl) = blocks.get(pos.block) else {
             return (pos, pos);
         };
-        let (layout, _, base) = layout_for_offset(bl, pos.offset);
-        // Reconstruct the position's block-local point through its
-        // cursor rect — exact at grapheme edges, where a re-hit-tested
-        // point could land a cluster off.
-        let local = pos.offset - base;
-        let cursor = Cursor::from_byte_index(layout, local, Affinity::Downstream);
-        let bb = cursor.geometry(layout, 1.0);
-        let x = ((bb.x0 + bb.x1) * 0.5) as f32;
-        let y = ((bb.y0 + bb.y1) * 0.5) as f32;
+        // `local` is the offset rebased onto the layout answering for it
+        // (a continuation layout starts at its split); results rebase
+        // back with `pos.offset - local`.
+        let (layout, _, local) = layout_for_offset(bl, pos.offset);
+        let base = pos.offset - local;
+        // Expand from the byte index itself: re-hit-testing the
+        // position's reconstructed point buys nothing and costs a
+        // cluster's accuracy at grapheme boundaries.
         let sel = if line {
-            Selection::line_from_point(layout, x, y)
+            Selection::from_byte_index(layout, local, Affinity::Downstream)
+                .line_start(layout, false)
+                .line_end(layout, true)
         } else {
-            Selection::word_from_point(layout, x, y)
+            // Selection::word_from_point's walk, seeded by byte index.
+            let Some(mut cluster) = parley::layout::Cluster::from_byte_index(layout, local) else {
+                return (pos, pos);
+            };
+            if !cluster.is_word_boundary() {
+                if let Some(prev) = cluster.previous_logical_word() {
+                    cluster = prev;
+                }
+            }
+            let anchor =
+                Cursor::from_byte_index(layout, cluster.text_range().start, Affinity::Downstream);
+            let focus = anchor.next_logical_word(layout);
+            return (
+                RichTextPos {
+                    block: pos.block,
+                    offset: base + anchor.index(),
+                },
+                RichTextPos {
+                    block: pos.block,
+                    offset: base + focus.index(),
+                },
+            );
         };
         let r = sel.text_range();
         (

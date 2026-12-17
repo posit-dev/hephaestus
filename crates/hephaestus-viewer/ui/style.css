@@ -157,10 +157,6 @@ button {
   background: color-mix(in srgb, AccentColor 12%, transparent);
 }
 
-/* A placeholder's stand-in is drawn by the renderer itself (greyed,
-   italic, underlined) — the overlay box is only its click target and
-   carries no paint of its own. */
-
 #plot[hidden] {
   display: none;
 }
@@ -168,9 +164,9 @@ button {
 /* ─── In-render label editing ─────────────────────────────────────────── */
 
 /* The format bar: the Labels tab's formatting controls, reflecting the
-   style at the in-render session's caret. Sections stack vertically,
-   each with a heading; related buttons sit in segmented groups that
-   borrow the Theme/Labels tabbar look. */
+   style at the in-render session's caret. Sections stack vertically;
+   related buttons sit in segmented groups that borrow the
+   Theme/Labels tabbar look. */
 #format-bar {
   display: flex;
   flex-direction: column;
@@ -182,15 +178,6 @@ button {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-#format-bar .bar-heading {
-  margin: 0;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: color-mix(in srgb, CanvasText 60%, transparent);
 }
 
 #format-bar .bar-row {
@@ -230,9 +217,21 @@ button {
   justify-content: center;
 }
 
+/* The buttons are inline-flex, where vertical-align does not apply —
+   the script shift is a translate, or sub and superscript read as the
+   same glyph. */
 #format-bar .btn-group sub,
 #format-bar .btn-group sup {
   line-height: 0;
+  font-size: 0.72em;
+}
+
+#format-bar .btn-group sub {
+  transform: translateY(0.22em);
+}
+
+#format-bar .btn-group sup {
+  transform: translateY(-0.28em);
 }
 
 #format-bar .btn-group button + button {
@@ -247,30 +246,229 @@ button {
   background: color-mix(in srgb, AccentColor 25%, transparent);
 }
 
-/* Row labels ("Color", "Size") share a width so the controls align;
-   the value readout beside each control is the same muted size. */
-#format-bar .bar-label {
-  min-width: 3.2em;
-  font-size: 12px;
-  color: color-mix(in srgb, CanvasText 75%, transparent);
-}
-
+/* The value readout beside a control ("pt") is a muted size. */
 #format-bar .bar-value {
   font-size: 11px;
   color: color-mix(in srgb, CanvasText 60%, transparent);
   font-variant-numeric: tabular-nums;
 }
 
-/* Only the size field is styled; the colour swatch keeps its native
-   OS look. */
-#format-bar input[type="number"] {
-  width: 3.6em;
-  padding: 1px 2px;
-  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
-  border-radius: 5px;
+/* The colour "A" sits in the typography group tinted with the
+   selection's colour (inline style when one is set); the UI accent
+   stands in for "auto", matching the pressed-state highlight. */
+#format-bar #color-toggle {
+  color: AccentColor;
+}
+
+/* Only the size field is styled among the bar's inputs: it sits in
+   the typography row dressed as one of the button groups. The wrapper
+   carries the chrome (25 px outer, matching a bordered button group)
+   so the "pt" suffix is chrome too rather than editable text. */
+#format-bar .size-field {
+  display: inline-flex;
+  align-items: center;
+  height: 25px;
+  box-sizing: border-box;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  background: var(--control);
+  padding-right: 6px;
+}
+
+/* Focus shows on the wrapper alone: the borderless input's own ring
+   would draw a second, inset highlight. */
+#format-bar .size-field:focus-within {
+  border-color: AccentColor;
+  outline: 3px solid color-mix(in srgb, AccentColor 35%, transparent);
+}
+
+#format-bar #size-input {
+  width: 3.4em;
+  border: none;
+  outline: none;
   background: transparent;
   color: CanvasText;
   font-size: 12px;
+  text-align: right;
+  padding: 1px 3px 1px 5px;
+}
+
+#format-bar .size-field .bar-value {
+  user-select: none;
+}
+
+/* Wide enough for "H6" at rest, so the group doesn't shift when a
+   level lands on the button. */
+#format-bar #block-heading-btn {
+  width: 2.6em;
+  padding: 1px 2px;
+}
+
+/* The heading button's dropdown: fixed-positioned under it (the
+   button group's overflow would clip an in-flow menu), each level
+   drawn at something like its own weight. */
+#format-bar .bar-menu {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 108px;
+  padding: 3px;
+  border: 1px solid var(--field-edge);
+  border-radius: 7px;
+  background: var(--control);
+  box-shadow: 0 4px 14px color-mix(in srgb, CanvasText 25%, transparent);
+}
+
+#format-bar .bar-menu[hidden] {
+  display: none;
+}
+
+#format-bar .bar-menu button {
+  width: 100%;
+  text-align: left;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+#format-bar .bar-menu [data-level="1"] { font-size: 15px; }
+#format-bar .bar-menu [data-level="2"] { font-size: 14px; }
+#format-bar .bar-menu [data-level="3"] { font-size: 13px; }
+
+/* The Custom styles section: a collapsible list of the sheet's
+   classes, each row carrying a span and a block toggle — a caret can
+   wear a class both ways at once. The header reuses the theme tree's
+   tnode classes; the bar's generic button rules must not leak onto
+   the twist. */
+#format-bar .tnode-twist {
+  min-width: 0;
+  /* The bar's button padding would eat the twist's content box (10px
+     basis − 2×5px padding), shrinking the chevron flex item to 0. */
+  padding: 0;
+}
+
+#format-bar .tnode-twist:hover {
+  background: none;
+}
+
+#format-bar .tnode-head {
+  cursor: pointer;
+}
+
+/* The tree indents section heads under the sidebar's own rhythm;
+   the same horizontal padding here keeps the hover highlight off
+   the edges. */
+#format-bar #class-section > .tnode-head {
+  padding: 2px 8px 2px 0;
+}
+
+#format-bar .class-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 1px 2px;
+  font-size: 12px;
+}
+
+#format-bar .class-sum {
+  flex: 1;
+  overflow: hidden;
+  font-size: 10px;
+  color: color-mix(in srgb, CanvasText 55%, transparent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The scope control is one segmented group — the bar's button-group
+   shape in miniature — with each side toggling independently. */
+#format-bar .class-toggle {
+  display: inline-flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+#format-bar .class-chip {
+  min-width: 0;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 0;
+  background: var(--control);
+  font-size: 10px;
+  line-height: 1.6;
+  color: color-mix(in srgb, CanvasText 65%, transparent);
+}
+
+#format-bar .class-chip + .class-chip {
+  border-left: 1px solid var(--field-edge);
+}
+
+#format-bar .class-chip[aria-pressed="true"] {
+  color: CanvasText;
+}
+
+/* No session open: the bar freezes in its last state, visibly
+   inert, rather than accepting clicks that would no-op. */
+#format-bar.off {
+  opacity: 0.55;
+}
+
+/* Which label the bar's edits land on. */
+#labels-editing {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* The slot list: every label on canvas as a two-line row — its name
+   over the current text — so the tab is usable without reaching for
+   the canvas. */
+#labels-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-top: 1px solid var(--field-edge);
+  padding-top: 8px;
+}
+
+#labels-list .label-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: default;
+}
+
+#labels-list .label-item:hover {
+  background: color-mix(in srgb, CanvasText 8%, transparent);
+}
+
+#labels-list .label-item.editing {
+  border-color: AccentColor;
+  background: color-mix(in srgb, AccentColor 10%, transparent);
+}
+
+#labels-list .label-item-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+#labels-list .label-item-text {
+  font-size: 11px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#labels-list .label-item-text.placeholder {
+  font-style: italic;
 }
 
 /* The slot being edited in render: its overlay box steps back so the
@@ -614,8 +812,9 @@ button {
   padding: 4px 0 12px;
 }
 
-/* The Labels tab: a hint plus the formatting controls for the label the
-   in-render session is editing. The labels themselves live on the canvas. */
+/* The Labels tab: a hint, the formatting controls for the label the
+   in-render session is editing, and the list of every slot on canvas.
+   The labels themselves live on the canvas. */
 #labels-view {
   flex: 1 1 auto;
   overflow-y: auto;
@@ -1046,6 +1245,36 @@ button {
   gap: 4px;
 }
 
+/* The label colour popover's CSS-keyword section: the theme tree's
+   tnode accordion (closed hides the body, the twist turns), then a
+   scrollable band of swatches. The head's rules mirror the format
+   bar's in-bar tweaks. */
+.tpick-css {
+  margin-top: 8px;
+}
+
+.tpick-css > .tnode-head {
+  cursor: pointer;
+  padding: 2px 8px 2px 0;
+}
+
+.tpick-css .tnode-twist {
+  min-width: 0;
+  /* A button padding would eat the twist's content box, shrinking the
+     chevron to 0 (the format bar's twist needed the same). */
+  padding: 0;
+}
+
+.tpick-css .tnode-twist:hover {
+  background: none;
+}
+
+.tpick-css-grid.tnode-body {
+  max-height: 7.5em;
+  overflow-y: auto;
+  padding: 4px 0 0;
+}
+
 .tpick-swatch {
   display: grid;
   place-items: stretch;
@@ -1075,6 +1304,13 @@ button {
 
 /* Fixed-width label column: stacked rows' controls share one left edge
    regardless of how long each label is. */
+/* The label colour frame's name dropdown takes the row's width between
+   its label and the preview swatch. */
+.tpick-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .tpick-row > label {
   flex: 0 0 52px;
   color: var(--ink-dim);

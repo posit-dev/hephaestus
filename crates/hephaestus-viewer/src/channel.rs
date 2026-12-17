@@ -244,21 +244,14 @@ pub enum Request {
         id: String,
         reply: Reply<Option<[f64; 4]>>,
     },
-    /// Every label on canvas — including the active scope's injected
-    /// placeholders — in CSS pixels, for the label-edit mode's overlay.
-    /// Same validity window as [`Request::PickTheme`]: `None` until a frame
-    /// is drawn and after any edit.
+    /// Every label on canvas in CSS pixels, for the label-edit mode's
+    /// overlay, plus `scope`'s empty slots (no rect) for the sidebar's
+    /// list. Same validity window as [`Request::PickTheme`]: `None` until
+    /// a frame is drawn and after any edit.
     LabelSlots {
         tab: TabId,
+        scope: Option<String>,
         reply: Reply<Option<serde_json::Value>>,
-    },
-    /// Enter, move or leave label-edit mode: which scope's unset label
-    /// slots carry injected placeholder text. `Some(None)` is the document
-    /// scope, `Some(Some(id))` a patch, `None` off.
-    SetLabelPlaceholders {
-        tab: TabId,
-        scope: Option<Option<String>>,
-        reply: Reply<()>,
     },
     /// Open an in-render editing session on a label slot. `true` when
     /// the slot was drawn as markdown on the last frame and the session

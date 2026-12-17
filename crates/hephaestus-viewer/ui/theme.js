@@ -1334,7 +1334,87 @@ function fieldSet(body, fieldKey, value) {
   body[parts[parts.length - 1]] = value;
 }
 
+/** The selector names agalma's default style sheet populates — the
+ *  class menu offers only the sheet's *custom* entries. Mirrors the
+ *  reserved set in agalma's `rich::sheet` (see verify.mjs, which
+ *  checks the two in lockstep). */
+const RESERVED_SHEET_KEYS = new Set([
+  'base',
+  'em',
+  'strong',
+  'underline',
+  'del',
+  'code',
+  'code_block',
+  'sup',
+  'sub',
+  'link',
+  'outline',
+  'h1',
+  'h2',
+  'h3',
+  'h4',
+  'h5',
+  'h6',
+  'paragraph',
+  'block_quote',
+  'list',
+  'list_ordered',
+  'list_item',
+  'list_item_body',
+  'hr',
+  'img',
+  'broken_image',
+]);
+
+/** A one-line summary of a style-sheet delta for the class menu —
+ *  the set fields' names, since the menu rows share the class's name. */
+function richDeltaSummary(delta) {
+  if (!delta || typeof delta !== 'object') return '';
+  const parts = [];
+  for (const field of RICH_TEXT_FIELDS) {
+    const value = delta[field.key];
+    if (value === null || value === undefined) continue;
+    parts.push(field.label.toLowerCase().replace(/ \(.*/, ''));
+  }
+  return parts.join(', ');
+}
+
 // ─── Color conversion ─────────────────────────────────────────────────────
+
+/** The colour names a markdown colour span accepts — the CSS named
+ *  colours, exactly the set agalma's `css::css_color` resolves (grey
+ *  and aqua/cyan aliases included). */
+const CSS_COLOR_NAMES = [
+  'aliceblue', 'antiquewhite', 'aqua', 'aquamarine', 'azure', 'beige', 'bisque',
+  'black', 'blanchedalmond', 'blue', 'blueviolet', 'brown', 'burlywood',
+  'cadetblue', 'chartreuse', 'chocolate', 'coral', 'cornflowerblue', 'cornsilk',
+  'crimson', 'cyan', 'darkblue', 'darkcyan', 'darkgoldenrod', 'darkgray',
+  'darkgreen', 'darkgrey', 'darkkhaki', 'darkmagenta', 'darkolivegreen',
+  'darkorange', 'darkorchid', 'darkred', 'darksalmon', 'darkseagreen',
+  'darkslateblue', 'darkslategray', 'darkslategrey', 'darkturquoise',
+  'darkviolet', 'deeppink', 'deepskyblue', 'dimgray', 'dimgrey', 'dodgerblue',
+  'firebrick', 'floralwhite', 'forestgreen', 'fuchsia', 'gainsboro',
+  'ghostwhite', 'gold', 'goldenrod', 'gray', 'green', 'greenyellow', 'grey',
+  'honeydew', 'hotpink', 'indianred', 'indigo', 'ivory', 'khaki', 'lavender',
+  'lavenderblush', 'lawngreen', 'lemonchiffon', 'lightblue', 'lightcoral',
+  'lightcyan', 'lightgoldenrodyellow', 'lightgray', 'lightgreen', 'lightgrey',
+  'lightpink', 'lightsalmon', 'lightseagreen', 'lightskyblue', 'lightslategray',
+  'lightslategrey', 'lightsteelblue', 'lightyellow', 'lime', 'limegreen',
+  'linen', 'magenta', 'maroon', 'mediumaquamarine', 'mediumblue',
+  'mediumorchid', 'mediumpurple', 'mediumseagreen', 'mediumslateblue',
+  'mediumspringgreen', 'mediumturquoise', 'mediumvioletred', 'midnightblue',
+  'mintcream', 'mistyrose', 'moccasin', 'navajowhite', 'navy', 'oldlace',
+  'olive', 'olivedrab', 'orange', 'orangered', 'orchid', 'palegoldenrod',
+  'palegreen', 'paleturquoise', 'palevioletred', 'papayawhip', 'peachpuff',
+  'peru', 'pink', 'plum', 'powderblue', 'purple', 'rebeccapurple', 'red',
+  'rosybrown', 'royalblue', 'saddlebrown', 'salmon', 'sandybrown', 'seagreen',
+  'seashell', 'sienna', 'silver', 'skyblue', 'slateblue', 'slategray',
+  'slategrey', 'snow', 'springgreen', 'steelblue', 'tan', 'teal', 'thistle',
+  'tomato', 'turquoise', 'violet', 'wheat', 'white', 'whitesmoke', 'yellow',
+  'yellowgreen',
+];
+
 
 function componentsToHex(components) {
   const [r, g, b] = components;
@@ -1563,39 +1643,116 @@ export class ThemePanel {
         this.sessionOp({ kind: 'format', format: JSON.parse(button.dataset.block) });
       });
     }
-    // Text colour: a toggle button turns the colour on/off (applying
-    // the swatch's value; a caret or selection already wearing that
-    // colour loses it), the swatch beside it picks the value and
-    // recolours live while colour is active. The swatch must take
-    // focus, so the label input's blur guard exempts the format bar;
-    // focus returns to the session after each pick.
+    // Text colour: one "A" in the typography group, tinted with the
+    // selection's colour (the UI accent stands in for "auto"). Pressing
+    // it with no colour active opens the theme editor's colour picker
+    // on it — WKWebView has no native picker for input[type=color] —
+    // and pressing it while coloured clears back to auto. The A is the
+    // chip: syncFormatBar keeps its _ctl current with the caret.
     this.colorToggle = this.formatBar.querySelector('#color-toggle');
-    this.colorSwatch = this.formatBar.querySelector('#color-swatch');
-    this.colorHex = this.formatBar.querySelector('#color-hex');
+    this.colorToggle.dataset.colorKey = 'label-color';
     this.colorToggle.addEventListener('mousedown', (event) => event.preventDefault());
     this.colorToggle.addEventListener('click', () => {
-      this.sessionOp({ kind: 'format', format: { color: this.colorSwatch.value } });
-    });
-    this.colorSwatch.addEventListener('input', () => {
-      this.colorHex.textContent = this.colorSwatch.value;
-      if (this.lastLabelState?.style.color) {
-        this.sessionOp({ kind: 'format', format: { color: this.colorSwatch.value } });
+      if (this.lastLabelState?.color_value) {
+        if (this.picker?.key === 'label-color') this.closePicker();
+        this.sessionOp({ kind: 'format', format: 'clear_color' });
+        this.labelInput.focus();
+      } else if (this.picker?.key === 'label-color') {
+        this.closePicker();
+      } else {
+        this.openPicker(this.colorToggle);
       }
     });
-    this.colorSwatch.addEventListener('change', () => this.labelInput.focus());
+    // A press that begins anywhere in the bar is never a click-away for
+    // the session's blur handler: WebKit's stepper takes the field's
+    // focus without making it the active element, so a spinner click
+    // would otherwise read as focus leaving the bar and end the
+    // session, selection included.
+    this.barPointerDown = false;
+    this.formatBar.addEventListener('mousedown', () => {
+      this.barPointerDown = true;
+    });
+    document.addEventListener('mouseup', () => {
+      this.barPointerDown = false;
+    });
     const sizePicker = this.formatBar.querySelector('input[data-style="size"]');
+    this.sizePicker = sizePicker;
+    // The list's "—" (or "auto", or an emptied field) clears back to
+    // the inherited size; anything else must parse to a positive point
+    // size. The field is rewritten from the answered state, which also
+    // reverts an unparseable entry.
     sizePicker.addEventListener('change', () => {
-      const size = parseFloat(sizePicker.value);
-      if (Number.isFinite(size) && size > 0) {
+      const raw = sizePicker.value.trim().toLowerCase();
+      const size = parseFloat(raw);
+      if (raw === '' || raw === '—' || raw === 'auto') {
+        this.sessionOp({ kind: 'format', format: 'clear_size' });
+      } else if (Number.isFinite(size) && size > 0) {
         this.sessionOp({ kind: 'format', format: { size } });
       }
-      sizePicker.value = '';
       this.labelInput.focus();
     });
+    // Heading as a dropdown button in the block group: the button
+    // wears the caret's level, the menu lists the six, and picking the
+    // worn level toggles it off (block formats toggle server-side).
+    this.headingBtn = this.formatBar.querySelector('#block-heading-btn');
+    this.headingMenu = this.formatBar.querySelector('#heading-menu');
+    this.headingBtn.addEventListener('mousedown', (event) => event.preventDefault());
+    this.headingBtn.addEventListener('click', () => {
+      // The colour A's pattern: pressed while active toggles the worn
+      // level off; pressed while inactive opens the level menu (and a
+      // second press there closes it again).
+      const current = this.lastLabelState?.block?.heading;
+      if (current && this.headingMenu.hidden) {
+        this.sessionOp({ kind: 'format', format: { heading: current } });
+        this.labelInput.focus();
+      } else if (this.headingMenu.hidden) {
+        this.openBarMenu(this.headingMenu, this.headingBtn);
+      } else {
+        this.closeBarMenu();
+      }
+    });
+    for (const item of this.headingMenu.querySelectorAll('button[data-level]')) {
+      item.addEventListener('mousedown', (event) => event.preventDefault());
+      item.addEventListener('click', () => {
+        this.sessionOp({
+          kind: 'format',
+          format: { heading: parseInt(item.dataset.level, 10) },
+        });
+        this.closeBarMenu();
+        this.labelInput.focus();
+      });
+    }
+    // Custom style-sheet classes as a collapsible section: every
+    // class the sheet defines, each with an independent span and
+    // block toggle. Unlike the single-value controls above classes
+    // stack, so worn state stays visible here rather than behind a
+    // dropdown.
+    this.classSection = this.formatBar.querySelector('#class-section');
+    this.classList = this.formatBar.querySelector('#class-list');
+    this.classSectionToggle = this.formatBar.querySelector('#class-section-toggle');
+    this.classListOpen = false;
+    // A manual collapse wins over the auto-expansion a worn class
+    // would otherwise trigger.
+    this.classListTouched = false;
+    // The (names + summaries) key the rows were built from — the
+    // theme tab can add classes between syncs.
+    this.classRowsKey = null;
+    // The whole header row toggles, as the theme tree's does.
+    this.classSectionToggle.addEventListener('click', () => {
+      this.classListOpen = !this.classListOpen;
+      this.classListTouched = true;
+      this.syncClassSection();
+    });
+    // Which label the bar is styling, and the list of slots to pick one.
+    this.editingIndicator = document.getElementById('labels-editing');
+    this.labelsList = document.getElementById('labels-list');
+    this.setBarEnabled(false);
     document.addEventListener('keydown', (event) => {
       if (!this.labelEdit || event.key !== 'Escape') return;
-      // An open session stops propagation on Escape (it commits instead),
-      // so reaching here means no session is open: leave label-edit mode.
+      // An open session's Escape is the input's (it commits instead);
+      // focus off the input — say, on a format-bar control — would let
+      // one bubble here, so check rather than rely on propagation.
+      if (this.session) return;
       this.setMode('theme');
       event.stopPropagation();
     });
@@ -1754,8 +1911,8 @@ export class ThemePanel {
       this.savedJson = stashed.savedJson;
     }
     this.render();
-    // The new scope's empty slots become the placeholders.
-    if (this.labelEdit) await this.syncPlaceholders();
+    // The list's empty slots belong to the scope.
+    if (this.labelEdit) await this.refreshLabelSlots();
   }
 
   /** Rebuild the scope switcher's options from the loaded scope tree.
@@ -1803,10 +1960,11 @@ export class ThemePanel {
     }
     // The answer is stale if the user switched scope while it was in flight.
     if (this.scope !== scope) return;
-    if (!rect) {
-      this.highlight.hidden = true;
-      return;
-    }
+    // A null answer is a frame in flight — an edit (or a session's
+    // write-through) dropped the pick index and the replacement frame
+    // has not landed — not an absent patch. Keep the last geometry:
+    // hiding here blinks the dim off and back on every keystroke.
+    if (!rect) return;
     const canvas = document.getElementById('plot');
     const x = canvas.offsetLeft + rect[0];
     const y = canvas.offsetTop + rect[1];
@@ -1829,21 +1987,16 @@ export class ThemePanel {
   // ─── Label-edit mode ──────────────────────────────────────────────────
   //
   // The label editor (View ▸ Label Editor, ⌘L) is chrome on the canvas,
-  // not a panel: every existing label gets a clickable outline, every
-  // empty slot of the *active* scope a placeholder, and the format bar
-  // shows above the plot. Scope follows the click — clicking another
-  // patch's label (or bare panel, via app.js's canvas click) activates
-  // that scope first, so overlapping composition- and patch-level slots
-  // never compete on screen.
+  // not a panel: every existing label gets a clickable outline, and the
+  // sidebar lists every slot of the *active* scope — empty ones included,
+  // which draw nothing and are reachable from the list alone. Scope
+  // follows the click — clicking another patch's label (or bare panel,
+  // via app.js's canvas click) activates that scope first, so overlapping
+  // composition- and patch-level slots never compete on screen.
 
-  /** Enter or leave label-edit mode. Entering renders the active scope's
-   *  unset slots with placeholder text, laid out and styled like the real
-   *  thing — the overlay only marks them. Leaving commits any open
-   *  editing session. */
   /** Switch which editor the sidebar shows. Entering the Labels tab turns
-   *  label-edit mode on: the active scope's unset slots render with
-   *  placeholder text, laid out and styled like the real thing — the
-   *  overlay marks them. Leaving the tab commits any open session. */
+   *  label-edit mode on: the overlay marks the drawn labels and the list
+   *  fills. Leaving the tab commits any open session. */
   async setMode(mode) {
     if (mode === this.mode) return;
     if (mode === 'labels' && this.theme === null) {
@@ -1863,27 +2016,13 @@ export class ThemePanel {
     this.editingSlot = null;
     this.labelLayer.textContent = '';
     this.labelLayer.hidden = !labels;
-    await this.syncPlaceholders();
-  }
-
-  /** Tell Rust which scope's empty slots render as placeholders and
-   *  redraw. The new frame's onFrame refreshes the overlay. */
-  async syncPlaceholders() {
-    try {
-      await invoke('set_label_placeholders', {
-        on: this.labelEdit,
-        scope: this.scopeParam(),
-      });
-    } catch {
-      // No document — nothing to mark up.
-      return;
-    }
-    this.refreshView();
+    await this.refreshLabelSlots();
   }
 
   /** Re-fetch slot geometry against the frame on screen and redraw the
-   *  overlay. Called on every frame (app.js's onFrame) — geometry moves
-   *  when the layout does. No-op outside label-edit mode. */
+   *  overlay and the list. Called on every frame (app.js's onFrame) —
+   *  geometry moves when the layout does. No-op outside label-edit
+   *  mode. */
   async refreshLabelSlots() {
     const waiters = this.frameWaiters.splice(0);
     for (const resolve of waiters) resolve();
@@ -1894,42 +2033,49 @@ export class ThemePanel {
     if (this.editingSlot) return;
     let slots = null;
     try {
-      slots = await invoke('label_slots');
+      slots = await invoke('label_slots', { scope: this.scopeParam() });
     } catch {
       // No document — the layer simply stays empty.
     }
-    // A stale answer (mode left while the query was in flight) is dropped.
-    if (!this.labelEdit) return;
-    this.renderLabelSlots(slots ?? { labels: [] });
+    // A stale answer (mode or scope changed while the query was in
+    // flight) is dropped. So is a null one: it means the frame's pick
+    // index was just dropped by an edit and the replacement frame has
+    // not landed — rendering that as "no slots" would empty the list
+    // and the overlay until some unrelated redraw re-asked.
+    if (!this.labelEdit || !slots) return;
+    this.renderLabelSlots(slots);
   }
 
-  /** Draw the overlay boxes: click targets over every label, including
-   *  the active scope's placeholders (which hephaestus itself renders).
-   *  The slot a session is open on wears the bare `editing` look — no
-   *  veil, no border — so only Rust's painted caret and selection mark
-   *  it. */
+  /** Draw the overlay boxes: click targets over every drawn label. Empty
+   *  slots carry no rect — they draw nothing, so the list is their only
+   *  handle. The slot a session is open on wears the bare `editing`
+   *  look — no veil, no border — so only Rust's painted caret and
+   *  selection mark it. */
   renderLabelSlots(slots) {
     this.labelLayer.textContent = '';
+    this.renderLabelsList(slots);
     const canvas = document.getElementById('plot');
     const ox = canvas.offsetLeft;
     const oy = canvas.offsetTop;
+    // The box breathes a little past the text's own bounds: a frame
+    // sitting tight against the ink reads as an outline of the label
+    // rather than a target around it. Horizontal padding is twice the
+    // vertical — a label's own leading already loosens it top and
+    // bottom.
+    const padX = 4;
+    const padY = 2;
     const place = (box, rect) => {
-      box.style.left = `${ox + rect[0]}px`;
-      box.style.top = `${oy + rect[1]}px`;
-      box.style.width = `${Math.max(rect[2], 14)}px`;
-      box.style.height = `${Math.max(rect[3], 14)}px`;
+      box.style.left = `${ox + rect[0] - padX}px`;
+      box.style.top = `${oy + rect[1] - padY}px`;
+      box.style.width = `${Math.max(rect[2] + 2 * padX, 14)}px`;
+      box.style.height = `${Math.max(rect[3] + 2 * padY, 14)}px`;
     };
     for (const slot of slots.labels) {
-      // Placeholders need no overlay presentation: hephaestus draws the
-      // stand-in itself, greyed, italic and underlined. The box is just
-      // the click target.
+      if (!slot.rect) continue;
       const editing = this.session && sameField(this.session.slot, slot);
-      const box = el(
-        'div',
-        `label-slot${slot.placeholder ? ' placeholder' : ''}${editing ? ' editing' : ''}`,
-      );
+      const box = el('div', `label-slot${editing ? ' editing' : ''}`);
       place(box, slot.rect);
-      box.title = slot.placeholder ? `Add ${slotLabel(slot.field).toLowerCase()}` : (slot.text ?? '');
+      box.title = slot.text ?? '';
       box.addEventListener('mousedown', (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -1942,6 +2088,43 @@ export class ThemePanel {
         }
       });
       this.labelLayer.appendChild(box);
+    }
+  }
+
+  /** The sidebar's list of the *active* scope's slots: the keyboard-
+   *  reachable way to pick a label, and the answer to "what can I
+   *  edit here". The payload carries every scope's drawn labels — the
+   *  overlay wants those, since clicking one switches scope — but the
+   *  list is scoped, so a patch never reads as owning a neighbor's
+   *  title. Placeholders read as the slot they'd fill. */
+  renderLabelsList(slots) {
+    this.labelsList.textContent = '';
+    const active = this.scope === 'document' ? null : this.scope;
+    for (const slot of slots.labels) {
+      if ((slot.scope ?? null) !== active) continue;
+      const item = el('button', 'label-item');
+      item.type = 'button';
+      item.setAttribute('role', 'listitem');
+      const name = el('span', 'label-item-name', slotLabel(slot.field));
+      const text = el(
+        'span',
+        'label-item-text',
+        slot.placeholder ? 'Empty — click to add' : (slot.text ?? ''),
+      );
+      if (slot.placeholder) text.classList.add('placeholder');
+      item.append(name, text);
+      if (this.session && sameField(this.session.slot, slot)) {
+        item.classList.add('editing');
+        item.setAttribute('aria-current', 'true');
+      }
+      item.addEventListener('click', () => {
+        if (this.session && sameField(this.session.slot, slot)) {
+          this.labelInput.focus();
+        } else {
+          this.openLabelSession(slot);
+        }
+      });
+      this.labelsList.appendChild(item);
     }
   }
 
@@ -2041,13 +2224,17 @@ export class ThemePanel {
     await this.nextFrame();
   }
 
-  /** Open a session on a slot. The first begin can fail when the slot
-   *  still draws as plain text — no retained rich layout to bind to —
-   *  in which case we flip its element's markdown flag and retry
-   *  against the next frame. */
+  /** Open a session on a slot. An empty slot draws nothing of its own,
+   *  so its element's markdown flag is set up front and Rust draws an
+   *  invisible stand-in to reserve the band — the caret blinks there
+   *  from the next frame on. A filled slot can fail its first begin
+   *  when it still draws as plain text — no retained rich layout to
+   *  bind to — in which case we flip its element's markdown flag and
+   *  retry against the next frame. */
   async openLabelSession(slot) {
     if (this.session) await this.endLabelSession(true);
     this.editingSlot = slot;
+    if (slot.placeholder) await this.ensureSlotMarkdown(slot);
     const args = { scope: slot.scope ?? null, field: slot.field };
     let ok = await invoke('label_edit_begin', args).catch(() => false);
     if (!ok) {
@@ -2061,10 +2248,12 @@ export class ThemePanel {
     const scope = slot.scope ?? 'document';
     if (scope !== this.scope) await this.setScope(scope);
     this.session = { slot };
+    this.setBarEnabled(true);
+    this.setEditingLabel(slot);
     // Rebuild the overlay once so the editing slot takes the bare
     // `editing` look; frame refreshes skip the rebuild while the session
     // is open (see refreshLabelSlots).
-    const slots = await invoke('label_slots').catch(() => null);
+    const slots = await invoke('label_slots', { scope: this.scopeParam() }).catch(() => null);
     if (this.session && slots) this.renderLabelSlots(slots);
     // The caret blink lives on the frames: Rust reports the visible
     // phase per frame, so a steady refresh makes it pulse.
@@ -2112,17 +2301,132 @@ export class ThemePanel {
     this.refreshView();
   }
 
-  /** The DOM half of closing a session. The format bar stays as it is: it
-   *  belongs to the Labels tab, not the session. */
+  /** The DOM half of closing a session. The bar's controls freeze in
+   *  their last state but disable: they belong to the session, and a
+   *  click with none open would no-op silently. */
   endLabelSessionUI() {
     this.session = null;
     this.editingSlot = null;
+    if (this.picker?.key === 'label-color') this.closePicker();
     clearInterval(this.blinkTimer);
     this.blinkTimer = null;
     this.labelInput.blur();
+    this.setBarEnabled(false);
+    this.setEditingLabel(null);
     // Restore the full overlay (the editing slot regains its outline) on
     // the next frame.
     if (this.labelEdit) this.refreshLabelSlots();
+  }
+
+  /** The label colour picker's commit: the spelling (a hex code or a
+   *  CSS colour name — all a markdown colour span accepts) goes to the
+   *  session as-is; `null` (the picker's "None") clears the span. */
+  labelColorCommit(next) {
+    if (next == null) {
+      this.sessionOp({ kind: 'format', format: 'clear_color' });
+    } else {
+      this.sessionOp({ kind: 'format', format: { color: next } });
+    }
+  }
+
+  /** The label colour picker's frame: the theme palette as a swatch
+   *  grid (the theme picker's own look, committing `{@name …}`
+   *  spellings), then the system colour well and the CSS colour names
+   *  as a dropdown — the three spellings a markdown colour span
+   *  accepts, not the theme picker's blends and pairs. */
+  labelColorPickerBody(box, value, nullable) {
+    const commit = (next) => this.pickerCommit(next);
+    // A palette reference keeps its case: the named map is
+    // case-sensitive, unlike hex codes and CSS colour keywords.
+    const current =
+      typeof value === 'string'
+        ? value.startsWith('@')
+          ? value
+          : value.toLowerCase()
+        : null;
+    const palette = this.palette();
+
+    // The palette: anchors first, then the named colors — the same
+    // swatch grid the theme element picker shows, except a click
+    // commits the `@name` spelling a colour span carries.
+    const grid = el('div', 'tpick-swatches');
+    const select = (spelling, swatch, title, chosen) => {
+      const button = el('button', 'tpick-swatch');
+      button.type = 'button';
+      button.title = title;
+      button.appendChild(swatch);
+      if (chosen) button.classList.add('chosen');
+      // A press must not move focus off the session's input: the blur
+      // would read as a click away and end the session before the
+      // click's commit lands (the heading menu's buttons do the same).
+      button.addEventListener('mousedown', (event) => event.preventDefault());
+      button.addEventListener('click', () => commit(spelling));
+      grid.appendChild(button);
+    };
+    for (const name of ['Paper', 'Ink', 'Accent']) {
+      if (!palette.anchors[name]) continue;
+      const spelling = `@${name.toLowerCase()}`;
+      select(spelling, swatchEl(name, palette), name.toLowerCase(), current === spelling);
+    }
+    for (const name of Object.keys(palette.named).sort((a, b) => a.localeCompare(b))) {
+      select(`@${name}`, swatchEl({ Named: name }, palette), name, current === `@${name}`);
+    }
+    box.appendChild(grid);
+
+    // The system picker, as the theme picker's custom row runs it:
+    // commit on close ('change'), since a commit's rebuild would end a
+    // drag; ticks ('input') only preview. The well takes #rrggbb only,
+    // so a #rgb shorthand is expanded.
+    const wellRow = el('div', 'tpick-row');
+    const well = el('input');
+    well.type = 'color';
+    well.value = current?.startsWith('#')
+      ? expandHex(current)
+      : (paletteSpellingHex(current, palette) ?? '#000000');
+    const hex = el('span', 'tpick-hex', well.value);
+    well.addEventListener('input', () => {
+      hex.textContent = well.value;
+    });
+    well.addEventListener('change', () => commit(well.value));
+    wellRow.appendChild(well);
+    wellRow.appendChild(hex);
+    wellRow.appendChild(el('span', 'tpick-note', 'Custom'));
+    box.appendChild(wellRow);
+
+    // The CSS colour keywords as a collapsed, height-limited swatch
+    // grid sorted by hue — 148 names is more than a dropdown can make
+    // browsable, and the name is a hover tooltip where the palette's
+    // swatches carry it too. The name is the spelling the span
+    // carries; a worn name's swatch is marked. The accordion is the
+    // theme tree's own: a tnode section whose `closed` attribute hides
+    // the body and turns the twist.
+    const cssSection = el('div', 'tpick-css tnode tnode-section');
+    cssSection.setAttribute('closed', '');
+    const cssHead = el('div', 'tnode-head');
+    const twist = el('button', 'tnode-twist expandable');
+    twist.type = 'button';
+    twist.tabIndex = -1;
+    twist.setAttribute('aria-label', 'Toggle CSS colors');
+    cssHead.appendChild(twist);
+    cssHead.appendChild(el('span', 'tnode-label', 'CSS colors'));
+    // Same focus rule as the swatches: no press inside the picker may
+    // blur the session's input.
+    cssHead.addEventListener('mousedown', (event) => event.preventDefault());
+    cssHead.addEventListener('click', () => cssSection.toggleAttribute('closed'));
+    const cssGrid = el('div', 'tpick-swatches tpick-css-grid tnode-body');
+    for (const name of CSS_COLORS_BY_HUE) {
+      const button = el('button', 'tpick-swatch');
+      button.type = 'button';
+      button.title = name;
+      button.appendChild(cssSwatchEl(name));
+      if (current === name) button.classList.add('chosen');
+      button.addEventListener('mousedown', (event) => event.preventDefault());
+      button.addEventListener('click', () => commit(name));
+      cssGrid.appendChild(button);
+    }
+    cssSection.appendChild(cssHead);
+    cssSection.appendChild(cssGrid);
+    box.appendChild(cssSection);
   }
 
   /** Caret rect (CSS px over the canvas) → the hidden input's position,
@@ -2135,13 +2439,179 @@ export class ThemePanel {
     this.labelInput.style.height = `${Math.max(cursor[3], 14)}px`;
   }
 
-  /** Reflect the caret's style in the bar's toggles. */
+  /** Reflect the caret's style in the bar's controls. */
   syncFormatBar(state) {
     this.lastLabelState = state;
     for (const button of this.formatBar.querySelectorAll('button[data-format]')) {
-      button.setAttribute('aria-pressed', String(Boolean(state.style[button.dataset.format])));
+      // Code rides its own state field — the resolved style cannot
+      // tell a `.code` span from any other monospace face.
+      const on =
+        button.dataset.format === 'code' ? state.code : state.style[button.dataset.format];
+      button.setAttribute('aria-pressed', String(Boolean(on)));
     }
-    this.colorToggle.setAttribute('aria-pressed', String(Boolean(state.style.color)));
+    // The "A" wears the caret's colour — a spelling the browser
+    // resolves the same way the markdown span does, so a name tints as
+    // readily as a hex code. No explicit colour leaves the CSS default,
+    // the UI accent standing in for "auto".
+    const worn =
+      typeof state.color_value === 'string' && state.color_value !== ''
+        ? state.color_value
+        : null;
+    this.colorToggle.setAttribute('aria-pressed', String(worn !== null));
+    this.colorToggle.style.color =
+      (worn && paletteSpellingHex(worn, this.palette())) || worn || '';
+    // The A is the colour picker's chip: keep its control current with
+    // the caret, and rebuild an open picker on the fresh value.
+    this.colorToggle._ctl = {
+      kind: 'labelcolor',
+      value: worn,
+      nullable: true,
+      label: 'Text colour',
+      commit: (next) => this.labelColorCommit(next),
+    };
+    if (this.picker?.key === 'label-color') this.refreshPicker();
+    // Don't clobber the field mid-edit; its own change handler
+    // applies and clears it.
+    if (document.activeElement !== this.sizePicker) {
+      this.sizePicker.value = state.size ?? '';
+    }
+    const block = state.block ?? {};
+    const level = block.heading ?? null;
+    // The button wears the caret's level; the open menu marks it too,
+    // so picking it again reads as the toggle-off it is.
+    this.headingBtn.setAttribute('aria-pressed', String(level !== null));
+    this.headingBtn.innerHTML = level ? `<b>H${level}</b>` : '<b>H</b>';
+    for (const item of this.headingMenu.querySelectorAll('button[data-level]')) {
+      item.setAttribute('aria-pressed', String(parseInt(item.dataset.level, 10) === level));
+    }
+    // The Custom styles section marks the classes the caret wears
+    // (and reveals itself when any is worn).
+    this.syncClassSection();
+    for (const button of this.formatBar.querySelectorAll('button[data-block]')) {
+      const spec = JSON.parse(button.dataset.block);
+      const on =
+        typeof spec === 'object' && spec !== null && 'heading' in spec
+          ? block.heading === spec.heading
+          : typeof spec === 'string' && spec !== 'horizontal_rule'
+            ? Boolean(block[spec])
+            : false;
+      button.setAttribute('aria-pressed', String(on));
+    }
+  }
+
+  /** Open one of the format bar's dropdown menus below its anchor,
+   *  closing on the next press anywhere else. Fixed positioning: the
+   *  button group's overflow would clip a menu laid out inside it. */
+  openBarMenu(menu, anchor) {
+    this.closeBarMenu();
+    const rect = anchor.getBoundingClientRect();
+    menu.style.left = `${rect.left}px`;
+    menu.style.top = `${rect.bottom + 4}px`;
+    menu.hidden = false;
+    this.openMenu = menu;
+    this.menuAway = (event) => {
+      if (menu.contains(event.target)) return;
+      if (event.target === anchor) return;
+      this.closeBarMenu();
+    };
+    document.addEventListener('mousedown', this.menuAway);
+  }
+
+  /** Dismiss the open bar menu and its away listener, if any. */
+  closeBarMenu() {
+    if (!this.openMenu) return;
+    this.openMenu.hidden = true;
+    this.openMenu = null;
+    document.removeEventListener('mousedown', this.menuAway);
+  }
+
+  /** Sync the Custom styles section with the sheet and the caret's
+   *  worn classes: rebuild the rows when the sheet's custom entries
+   *  changed, then mark what the caret wears. The sheet is
+   *  document-global — read the document theme's entries (not the
+   *  patch scope's sparse override, which starts empty), with any
+   *  override entries layered on top. */
+  syncClassSection() {
+    const documentEntries = getAt(this.documentTheme ?? {}, ['rich_text'])?.entries ?? {};
+    const overrideEntries =
+      this.scope === 'document'
+        ? {}
+        : (getAt(this.theme ?? {}, ['rich_text'])?.entries ?? {});
+    const entries = { ...documentEntries, ...overrideEntries };
+    const names = Object.keys(entries)
+      .filter((name) => !RESERVED_SHEET_KEYS.has(name) && !name.startsWith('#'))
+      .sort((a, b) => a.localeCompare(b));
+    this.classSection.hidden = names.length === 0;
+    if (names.length === 0) return;
+    const key = names.map((name) => `${name}:${richDeltaSummary(entries[name])}`).join('\n');
+    if (key !== this.classRowsKey) {
+      this.classRowsKey = key;
+      this.classList.replaceChildren();
+      for (const name of names) {
+        const row = el('div', 'class-row');
+        row.appendChild(el('span', 'class-name', name));
+        const sum = richDeltaSummary(entries[name]);
+        if (sum) row.appendChild(el('span', 'class-sum', sum));
+        // One segmented control for the two scopes, like the bar's
+        // button groups — either side toggles independently, since a
+        // caret can wear the class both ways at once.
+        const toggle = el('span', 'class-toggle');
+        for (const scope of ['span', 'block']) {
+          const chip = el('button', 'class-chip', scope === 'span' ? 'Inline' : 'Block');
+          chip.type = 'button';
+          chip.dataset.class = name;
+          chip.dataset.scope = scope;
+          chip.title = `${scope === 'span' ? 'Span' : 'Block'} class “${name}”`;
+          chip.addEventListener('mousedown', (event) => event.preventDefault());
+          chip.addEventListener('click', () => {
+            this.sessionOp({
+              kind: 'format',
+              format: scope === 'span' ? { class: name } : { block_class: name },
+            });
+            this.labelInput.focus();
+          });
+          toggle.appendChild(chip);
+        }
+        row.appendChild(toggle);
+        this.classList.appendChild(row);
+      }
+    }
+    const wornSpan = new Set(this.lastLabelState?.classes ?? []);
+    const wornBlock = new Set(this.lastLabelState?.block?.classes ?? []);
+    for (const chip of this.classList.querySelectorAll('.class-chip')) {
+      const worn =
+        chip.dataset.scope === 'span'
+          ? wornSpan.has(chip.dataset.class)
+          : wornBlock.has(chip.dataset.class);
+      chip.setAttribute('aria-pressed', String(worn));
+    }
+    // Worn classes reveal the section; a manual collapse stands.
+    if ((wornSpan.size > 0 || wornBlock.size > 0) && !this.classListTouched) {
+      this.classListOpen = true;
+    }
+    this.classList.hidden = !this.classListOpen;
+    this.classSection.toggleAttribute('closed', !this.classListOpen);
+  }
+
+  /** Enable the bar's controls while a session is open, disable them
+   *  (and say why) when none is — a click with no session would
+   *  otherwise no-op silently. */
+  setBarEnabled(on) {
+    if (!on) this.closeBarMenu();
+    this.formatBar.classList.toggle('off', !on);
+    for (const control of this.formatBar.querySelectorAll('button, input, select')) {
+      control.disabled = !on;
+    }
+    this.editingIndicator.textContent = on
+      ? this.editingIndicator.textContent
+      : 'No label selected.';
+  }
+
+  /** Which label the bar's edits land on. */
+  setEditingLabel(slot) {
+    this.editingIndicator.textContent = slot
+      ? `Editing: ${slotLabel(slot.field)}`
+      : 'No label selected.';
   }
 
   /** Keystrokes, IME and paste for the session, captured by the hidden
@@ -2241,19 +2711,22 @@ export class ThemePanel {
     });
 
     // Clicking away — anywhere the input's blur reaches — commits.
-    // Focus landing inside the format bar (the colour/size pickers)
-    // is not clicking away, so the session survives it.
+    // Focus landing inside the format bar (the size field) or the
+    // colour picker is not clicking away, so the session survives it —
+    // and nor is a press that began in the bar, whatever focus did.
     input.addEventListener('blur', () => {
       setTimeout(() => {
-        if (this.session && !this.formatBar.contains(document.activeElement)) {
-          this.endLabelSession(true);
-        }
+        if (!this.session) return;
+        if (this.barPointerDown) return;
+        if (this.formatBar.contains(document.activeElement)) return;
+        if (this.pickerEl?.contains(document.activeElement)) return;
+        this.endLabelSession(true);
       });
     });
   }
 
   /** A bare-canvas click in label-edit mode (app.js routes it here):
-   *  activate the scope under the cursor so its placeholders show. */
+   *  activate the scope under the cursor so the list shows its slots. */
   async handleEditClick(x, y) {
     let hit = null;
     try {
@@ -3569,10 +4042,12 @@ export class ThemePanel {
     this.pickerEl = null;
   }
 
-  /** The chip the picker is bound to, or null when a re-render removed it. */
+  /** The chip the picker is bound to, or null when a re-render removed it.
+   *  Searched panel-wide: theme chips live in the tree, the label colour's
+   *  "A" in the format bar. */
   pickerChip() {
     if (!this.picker) return null;
-    return this.tree.querySelector(`[data-color-key="${CSS.escape(this.picker.key)}"]`);
+    return this.root.querySelector(`[data-color-key="${CSS.escape(this.picker.key)}"]`);
   }
 
   /**
@@ -3687,8 +4162,10 @@ export class ThemePanel {
                 'tpick-len',
                 tagListSummary(Array.isArray(frameValue) ? frameValue : []) || '—',
               )
-            : frameKind === 'sides'
-              ? el('span', 'tpick-len', sidesSummary(frameValue) || '—')
+            : frameKind === 'labelcolor'
+              ? cssSwatchEl(paletteSpellingHex(frameValue, palette) ?? frameValue)
+              : frameKind === 'sides'
+                ? el('span', 'tpick-len', sidesSummary(frameValue) || '—')
               : frameKind === 'side'
                 ? el('span', 'tpick-len', sideSummary(frameValue) || 'inherit')
                 : frameKind === 'richtext' || frameKind === 'lvariant'
@@ -3787,6 +4264,11 @@ export class ThemePanel {
 
     if (editorKind === 'lvariant' && !drilled) {
       this.lvariantPickerBody(box, chip._ctl);
+      return;
+    }
+
+    if (editorKind === 'labelcolor' && !drilled) {
+      this.labelColorPickerBody(box, frameValue, nullable);
       return;
     }
 
@@ -5207,6 +5689,77 @@ function swatchEl(value, palette) {
     fill.style.background = rgbaCss(resolved);
   } else {
     sw.classList.add('unknown');
+  }
+  sw.appendChild(fill);
+  return sw;
+}
+
+/** `#rgb` → `#rrggbb`, for the controls that take the long form only. */
+function expandHex(hex) {
+  if (!/^#[0-9a-fA-F]{3}$/.test(hex)) return hex;
+  const [r, g, b] = hex.slice(1);
+  return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+}
+
+/** The CSS colour keywords in swatch order: greys first (dark to
+ *  light), then hues around the wheel — the order the label colour
+ *  popover's grid shows. Hues come from the browser's own resolution
+ *  of each keyword, so the sort matches what the swatch paints. */
+const CSS_COLORS_BY_HUE = (() => {
+  const probe = el('span');
+  probe.style.display = 'none';
+  document.body.appendChild(probe);
+  const rgbOf = (name) => {
+    probe.style.color = name;
+    const [r, g, b] = getComputedStyle(probe)
+      .color.match(/\d+/g)
+      .map(Number);
+    return [r / 255, g / 255, b / 255];
+  };
+  const keyOf = (name) => {
+    const [r, g, b] = rgbOf(name);
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const lightness = (max + min) / 2;
+    const chroma = max - min;
+    // Greys have no hue to sort by: group them first, light to dark.
+    if (chroma < 0.03) return [-1, lightness];
+    let hue;
+    if (max === r) hue = (((g - b) / chroma) % 6) * 60;
+    else if (max === g) hue = ((b - r) / chroma + 2) * 60;
+    else hue = ((r - g) / chroma + 4) * 60;
+    if (hue < 0) hue += 360;
+    return [hue, lightness];
+  };
+  const keyed = CSS_COLOR_NAMES.map((name) => [name, keyOf(name)]);
+  probe.remove();
+  keyed.sort((a, b) => a[1][0] - b[1][0] || a[1][1] - b[1][1]);
+  return keyed.map(([name]) => name);
+})();
+
+/** The hex a `@name` palette spelling resolves to against `palette`
+ *  (anchors address their dedicated slots, anything else the named
+ *  map) — for the swatches and wells that can only show a concrete
+ *  colour. `null` for a non-palette spelling or an unknown name. */
+function paletteSpellingHex(spelling, palette) {
+  if (typeof spelling !== 'string' || !spelling.startsWith('@')) return null;
+  const name = spelling.slice(1);
+  const anchor = { paper: 'Paper', ink: 'Ink', accent: 'Accent' }[name];
+  const value = anchor ?? { Named: name };
+  const resolved = rgbaOf(resolveColor(value, palette));
+  return resolved ? componentsToHex(resolved) : null;
+}
+
+/** A swatch for a CSS spelling (a hex code or colour name) rather than
+ *  a theme value: the browser resolves it the same way the markdown
+ *  span's parser does. `null` is the "none" swatch. */
+function cssSwatchEl(value) {
+  const sw = el('span', 'color-sw');
+  const fill = el('span', 'color-sw-fill');
+  if (value == null) {
+    sw.classList.add('none');
+  } else {
+    fill.style.background = value;
   }
   sw.appendChild(fill);
   return sw;

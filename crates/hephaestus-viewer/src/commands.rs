@@ -239,17 +239,20 @@ pub async fn scope_rect(
         .await
 }
 
-/// Every label on canvas — including the active scope's injected
-/// placeholders — in CSS pixels, for the label-edit mode's overlay. `None`
+/// Every label on canvas in CSS pixels, for the label-edit mode's overlay,
+/// plus `scope`'s empty slots (no rect) for the sidebar's list. `None`
 /// when no frame has been drawn yet, or the geometry has moved since the
 /// last one.
 #[tauri::command]
 pub async fn label_slots(
     window: WebviewWindow,
     render: State<'_, Render>,
+    scope: Option<String>,
 ) -> Result<Option<serde_json::Value>, ViewerError> {
     let tab = tab_for(&window)?;
-    render.ask(|reply| Request::LabelSlots { tab, reply }).await
+    render
+        .ask(|reply| Request::LabelSlots { tab, scope, reply })
+        .await
 }
 
 /// Open an in-render editing session on a label slot. `field` is the
@@ -302,24 +305,6 @@ pub async fn label_edit_end(
     let tab = tab_for(&window)?;
     render
         .ask(|reply| Request::LabelEditEnd { tab, commit, reply })
-        .await
-}
-
-/// Enter, move or leave label-edit mode: while on, the given scope's unset
-/// label slots render with placeholder text, so an empty label is laid out
-/// and clickable where it will live. `scope` is `null` for the document;
-/// `on: false` ignores it.
-#[tauri::command]
-pub async fn set_label_placeholders(
-    window: WebviewWindow,
-    render: State<'_, Render>,
-    on: bool,
-    scope: Option<String>,
-) -> Result<(), ViewerError> {
-    let tab = tab_for(&window)?;
-    let scope = if on { Some(scope) } else { None };
-    render
-        .ask(|reply| Request::SetLabelPlaceholders { tab, scope, reply })
         .await
 }
 

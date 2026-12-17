@@ -284,16 +284,14 @@ fn an_unknown_patch_scope_is_rejected() {
 }
 
 #[test]
-fn label_slots_report_drawn_labels_and_placeholders() {
+fn label_slots_report_drawn_labels_and_empty_slots() {
     let (mut doc, path) = two_patch_doc();
 
-    // Edit mode on the document scope: unset slots render as real labels.
-    doc.set_label_placeholders(Some(None));
     record_frame(&mut doc, 800, 600, 96.0);
-    let slots = doc.label_slots_css().expect("a fresh frame has slots");
+    let slots = doc.label_slots_css(None).expect("a fresh frame has slots");
 
     // "Right" is patch b's plot title: the drawn text's own scope chain
-    // says who it belongs to — and a real title is no placeholder.
+    // says who it belongs to.
     let right = slots
         .labels
         .iter()
@@ -301,18 +299,20 @@ fn label_slots_report_drawn_labels_and_placeholders() {
         .expect("the drawn title is a slot");
     assert_eq!(right.scope.as_deref(), Some("b"));
     assert!(!right.placeholder);
+    assert!(right.rect.is_some());
 
-    // The document title placeholder routes to the root chrome (two
-    // patches — no single plot), drawn and laid out like any title.
+    // The document's empty title slot is listed — with no rect, since
+    // nothing draws: the sidebar's list is its only handle.
     let title = slots
         .labels
         .iter()
         .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
-        .expect("the document title placeholder was drawn");
+        .expect("the empty document title is listed");
     assert!(title.placeholder);
-    assert_eq!(title.text.as_deref(), Some("Title"));
+    assert_eq!(title.rect, None);
+    assert_eq!(title.text, None);
 
-    // Typing into the placeholder slot replaces the sentinel …
+    // Filling the title turns it into a drawn slot …
     let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
         "title": "Real title",
         "subtitle": null,
@@ -321,7 +321,7 @@ fn label_slots_report_drawn_labels_and_placeholders() {
     .unwrap();
     doc.set_labels_for(None, edits).unwrap();
     record_frame(&mut doc, 800, 600, 96.0);
-    let slots = doc.label_slots_css().unwrap();
+    let slots = doc.label_slots_css(None).unwrap();
     let title = slots
         .labels
         .iter()
@@ -329,29 +329,22 @@ fn label_slots_report_drawn_labels_and_placeholders() {
         .unwrap();
     assert!(!title.placeholder);
     assert_eq!(title.text.as_deref(), Some("Real title"));
-    // … while slots still empty keep their placeholders.
+    assert!(title.rect.is_some());
+    // … while slots still empty stay listed.
     assert!(slots
         .labels
         .iter()
         .any(|slot| slot.field == vec![serde_json::json!("caption")] && slot.placeholder));
 
-    // Leaving edit mode strips the remaining sentinels from the
-    // composition — nothing placeholder-shaped survives to a save.
-    doc.set_label_placeholders(None);
-    record_frame(&mut doc, 800, 600, 96.0);
-    let slots = doc.label_slots_css().unwrap();
-    assert!(slots.labels.iter().all(|slot| !slot.placeholder));
-    assert_eq!(doc.comp.title_ref(), Some("Real title"));
-    assert_eq!(doc.comp.caption_ref(), None);
-
     let _ = std::fs::remove_file(path);
 }
 
 #[test]
-fn a_session_on_a_placeholder_keeps_its_layout_space() {
+fn a_session_on_an_empty_slot_reserves_its_band() {
     let (mut doc, path) = two_patch_doc();
 
-    // Sessions bind only to markdown-drawn slots.
+    // Sessions bind only to markdown-drawn slots — the flag the frontend
+    // sets on an empty slot's element before beginning.
     let mut theme = doc.base_theme().clone();
     theme.title = Element::Set(hephaestus::plot::theme::TextElement {
         markdown: Some(true),
@@ -359,59 +352,27 @@ fn a_session_on_a_placeholder_keeps_its_layout_space() {
     });
     doc.set_base_theme(theme);
 
-    doc.set_label_placeholders(Some(None));
+    // Opening a session on an empty slot draws an invisible stand-in:
+    // the layout makes room before any text lands, and the frame's
+    // retained run gives the session a caret to blink.
     record_frame(&mut doc, 800, 600, 96.0);
-    let before = doc.label_slots_css().unwrap();
-    let before = before
-        .labels
-        .iter()
-        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
-        .expect("the document title placeholder was drawn")
-        .rect;
-
-    // Opening the session empties the slot; the first write-through (any
-    // op) applies that, and the invisible sentinel takes over the space.
     assert!(doc.begin_label_session(None, vec![serde_json::json!("title")]));
-    doc.session_op(hephaestus_viewer::render::session::LabelOp::Preedit {
-        text: String::new(),
+    assert_eq!(doc.comp.title_ref(), None);
+    record_frame(&mut doc, 800, 600, 96.0);
+    doc.refresh_session();
+    assert!(doc.session_overlay().unwrap().1.is_some());
+
+    // Typing replaces the stand-in with real text.
+    use hephaestus_viewer::render::session::LabelOp;
+    doc.session_op(LabelOp::InsertText {
+        text: "Hi".to_string(),
     })
     .expect("the session is open");
-    record_frame(&mut doc, 800, 600, 96.0);
+    assert_eq!(doc.comp.title_ref(), Some("Hi"));
 
-    // The canvas holds the invisible stand-in: the label itself is
-    // untouched (placeholders never borrow the real slot), but the title
-    // band is still solved and reserved.
+    // Cancelling restores the empty slot — band and stand-in gone.
+    doc.end_label_session(false);
     assert_eq!(doc.comp.title_ref(), None);
-    let during = doc.label_slots_css().unwrap();
-    let during = during
-        .labels
-        .iter()
-        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
-        .expect("the session's slot still draws — the space is reserved");
-    // label_slots reports placeholder slots by their sentinel word; the
-    // session's slot is no exception. What matters is the geometry: the
-    // slot rect unions drawn ink, so its width shrinks with the
-    // invisible stand-in — but the band the layout reserves (top and
-    // height) is unchanged, and the ink stays centred in it.
-    assert_eq!(during.rect[1], before[1], "same band top");
-    assert_eq!(during.rect[3], before[3], "same band height");
-    let centre = |r: [f64; 4]| r[0] + r[2] / 2.0;
-    assert!(
-        (centre(during.rect) - centre(before)).abs() < 5.0,
-        "the invisible stand-in keeps the label's centre"
-    );
-
-    // Ending the session with the slot still empty restores the placeholder.
-    doc.end_label_session(true);
-    record_frame(&mut doc, 800, 600, 96.0);
-    let after = doc.label_slots_css().unwrap();
-    let after = after
-        .labels
-        .iter()
-        .find(|slot| slot.field == vec![serde_json::json!("title")] && slot.scope.is_none())
-        .expect("the placeholder returns");
-    assert!(after.placeholder);
-    assert_eq!(after.text.as_deref(), Some("Title"));
 
     let _ = std::fs::remove_file(path);
 }
@@ -426,7 +387,6 @@ fn typing_ahead_of_the_frame_does_not_crash() {
         ..Default::default()
     });
     doc.set_base_theme(theme);
-    doc.set_label_placeholders(Some(None));
     record_frame(&mut doc, 800, 600, 96.0);
 
     // Each op is answered against the *previous* frame's layout — the
@@ -447,22 +407,25 @@ fn typing_ahead_of_the_frame_does_not_crash() {
 }
 
 #[test]
-fn a_patch_scope_injects_placeholders_onto_its_own_plot() {
+fn a_patch_scope_lists_its_own_empty_slots() {
     let (mut doc, path) = two_patch_doc();
-    doc.set_label_placeholders(Some(Some("a".to_string())));
     record_frame(&mut doc, 800, 600, 96.0);
-    let slots = doc.label_slots_css().expect("a fresh frame has slots");
+    let slots = doc
+        .label_slots_css(Some("a"))
+        .expect("a fresh frame has slots");
 
-    // Patch a's title placeholder belongs to patch a's scope; patch b's
-    // real title is untouched, and no document placeholder is drawn.
+    // Patch a's empty title slot belongs to patch a's scope; patch b's
+    // real title is a drawn slot either way, and no *document* empty
+    // slot is listed for a patch query.
     let a_title = slots
         .labels
         .iter()
         .find(|slot| {
             slot.field == vec![serde_json::json!("title")] && slot.scope.as_deref() == Some("a")
         })
-        .expect("patch a's title placeholder was drawn");
+        .expect("patch a's empty title is listed");
     assert!(a_title.placeholder);
+    assert_eq!(a_title.rect, None);
     let right = slots
         .labels
         .iter()
@@ -474,9 +437,38 @@ fn a_patch_scope_injects_placeholders_onto_its_own_plot() {
         .iter()
         .all(|slot| !(slot.placeholder && slot.scope.is_none())));
 
-    // Off again: patch a's plot carries no sentinel.
-    doc.set_label_placeholders(None);
-    assert_eq!(doc.comp.plot("a").unwrap().title_ref(), None);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn slots_follow_the_canonical_chrome_order() {
+    let (mut doc, path) = two_patch_doc();
+    record_frame(&mut doc, 800, 600, 96.0);
+    let slots = doc
+        .label_slots_css(Some("b"))
+        .expect("a fresh frame has slots");
+
+    // Filled or empty, a patch's slots read title, subtitle, caption,
+    // then the axis titles left / bottom / right / top — not drawn
+    // labels first with the placeholders as a tail.
+    let fields: Vec<String> = slots
+        .labels
+        .iter()
+        .filter(|slot| slot.scope.as_deref() == Some("b"))
+        .map(|slot| serde_json::to_string(&slot.field).unwrap())
+        .collect();
+    assert_eq!(
+        fields,
+        vec![
+            r#"["title"]"#,
+            r#"["subtitle"]"#,
+            r#"["caption"]"#,
+            r#"["axis","left"]"#,
+            r#"["axis","bottom"]"#,
+            r#"["axis","right"]"#,
+            r#"["axis","top"]"#,
+        ]
+    );
 
     let _ = std::fs::remove_file(path);
 }
@@ -578,7 +570,7 @@ fn table_labels_surface_as_editable_slots() {
 fn table_labels_surface_body() {
     let mut doc = table_doc(fixture_path());
     record_frame(&mut doc, 640, 400, 96.0);
-    let slots = doc.label_slots_css().expect("a frame is recorded");
+    let slots = doc.label_slots_css(None).expect("a frame is recorded");
     let fields: Vec<_> = slots
         .labels
         .iter()
@@ -600,6 +592,27 @@ fn table_labels_surface_body() {
             .iter()
             .any(|f| f.get(2).and_then(|k| k.as_str()) == Some("cells")),
         "body cells must not be editable slots"
+    );
+
+    // A table's slots read down the same shape as a plot's: the free
+    // text first (footnote below caption), the grid-addressed labels
+    // last — column headers, spanners, stub head.
+    let table_fields: Vec<String> = slots
+        .labels
+        .iter()
+        .filter(|slot| slot.field.first().and_then(|v| v.as_str()) == Some("tables"))
+        .map(|slot| serde_json::to_string(&slot.field).unwrap())
+        .collect();
+    assert_eq!(
+        table_fields,
+        vec![
+            r#"["tables",0,"title"]"#,
+            r#"["tables",0,"caption"]"#,
+            r#"["tables",0,"columns","1"]"#,
+            r#"["tables",0,"columns","2"]"#,
+            r#"["tables",0,"spanners","1"]"#,
+            r#"["tables",0,"stub_head"]"#,
+        ]
     );
 }
 
@@ -626,34 +639,33 @@ fn single_plot_doc() -> (OpenDoc, PathBuf) {
 }
 
 #[test]
-fn document_placeholders_stay_on_the_composition_grid() {
+fn document_empty_slots_stay_on_the_composition_grid() {
     big_stack(|| {
         let (mut doc, _path) = single_plot_doc();
-        doc.set_label_placeholders(Some(None));
         record_frame(&mut doc, 800, 600, 96.0);
-        let slots = doc.label_slots_css().expect("a fresh frame has slots");
+        let slots = doc.label_slots_css(None).expect("a fresh frame has slots");
 
-        // Every placeholder belongs to the document scope — even the
+        // Every empty slot belongs to the document scope — even the
         // bottom axis title, although the single plot could hold it.
-        let placeholders: Vec<_> = slots
+        let empty: Vec<_> = slots
             .labels
             .iter()
             .filter(|slot| slot.placeholder)
             .collect();
-        assert!(!placeholders.is_empty());
+        assert!(!empty.is_empty());
         assert!(
-            placeholders.iter().all(|slot| slot.scope.is_none()),
-            "document placeholders must not route onto the plot"
+            empty.iter().all(|slot| slot.scope.is_none()),
+            "document empty slots must not route onto the plot"
         );
-        // All four axis sides get one, drawn through the composition
-        // chrome's slots — including bottom, whose plot has the axis.
+        // All four axis sides get one — including bottom, whose plot has
+        // the axis.
         for side in ["left", "right", "bottom", "top"] {
             assert!(
-                placeholders
+                empty
                     .iter()
                     .any(|slot| slot.field
                         == vec![serde_json::json!("axis"), serde_json::json!(side)]),
-                "missing the {side} axis title placeholder"
+                "missing the {side} axis title slot"
             );
         }
     });
@@ -671,7 +683,7 @@ fn plot_labels_are_patch_scope_not_document_scope() {
 
         // On canvas the drawn title surfaces under its patch's scope.
         record_frame(&mut doc, 800, 600, 96.0);
-        let slots = doc.label_slots_css().expect("a fresh frame has slots");
+        let slots = doc.label_slots_css(None).expect("a fresh frame has slots");
         let title = slots
             .labels
             .iter()

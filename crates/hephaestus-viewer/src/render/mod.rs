@@ -246,26 +246,17 @@ impl Worker {
                         .ok_or(ViewerError::NoSuchTab(tab.0));
                     let _ = reply.send(result);
                 }
-                Request::LabelSlots { tab, reply } => {
+                Request::LabelSlots { tab, scope, reply } => {
                     let result = self
                         .docs
                         .iter()
                         .find(|doc| doc.id == tab)
                         .ok_or(ViewerError::NoSuchTab(tab.0))
                         .map(|doc| {
-                            doc.label_slots_css().map(|slots| {
+                            doc.label_slots_css(scope.as_deref()).map(|slots| {
                                 serde_json::to_value(slots).expect("LabelSlots serializes")
                             })
                         });
-                    let _ = reply.send(result);
-                }
-                Request::SetLabelPlaceholders { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| doc.set_label_placeholders(scope));
                     let _ = reply.send(result);
                 }
                 Request::LabelEditBegin {
@@ -283,6 +274,9 @@ impl Worker {
                     let _ = reply.send(result);
                 }
                 Request::LabelEditOp { tab, op, reply } => {
+                    if self.trace {
+                        eprintln!("label op tab={} {op:?}", tab);
+                    }
                     let result = self
                         .docs
                         .iter_mut()
@@ -292,6 +286,9 @@ impl Worker {
                     let _ = reply.send(result);
                 }
                 Request::LabelEditEnd { tab, commit, reply } => {
+                    if self.trace {
+                        eprintln!("label session end tab={} commit={commit}", tab);
+                    }
                     let result = self
                         .docs
                         .iter_mut()

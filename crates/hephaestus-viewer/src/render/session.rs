@@ -19,7 +19,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use hephaestus::geometry::{Affine, Rect};
-use hephaestus::text::rich::{EditMove, InlineStyleFlags, RichTextPos, RichTextRun};
+use hephaestus::text::rich::{css_color, EditMove, InlineStyleFlags, RichTextPos, RichTextRun};
 
 /// Inline formatting a toolbar button applies. The sigils are the
 /// marquee-flavoured markdown the parser recognises.
@@ -33,13 +33,23 @@ pub enum FormatKind {
     Code,
     Superscript,
     Subscript,
-    /// Text colour, as `#RGB` or `#RRGGBB` — a `{#… body}` span.
+    /// Text colour, as `#RGB` / `#RRGGBB` or a CSS colour name — a
+    /// `{#… body}` span for a hex code, a `{.name body}` class span for
+    /// a name (the cascade's colour-keyword fallback).
     Color(String),
     /// Text size in points — a `{.… body}` span.
     Size(f32),
     /// Remove the colour span at the selection/caret — the
     /// colour equivalent of toggling underline off.
     ClearColor,
+    /// Remove the size span at the selection/caret — the size
+    /// equivalent of `ClearColor`.
+    ClearSize,
+    /// A custom class from the style sheet — a `{.name …}` span.
+    Class(String),
+    /// A custom class as a block container — `:::name` fences around
+    /// the lines the selection touches.
+    BlockClass(String),
     /// Heading of level 1–6.
     Heading(u8),
     /// Fenced code block.
@@ -66,9 +76,18 @@ impl FormatKind {
             FormatKind::Code => Some(".code".to_string()),
             FormatKind::Superscript => Some(".sup".to_string()),
             FormatKind::Subscript => Some(".sub".to_string()),
-            FormatKind::Color(hex) => Some(hex.clone()),
+            // A hex code or palette reference is its own head; a
+            // colour name heads a class span, where the cascade's
+            // keyword fallback resolves it.
+            FormatKind::Color(spelling)
+                if spelling.starts_with('#') || spelling.starts_with('@') =>
+            {
+                Some(spelling.clone())
+            }
+            FormatKind::Color(name) => Some(format!(".{name}")),
             // Display prints 17.0 as "17", matching the `.17` shortcut.
             FormatKind::Size(v) if *v > 0.0 => Some(format!(".{v}")),
+            FormatKind::Class(name) => Some(format!(".{name}")),
             _ => None,
         }
     }
@@ -130,10 +149,48 @@ pub struct SessionState {
     /// Collapsed selection = caret.
     pub has_selection: bool,
     pub style: InlineStyleFlags,
+    /// An inline-code span encloses the caret — `InlineStyleFlags`
+    /// carries no flag for code since the resolved style cannot tell
+    /// a `.code` span from any other monospace face.
+    pub code: bool,
+    /// The explicit size at the caret in points, from a `{.N …}`
+    /// span or a pending size. `None` reads as "auto".
+    pub size: Option<f32>,
+    /// The colour at the caret as the source carries it (`#rgb` /
+    /// `#rrggbb`), from an enclosing span or a pending colour. Lets
+    /// the toolbar's swatch adopt the caret's colour rather than
+    /// re-applying a stale one.
+    pub color_value: Option<String>,
+    /// Custom style-sheet classes worn at the caret — `{.name …}`
+    /// spans enclosing it plus any pending class — so the class menu
+    /// can mark them active.
+    pub classes: Vec<String>,
+    /// The block context of the paragraph the caret sits in.
+    pub block: BlockFlags,
+}
+
+/// The block formatting of the caret's paragraph, flattened to what
+/// the toolbar's block controls toggle. A multi-line selection
+/// reports its first line — the same line a block toggle rewrites
+/// first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct BlockFlags {
+    /// Heading level (1–6), `None` for a plain paragraph.
+    pub heading: Option<u8>,
+    /// A `- ` bullet-list line.
+    pub bullet_list: bool,
+    /// A `1. ` ordered-list line.
+    pub ordered_list: bool,
+    /// A `> ` quote line.
+    pub quote: bool,
+    /// Inside a fenced code block.
+    pub code_block: bool,
+    /// `:::name` div classes enclosing the caret, outermost first.
+    pub classes: Vec<String>,
 }
 
 /// One editing operation, as the frontend reports it.
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum LabelOp {
     /// Insert text at the selection (typing, paste, IME commit).
@@ -548,8 +605,8 @@ impl LabelSession {
     /// Block kinds rewrite the prefixes of the lines the selection
     /// touches.
     pub fn format(&mut self, kind: FormatKind) {
-        if matches!(kind, FormatKind::ClearColor) {
-            self.clear_color();
+        if matches!(kind, FormatKind::ClearColor | FormatKind::ClearSize) {
+            self.clear_family(&kind);
         } else if span_wrapper(&kind).is_some() {
             self.format_span(kind);
         } else {
@@ -559,33 +616,41 @@ impl LabelSession {
         self.activity = std::time::Instant::now();
     }
 
-    /// Remove the colour span overlapping the selection or enclosing
-    /// the caret — head and closer go, the content stays. A pending
-    /// colour simply drops.
-    fn clear_color(&mut self) {
-        if let Some(i) = self
-            .pending
-            .iter()
-            .position(|k| matches!(k, FormatKind::Color(_)))
-        {
+    /// Remove the value-carrying span (colour for `ClearColor`, size
+    /// for `ClearSize`) overlapping the selection or enclosing the
+    /// caret — head and closer go, the content stays. A pending
+    /// format of the family simply drops.
+    fn clear_family(&mut self, kind: &FormatKind) {
+        let in_family = |k: &FormatKind| {
+            matches!(
+                (kind, k),
+                (FormatKind::ClearColor, FormatKind::Color(_))
+                    | (FormatKind::ClearSize, FormatKind::Size(_))
+            )
+        };
+        if let Some(i) = self.pending.iter().position(in_family) {
             self.pending.remove(i);
             return;
         }
         let range = self.selection_range();
-        if let Some((open, body, close)) = self.color_span_at(&range) {
+        if let Some((open, body, close)) = self.family_span_at(&range, kind) {
             self.strip_span(open, body, close);
         }
     }
 
-    /// The innermost colour span overlapping `range` — or enclosing
-    /// it when the range is a caret — as `(open, body, close)` source
-    /// offsets.
-    fn color_span_at(&self, range: &Range<usize>) -> Option<(usize, usize, usize)> {
+    /// The innermost span of `kind`'s family overlapping `range` — or
+    /// enclosing it when the range is a caret — as `(open, body,
+    /// close)` source offsets.
+    fn family_span_at(
+        &self,
+        range: &Range<usize>,
+        kind: &FormatKind,
+    ) -> Option<(usize, usize, usize)> {
         let caret_only = range.is_empty();
         spans_in(&self.source)
             .into_iter()
             .filter(|&(open, body, close)| {
-                is_color_head(span_head_token(&self.source, open, body))
+                head_matches(kind, span_head_token(&self.source, open, body))
                     && if caret_only {
                         open < range.start && range.start <= close
                     } else {
@@ -630,8 +695,11 @@ impl LabelSession {
     /// Over a selection: wrap, or unwrap when the selection already
     /// wears the span (span heads and closers are invisible on screen,
     /// so each side of the selection is grown independently to catch a
-    /// hugging head/closer). Colour is a toggle: an identical colour
-    /// strips the overlapping span, a different one rewrites its head.
+    /// hugging head/closer). Colour and size alter in place: a
+    /// different value rewrites the overlapping span's head rather
+    /// than nesting a second span, and an identical colour strips it
+    /// (an identical size leaves it — the number field can re-commit
+    /// the value it shows).
     ///
     /// At a collapsed caret the toggle changes the state for *future*
     /// text only: with nothing typed yet it pends (a second colour or
@@ -702,12 +770,19 @@ impl LabelSession {
             }
             return;
         }
-        if let FormatKind::Color(_) = &kind {
-            if let Some((open, body, close)) = self.color_span_at(&range) {
+        // A value-carrying span (colour, size) the selection overlaps
+        // is rewritten in place rather than nested: a different value
+        // reheads it, keeping its content and closer. Reapplying the
+        // worn value strips a colour (the toggle) but leaves a size,
+        // so committing the field's current number is not an
+        // accidental unsize.
+        if matches!(&kind, FormatKind::Color(_) | FormatKind::Size(_)) {
+            if let Some((open, body, close)) = self.family_span_at(&range, &kind) {
                 let current = span_head_token(&self.source, open, body).to_string();
-                let requested = wrap_open[1..].trim_end().to_string();
-                if current.eq_ignore_ascii_case(&requested) {
-                    self.strip_span(open, body, close);
+                if same_value(&kind, &current) {
+                    if matches!(&kind, FormatKind::Color(_)) {
+                        self.strip_span(open, body, close);
+                    }
                 } else {
                     self.rehead_span(open, body, &wrap_open);
                 }
@@ -737,7 +812,10 @@ impl LabelSession {
         self.source.insert_str(range.end, wrap_close);
         self.source.insert_str(range.start, &wrap_open);
         self.anchor = range.start;
-        self.focus = range.end + n + c;
+        // Land the caret on the closer, not past it: just past the
+        // closer is the span's outside (toggling there re-enters), so
+        // the state reported for the span just applied would read off.
+        self.focus = range.end + n + c - 1;
     }
 
     /// The innermost span of `kind`'s family enclosing `caret`
@@ -778,6 +856,52 @@ impl LabelSession {
                     .replace_range(line_start..line_end, &replacement);
                 self.anchor = line_start;
                 self.focus = line_start + replacement.len();
+                return;
+            }
+            FormatKind::BlockClass(name) => {
+                let fence = format!(":::{name}");
+                // Already wrapped — the lines immediately around the
+                // range are this class's fences: lift them off,
+                // keeping the body. A range sitting *inside* a larger
+                // div without reaching its fences nests a new one.
+                let open = (line_start > 0).then(|| {
+                    let s = self.source[..line_start - 1]
+                        .rfind('\n')
+                        .map_or(0, |i| i + 1);
+                    (s, line_start - 1)
+                });
+                let close = (line_end < self.source.len()).then(|| {
+                    let s = line_end + 1;
+                    let e = self.source[s..]
+                        .find('\n')
+                        .map_or(self.source.len(), |i| s + i);
+                    (s, e)
+                });
+                let wrapped = open.is_some_and(|(s, e)| self.source[s..e].trim() == fence)
+                    && close.is_some_and(|(s, e)| self.source[s..e].trim() == ":::");
+                if wrapped {
+                    let (cs, ce) = close.expect("checked above");
+                    let (os, oe) = open.expect("checked above");
+                    // Each fence line goes with its adjoining newline.
+                    self.source.replace_range(cs - 1..ce, "");
+                    self.source.replace_range(os..oe + 1, "");
+                    let shift = |off: usize| {
+                        off - usize::from(off > os) * (oe + 1 - os)
+                            - usize::from(off >= cs) * (ce + 1 - cs)
+                    };
+                    self.anchor = shift(self.anchor);
+                    self.focus = shift(self.focus);
+                } else {
+                    let body_len = line_end - line_start;
+                    let replacement = {
+                        let body = &self.source[line_start..line_end];
+                        format!("{fence}\n{body}\n:::")
+                    };
+                    self.source
+                        .replace_range(line_start..line_end, &replacement);
+                    self.anchor = line_start + fence.len() + 1;
+                    self.focus = self.anchor + body_len;
+                }
                 return;
             }
             FormatKind::HorizontalRule => {
@@ -974,6 +1098,31 @@ impl LabelSession {
             subscript: inside(&FormatKind::Subscript),
             color: inside(&FormatKind::Color(String::new())),
         };
+        let mut code = inside(&FormatKind::Code);
+        // Value-carrying spans report their value, so the swatch and
+        // size field can adopt the caret's setting.
+        let mut size =
+            self.enclosing_span(&FormatKind::Size(0.0), caret)
+                .and_then(|(open, body, _)| {
+                    span_head_token(&self.source, open, body)
+                        .strip_prefix('.')
+                        .and_then(|num| num.parse::<f32>().ok())
+                });
+        let mut color_value = self
+            .enclosing_span(&FormatKind::Color(String::new()), caret)
+            .and_then(|(open, body, _)| {
+                head_to_spelling(span_head_token(&self.source, open, body))
+            });
+        // Custom classes (any class head that isn't a toolbar builtin,
+        // a size or a colour) enclosing the caret, so the class menu
+        // can mark what the caret wears.
+        let mut classes: Vec<String> = spans_in(&self.source)
+            .into_iter()
+            .filter(|&(open, _, close)| open < caret && caret <= close)
+            .filter_map(|(open, body, _)| {
+                custom_class_name(span_head_token(&self.source, open, body))
+            })
+            .collect();
         // Pending formats read as active so the toolbar lights up
         // before the first formatted keystroke lands.
         for kind in &self.pending {
@@ -984,7 +1133,13 @@ impl LabelSession {
                 FormatKind::Strikethrough => style.strikethrough = true,
                 FormatKind::Superscript => style.superscript = true,
                 FormatKind::Subscript => style.subscript = true,
-                FormatKind::Color(_) => style.color = true,
+                FormatKind::Code => code = true,
+                FormatKind::Color(hex) => {
+                    style.color = true;
+                    color_value = Some(hex.clone());
+                }
+                FormatKind::Size(v) => size = Some(*v),
+                FormatKind::Class(name) => classes.push(name.clone()),
                 _ => {}
             }
         }
@@ -993,6 +1148,63 @@ impl LabelSession {
             cursor: self.cursor_rect_css(),
             has_selection: !self.selection_range().is_empty(),
             style,
+            code,
+            size,
+            color_value,
+            classes,
+            block: self.block_at(caret),
+        }
+    }
+
+    /// The block formatting of the paragraph `caret` sits in, read
+    /// off its line's prefix (and the fence count for code blocks).
+    fn block_at(&self, caret: usize) -> BlockFlags {
+        let line_start = self.source[..caret].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = self.source[caret..]
+            .find('\n')
+            .map_or(self.source.len(), |i| caret + i);
+        let line = &self.source[line_start..line_end];
+        let heading = {
+            let hashes = line.bytes().take_while(|&b| b == b'#').count();
+            (1..=6)
+                .contains(&hashes)
+                .then(|| line[hashes..].starts_with(' '))
+                .and_then(|yes| yes.then_some(hashes as u8))
+        };
+        let bullet_list = line.starts_with("- ");
+        let ordered_list = !bullet_list && strip_list_marker(line).len() != line.len();
+        // Inside a fence when an odd number of fences precede this
+        // line, or the line is itself a fence.
+        let fences = self.source[..line_start]
+            .lines()
+            .filter(|l| l.trim() == "```")
+            .count();
+        // Div fences enclosing the caret's line. A code fence swallows
+        // div-looking lines, so the two are tracked together.
+        let mut in_code = false;
+        let mut divs: Vec<String> = Vec::new();
+        for l in self.source[..line_start].lines() {
+            let t = l.trim();
+            if t == "```" {
+                in_code = !in_code;
+            } else if !in_code {
+                if let Some(rest) = t.strip_prefix(":::") {
+                    let name = rest.trim();
+                    if name.is_empty() {
+                        divs.pop();
+                    } else {
+                        divs.push(name.to_string());
+                    }
+                }
+            }
+        }
+        BlockFlags {
+            heading,
+            bullet_list,
+            ordered_list,
+            quote: line.starts_with("> "),
+            code_block: fences % 2 == 1 || line.trim() == "```",
+            classes: divs,
         }
     }
 }
@@ -1029,14 +1241,15 @@ fn span_rank(kind: &FormatKind) -> u8 {
     match kind {
         FormatKind::Color(_) => 0,
         FormatKind::Size(_) => 1,
-        FormatKind::Bold => 2,
-        FormatKind::Italic => 3,
-        FormatKind::Underline => 4,
-        FormatKind::Strikethrough => 5,
-        FormatKind::Code => 6,
-        FormatKind::Superscript => 7,
-        FormatKind::Subscript => 8,
-        _ => 9,
+        FormatKind::Class(_) => 2,
+        FormatKind::Bold => 3,
+        FormatKind::Italic => 4,
+        FormatKind::Underline => 5,
+        FormatKind::Strikethrough => 6,
+        FormatKind::Code => 7,
+        FormatKind::Superscript => 8,
+        FormatKind::Subscript => 9,
+        _ => 10,
     }
 }
 
@@ -1044,8 +1257,8 @@ fn span_rank(kind: &FormatKind) -> u8 {
 /// italic, any `#hex` for colour, any `.N` size for size.
 fn head_matches(kind: &FormatKind, token: &str) -> bool {
     match kind {
-        FormatKind::Color(_) => is_color_head(token),
-        FormatKind::Size(_) => is_size_head(token),
+        FormatKind::Color(_) | FormatKind::ClearColor => is_color_head(token),
+        FormatKind::Size(_) | FormatKind::ClearSize => is_size_head(token),
         _ => kind.head().is_some_and(|h| h == token),
     }
 }
@@ -1055,10 +1268,28 @@ fn head_matches(kind: &FormatKind, token: &str) -> bool {
 /// enclosing span of their family always matches.
 fn same_value(kind: &FormatKind, token: &str) -> bool {
     match kind {
-        FormatKind::Color(hex) => token.eq_ignore_ascii_case(hex),
+        FormatKind::Color(spelling) => head_to_spelling(token).is_some_and(|s| {
+            if spelling.starts_with('@') {
+                s == *spelling
+            } else {
+                s.eq_ignore_ascii_case(spelling)
+            }
+        }),
         FormatKind::Size(v) => token == format!(".{v}"),
         _ => true,
     }
+}
+
+/// The class name a head token carries when it denotes a custom
+/// style-sheet class — `.intro` gives `Some("intro")`. Toolbar
+/// builtins (`.strong`, `.em`, …), sizes and colours give `None`.
+fn custom_class_name(token: &str) -> Option<String> {
+    const BUILTIN: [&str; 7] = ["strong", "em", "underline", "del", "code", "sup", "sub"];
+    let name = token.strip_prefix('.')?;
+    if BUILTIN.contains(&name) || is_size_head(token) || is_color_head(token) {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// Whether a selector token is a numeric size (`.17`, `.1.5`).
@@ -1137,11 +1368,46 @@ fn span_head_token(source: &str, open: usize, body: usize) -> &str {
     source[open + 1..body].trim()
 }
 
-/// Whether a selector token sets a colour (`#rgb` / `#rrggbb`).
+/// Whether a selector token sets a colour (`#rgb` / `#rrggbb`, a CSS
+/// colour keyword, or an `@palette` reference).
 fn is_color_head(token: &str) -> bool {
-    token
+    // A palette reference resolves against the theme palette at render
+    // time; the name follows graphe's class-name rule.
+    if let Some(name) = token.strip_prefix('@') {
+        return !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    }
+    if token
         .strip_prefix('#')
         .is_some_and(|hex| matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    // A class head naming a CSS colour: the cascade's keyword fallback
+    // makes `{.red …}` a colour span. No unit class head (`.strong`,
+    // `.em`, …) collides with the colour table, and a size head is
+    // numeric.
+    token
+        .strip_prefix('.')
+        .is_some_and(|name| css_color(name).is_some())
+}
+
+/// The spelling a colour head carries — `#f00` from a hex head, `red`
+/// from a `.red` class head, `@ink` from a palette reference — in
+/// lowercase, so state and comparisons speak one form (palette names
+/// keep their case: the palette's named map is case-sensitive). `None`
+/// for a non-colour head.
+fn head_to_spelling(token: &str) -> Option<String> {
+    if token.starts_with('@') {
+        return is_color_head(token).then(|| token.to_string());
+    }
+    if token.starts_with('#') && is_color_head(token) {
+        return Some(token.to_ascii_lowercase());
+    }
+    let name = token.strip_prefix('.')?;
+    css_color(name).is_some().then(|| name.to_ascii_lowercase())
 }
 
 /// All recognised spans in `source` as `(open_idx, body_start,
@@ -1500,6 +1766,48 @@ mod tests {
     }
 
     #[test]
+    fn a_named_colour_is_a_class_span() {
+        // The cascade's keyword fallback is what makes a name a colour,
+        // so the session writes `{.red …}`, reports it as a colour, and
+        // clears it like one.
+        let mut s = session("hello");
+        s.anchor = 0;
+        s.focus = 5;
+        let red = || LabelOp::Format {
+            format: FormatKind::Color("red".to_string()),
+        };
+        s.apply(red());
+        assert_eq!(s.source(), "{.red hello}");
+        // State reports the spelling, not the raw head token.
+        s.anchor = 3;
+        s.focus = 3;
+        assert_eq!(s.state().color_value.as_deref(), Some("red"));
+        // Re-applying the identical name (any case) unwraps.
+        s.anchor = 0;
+        s.focus = 11;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("Red".to_string()),
+        });
+        assert_eq!(s.source(), "hello");
+        // And ClearColor strips a named span too.
+        let mut s = session("{.red hello}");
+        s.anchor = 0;
+        s.focus = 12;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        assert_eq!(s.source(), "hello");
+        // A unit class is not a colour: `.strong` survives ClearColor.
+        let mut s = session("{.strong hello}");
+        s.anchor = 0;
+        s.focus = 14;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        assert_eq!(s.source(), "{.strong hello}");
+    }
+
+    #[test]
     fn color_span_wraps_and_unwraps_the_selection() {
         let mut s = session("hello");
         s.anchor = 0;
@@ -1595,6 +1903,50 @@ mod tests {
             text: "2".to_string(),
         });
         assert_eq!(s.source(), "H{.sub 2}O");
+    }
+
+    #[test]
+    fn a_palette_color_wraps_reheads_and_reports() {
+        // A palette reference heads its span as-is — `{@ink …}` — and
+        // the state reports the spelling for the swatch.
+        let mut s = session("ab");
+        s.anchor = 0;
+        s.focus = 2;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("@ink".to_string()),
+        });
+        assert_eq!(s.source(), "{@ink ab}");
+        assert_eq!(s.state().color_value.as_deref(), Some("@ink"));
+        // A new colour reheads the span rather than nesting.
+        s.anchor = 0;
+        s.focus = 9;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#f00".to_string()),
+        });
+        assert_eq!(s.source(), "{#f00 ab}");
+        // And back: the hex family reheads to a palette name too.
+        s.anchor = 0;
+        s.focus = 9;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("@accent".to_string()),
+        });
+        assert_eq!(s.source(), "{@accent ab}");
+        // The same palette colour toggles off; a named palette entry
+        // compares case-sensitively.
+        s.anchor = 0;
+        s.focus = 12;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("@accent".to_string()),
+        });
+        assert_eq!(s.source(), "ab");
+        // ClearColor strips a palette span too.
+        let mut s = session("{@brand ab}");
+        s.anchor = 1;
+        s.focus = 11;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        assert_eq!(s.source(), "ab");
     }
 
     #[test]
@@ -1830,6 +2182,160 @@ mod tests {
     }
 
     #[test]
+    fn reported_state_carries_code_size_colour_and_block() {
+        let mut s = session("{.code a}{.17 b}{#f00 c}\n## head\n- item\n> quote\n```\nx\n```");
+        // Inline code span.
+        s.collapse_to(8);
+        assert!(s.state().code);
+        // Size span reports its value.
+        s.collapse_to(15);
+        assert_eq!(s.state().size, Some(17.0));
+        // Colour span reports its token.
+        s.collapse_to(23);
+        assert_eq!(s.state().color_value.as_deref(), Some("#f00"));
+        assert!(s.state().style.color);
+        // Heading line.
+        let at = |s: &LabelSession, needle: &str| s.source().find(needle).unwrap() + 1;
+        s.collapse_to(at(&s, "head"));
+        assert_eq!(s.state().block.heading, Some(2));
+        // Bullet list line.
+        s.collapse_to(at(&s, "item"));
+        let block = s.state().block;
+        assert!(block.bullet_list && !block.ordered_list && block.heading.is_none());
+        // Quote line.
+        s.collapse_to(at(&s, "quote"));
+        assert!(s.state().block.quote);
+        // Inside the fenced block.
+        s.collapse_to(at(&s, "x"));
+        assert!(s.state().block.code_block);
+        // A plain paragraph reports nothing.
+        let mut p = session("plain");
+        p.collapse_to(2);
+        let state = p.state();
+        assert_eq!(state.block, super::BlockFlags::default());
+        assert!(!state.code && state.size.is_none() && state.color_value.is_none());
+    }
+
+    #[test]
+    fn reported_state_reads_pending_values() {
+        let mut s = session("ab");
+        s.collapse_to(1);
+        s.apply(LabelOp::Format {
+            format: FormatKind::Size(12.0),
+        });
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#0f0".to_string()),
+        });
+        let state = s.state();
+        assert_eq!(state.size, Some(12.0));
+        assert_eq!(state.color_value.as_deref(), Some("#0f0"));
+    }
+
+    #[test]
+    fn a_new_size_reheads_the_span_rather_than_nesting() {
+        let mut s = session("{.15 big}");
+        s.anchor = 5;
+        s.focus = 8;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Size(17.0),
+        });
+        assert_eq!(s.source(), "{.17 big}");
+        // A partial selection reheads the whole span too.
+        let mut s = session("{.15 big}");
+        s.anchor = 6;
+        s.focus = 8;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Size(17.0),
+        });
+        assert_eq!(s.source(), "{.17 big}");
+        // Recommitting the worn size is not a toggle off.
+        s.apply(LabelOp::Format {
+            format: FormatKind::Size(17.0),
+        });
+        assert_eq!(s.source(), "{.17 big}");
+    }
+
+    #[test]
+    fn a_custom_class_wraps_pends_and_reports() {
+        // Over a selection the class wraps; applying it again unwraps.
+        let mut s = session("plain");
+        s.anchor = 0;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Class("intro".to_string()),
+        });
+        assert_eq!(s.source(), "{.intro plain}");
+        assert_eq!(s.state().classes, ["intro"]);
+        s.anchor = 0;
+        s.focus = s.source().len();
+        s.apply(LabelOp::Format {
+            format: FormatKind::Class("intro".to_string()),
+        });
+        assert_eq!(s.source(), "plain");
+        // At a caret it pends: typed text arrives wrapped, and two
+        // different classes stack rather than replacing.
+        let mut s = session("ab");
+        s.collapse_to(1);
+        s.apply(LabelOp::Format {
+            format: FormatKind::Class("intro".to_string()),
+        });
+        s.apply(LabelOp::Format {
+            format: FormatKind::Class("shiny".to_string()),
+        });
+        assert_eq!(s.state().classes, ["intro", "shiny"]);
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "a{.intro {.shiny x}}b");
+    }
+
+    #[test]
+    fn a_block_class_wraps_lines_in_div_fences() {
+        let mut s = session("one\ntwo");
+        s.anchor = 0;
+        s.focus = 7;
+        s.apply(LabelOp::Format {
+            format: FormatKind::BlockClass("note".to_string()),
+        });
+        assert_eq!(s.source(), ":::note\none\ntwo\n:::");
+        assert_eq!(s.state().block.classes, ["note"]);
+        // The same class again lifts the fences off.
+        s.apply(LabelOp::Format {
+            format: FormatKind::BlockClass("note".to_string()),
+        });
+        assert_eq!(s.source(), "one\ntwo");
+        assert!(s.state().block.classes.is_empty());
+        // A caret on one line of a larger div wraps just that line.
+        let mut s = session(":::note\none\ntwo\n:::");
+        s.collapse_to(11);
+        assert_eq!(s.state().block.classes, ["note"]);
+    }
+
+    #[test]
+    fn clear_size_strips_the_span_and_pending() {
+        let mut s = session("{.17 ab} {.12 cd}");
+        s.anchor = 0;
+        s.focus = 8;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearSize,
+        });
+        assert_eq!(s.source(), "ab {.12 cd}");
+        // A pending size simply drops.
+        let mut p = session("ab");
+        p.collapse_to(1);
+        p.apply(LabelOp::Format {
+            format: FormatKind::Size(9.0),
+        });
+        p.apply(LabelOp::Format {
+            format: FormatKind::ClearSize,
+        });
+        p.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(p.source(), "axb");
+    }
+
+    #[test]
     fn emptying_a_class_span_collapses_it() {
         let mut s = session("{.em a}");
         s.anchor = 6;
@@ -1921,5 +2427,24 @@ mod tests {
             format: FormatKind::OrderedList,
         });
         assert_eq!(s.source(), "1. one\n2. two");
+    }
+    #[test]
+    fn state_reports_a_freshly_wrapped_span() {
+        // Wrapping a selection leaves the caret one past the closer;
+        // the boundary still reads as inside, or the toolbar would not
+        // light up on the format just applied.
+        let mut s = session("hello");
+        s.anchor = 0;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#f00".to_string()),
+        });
+        assert_eq!(s.source(), "{#f00 hello}");
+        // The caret lands on the closer — the span's inside, by the
+        // reported-style boundary rule.
+        assert_eq!(s.focus, s.source().len() - 1);
+        let state = s.state();
+        assert!(state.style.color);
+        assert_eq!(state.color_value.as_deref(), Some("#f00"));
     }
 }
