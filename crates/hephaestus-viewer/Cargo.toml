@@ -1,0 +1,90 @@
+[package]
+name = "hephaestus-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop viewer for hephaestus plot documents."
+license = "MIT"
+repository = "https://github.com/posit-dev/hephaestus"
+publish = false
+# Anything pulling `vello_hybrid` or `parley` in declares 1.88, and this build
+# pulls both.
+rust-version = "1.88"
+
+# Its own workspace, not a member of the one above it — same reason the two
+# wasm clients are, arrived at from the opposite direction. Profiles are only
+# honoured at a workspace root, and this one is an application: it wants the
+# throughput settings below, which are exactly what the wasm bundles must not
+# inherit. See the note in `../../Cargo.toml`.
+[workspace]
+
+[dependencies]
+# What a viewer needs: read documents, rasterize them, write every format it
+# can export to, and — now the theme sidebar can edit a document's theme and
+# save it back — write a `.hep` too. `vello-hybrid` rather than `vello`
+# because it puts no ceiling on draw count, which is the whole reason a
+# 100k-mark plot renders at all; it implies `png`, which the raster export and
+# the PNG frame encoding both want anyway. `svg` and `pdf` add no crate that is
+# not already in the tree (`skrifa` via parley, `flate2` via png), and `jpeg` /
+# `tiff` / `webp` cost only their codecs, so export covers every format the
+# crate writes. `serde` derives `Serialize`/`Deserialize` for the theme types
+# the sidebar reads and writes as JSON.
+#
+# Deliberately absent: `vello` (a second rasterizer, with a draw cap),
+# `window` / `canvas` / `webgl` (Tauri owns the window), `google-fonts` (a
+# desktop enumerates its own).
+hephaestus = { path = "../..", default-features = false, features = [
+    "document-read",
+    "document-write",
+    "vello-hybrid",
+    "png",
+    "jpeg",
+    "tiff",
+    "webp",
+    "svg",
+    "pdf",
+    "serde",
+] }
+
+tauri = { version = "2", features = [] }
+# System font enumeration for the theme sidebar's family picker. The same
+# version parley uses, so it adds nothing to the tree.
+fontique = "0.9"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# The `sync` half alone: the commands await a oneshot from the render thread,
+# and Tauri already brings a runtime.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+# Watch-and-reload. The debouncer is the useful layer: an editor's save is
+# several events, and `FileIdMap` follows a file across the rename an atomic
+# save performs.
+notify-debouncer-full = "0.7"
+
+# One call apiece, and only to undo something a release build does to itself:
+# `windows_subsystem = "windows"` keeps a console from appearing behind the
+# app, which also silences the trace output. Already in the tree via Tauri.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+# Local development: hephaestus's `serde` feature needs the sibling
+# checkouts' unreleased serde support. Mirrors the root Cargo.toml's
+# patch section; drop both once the crates.io releases catch up.
+[patch.crates-io]
+zygos = { path = "../../../zygos" }
+agalma = { path = "../../../agalma" }
+graphe = { path = "../../../graphe" }

@@ -1,0 +1,880 @@
+/* Chrome only. Everything inside the canvas is the plot's own theme, which
+   follows the document rather than the desktop — so the two are toggled
+   independently and inverting the theme is about the plot, not about this.
+
+   The aim here is to stop looking like a web page. Four things do most of
+   that work, and none of them is a colour choice: `color-scheme` so the
+   platform draws its own scrollbars and controls, the `AccentColor` system
+   keyword so accents are the one the user actually chose, the system font
+   stack with the platform's own smoothing, and a window with no tab strip in
+   it — on macOS AppKit draws the tab bar above this, since every window
+   carries the same tabbing identifier. */
+
+:root {
+  /* Lets the platform draw form controls, scrollbars and focus rings for the
+     active appearance, rather than us approximating them. */
+  color-scheme: light dark;
+
+  --ink: #1d1d1f;
+  --ink-dim: #6e6e73;
+  --stage: #ececec;
+  --panel: #ffffff;
+  --field-edge: #c4c4c6;
+  --control: #ffffff;
+  --warn-bg: #fdf3e3;
+  --warn-ink: #7a4a05;
+  --warn-edge: #e3c07a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f5f5f7;
+    --ink-dim: #98989d;
+    --stage: #1e1e1e;
+    --panel: #2d2d2d;
+    --field-edge: #4a4a4c;
+    --control: #3a3a3c;
+    --warn-bg: #3a2e18;
+    --warn-ink: #f0d9a8;
+    --warn-edge: #6b5528;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  /* `-apple-system` first so macOS gets SF with its optical sizes; the rest
+     cover Windows and Linux. */
+  font:
+    13px/1.4 -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    'Segoe UI',
+    Cantarell,
+    sans-serif;
+  color: var(--ink);
+  background: var(--stage);
+  /* Native text rendering weight. Without it WebKit renders chrome text
+     noticeably heavier than every other app on the screen. */
+  -webkit-font-smoothing: antialiased;
+  /* Nothing here is a document to select, and a stray text selection in a
+     toolbar is a browser tell. */
+  -webkit-user-select: none;
+  user-select: none;
+  /* No rubber-band past the edges: an app window does not bounce. */
+  overscroll-behavior: none;
+}
+
+body {
+  display: flex;
+}
+
+#stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* Column flow so the canvas simply fills the stage: it flexes smaller
+     when the sidebar opens and its ResizeObserver asks for a frame at the
+     new size. */
+  display: flex;
+  flex-direction: column;
+}
+
+/* Buttons are left to the platform: a border, background or padding here
+   would flip WebKit from the system's Aqua rendering to a plain styled box,
+   so only paint-neutral properties are allowed. Elements that want a custom
+   look set their own border and background and opt out of native on purpose. */
+button {
+  font: inherit;
+  cursor: default;
+}
+
+/* Focus rings are the platform's too: a hand-set outline is a rectangle
+   around a pill-shaped native button, so no rule here at all. */
+
+/* ─── The stage ────────────────────────────────────────────────────────── */
+
+#stage {
+  position: relative;
+  overflow: hidden;
+}
+
+/* The canvas is sized entirely in CSS. Its backing store is assigned only
+   when pixels for that size have arrived — see `frame.js` — so a resize
+   stretches the previous frame instead of clearing to white. */
+/* The scope highlight: everything outside the patch the theme sidebar is
+   editing is dimmed, so nothing draws on top of the plot's own borders.
+   Four panes leave a hole where the scoped patch sits. Over the canvas but
+   never interactive. */
+#scope-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#scope-highlight .dim {
+  position: absolute;
+  /* Fade toward the window's canvas color: transparent white in a light
+     window, transparent black in a dark one. */
+  background: color-mix(in srgb, Canvas 55%, transparent);
+}
+
+#plot {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: block;
+}
+
+/* Label-edit mode: slot overlays and the in-place editor, over the canvas
+   and the scope highlight. The layer itself is click-through; only the
+   slot boxes and the editor catch clicks. */
+#label-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.label-slot {
+  position: absolute;
+  pointer-events: auto;
+  cursor: text;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+
+.label-slot:hover {
+  border-color: #0a64d2;
+  border-color: AccentColor;
+  background: color-mix(in srgb, AccentColor 12%, transparent);
+}
+
+/* A placeholder's stand-in is drawn by the renderer itself (greyed,
+   italic, underlined) — the overlay box is only its click target and
+   carries no paint of its own. */
+
+#plot[hidden] {
+  display: none;
+}
+
+/* ─── In-render label editing ─────────────────────────────────────────── */
+
+/* The format bar: the Labels tab's formatting controls, reflecting the
+   style at the in-render session's caret. Sections stack vertically,
+   each with a heading; related buttons sit in segmented groups that
+   borrow the Theme/Labels tabbar look. */
+#format-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+#format-bar .bar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#format-bar .bar-heading {
+  margin: 0;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+}
+
+#format-bar .bar-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Segmented control, mirroring #panel-tabs. */
+#format-bar .btn-group {
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#format-bar button {
+  min-width: 26px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+#format-bar .btn-group button {
+  border-radius: 0;
+  background: var(--control);
+  /* Fixed height keeps the groups level: without it the sub/sup
+     glyphs inflate their buttons' line boxes. */
+  height: 23px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#format-bar .btn-group sub,
+#format-bar .btn-group sup {
+  line-height: 0;
+}
+
+#format-bar .btn-group button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+#format-bar button:hover {
+  background: color-mix(in srgb, CanvasText 10%, transparent);
+}
+
+#format-bar button[aria-pressed="true"] {
+  background: color-mix(in srgb, AccentColor 25%, transparent);
+}
+
+/* Row labels ("Color", "Size") share a width so the controls align;
+   the value readout beside each control is the same muted size. */
+#format-bar .bar-label {
+  min-width: 3.2em;
+  font-size: 12px;
+  color: color-mix(in srgb, CanvasText 75%, transparent);
+}
+
+#format-bar .bar-value {
+  font-size: 11px;
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Only the size field is styled; the colour swatch keeps its native
+   OS look. */
+#format-bar input[type="number"] {
+  width: 3.6em;
+  padding: 1px 2px;
+  border: 1px solid color-mix(in srgb, CanvasText 25%, transparent);
+  border-radius: 5px;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+}
+
+/* The slot being edited in render: its overlay box steps back so the
+   painted caret and selection are unobstructed. */
+.label-slot.editing {
+  border-color: transparent;
+  background: none;
+}
+
+/* The hidden input that captures text and IME for the in-render editor.
+   Invisible but focusable; positioned on the caret so the IME candidate
+   window lands where the user is typing. */
+#label-input {
+  position: absolute;
+  z-index: 4;
+  width: 2px;
+  height: 1em;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: transparent;
+  opacity: 0.01;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  color: var(--ink-dim);
+  text-align: center;
+}
+
+#empty[hidden] {
+  display: none;
+}
+
+#empty .headline {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#empty p {
+  margin: 0;
+}
+
+#empty button {
+  margin-top: 10px;
+}
+
+#banner {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-edge);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-size: 12px;
+  white-space: pre-wrap;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
+}
+
+#banner[hidden] {
+  display: none;
+}
+
+#banner-text {
+  flex: 1 1 auto;
+}
+
+#banner-close {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+}
+
+#drop {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  background: rgb(10 100 210 / 10%);
+  outline: 3px dashed #0a64d2;
+  outline: 3px dashed AccentColor;
+  outline-offset: -8px;
+  font-size: 15px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+#drop[hidden] {
+  display: none;
+}
+
+#toast {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 70vw;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgb(30 30 30 / 92%);
+  color: #f5f5f7;
+  font-size: 12px;
+  white-space: pre-wrap;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 25%);
+}
+
+#toast[hidden] {
+  display: none;
+}
+
+/* ─── The export sheet ─────────────────────────────────────────────────── */
+
+/* A macOS modal is a sheet: it drops from the top edge of its window rather
+   than appearing centred, and its corners are square where it meets the
+   titlebar. */
+#export-dialog,
+#close-dialog {
+  margin: 0 auto;
+  border: 0;
+  border-radius: 0 0 10px 10px;
+  padding: 0;
+  background: var(--panel);
+  color: var(--ink);
+  min-width: 340px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 30%);
+  animation: sheet-drop 0.2s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes sheet-drop {
+  from {
+    transform: translateY(-100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #export-dialog,
+  #close-dialog {
+    animation: none;
+  }
+}
+
+#export-dialog::backdrop,
+#close-dialog::backdrop {
+  background: rgb(0 0 0 / 22%);
+}
+
+#export-form,
+#close-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+#export-form h2,
+#close-form h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+#close-message {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form label.check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* One column per visible field: the resolution box hides for vector
+   formats and physical pixel sizes, and the row should not keep its seat.
+   Implicit columns, not auto-fit — the dialog is shrink-to-fit, and under
+   that indefinite width auto-fit's track counting is exactly the degenerate
+   case (it minted sliver tracks that stacked the fields on each other). */
+#export-form .row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(4.5rem, 1fr);
+  gap: 8px;
+}
+
+/* Inputs and selects are left to the platform for the same reason as
+   buttons — see the global button rule. Nothing to set: the field's own
+   control font and the active appearance's painting beat ours. */
+#export-form fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+}
+
+#export-form fieldset[hidden],
+#export-form label[hidden] {
+  display: none;
+}
+
+#export-form legend {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-note {
+  margin: 0;
+  min-height: 1.4em;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form menu,
+#close-form menu {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+}
+
+/* The destructive choice sits on the left, away from Cancel and Save. */
+#close-discard {
+  margin-right: auto;
+}
+
+/* No accent fill on the default button: painting one would flip every
+   button out of the platform's rendering, and WebKit draws no default-button
+   emphasis of its own. The Return key still activates the submit button. */
+
+/* ─── The theme editor ─────────────────────────────────────────────────── */
+
+/* A sidebar in the window's own flex row: opening it narrows the stage, and
+   the canvas's ResizeObserver asks for a new frame at the new size. */
+#theme-panel {
+  flex: 0 0 300px;
+  /* An explicit floor, replacing the automatic minimum a flex item gets
+     from its content — wide tree rows otherwise push the panel wider and
+     the width breathes with every expand/collapse. Growth past the floor is
+     the panel's own ratchet (fitWidth in theme.js). */
+  min-width: 300px;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--field-edge);
+  background: var(--panel);
+  color: var(--ink);
+  min-height: 0;
+}
+
+#theme-panel[hidden] {
+  display: none;
+}
+
+#theme-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--field-edge);
+}
+
+/* The two editors share one panel; the tabs switch between them. */
+#panel-tabs {
+  flex: none;
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#panel-tabs button {
+  padding: 2px 10px;
+  border: 0;
+  background: var(--control);
+  color: var(--ink);
+  font: inherit;
+}
+
+#panel-tabs button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+#panel-tabs button[aria-selected='true'] {
+  background: color-mix(in srgb, #0a64d2 18%, var(--control));
+  background: color-mix(in srgb, AccentColor 18%, var(--control));
+}
+
+#theme-scope {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* A native search field: any border/background paint flips WebKit to a
+   generic text box, so only layout lives here. */
+#theme-filter {
+  flex: 1 1 100%;
+  min-width: 0;
+  font: inherit;
+}
+
+#theme-tree {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  /* Rows wider than the panel scroll rather than forcing it wider; the
+     stable gutter keeps the scrollbar from re-laying the rows out. */
+  overflow-x: auto;
+  scrollbar-gutter: stable;
+  padding: 4px 0 12px;
+}
+
+/* The Labels tab: a hint plus the formatting controls for the label the
+   in-render session is editing. The labels themselves live on the canvas. */
+#labels-view {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#labels-view[hidden] {
+  display: none;
+}
+
+#labels-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+/* A tree node. Sections and element parents indent their children; the
+   disclosure triangle only renders where there is something to show. */
+.tnode {
+  --depth: 0;
+}
+
+.tnode-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px 2px calc(8px + var(--depth) * 14px);
+  cursor: default;
+}
+
+.tnode-head:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.tnode.lit > .tnode-head {
+  background: color-mix(in srgb, #0a64d2 14%, transparent);
+  background: color-mix(in srgb, AccentColor 14%, transparent);
+}
+
+/* The disclosure triangle is drawn in CSS rather than a text glyph, so its
+   size doesn't depend on the font's ▸/▾ design. Direction comes from the
+   node's `closed` attribute. */
+.tnode-twist {
+  flex: 0 0 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.tnode-twist.expandable::before {
+  content: '';
+  border-style: solid;
+  border-width: 6px 5px 0 5px;
+  border-color: var(--ink-dim) transparent transparent transparent;
+}
+
+.tnode[closed] > .tnode-head .tnode-twist.expandable::before {
+  border-width: 5px 0 5px 7px;
+  border-color: transparent transparent transparent var(--ink-dim);
+}
+
+.tnode-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tnode-label mark {
+  background: color-mix(in srgb, #0a64d2 30%, transparent);
+  background: color-mix(in srgb, AccentColor 30%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.tnode-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--ink-dim);
+  border: 1px solid var(--field-edge);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.tnode-badge.set {
+  color: var(--ink);
+  border-color: var(--ink-dim);
+}
+
+.tnode-body {
+  padding: 4px 8px 8px calc(8px + (var(--depth) + 1) * 14px);
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.tnode[closed] > .tnode-body,
+.tnode[closed] > .tnode-kids {
+  display: none;
+}
+
+.tnode-inherits {
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+/* One editor row: label, control, and the override toggle for fields that
+   can inherit. */
+.field {
+  display: grid;
+  grid-template-columns: 84px 1fr auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.field > label {
+  color: var(--ink-dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Layout and type size only — border, background or padding would flip
+   WebKit off the platform's control rendering into a generic box. */
+.field input[type='number'],
+.field input[type='text'],
+.field select {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+
+/* The platform's color well: painting a swatch here (border, radius,
+   background) flipped WebKit to a generic box that read as off. Only keep
+   the combo from stretching it. */
+.field input[type='color'] {
+  flex: 0 0 auto;
+}
+
+/* Checkboxes carry no styling at all: any paint flips them off the
+   platform's rendering. */.field .combo {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.field .combo > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.field .combo > select.unit {
+  flex: 0 0 44px;
+}
+
+/* Slider + number combo: the slider takes the slack, the number stays
+   fixed-width for exact or out-of-range values. */
+.field .combo > input[type='number'] {
+  flex: 0 0 60px;
+}
+
+/* Mix editor: endpoint pickers on one row, fraction slider + space below. */
+.field .combo:has(> .mix) {
+  flex-wrap: wrap;
+}
+
+.field .combo > .mix {
+  flex: 1 1 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.field .mix-row {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.field .mix-row > .combo,
+.field .mix-row input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.field .mix-arrow,
+.field .mix-value {
+  color: var(--ink-dim);
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.field .mix-value {
+  min-width: 30px;
+  text-align: right;
+}
+
+.field .inherited {
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* The inherited value doubles as an override affordance (it's a <button>). */
+button.inherited {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.inherited:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+/* A field still inheriting shows no value control — but never hide the
+   override box, or the row becomes read-only. */
+.field.inheriting input:not(.override),
+.field.inheriting select {
+  display: none;
+}
+
+/* Rich-text stylesheet: selector boxes nest inside the section body, with a
+   hairline to set each apart. Open state rides the same [closed] attribute
+   and twist glyph as schema nodes. */
+.tsel {
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.tsel-remove {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 6px;
+}
+
+/* The add-selector row: a growing name input next to the button. */
+.tsel-add {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+/* Layout only, as on .field: paint would flip the input off the platform's
+   rendering. */
+.tsel-add input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+}

@@ -14,6 +14,9 @@
 //! [`ImageRegistry::resolve`] falls back to reading the name as a location —
 //! a filesystem path, or an `http(s)` URL with the `image-url` feature — and
 //! caches what it finds, so `![](logo.png)` needs no registration at all.
+//! A relative path joins onto the registry's [base
+//! directory](ImageRegistry::set_base_dir) when one is set, which is how a
+//! document reader makes locations mean "next to the document".
 //! Which files that can read follows from the codecs compiled in: a name this
 //! build cannot decode resolves to nothing.
 //!
@@ -63,6 +66,11 @@ pub struct ImageRegistry {
     /// only thing [`ImageRegistry::get`] and [`ImageRegistry::len`] report,
     /// and behind a lock so resolution works through a shared borrow.
     loaded: Mutex<HashMap<String, Option<Image>>>,
+    /// Directory a relative location joins onto before it is read — what
+    /// lets `![](logo.png)` mean "next to the document" rather than "next
+    /// to the process". `None` leaves names to the process's working
+    /// directory, the historical reading.
+    base_dir: Option<std::path::PathBuf>,
 }
 
 impl Clone for ImageRegistry {
@@ -70,6 +78,7 @@ impl Clone for ImageRegistry {
         Self {
             images: self.images.clone(),
             loaded: Mutex::new(self.loaded.lock().map(|m| m.clone()).unwrap_or_default()),
+            base_dir: self.base_dir.clone(),
         }
     }
 }
@@ -117,9 +126,36 @@ impl ImageRegistry {
         if let Some(hit) = loaded.get(name) {
             return hit.clone();
         }
-        let image = load::load(name);
+        let image = load::load(&self.location_of(name));
         loaded.insert(name.to_string(), image.clone());
         image
+    }
+
+    /// The location `name` reads from: itself when it is a URL or an
+    /// absolute path, joined onto the [base directory](Self::set_base_dir)
+    /// otherwise. The registry's own bookkeeping keeps the name as given,
+    /// so a document still writes the portable relative spelling.
+    fn location_of(&self, name: &str) -> String {
+        let relative = !name.starts_with("http://")
+            && !name.starts_with("https://")
+            && std::path::Path::new(name).is_relative();
+        match (&self.base_dir, relative) {
+            (Some(dir), true) => dir.join(name).to_string_lossy().into_owned(),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Set the directory relative locations resolve against. Clears the
+    /// resolved-location cache, since a name that gave nothing under the
+    /// old base may give pixels under the new one.
+    pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.base_dir = dir;
+        self.loaded.lock().expect("image registry poisoned").clear();
+    }
+
+    /// The directory relative locations resolve against, if one is set.
+    pub fn base_dir(&self) -> Option<&std::path::Path> {
+        self.base_dir.as_deref()
     }
 
     /// Whether an image with the given name is registered. Locations are not
@@ -325,6 +361,38 @@ mod tests {
         let b = ImageRegistry::shared_empty();
         assert!(std::ptr::eq(a, b));
         assert!(a.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "png")]
+    fn a_relative_location_resolves_against_the_base_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("hephaestus-registry-{}-base", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("pixel.png"),
+            crate::image::encode_png(
+                1,
+                1,
+                &[7, 8, 9, 255],
+                crate::image::PngCompression::Balanced,
+                None,
+            )
+            .expect("encodes"),
+        )
+        .expect("written");
+
+        let mut r = ImageRegistry::new();
+        r.set_base_dir(Some(dir.clone()));
+        let image = r
+            .resolve("pixel.png")
+            .expect("resolved through the base dir");
+        assert_eq!(image.data.as_ref()[..3], [7, 8, 9]);
+        // The carried name stays the relative spelling a document ships.
+        assert_eq!(r.loaded_names(), vec!["pixel.png".to_string()]);
+        assert_eq!(r.base_dir(), Some(dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

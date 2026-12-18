@@ -692,6 +692,25 @@ pub(crate) fn effective_text(
     }
 }
 
+/// Restyle a resolved text element as a placeholder — the ghost of the
+/// label an empty slot would hold: greyed, italic and underlined, so a
+/// stand-in never reads as real ink. The grey is a palette mix, so it
+/// follows theme inversion. Works on the plain and the markdown draw
+/// path alike, since both resolve through the element.
+pub(crate) fn placeholder_text_el(
+    el: &crate::plot::theme::TextElement,
+) -> crate::plot::theme::TextElement {
+    let mut el = el.clone();
+    el.color = Some(crate::ThemeColor::mix(
+        crate::ThemeColor::Paper,
+        crate::ThemeColor::Ink,
+        0.45,
+    ));
+    el.underline = Some(true);
+    el.font.style = Some(crate::plot::theme::FontStyle::Italic);
+    el
+}
+
 /// Per-side near-edge margins for an axis title slot, as
 /// [`WithMargin`](crate::text::WithMargin) edges `(top, right,
 /// bottom, left)`: the title gap goes between the chrome toward the
@@ -717,30 +736,10 @@ pub(crate) fn inset_title_rect(rect: Rect, side: AxisSide, gap_px: f64) -> Rect 
     }
 }
 
-/// Restyle a resolved text element as a placeholder — the ghost of the
-/// label an empty slot would hold: greyed, italic and underlined, so a
-/// stand-in never reads as real ink. The grey is a palette mix, so it
-/// follows theme inversion. Works on the plain and the markdown draw
-/// path alike, since both resolve through the element.
-pub(crate) fn placeholder_text_el(
-    el: &crate::plot::theme::TextElement,
-) -> crate::plot::theme::TextElement {
-    let mut el = el.clone();
-    el.color = Some(crate::ThemeColor::mix(
-        crate::ThemeColor::Paper,
-        crate::ThemeColor::Ink,
-        0.45,
-    ));
-    el.underline = Some(true);
-    el.font.style = Some(crate::plot::theme::FontStyle::Italic);
-    el
-}
-
 /// Build the `Cell` for a cartesian axis title slot. Vertical sides
 /// (Left/Right) wrap the shaped run in a [`RotatedAxisTitleMeasure`]
 /// so the slot's column width reflects the rotated text's footprint
 /// (one font line height) rather than the natural string width.
-/// Horizontal sides reuse the unrotated `TextRun` measure directly.
 /// Either way the slot thickens by the theme's title gap on its near
 /// edge, keeping the title clear of the chrome toward the panel.
 pub(crate) fn axis_title_cell(
@@ -1007,8 +1006,15 @@ fn draw_text_element_unfiltered(
             _ => None,
         };
         let sheet = outlined_sheet.as_ref().unwrap_or(sheet);
-        let rich =
-            RichTextRun::new_with_images(text, &style, base_brush_col, sheet, palette, dpi, images);
+        let rich = std::rc::Rc::new(RichTextRun::new_with_images(
+            text,
+            &style,
+            base_brush_col,
+            sheet,
+            palette,
+            dpi,
+            images,
+        ));
         rich.set_max_width(along_px as f32, align_h);
         let block_w = rich.content_width();
         // Inked band, not the stacked box — the same quantity
@@ -1028,42 +1034,36 @@ fn draw_text_element_unfiltered(
             VAlign::Middle => 0.5,
             VAlign::Bottom => 1.0,
         };
-        if angle_rad.abs() < 1e-9 {
-            let tx = inset.x0 + (along_px - block_w) * hf;
-            let ty = inset.y0 + (cross_px - block_h) * vf - ink_top;
-            draw_rich_text(
-                scene,
-                &rich,
-                tx,
-                ty,
-                RichAnchor {
-                    h: HAnchor::Left,
-                    v: VAnchor::Top,
-                },
+        let anchor = RichAnchor {
+            h: HAnchor::Left,
+            v: VAnchor::Top,
+        };
+        let (tx, ty, transform) = if angle_rad.abs() < 1e-9 {
+            (
+                inset.x0 + (along_px - block_w) * hf,
+                inset.y0 + (cross_px - block_h) * vf - ink_top,
                 Affine::IDENTITY,
-                pick_id,
-            );
+            )
         } else {
             let centre = Vec2::new((inset.x0 + inset.x1) * 0.5, (inset.y0 + inset.y1) * 0.5);
-            let transform = Affine::translate(centre)
-                * Affine::rotate(angle_rad)
-                * Affine::translate(Vec2::new(
-                    -along_px * 0.5 + (along_px - block_w) * hf,
-                    -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
-                ));
-            draw_rich_text(
-                scene,
-                &rich,
+            (
                 0.0,
                 0.0,
-                RichAnchor {
-                    h: HAnchor::Left,
-                    v: VAnchor::Top,
-                },
-                transform,
-                pick_id,
-            );
-        }
+                Affine::translate(centre)
+                    * Affine::rotate(angle_rad)
+                    * Affine::translate(Vec2::new(
+                        -along_px * 0.5 + (along_px - block_w) * hf,
+                        -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
+                    )),
+            )
+        };
+        // Retain the placement so an in-place editor can find the very
+        // layout on screen.
+        scene.record_rich_label(
+            &rich,
+            crate::text::rich::rich_text_to_device(&rich, tx, ty, anchor, transform),
+        );
+        draw_rich_text(scene, &rich, tx, ty, anchor, transform, pick_id);
         return;
     }
 
@@ -1215,44 +1215,35 @@ pub(crate) fn draw_axis_title_markdown(
     };
     let resolved_deg = angle.resolve(baseline_deg);
     let theta = (resolved_deg as f64).to_radians();
-    let run = RichTextRun::new_with_images(text, style, fill, sheet, palette, dpi, images);
-    if theta.abs() < 1e-9 {
+    let run = std::rc::Rc::new(RichTextRun::new_with_images(
+        text, style, fill, sheet, palette, dpi, images,
+    ));
+    let anchor = RichAnchor {
+        h: HAnchor::Left,
+        v: VAnchor::Top,
+    };
+    let (x, y, transform) = if theta.abs() < 1e-9 {
         let w = (rect.x1 - rect.x0) as f32;
         run.set_max_width(w, HAlign::Center);
-        // Ink-height reservation — back the empty top band out, as
-        // the plain path does with the ascender offset.
-        let y = rect.y0 - run.ink_top_offset();
-        draw_rich_text(
-            scene,
-            &run,
-            rect.x0,
-            y,
-            RichAnchor {
-                h: HAnchor::Left,
-                v: VAnchor::Top,
-            },
-            Affine::IDENTITY,
-            pid,
-        );
+        (rect.x0, rect.y0 - run.ink_top_offset(), Affine::IDENTITY)
     } else {
         let w = run.natural_width();
         let h = run.natural_height();
-        let transform = Affine::translate(Vec2::new(cx, cy))
-            * Affine::rotate(theta)
-            * Affine::translate(Vec2::new(-w * 0.5, -h * 0.5));
-        draw_rich_text(
-            scene,
-            &run,
+        (
             0.0,
             0.0,
-            RichAnchor {
-                h: HAnchor::Left,
-                v: VAnchor::Top,
-            },
-            transform,
-            pid,
-        );
-    }
+            Affine::translate(Vec2::new(cx, cy))
+                * Affine::rotate(theta)
+                * Affine::translate(Vec2::new(-w * 0.5, -h * 0.5)),
+        )
+    };
+    // Retain the placement so an in-place editor can find the very
+    // layout on screen.
+    scene.record_rich_label(
+        &run,
+        crate::text::rich::rich_text_to_device(&run, x, y, anchor, transform),
+    );
+    draw_rich_text(scene, &run, x, y, anchor, transform, pid);
 }
 
 // ─── BoxMeasure shim ─────────────────────────────────────────────────────────

@@ -418,6 +418,118 @@ impl<'a> PlotPath<'a> {
     }
 }
 
+/// The theme-tree path a hit maps to, for the viewer's theme editor.
+///
+/// The path grammar is the sidebar's addressing scheme:
+/// `axis.text.x.bottom`, `panel.grid.major.y`, `legend.axis.text`,
+/// `strip.background.y.left`, `plot.title`. Region plus part already
+/// *is* a theme address (see [`theme_channel_side`]); this just renders
+/// it as a string. Intermediate nodes (`axis.text.x`, `axis.text`,
+/// `text`) exist in the sidebar's schema, so a consumer wanting the
+/// inheritance chain truncates rather than remaps.
+///
+/// Returns `None` for parts with no theme slot — graticules and geom
+/// marks, which are styled by data mappings rather than chrome.
+pub fn theme_path(path: &PlotPath<'_>) -> Option<String> {
+    let part = path.part()?;
+    let channel_side = path.region().and_then(theme_channel_side);
+    let in_legend = path.legend_block().is_some();
+
+    /// Channel index to its theme-path segment.
+    fn channel_name(ch: u8) -> &'static str {
+        match ch {
+            0 => "x",
+            _ => "y",
+        }
+    }
+
+    /// `(channel, side)` to its theme-path segment.
+    fn side_name(ch: u8, side: u8) -> &'static str {
+        match (ch, side) {
+            (0, 0) => "bottom",
+            (0, _) => "top",
+            (1, 0) => "left",
+            _ => "right",
+        }
+    }
+
+    /// Append channel and side qualifiers, when the hit carries them.
+    fn qualified(base: &str, channel_side: Option<(u8, u8)>) -> String {
+        match channel_side {
+            Some((ch, side)) => {
+                format!("{base}.{}.{}", channel_name(ch), side_name(ch, side))
+            }
+            None => base.to_string(),
+        }
+    }
+
+    Some(match part {
+        PlotPart::Title => "plot.title".to_string(),
+        PlotPart::Subtitle => "plot.subtitle".to_string(),
+        PlotPart::Caption => "plot.caption".to_string(),
+        PlotPart::Background => "plot.background".to_string(),
+        PlotPart::PanelBackground => "panel.background".to_string(),
+        PlotPart::PanelOutline => "panel.border".to_string(),
+        PlotPart::GridMajor | PlotPart::GridMinor => {
+            let base = if part == PlotPart::GridMajor {
+                "panel.grid.major"
+            } else {
+                "panel.grid.minor"
+            };
+            match path.part_channel() {
+                Some(ch) => format!("{base}.{}", channel_name(ch)),
+                None => base.to_string(),
+            }
+        }
+        PlotPart::AxisLine
+        | PlotPart::AxisTick
+        | PlotPart::AxisMinorTick
+        | PlotPart::AxisTickLabel
+        | PlotPart::AxisTitle => {
+            let slot = match part {
+                PlotPart::AxisLine => "line",
+                PlotPart::AxisTick => "ticks",
+                PlotPart::AxisMinorTick => "ticks_minor",
+                PlotPart::AxisTickLabel => "text",
+                _ => "title",
+            };
+            if in_legend {
+                // Legends reuse `AxisTheme` for their tick component;
+                // `axis.title` is ignored there, so an axis title hit
+                // inside a legend is the legend's own title.
+                match part {
+                    PlotPart::AxisTitle => "legend.title".to_string(),
+                    _ => format!("legend.axis.{slot}"),
+                }
+            } else {
+                qualified(&format!("axis.{slot}"), channel_side)
+            }
+        }
+        PlotPart::StripBackground => qualified("strip.background", channel_side),
+        PlotPart::StripLabel => qualified("strip.text", channel_side),
+        PlotPart::LegendBackground => "legend.background".to_string(),
+        PlotPart::LegendTitle => "legend.title".to_string(),
+        PlotPart::LegendKeyFrame => "legend.key.frame".to_string(),
+        PlotPart::LegendKey => "legend.key".to_string(),
+        PlotPart::LegendLabel => "legend.axis.text".to_string(),
+        PlotPart::ColorbarBar => "legend.bar".to_string(),
+        // Table chrome — the table sub-theme addresses these.
+        PlotPart::TableTitle => "table.title".to_string(),
+        PlotPart::TableSubtitle => "table.subtitle".to_string(),
+        PlotPart::TableCaption => "table.caption".to_string(),
+        PlotPart::TableSpanner | PlotPart::TableColumnLabel => "table.heading".to_string(),
+        PlotPart::TableStubHead | PlotPart::TableStub => "table.stub".to_string(),
+        PlotPart::TableCell => "table.cell".to_string(),
+        PlotPart::TableRowGroup | PlotPart::TableSummary | PlotPart::TableGrandSummary => {
+            "table.cell".to_string()
+        }
+        PlotPart::TableFootnote => "table.footnote".to_string(),
+        PlotPart::TableRule => "table.rules".to_string(),
+        // Styled by data mappings, not the chrome theme.
+        PlotPart::Graticule => return None,
+    })
+}
+
 /// The part a free-text anatomical slot draws.
 ///
 /// Title, subtitle and caption are the same shape of thing at plot and
@@ -441,10 +553,132 @@ pub fn text_slot_part(slot: Slot) -> PlotPart {
 /// it into the coordinates the theme indexes by.
 pub fn theme_channel_side(slot: Slot) -> Option<(u8, u8)> {
     Some(match slot {
-        Slot::AxisBottom | Slot::AxisBottomTitle => (0, 0),
-        Slot::AxisTop | Slot::AxisTopTitle => (0, 1),
-        Slot::AxisLeft | Slot::AxisLeftTitle => (1, 0),
-        Slot::AxisRight | Slot::AxisRightTitle => (1, 1),
+        Slot::AxisBottom | Slot::AxisBottomTitle | Slot::StripBottom => (0, 0),
+        Slot::AxisTop | Slot::AxisTopTitle | Slot::StripTop => (0, 1),
+        Slot::AxisLeft | Slot::AxisLeftTitle | Slot::StripLeft => (1, 0),
+        Slot::AxisRight | Slot::AxisRightTitle | Slot::StripRight => (1, 1),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::{Point, Rect};
+    use crate::path::FillRule;
+    use crate::pick::{PickIndex, PickScope};
+    use crate::primitives;
+
+    /// Record one rect inside `scopes` and read the theme path a hit
+    /// on it maps to.
+    fn path_for(scopes: &[PickScope]) -> Option<String> {
+        let mut ix = PickIndex::new();
+        for scope in scopes {
+            ix.push_scope(scope);
+        }
+        ix.record_fill(
+            FillRule::NonZero,
+            crate::geometry::Affine::IDENTITY,
+            &primitives::rect(Rect::new(0.0, 0.0, 10.0, 10.0)),
+            crate::pick::PickId::Skip,
+        );
+        for _ in scopes {
+            ix.pop_scope();
+        }
+        let hits = ix.hits_at(Point::new(5.0, 5.0));
+        let hit = hits.first()?;
+        theme_path(&PlotPath::new(hit.path))
+    }
+
+    #[test]
+    fn axis_parts_address_by_channel_and_side() {
+        let scopes = [
+            region_scope(Slot::AxisBottom),
+            axis_scope(None, Some("x")),
+            part_scope(PlotPart::AxisTickLabel),
+        ];
+        assert_eq!(path_for(&scopes).as_deref(), Some("axis.text.x.bottom"));
+
+        let scopes = [
+            region_scope(Slot::AxisRightTitle),
+            axis_scope(None, Some("y")),
+            part_scope(PlotPart::AxisTitle),
+        ];
+        assert_eq!(path_for(&scopes).as_deref(), Some("axis.title.y.right"));
+
+        let scopes = [
+            region_scope(Slot::AxisLeft),
+            axis_scope(None, Some("y")),
+            part_scope(PlotPart::AxisMinorTick),
+        ];
+        assert_eq!(
+            path_for(&scopes).as_deref(),
+            Some("axis.ticks_minor.y.left")
+        );
+    }
+
+    #[test]
+    fn grid_lines_take_their_channel_from_the_part() {
+        let scopes = [
+            region_scope(Slot::Panel),
+            part_scope_for_channel(PlotPart::GridMajor, 1),
+        ];
+        assert_eq!(path_for(&scopes).as_deref(), Some("panel.grid.major.y"));
+
+        let scopes = [
+            region_scope(Slot::Panel),
+            part_scope_for_channel(PlotPart::GridMinor, 0),
+        ];
+        assert_eq!(path_for(&scopes).as_deref(), Some("panel.grid.minor.x"));
+    }
+
+    #[test]
+    fn chrome_parts_map_to_their_theme_slots() {
+        let cases: &[(Slot, PlotPart, &str)] = &[
+            (Slot::Title, PlotPart::Title, "plot.title"),
+            (Slot::Caption, PlotPart::Caption, "plot.caption"),
+            (Slot::Background, PlotPart::Background, "plot.background"),
+            (Slot::Panel, PlotPart::PanelBackground, "panel.background"),
+            (Slot::Panel, PlotPart::PanelOutline, "panel.border"),
+            (
+                Slot::StripTop,
+                PlotPart::StripBackground,
+                "strip.background.x.top",
+            ),
+            (Slot::StripLeft, PlotPart::StripLabel, "strip.text.y.left"),
+        ];
+        for &(slot, part, want) in cases {
+            let scopes = [region_scope(slot), part_scope(part)];
+            assert_eq!(path_for(&scopes).as_deref(), Some(want), "{part:?}");
+        }
+    }
+
+    #[test]
+    fn legend_parts_stay_inside_the_legend_tree() {
+        let cases: &[(PlotPart, &str)] = &[
+            (PlotPart::LegendBackground, "legend.background"),
+            (PlotPart::LegendTitle, "legend.title"),
+            (PlotPart::LegendKeyFrame, "legend.key.frame"),
+            (PlotPart::LegendKey, "legend.key"),
+            (PlotPart::LegendLabel, "legend.axis.text"),
+            (PlotPart::ColorbarBar, "legend.bar"),
+        ];
+        for &(part, want) in cases {
+            let scopes = [legend_scope(0, "fill"), part_scope(part)];
+            assert_eq!(path_for(&scopes).as_deref(), Some(want), "{part:?}");
+        }
+
+        // Axis chrome drawn inside a legend addresses the legend's own
+        // axis component, not the plot's axes.
+        let scopes = [legend_scope(0, "fill"), part_scope(PlotPart::AxisTick)];
+        assert_eq!(path_for(&scopes).as_deref(), Some("legend.axis.ticks"));
+        let scopes = [legend_scope(0, "fill"), part_scope(PlotPart::AxisTitle)];
+        assert_eq!(path_for(&scopes).as_deref(), Some("legend.title"));
+    }
+
+    #[test]
+    fn data_marks_have_no_theme_path() {
+        let scopes = [region_scope(Slot::Panel), geom_scope(GeomId::new(0))];
+        assert_eq!(path_for(&scopes), None);
+    }
 }

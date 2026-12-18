@@ -869,9 +869,7 @@ impl Plot {
     }
 
     /// Set or clear the placeholder stand-in for the title of the
-    /// cartesian axis on `side` — the ghost of what
-    /// [`Axis::set_title`](crate::plot::chrome::axis::Axis::set_title)
-    /// paints.
+    /// cartesian axis on `side` — [`Self::set_axis_title`]'s ghost.
     /// Flips the dirty flag when such an axis exists.
     pub fn set_axis_title_placeholder(&mut self, side: AxisSide, text: Option<String>) {
         if let Some(axis) = self.axes.iter_mut().find(|axis| {
@@ -1663,6 +1661,35 @@ impl Plot {
     /// Borrow the attached axes in insertion order.
     pub fn axes(&self) -> &[crate::plot::chrome::axis::Axis] {
         &self.axes
+    }
+
+    /// The title of the cartesian axis placed on `side`, if the plot has
+    /// one.
+    pub fn axis_title_at(&self, side: AxisSide) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|axis| {
+                matches!(
+                    axis.placement(),
+                    crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+                )
+            })
+            .and_then(|axis| axis.title_ref())
+    }
+
+    /// Set or clear the title of the cartesian axis placed on `side`.
+    /// Flips the plot's dirty flag when such an axis exists; a side with
+    /// no cartesian axis is a no-op.
+    pub fn set_axis_title(&mut self, side: AxisSide, text: Option<String>) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| {
+            matches!(
+                axis.placement(),
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+            )
+        }) {
+            axis.set_title(text);
+            self.dirty = true;
+        }
     }
 
     /// Remove all attached axes.

@@ -352,6 +352,8 @@ pub(crate) fn shape_run(
             }
             let run = InlineRun {
                 range: 0..text.len(),
+                // A marker is generated text — it has no source.
+                source: 0..0,
                 style: anc.style.for_inline(),
             };
             let mut m_layout = shape_block_layout(
@@ -490,6 +492,9 @@ pub(crate) fn shape_run(
         current_height_px: RefCell::new(total_height),
         min_width_px: min_width,
         group: crate::scene::TextGroup::next(),
+        // Filled in by `RichTextRun::build` once the source-mapped
+        // runs are at hand; shape itself doesn't need them.
+        edit: super::edit::EditMap::empty(),
     }
 }
 // ─── Per-block shaping ──────────────────────────────────────────────────────
@@ -514,7 +519,7 @@ pub(crate) fn shape_block_layout(
         push_base_defaults(&mut builder, base_style, base_brush, dpi);
         let mut family_pool: Vec<String> = Vec::new();
         let base_resolved = ResolvedStyle::from_base(base_style);
-        for InlineRun { range, style } in inlines {
+        for InlineRun { range, style, .. } in inlines {
             // A span's own background is the innermost thing behind
             // its glyphs; without one, the block's backdrop is.
             let span_backdrop = style
@@ -551,7 +556,7 @@ pub(crate) fn shape_block_layout(
         // to sit around the span's glyphs instead of overlapping them.
         // IDs encode (inline_index * 2) + edge: 0 = left, 1 = right —
         // used at draw time to bracket the span's line-fragment rect.
-        for (i, InlineRun { range, style }) in inlines.iter().enumerate() {
+        for (i, InlineRun { range, style, .. }) in inlines.iter().enumerate() {
             let [_, right_pt, _, left_pt] = style.padding_pt;
             if left_pt <= 0.0 && right_pt <= 0.0 {
                 continue;
@@ -824,8 +829,15 @@ pub(crate) fn slice_block(
         if start >= end {
             continue;
         }
+        // The source slice tracks the kept portion: trimming text off
+        // either end trims the source by the same count. Approximate
+        // when a trimmed edge held a markdown sigil — documented on
+        // the field.
+        let src_start = r.source.start + start.saturating_sub(r.range.start);
+        let src_end = r.source.end.saturating_sub(r.range.end.saturating_sub(end));
         out_inlines.push(InlineRun {
             range: (start - s)..(end - s),
+            source: src_start..src_end.max(src_start),
             style: r.style.clone(),
         });
     }

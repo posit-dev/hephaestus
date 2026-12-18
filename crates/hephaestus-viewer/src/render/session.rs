@@ -1,0 +1,1925 @@
+//! In-render label editing session.
+//!
+//! One session edits one label slot: it owns a working copy of the
+//! slot's markdown source and a selection (as source byte offsets, so
+//! the selection survives the re-parse every edit triggers), and after
+//! each frame it re-acquires the very [`RichTextRun`] the composition
+//! drew for the slot — retained by the pick scene via
+//! `SceneBuilder::record_rich_label` — so cursor hit-testing and
+//! geometry run against what is on screen, not a replica.
+//!
+//! Mutations are string surgery on the source. The session never
+//! renders a preview: the caller writes each edit through to the
+//! document's labels (the same path the sidebar uses), so the next
+//! frame *is* the preview. Cursor and selection painting happens at
+//! draw time from [`LabelSession::selection_rects_device`] and
+//! [`LabelSession::cursor_rect_device`].
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use hephaestus::geometry::{Affine, Rect};
+use hephaestus::text::rich::{EditMove, InlineStyleFlags, RichTextPos, RichTextRun};
+
+/// Inline formatting a toolbar button applies. The sigils are the
+/// marquee-flavoured markdown the parser recognises.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatKind {
+    Bold,
+    Italic,
+    Underline,
+    Strikethrough,
+    Code,
+    Superscript,
+    Subscript,
+    /// Text colour, as `#RGB` or `#RRGGBB` — a `{#… body}` span.
+    Color(String),
+    /// Text size in points — a `{.… body}` span.
+    Size(f32),
+    /// Remove the colour span at the selection/caret — the
+    /// colour equivalent of toggling underline off.
+    ClearColor,
+    /// Heading of level 1–6.
+    Heading(u8),
+    /// Fenced code block.
+    CodeBlock,
+    /// Horizontal rule (`---`).
+    HorizontalRule,
+    /// Bullet (`-`) list items.
+    BulletList,
+    /// Numbered (`1.`) list items.
+    OrderedList,
+    /// Block quote.
+    Quote,
+}
+
+impl FormatKind {
+    /// The class-span head token this kind wears in the source —
+    /// `.strong`, `#c0392b`. `None` for block kinds and `ClearColor`.
+    fn head(&self) -> Option<String> {
+        match self {
+            FormatKind::Bold => Some(".strong".to_string()),
+            FormatKind::Italic => Some(".em".to_string()),
+            FormatKind::Underline => Some(".underline".to_string()),
+            FormatKind::Strikethrough => Some(".del".to_string()),
+            FormatKind::Code => Some(".code".to_string()),
+            FormatKind::Superscript => Some(".sup".to_string()),
+            FormatKind::Subscript => Some(".sub".to_string()),
+            FormatKind::Color(hex) => Some(hex.clone()),
+            // Display prints 17.0 as "17", matching the `.17` shortcut.
+            FormatKind::Size(v) if *v > 0.0 => Some(format!(".{v}")),
+            _ => None,
+        }
+    }
+}
+
+/// A mouse selection gesture's granularity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectMode {
+    /// Caret from a point (mouse down, drag).
+    Char,
+    /// Whole word (double-click).
+    Word,
+    /// Whole line (triple-click).
+    Line,
+}
+
+/// Cursor movement as the frontend reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MoveKind {
+    Left,
+    Right,
+    WordLeft,
+    WordRight,
+    Up,
+    Down,
+    LineStart,
+    LineEnd,
+    DocumentStart,
+    DocumentEnd,
+}
+
+impl From<MoveKind> for EditMove {
+    fn from(k: MoveKind) -> Self {
+        match k {
+            MoveKind::Left => EditMove::Left,
+            MoveKind::Right => EditMove::Right,
+            MoveKind::WordLeft => EditMove::WordLeft,
+            MoveKind::WordRight => EditMove::WordRight,
+            MoveKind::Up => EditMove::Up,
+            MoveKind::Down => EditMove::Down,
+            MoveKind::LineStart => EditMove::LineStart,
+            MoveKind::LineEnd => EditMove::LineEnd,
+            MoveKind::DocumentStart => EditMove::DocumentStart,
+            MoveKind::DocumentEnd => EditMove::DocumentEnd,
+        }
+    }
+}
+
+/// What the frontend needs after every op: the working text, the caret
+/// rect (CSS px, for the hidden input and its IME popup), and the
+/// style at the caret (for toolbar toggles).
+#[derive(serde::Serialize)]
+pub struct SessionState {
+    pub text: String,
+    /// `[x, y, w, h]` caret rect in CSS px, `None` between frames.
+    pub cursor: Option<[f64; 4]>,
+    /// Collapsed selection = caret.
+    pub has_selection: bool,
+    pub style: InlineStyleFlags,
+}
+
+/// One editing operation, as the frontend reports it.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LabelOp {
+    /// Insert text at the selection (typing, paste, IME commit).
+    InsertText {
+        /// The text to insert.
+        text: String,
+    },
+    /// Backspace.
+    DeleteBackward,
+    /// Delete-forward.
+    DeleteForward,
+    /// Move the caret; `extend` grows the selection.
+    Move {
+        /// Direction/granularity.
+        dir: MoveKind,
+        /// Grow the selection rather than collapse-and-move.
+        #[serde(default)]
+        extend: bool,
+    },
+    /// Mouse selection at a CSS-px point over the canvas.
+    Select {
+        /// CSS px over the canvas.
+        x: f64,
+        /// CSS px over the canvas.
+        y: f64,
+        /// Granularity: char (click/drag), word, line.
+        mode: SelectMode,
+        /// Extend an existing selection (shift-click, drag).
+        #[serde(default)]
+        extend: bool,
+    },
+    /// Enter: paragraph break, continuing a list/quote prefix.
+    InsertParagraph,
+    /// Toggle inline formatting on the selection.
+    Format {
+        /// Which format.
+        format: FormatKind,
+    },
+    /// IME composition update; commit arrives as `InsertText`.
+    Preedit {
+        /// The marked string; empty ends the composition.
+        text: String,
+    },
+    /// Replace the working source wholesale — undo/redo resyncs the
+    /// session with the restored document text. `original` is kept:
+    /// cancel still rolls back to what the session opened with.
+    SetText {
+        /// The restored text.
+        text: String,
+    },
+}
+
+/// One open editing session.
+pub struct LabelSession {
+    /// Owning scope: `None` for the document, `Some` for a patch id.
+    pub scope: Option<String>,
+    /// The Labels-JSON path being edited — `["title"]`,
+    /// `["axis","left"]`, `["legends",2,"title"]`.
+    pub field: Vec<serde_json::Value>,
+    /// Working markdown source.
+    source: String,
+    /// Selection anchor and focus, source byte offsets.
+    anchor: usize,
+    focus: usize,
+    /// The drawn layout + placement, refreshed after every frame.
+    run: Option<Rc<RichTextRun>>,
+    to_device: Affine,
+    /// Device px per CSS px of the frame the run came from.
+    device_per_css: f64,
+    /// IME preedit string, drawn but not yet committed to the source.
+    preedit: String,
+    /// Inline formats toggled at a collapsed caret, applied to the
+    /// next inserted text. Keeps markup out of the source until there
+    /// is text for it to format.
+    pending: Vec<FormatKind>,
+    /// The source as the session found it — what cancel restores.
+    original: String,
+    /// Last keystroke/click — the caret blink restarts from here.
+    activity: std::time::Instant,
+}
+
+impl LabelSession {
+    pub fn new(scope: Option<String>, field: Vec<serde_json::Value>, source: String) -> Self {
+        let end = source.len();
+        let original = source.clone();
+        LabelSession {
+            scope,
+            field,
+            source,
+            // Select-all on open: the common gesture after clicking a
+            // label is to retype or restyle it wholesale.
+            anchor: 0,
+            focus: end,
+            run: None,
+            to_device: Affine::IDENTITY,
+            device_per_css: 1.0,
+            preedit: String::new(),
+            pending: Vec::new(),
+            original: original.clone(),
+            activity: std::time::Instant::now(),
+        }
+    }
+
+    /// The working text — what the document's label should carry.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// The source as the session found it — what cancel restores.
+    pub fn original(&self) -> &str {
+        &self.original
+    }
+
+    /// Restore the original text (cancel).
+    pub fn revert(&mut self) {
+        self.source = self.original.clone();
+        self.preedit.clear();
+        self.pending.clear();
+        self.collapse_to(self.source.len());
+    }
+
+    /// Apply one operation.
+    pub fn apply(&mut self, op: LabelOp) {
+        self.activity = std::time::Instant::now();
+        match op {
+            LabelOp::InsertText { text } => {
+                self.preedit.clear();
+                self.insert_text(&text);
+            }
+            LabelOp::DeleteBackward => self.delete_backward(),
+            LabelOp::DeleteForward => self.delete_forward(),
+            LabelOp::Move { dir, extend } => self.move_cursor(dir, extend),
+            LabelOp::Select { x, y, mode, extend } => self.select_from_point(x, y, mode, extend),
+            LabelOp::InsertParagraph => self.insert_paragraph(),
+            LabelOp::Format { format } => self.format(format),
+            LabelOp::Preedit { text } => self.set_preedit(&text),
+            LabelOp::SetText { text } => {
+                self.source = text;
+                self.preedit.clear();
+                self.pending.clear();
+                self.collapse_to(self.source.len());
+            }
+        }
+    }
+
+    /// Re-acquire the drawn layout after a frame. Returns false when
+    /// the slot vanished from the frame (the edit removed it, a reload
+    /// reshaped the document) — the caller ends the session then.
+    pub fn refresh(&mut self, run: Rc<RichTextRun>, to_device: Affine, device_per_css: f64) {
+        self.run = Some(run);
+        self.to_device = to_device;
+        self.device_per_css = device_per_css;
+        self.anchor = self.anchor.min(self.source.len());
+        self.focus = self.focus.min(self.source.len());
+    }
+
+    /// True once a frame has supplied the drawn layout.
+    pub fn has_layout(&self) -> bool {
+        self.run.is_some()
+    }
+
+    /// The run, when a frame has supplied it.
+    pub fn run(&self) -> Option<&Rc<RichTextRun>> {
+        self.run.as_ref()
+    }
+
+    /// Device-px transform of the retained run.
+    pub fn to_device(&self) -> Affine {
+        self.to_device
+    }
+
+    /// Device px per CSS px — for the caret rect the frontend reads.
+    pub fn device_per_css(&self) -> f64 {
+        self.device_per_css
+    }
+
+    fn selection_range(&self) -> Range<usize> {
+        self.anchor.min(self.focus)..self.anchor.max(self.focus)
+    }
+
+    fn collapse_to(&mut self, offset: usize) {
+        self.anchor = offset;
+        self.focus = offset;
+    }
+
+    fn focus_pos(&self) -> RichTextPos {
+        match &self.run {
+            Some(run) => run.edit_pos_at_source(self.focus),
+            None => RichTextPos {
+                block: 0,
+                offset: 0,
+            },
+        }
+    }
+
+    // ── Editing ops ────────────────────────────────────────────────────
+
+    /// Insert text at the selection (replacing it). Pending formats
+    /// wrap the text in their sigils; the caret lands inside the
+    /// closing sigils so typing continues formatted.
+    pub fn insert_text(&mut self, text: &str) {
+        let range = self.selection_range();
+        if !self.pending.is_empty() && !text.is_empty() {
+            let (open, close) = pending_wrappers(&self.pending);
+            let wrapped = format!("{open}{text}{close}");
+            self.source.replace_range(range.clone(), &wrapped);
+            self.collapse_to(range.start + open.len() + text.len());
+            self.pending.clear();
+            return;
+        }
+        self.source.replace_range(range.clone(), text);
+        self.collapse_to(range.start + text.len());
+    }
+
+    /// Backspace: the selection, else the previous *visible* char.
+    /// A caret just past a closing sigil deletes the last char inside
+    /// the span, keeping the formatting; an emptied span's sigil pair
+    /// collapses in one stroke. Sigils are never deleted directly.
+    ///
+    /// Char (not grapheme) granularity: deleting into a multi-char
+    /// cluster splits it. Acceptable for label text; grapheme-aware
+    /// deletion wants a segmentation table the workspace doesn't
+    /// carry yet.
+    pub fn delete_backward(&mut self) {
+        let range = self.selection_range();
+        if range.is_empty() {
+            if range.start == 0 {
+                return;
+            }
+            self.pending.clear();
+            if self.remove_empty_span_at(range.start) {
+                return;
+            }
+            if let Some(content_end) = closing_span_before(&self.source, range.start) {
+                let mut start = content_end - 1;
+                while !self.source.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.source.replace_range(start..content_end, "");
+                self.collapse_to(start);
+                return;
+            }
+            if let Some(content_end) = closing_sigil_before(&self.source, range.start) {
+                // Delete the last char of the span's content, not the
+                // sigil itself.
+                let mut start = content_end - 1;
+                while !self.source.is_char_boundary(start) {
+                    start -= 1;
+                }
+                self.source.replace_range(start..content_end, "");
+                self.collapse_to(start);
+                return;
+            }
+            let mut start = range.start - 1;
+            while !self.source.is_char_boundary(start) {
+                start -= 1;
+            }
+            self.source.replace_range(start..range.start, "");
+            self.collapse_to(start);
+        } else {
+            self.pending.clear();
+            self.source.replace_range(range.clone(), "");
+            self.collapse_to(range.start);
+        }
+    }
+
+    /// Delete-forward: the selection, else the next *visible* char.
+    /// A caret just before an opening sigil deletes the first char
+    /// inside the span, keeping the formatting.
+    pub fn delete_forward(&mut self) {
+        let range = self.selection_range();
+        if range.is_empty() {
+            if range.end == self.source.len() {
+                return;
+            }
+            self.pending.clear();
+            if self.remove_empty_span_at(range.start) {
+                return;
+            }
+            if let Some(content_start) = opening_span_after(&self.source, range.start) {
+                let mut end = content_start + 1;
+                while !self.source.is_char_boundary(end) {
+                    end += 1;
+                }
+                self.source.replace_range(content_start..end, "");
+                self.collapse_to(range.start);
+                return;
+            }
+            if let Some(content_start) = opening_sigil_after(&self.source, range.start) {
+                // Delete the first char of the span's content, not the
+                // sigil itself.
+                let mut end = content_start + 1;
+                while !self.source.is_char_boundary(end) {
+                    end += 1;
+                }
+                self.source.replace_range(content_start..end, "");
+                self.collapse_to(range.start);
+                return;
+            }
+            let mut end = range.end + 1;
+            while !self.source.is_char_boundary(end) {
+                end += 1;
+            }
+            self.source.replace_range(range.start..end, "");
+            self.collapse_to(range.start);
+        } else {
+            self.pending.clear();
+            self.source.replace_range(range.clone(), "");
+            self.collapse_to(range.start);
+        }
+    }
+
+    /// When the caret sits in an emptied span — between the sigils of
+    /// `**|`, or at the body of a `{.em |}` class span — drop it
+    /// whole. Returns true when it did.
+    fn remove_empty_span_at(&mut self, caret: usize) -> bool {
+        // Class span with an empty body, caret where the body was.
+        let emptied = spans_in(&self.source)
+            .into_iter()
+            .any(|(open, body, close)| body == close && close == caret && open < caret);
+        if emptied {
+            let (open, ..) = spans_in(&self.source)
+                .into_iter()
+                .find(|(open, body, close)| body == close && *close == caret && *open < caret)
+                .expect("checked above");
+            let close = caret;
+            self.source.replace_range(open..close + 1, "");
+            self.collapse_to(open);
+            return true;
+        }
+        for s in SIGILS {
+            let n = s.len();
+            // The whole source is one empty span; clear it.
+            if self.source == s.repeat(2) {
+                self.source.clear();
+                self.collapse_to(0);
+                return true;
+            }
+            if caret >= n
+                && self.source[..caret].ends_with(s)
+                && self.source[caret..].starts_with(s)
+            {
+                self.source.replace_range(caret..caret + n, "");
+                self.source.replace_range(caret - n..caret, "");
+                self.collapse_to(caret - n);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Move the caret; `extend` grows the selection instead.
+    pub fn move_cursor(&mut self, kind: MoveKind, extend: bool) {
+        self.pending.clear();
+        let Some(run) = self.run.clone() else { return };
+        let pos = run.edit_move(self.focus_pos(), kind.into());
+        // The moved position maps back through the *current* run's
+        // source map; valid because movement doesn't change the text.
+        let offset = run.edit_source_range(pos, pos).start.min(self.source.len());
+        self.focus = offset;
+        if !extend {
+            self.anchor = offset;
+        }
+    }
+
+    /// Mouse down / drag in the label: caret or word/line selection
+    /// from a CSS-px point over the canvas.
+    pub fn select_from_point(&mut self, x_css: f64, y_css: f64, mode: SelectMode, extend: bool) {
+        self.pending.clear();
+        let Some(run) = self.run.clone() else { return };
+        let x = x_css * self.device_per_css;
+        let y = y_css * self.device_per_css;
+        let inv = self.to_device.inverse();
+        let local = inv * hephaestus::geometry::Point::new(x, y);
+        let Some(pos) = run.edit_pos_from_point(local.x as f32, local.y as f32) else {
+            return;
+        };
+        if mode != SelectMode::Char {
+            let (a, b) = match mode {
+                SelectMode::Word => run.edit_word_range(pos),
+                SelectMode::Line => run.edit_line_range(pos),
+                SelectMode::Char => unreachable!(),
+            }
+            .unwrap_or((pos, pos));
+            let a = self.source_offset_at(&run, a);
+            let b = self.source_offset_at(&run, b);
+            if extend {
+                self.focus = b;
+            } else {
+                self.anchor = a;
+                self.focus = b;
+            }
+            return;
+        }
+        let off = self.source_offset_at(&run, pos);
+        if extend {
+            self.focus = off;
+        } else {
+            self.collapse_to(off);
+        }
+    }
+
+    fn source_offset_at(&self, run: &RichTextRun, pos: RichTextPos) -> usize {
+        run.edit_source_range(pos, pos).start.min(self.source.len())
+    }
+
+    /// Toggle formatting on the selection. Inline kinds are class
+    /// spans (`{.em …}`, `{#c0392b …}`): selections wrap or unwrap;
+    /// at a collapsed caret the format toggles the state for *future*
+    /// text — pending when nothing is typed yet, exiting or splitting
+    /// the enclosing span otherwise, never stripping typed text.
+    /// Block kinds rewrite the prefixes of the lines the selection
+    /// touches.
+    pub fn format(&mut self, kind: FormatKind) {
+        if matches!(kind, FormatKind::ClearColor) {
+            self.clear_color();
+        } else if span_wrapper(&kind).is_some() {
+            self.format_span(kind);
+        } else {
+            self.pending.clear();
+            self.format_block(kind);
+        }
+        self.activity = std::time::Instant::now();
+    }
+
+    /// Remove the colour span overlapping the selection or enclosing
+    /// the caret — head and closer go, the content stays. A pending
+    /// colour simply drops.
+    fn clear_color(&mut self) {
+        if let Some(i) = self
+            .pending
+            .iter()
+            .position(|k| matches!(k, FormatKind::Color(_)))
+        {
+            self.pending.remove(i);
+            return;
+        }
+        let range = self.selection_range();
+        if let Some((open, body, close)) = self.color_span_at(&range) {
+            self.strip_span(open, body, close);
+        }
+    }
+
+    /// The innermost colour span overlapping `range` — or enclosing
+    /// it when the range is a caret — as `(open, body, close)` source
+    /// offsets.
+    fn color_span_at(&self, range: &Range<usize>) -> Option<(usize, usize, usize)> {
+        let caret_only = range.is_empty();
+        spans_in(&self.source)
+            .into_iter()
+            .filter(|&(open, body, close)| {
+                is_color_head(span_head_token(&self.source, open, body))
+                    && if caret_only {
+                        open < range.start && range.start <= close
+                    } else {
+                        open < range.end && close >= range.start
+                    }
+            })
+            .max_by_key(|&(open, ..)| open)
+    }
+
+    /// Remove a span's head and closer, keeping its content, and
+    /// shift the selection past the removed bytes.
+    fn strip_span(&mut self, open: usize, body: usize, close: usize) {
+        let head = body - open;
+        self.source.replace_range(close..close + 1, "");
+        self.source.replace_range(open..body, "");
+        let shift = |off: usize| {
+            off - usize::from(off > close) - if off > open { head.min(off - open) } else { 0 }
+        };
+        self.anchor = shift(self.anchor);
+        self.focus = shift(self.focus);
+    }
+
+    /// Rewrite a span's head in place (recolouring), keeping its
+    /// content and closer, and shift the selection by the length
+    /// change.
+    fn rehead_span(&mut self, open: usize, body: usize, new_head: &str) {
+        let delta = new_head.len() as isize - (body - open) as isize;
+        self.source.replace_range(open..body, new_head);
+        let shift = |off: usize| {
+            if off > open {
+                (off as isize + delta).max((open + new_head.len()) as isize) as usize
+            } else {
+                off
+            }
+        };
+        self.anchor = shift(self.anchor);
+        self.focus = shift(self.focus);
+    }
+
+    /// Span formats (`{.em …}`, `{#c0392b …}`, `{.17 …}`).
+    ///
+    /// Over a selection: wrap, or unwrap when the selection already
+    /// wears the span (span heads and closers are invisible on screen,
+    /// so each side of the selection is grown independently to catch a
+    /// hugging head/closer). Colour is a toggle: an identical colour
+    /// strips the overlapping span, a different one rewrites its head.
+    ///
+    /// At a collapsed caret the toggle changes the state for *future*
+    /// text only: with nothing typed yet it pends (a second colour or
+    /// size replaces the pending value); inside an enclosing span it
+    /// steps out — past the closer at the span's end, before the
+    /// opener at its start, splitting the span around the caret in
+    /// between — leaving typed text formatted. Just past a same-kind
+    /// closer, toggling back on re-enters the span instead of opening
+    /// a new sibling.
+    fn format_span(&mut self, kind: FormatKind) {
+        let Some((wrap_open, wrap_close)) = span_wrapper(&kind) else {
+            return;
+        };
+        let range = self.selection_range();
+        if range.is_empty() {
+            match self
+                .pending
+                .iter()
+                .position(|k| k == &kind || same_family(k, &kind))
+            {
+                Some(i) if self.pending[i] == kind => {
+                    self.pending.remove(i);
+                    return;
+                }
+                Some(i) => {
+                    self.pending[i] = kind;
+                    return;
+                }
+                None => {}
+            }
+            let caret = range.start;
+            if let Some((open, body, close)) = self.enclosing_span(&kind, caret) {
+                // A colour/size toggle carrying a *different* value
+                // also pends the new value, so typed text recolours
+                // from the caret on.
+                if !same_value(&kind, span_head_token(&self.source, open, body)) {
+                    self.pending.push(kind.clone());
+                }
+                if caret == close {
+                    self.collapse_to(close + 1);
+                } else if caret == body {
+                    self.collapse_to(open);
+                } else {
+                    let head = self.source[open..body].to_string();
+                    self.source.insert_str(caret, &head);
+                    self.source.insert(caret, '}');
+                    self.collapse_to(caret + 1);
+                }
+                return;
+            }
+            // Just past a same-kind closer, toggling back on re-enters
+            // the span — the caret steps inside the closer so typing
+            // continues formatted — rather than pending a new sibling.
+            let just_closed = (caret > 0)
+                .then(|| {
+                    spans_in(&self.source)
+                        .into_iter()
+                        .find(|&(open, body, close)| {
+                            close == caret - 1
+                                && head_matches(&kind, span_head_token(&self.source, open, body))
+                        })
+                })
+                .flatten();
+            if let Some((.., close)) = just_closed {
+                self.collapse_to(close);
+            } else {
+                self.pending.push(kind);
+            }
+            return;
+        }
+        if let FormatKind::Color(_) = &kind {
+            if let Some((open, body, close)) = self.color_span_at(&range) {
+                let current = span_head_token(&self.source, open, body).to_string();
+                let requested = wrap_open[1..].trim_end().to_string();
+                if current.eq_ignore_ascii_case(&requested) {
+                    self.strip_span(open, body, close);
+                } else {
+                    self.rehead_span(open, body, &wrap_open);
+                }
+                return;
+            }
+        }
+        // Wrap — or unwrap when the selection already wears the span,
+        // growing each side independently to catch an invisible
+        // hugging head or closer.
+        let (n, c) = (wrap_open.len(), wrap_close.len());
+        let mut start = range.start;
+        let mut end = range.end;
+        if start >= n && self.source[..start].ends_with(&wrap_open) {
+            start -= n;
+        }
+        if self.source[end..].starts_with(wrap_close) {
+            end += c;
+        }
+        let inner = &self.source[start..end];
+        if inner.len() >= n + c && inner.starts_with(&wrap_open) && inner.ends_with(wrap_close) {
+            self.source.replace_range(end - c..end, "");
+            self.source.replace_range(start..start + n, "");
+            self.anchor = start;
+            self.focus = end - n - c;
+            return;
+        }
+        self.source.insert_str(range.end, wrap_close);
+        self.source.insert_str(range.start, &wrap_open);
+        self.anchor = range.start;
+        self.focus = range.end + n + c;
+    }
+
+    /// The innermost span of `kind`'s family enclosing `caret`
+    /// (caret before the closer counts as inside), as `(open, body,
+    /// close)` source offsets.
+    fn enclosing_span(&self, kind: &FormatKind, caret: usize) -> Option<(usize, usize, usize)> {
+        spans_in(&self.source)
+            .into_iter()
+            .filter(|&(open, body, close)| {
+                head_matches(kind, span_head_token(&self.source, open, body))
+                    && open < caret
+                    && caret <= close
+            })
+            .max_by_key(|&(open, ..)| open)
+    }
+
+    /// Block formatting: rewrite the prefix of every line the
+    /// selection touches. Headings and list/quote markers toggle: a
+    /// line already wearing the kind's prefix loses it.
+    fn format_block(&mut self, kind: FormatKind) {
+        let range = self.selection_range();
+        let line_start = self.source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = self.source[range.end..]
+            .find('\n')
+            .map_or(self.source.len(), |i| range.end + i);
+        match &kind {
+            FormatKind::CodeBlock => {
+                let region = &self.source[line_start..line_end];
+                // Fenced already — toggle off by keeping the body.
+                let replacement = match region
+                    .strip_prefix("```\n")
+                    .and_then(|r| r.strip_suffix("\n```"))
+                {
+                    Some(body) => body.to_string(),
+                    None => format!("```\n{region}\n```"),
+                };
+                self.source
+                    .replace_range(line_start..line_end, &replacement);
+                self.anchor = line_start;
+                self.focus = line_start + replacement.len();
+                return;
+            }
+            FormatKind::HorizontalRule => {
+                // Insert the rule at the caret (replacing any
+                // selection), keeping the surrounding text and
+                // enforcing a blank line on each side — a `---` glued
+                // to a text line parses as a setext heading, and a
+                // rule at the document's end needs a paragraph after
+                // it or there is nowhere to continue typing.
+                let before = &self.source[..range.start];
+                let mut replacement = String::new();
+                if !before.is_empty() {
+                    if before.ends_with("\n\n") {
+                        // Already separated.
+                    } else if before.ends_with('\n') {
+                        replacement.push('\n');
+                    } else {
+                        replacement.push_str("\n\n");
+                    }
+                }
+                replacement.push_str("---");
+                let after = &self.source[range.end..];
+                // Mid-line or at the document's end a fresh paragraph
+                // follows the rule; an existing newline run only needs
+                // topping up to a blank line.
+                let post = if after.starts_with("\n\n") {
+                    ""
+                } else if after.starts_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let caret = range.start + replacement.len() + post.len();
+                replacement.push_str(post);
+                self.source.replace_range(range.clone(), &replacement);
+                self.collapse_to(caret);
+                return;
+            }
+            _ => {}
+        }
+        let lines: Vec<&str> = self.source[line_start..line_end].split('\n').collect();
+        let mut out: Vec<String> = Vec::with_capacity(lines.len());
+        let mut ordinal = 1u64;
+        for line in &lines {
+            out.push(match &kind {
+                FormatKind::Heading(level) => {
+                    let stripped = strip_heading(line);
+                    if line.len() != stripped.len()
+                        && line.trim_start_matches('#').trim_start_matches(' ').len()
+                            == stripped.len()
+                        && line.starts_with(&"#".repeat(*level as usize))
+                    {
+                        // Same level again — toggle off.
+                        stripped.to_string()
+                    } else {
+                        format!("{} {stripped}", "#".repeat(*level as usize))
+                    }
+                }
+                FormatKind::BulletList => {
+                    if let Some(rest) = line.strip_prefix("- ") {
+                        rest.to_string()
+                    } else {
+                        format!("- {}", strip_list_marker(line))
+                    }
+                }
+                FormatKind::OrderedList => {
+                    let body = strip_list_marker(line);
+                    if body.len() != line.len() && !line.starts_with("- ") {
+                        // Already ordered — toggle off.
+                        body.to_string()
+                    } else {
+                        let n = ordinal;
+                        ordinal += 1;
+                        format!("{n}. {body}")
+                    }
+                }
+                FormatKind::Quote => {
+                    if let Some(rest) = line.strip_prefix("> ") {
+                        rest.to_string()
+                    } else {
+                        format!("> {line}")
+                    }
+                }
+                _ => line.to_string(),
+            });
+        }
+        let replacement = out.join("\n");
+        self.source
+            .replace_range(line_start..line_end, &replacement);
+        self.anchor = line_start;
+        self.focus = line_start + replacement.len();
+    }
+
+    /// Enter: paragraph break, continuing a list/quote prefix — or, on
+    /// an empty item, dropping the marker instead of opening another.
+    pub fn insert_paragraph(&mut self) {
+        // A paragraph break never carries pending inline formatting.
+        self.pending.clear();
+        let range = self.selection_range();
+        if !range.is_empty() {
+            self.insert_text("\n\n");
+            return;
+        }
+        let line_start = self.source[..range.start].rfind('\n').map_or(0, |i| i + 1);
+        let before = &self.source[line_start..range.start];
+        let prefix = continuation_prefix(before);
+        if !prefix.is_empty() && before == prefix {
+            // An empty item (just the marker): Enter outdents to a
+            // plain paragraph.
+            self.source.replace_range(line_start..range.start, "");
+            self.collapse_to(line_start);
+            self.activity = std::time::Instant::now();
+            return;
+        }
+        if prefix.is_empty() {
+            self.insert_text("\n\n");
+        } else {
+            self.insert_text(&format!("\n{prefix}"));
+        }
+        self.activity = std::time::Instant::now();
+    }
+
+    // ── IME preedit ────────────────────────────────────────────────────
+
+    /// Set the in-progress composition string (drawn underlined; not
+    /// part of the source until committed).
+    pub fn set_preedit(&mut self, text: &str) {
+        self.preedit = text.to_string();
+    }
+
+    /// The active preedit string, if any.
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    // ── Geometry for painting and for the frontend ─────────────────────
+
+    /// Selection rectangles in device px, for painting into the scene.
+    pub fn selection_rects_device(&self) -> Vec<Rect> {
+        let Some(run) = &self.run else {
+            return Vec::new();
+        };
+        let range = self.selection_range();
+        if range.is_empty() {
+            return Vec::new();
+        }
+        let a = run.edit_pos_at_source(range.start);
+        let b = run.edit_pos_at_source(range.end);
+        run.edit_selection_rects(a, b)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|r| rect_to_device(self.to_device, r))
+            .collect()
+    }
+
+    /// Whether the caret is in the visible phase of its blink. Restarts
+    /// on every operation; ~530 ms on / off, matching the platform.
+    pub fn cursor_visible(&self) -> bool {
+        let ms = self.activity.elapsed().as_millis();
+        ms < 530 || (ms % 1060) < 530
+    }
+
+    /// Caret rectangle in device px, for painting. `width_px` device.
+    pub fn cursor_rect_device(&self, width_px: f32) -> Option<Rect> {
+        let run = self.run.as_ref()?;
+        let rect = run.edit_cursor_rect_at_source(self.focus, width_px)?;
+        Some(rect_to_device(self.to_device, rect))
+    }
+
+    /// Caret rectangle in CSS px — what the frontend positions its
+    /// hidden input and IME popup by.
+    pub fn cursor_rect_css(&self) -> Option<[f64; 4]> {
+        let r = self.cursor_rect_device(1.0)?;
+        let s = self.device_per_css;
+        Some([r.x0 / s, r.y0 / s, (r.x1 - r.x0) / s, (r.y1 - r.y0) / s])
+    }
+
+    /// Snapshot for the frontend after an op.
+    pub fn state(&self) -> SessionState {
+        // The toolbar style is read from the *source*, not the drawn
+        // layout: a caret is inside a format exactly when its offset
+        // sits inside that span, which stays unambiguous at span
+        // boundaries where glyph positions coincide. Theme-driven
+        // styling (a heading's weight) doesn't light the toggles —
+        // they reflect the markup the toggles control.
+        let caret = self.focus;
+        let inside = |kind: &FormatKind| self.enclosing_span(kind, caret).is_some();
+        let mut style = InlineStyleFlags {
+            bold: inside(&FormatKind::Bold),
+            italic: inside(&FormatKind::Italic),
+            underline: inside(&FormatKind::Underline),
+            strikethrough: inside(&FormatKind::Strikethrough),
+            superscript: inside(&FormatKind::Superscript),
+            subscript: inside(&FormatKind::Subscript),
+            color: inside(&FormatKind::Color(String::new())),
+        };
+        // Pending formats read as active so the toolbar lights up
+        // before the first formatted keystroke lands.
+        for kind in &self.pending {
+            match kind {
+                FormatKind::Bold => style.bold = true,
+                FormatKind::Italic => style.italic = true,
+                FormatKind::Underline => style.underline = true,
+                FormatKind::Strikethrough => style.strikethrough = true,
+                FormatKind::Superscript => style.superscript = true,
+                FormatKind::Subscript => style.subscript = true,
+                FormatKind::Color(_) => style.color = true,
+                _ => {}
+            }
+        }
+        SessionState {
+            text: self.source.clone(),
+            cursor: self.cursor_rect_css(),
+            has_selection: !self.selection_range().is_empty(),
+            style,
+        }
+    }
+}
+
+fn rect_to_device(to_device: Affine, r: Rect) -> Rect {
+    // Affine-transform the corners; the axis-aligned hull is exact for
+    // the axis-preserving transforms chrome labels use (translate,
+    // quarter-turn rotations).
+    let p0 = to_device * hephaestus::geometry::Point::new(r.x0, r.y0);
+    let p1 = to_device * hephaestus::geometry::Point::new(r.x1, r.y1);
+    Rect::new(
+        p0.x.min(p1.x),
+        p0.y.min(p1.y),
+        p0.x.max(p1.x),
+        p0.y.max(p1.y),
+    )
+}
+
+/// Inline sigils, longest first so `**` wins over `*` and `~~` over
+/// `~`.
+const SIGILS: [&str; 7] = ["**", "~~", "*", "_", "`", "^", "~"];
+
+/// The `{selector ` opener and `}` closer for a span kind, or `None`
+/// for block kinds and `ClearColor`. Every inline format is a class
+/// span rather than a markdown sigil: spans style mid-word and nest
+/// predictably where sigils need surrounding whitespace and interact
+/// with the source's own punctuation.
+fn span_wrapper(kind: &FormatKind) -> Option<(String, &'static str)> {
+    Some((format!("{{{} ", kind.head()?), "}"))
+}
+
+/// Canonical nesting rank for span kinds (colour outermost).
+fn span_rank(kind: &FormatKind) -> u8 {
+    match kind {
+        FormatKind::Color(_) => 0,
+        FormatKind::Size(_) => 1,
+        FormatKind::Bold => 2,
+        FormatKind::Italic => 3,
+        FormatKind::Underline => 4,
+        FormatKind::Strikethrough => 5,
+        FormatKind::Code => 6,
+        FormatKind::Superscript => 7,
+        FormatKind::Subscript => 8,
+        _ => 9,
+    }
+}
+
+/// Whether a span's head token denotes `kind`'s family — `.em` for
+/// italic, any `#hex` for colour, any `.N` size for size.
+fn head_matches(kind: &FormatKind, token: &str) -> bool {
+    match kind {
+        FormatKind::Color(_) => is_color_head(token),
+        FormatKind::Size(_) => is_size_head(token),
+        _ => kind.head().is_some_and(|h| h == token),
+    }
+}
+
+/// Whether a span wearing `token` carries the same value the toggle
+/// requests — same colour, same size. Unit kinds have no value: an
+/// enclosing span of their family always matches.
+fn same_value(kind: &FormatKind, token: &str) -> bool {
+    match kind {
+        FormatKind::Color(hex) => token.eq_ignore_ascii_case(hex),
+        FormatKind::Size(v) => token == format!(".{v}"),
+        _ => true,
+    }
+}
+
+/// Whether a selector token is a numeric size (`.17`, `.1.5`).
+fn is_size_head(token: &str) -> bool {
+    token.strip_prefix('.').is_some_and(|num| {
+        !num.is_empty()
+            && num.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && num.parse::<f32>().is_ok()
+    })
+}
+
+/// Same format family — a pending colour replaces a pending colour,
+/// rather than nesting or toggling.
+fn same_family(a: &FormatKind, b: &FormatKind) -> bool {
+    matches!(
+        (a, b),
+        (FormatKind::Color(_), FormatKind::Color(_)) | (FormatKind::Size(_), FormatKind::Size(_))
+    )
+}
+
+/// The wrapping openers/closers for a set of pending formats, nested
+/// in canonical order (colour outermost) regardless of toggle order.
+fn pending_wrappers(pending: &[FormatKind]) -> (String, String) {
+    let mut spans: Vec<&FormatKind> = pending
+        .iter()
+        .filter(|k| span_wrapper(k).is_some())
+        .collect();
+    spans.sort_by_key(|k| span_rank(k));
+    let mut open = String::new();
+    let mut close = String::new();
+    for kind in spans {
+        let (o, c) = span_wrapper(kind).expect("filtered to span kinds");
+        open.push_str(&o);
+        close.insert_str(0, c);
+    }
+    (open, close)
+}
+
+/// Where a span's body starts when `open_idx` is a `{` opening a
+/// colour/size span (`{#c0392b `, `{.17 `), else `None`. Mirrors the
+/// parser's `parse_selector_head`, restricted to the two selector
+/// shortcuts the toolbar emits.
+fn span_body_start(source: &str, open_idx: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(open_idx) != Some(&b'{') {
+        return None;
+    }
+    let mut i = open_idx + 1;
+    while i < source.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let start = i;
+    while i < source.len() && !matches!(bytes[i], b' ' | b'\t' | b'}') {
+        i += 1;
+    }
+    let token = &source[start..i];
+    let recognised = is_color_head(token)
+        || token.strip_prefix('.').is_some_and(|class| {
+            // A numeric size (`.17`) or a class name (`.sup`, `.red`).
+            !class.is_empty()
+                && class
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        });
+    if !recognised {
+        return None;
+    }
+    if i < source.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    Some(i)
+}
+
+/// The trimmed selector token of a span head — `#f00`, `.17`, `.sup`.
+fn span_head_token(source: &str, open: usize, body: usize) -> &str {
+    source[open + 1..body].trim()
+}
+
+/// Whether a selector token sets a colour (`#rgb` / `#rrggbb`).
+fn is_color_head(token: &str) -> bool {
+    token
+        .strip_prefix('#')
+        .is_some_and(|hex| matches!(hex.len(), 3 | 6) && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// All recognised spans in `source` as `(open_idx, body_start,
+/// close_idx)` — the bracketing structure `clear_color` rewrites.
+fn spans_in(source: &str) -> Vec<(usize, usize, usize)> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < source.len() {
+        match bytes[i] {
+            b'{' => {
+                if stack.is_empty() && bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                } else if let Some(body) = span_body_start(source, i) {
+                    stack.push((i, body));
+                    i = body;
+                } else {
+                    i += 1;
+                }
+            }
+            b'}' => {
+                if stack.is_empty() && bytes.get(i + 1) == Some(&b'}') {
+                    i += 2;
+                    continue;
+                }
+                if let Some((open, body)) = stack.pop() {
+                    out.push((open, body, i));
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// When the char before `caret` is the `}` closing a colour/size span
+/// with non-empty content, returns the content end (the `}`'s index).
+fn closing_span_before(source: &str, caret: usize) -> Option<usize> {
+    let before = &source[..caret];
+    if !before.ends_with('}') {
+        return None;
+    }
+    let bytes = before.as_bytes();
+    // Forward scan, tracking open spans by their body-start offset.
+    // `{{` / `}}` outside any span are literal braces.
+    let mut stack: Vec<usize> = Vec::new();
+    let mut i = 0;
+    while i < before.len() {
+        match bytes[i] {
+            b'{' => {
+                if stack.is_empty() && bytes.get(i + 1) == Some(&b'{') {
+                    i += 2;
+                } else if let Some(body) = span_body_start(before, i) {
+                    stack.push(body);
+                    i = body;
+                } else {
+                    i += 1;
+                }
+            }
+            b'}' => {
+                if stack.is_empty() && bytes.get(i + 1) == Some(&b'}') {
+                    i += 2;
+                    continue;
+                }
+                if let Some(body) = stack.pop() {
+                    if i == caret - 1 {
+                        return (body < i).then_some(i);
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// When the char at `caret` is the `{` opening a colour/size span
+/// with non-empty content, returns where the content starts (just
+/// past the selector head).
+fn opening_span_after(source: &str, caret: usize) -> Option<usize> {
+    let body = span_body_start(source, caret)?;
+    // Find the matching close, counting nested spans.
+    let mut depth = 0usize;
+    let mut i = body;
+    let bytes = source.as_bytes();
+    while i < source.len() {
+        match bytes[i] {
+            b'{' => {
+                if let Some(inner) = span_body_start(source, i) {
+                    depth += 1;
+                    i = inner;
+                } else {
+                    i += 1;
+                }
+            }
+            b'}' => {
+                if depth == 0 {
+                    return (body < i).then_some(body);
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// When the source up to `caret` ends with a closing emphasis sigil,
+/// returns the byte offset where the span's content ends (the sigil's
+/// start). A matched opener and non-whitespace flanks are required —
+/// rough CommonMark flanking rules, so a literal `2 * 3*` stays
+/// plain text and its `*` deletes normally.
+fn closing_sigil_before(source: &str, caret: usize) -> Option<usize> {
+    let before = &source[..caret];
+    for s in SIGILS {
+        let n = s.len();
+        let Some(content) = before.strip_suffix(s) else {
+            continue;
+        };
+        let Some(open) = content.rfind(s) else {
+            continue;
+        };
+        let body = &content[open + n..];
+        if body.is_empty()
+            || body.starts_with(char::is_whitespace)
+            || body.ends_with(char::is_whitespace)
+        {
+            continue;
+        }
+        return Some(caret - n);
+    }
+    None
+}
+
+/// When the source from `caret` on starts with an opening emphasis
+/// sigil, returns the byte offset where the span's content starts
+/// (just past the sigil). Same flanking sanity as
+/// [`closing_sigil_before`].
+fn opening_sigil_after(source: &str, caret: usize) -> Option<usize> {
+    let after = &source[caret..];
+    for s in SIGILS {
+        let n = s.len();
+        let Some(rest) = after.strip_prefix(s) else {
+            continue;
+        };
+        let Some(close) = rest.find(s) else {
+            continue;
+        };
+        let body = &rest[..close];
+        if body.is_empty()
+            || body.starts_with(char::is_whitespace)
+            || body.ends_with(char::is_whitespace)
+        {
+            continue;
+        }
+        return Some(caret + n);
+    }
+    None
+}
+
+/// The markdown line prefix a new line continues: any combination of
+/// quote markers, then a list marker. Ordered markers increment.
+fn continuation_prefix(before: &str) -> String {
+    let mut rest = before;
+    let mut prefix = String::new();
+    while let Some(stripped) = rest.strip_prefix("> ") {
+        prefix.push_str("> ");
+        rest = stripped;
+    }
+    if let Some(stripped) = rest.strip_prefix("- ") {
+        prefix.push_str("- ");
+        let _ = stripped;
+    } else {
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() && rest[digits.len()..].starts_with(". ") {
+            let next = digits.parse::<u64>().unwrap_or(0) + 1;
+            prefix.push_str(&format!("{next}. "));
+        }
+    }
+    prefix
+}
+
+/// Strip a leading heading marker (`### `), if any.
+fn strip_heading(line: &str) -> &str {
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+        &line[hashes + 1..]
+    } else {
+        line
+    }
+}
+
+/// Strip a leading list marker (`- ` or `3. `), if any.
+fn strip_list_marker(line: &str) -> &str {
+    if let Some(rest) = line.strip_prefix("- ") {
+        return rest;
+    }
+    let digits = line.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && line[digits..].starts_with(". ") {
+        return &line[digits + 2..];
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session(text: &str) -> LabelSession {
+        LabelSession::new(None, vec![serde_json::json!("title")], text.to_string())
+    }
+
+    #[test]
+    fn format_wraps_and_unwraps_the_selection() {
+        let mut s = session("hello world");
+        s.apply(LabelOp::Select {
+            x: 0.0,
+            y: 0.0,
+            mode: SelectMode::Char,
+            extend: false,
+        });
+        // No layout bound (no frame), so Select is a no-op; set the
+        // selection directly to "hello".
+        s.anchor = 0;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Bold,
+        });
+        assert_eq!(s.source(), "{.strong hello} world");
+        // Selection now covers the span's contents; formatting again
+        // unwraps.
+        s.apply(LabelOp::Format {
+            format: FormatKind::Bold,
+        });
+        assert_eq!(s.source(), "hello world");
+    }
+
+    #[test]
+    fn collapsed_format_pends_and_wraps_the_next_input() {
+        let mut s = session("ab");
+        s.anchor = 1;
+        s.focus = 1;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        // No markup enters the source before there is text to format.
+        assert_eq!(s.source(), "ab");
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "a{.em x}b");
+        // The caret sits inside the closer, so typing continues
+        // formatted.
+        assert_eq!(s.selection_range(), 7..7);
+        s.apply(LabelOp::InsertText {
+            text: "y".to_string(),
+        });
+        assert_eq!(s.source(), "a{.em xy}b");
+    }
+
+    #[test]
+    fn collapsed_format_toggled_twice_pends_nothing() {
+        let mut s = session("ab");
+        s.anchor = 1;
+        s.focus = 1;
+        for _ in 0..2 {
+            s.apply(LabelOp::Format {
+                format: FormatKind::Italic,
+            });
+        }
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "axb");
+    }
+
+    #[test]
+    fn pending_formats_nest_in_canonical_order() {
+        let mut s = session("");
+        s.anchor = 0;
+        s.focus = 0;
+        // Toggled italic-then-bold, the wrap is bold-outside-italic.
+        for format in [FormatKind::Italic, FormatKind::Bold] {
+            s.apply(LabelOp::Format { format });
+        }
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "{.strong {.em x}}");
+        assert_eq!(s.selection_range(), 15..15);
+    }
+
+    #[test]
+    fn backspace_after_a_closing_sigil_deletes_inside_the_span() {
+        let mut s = session("*foo*");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::DeleteBackward);
+        // The visible char goes, the formatting stays.
+        assert_eq!(s.source(), "*fo*");
+        assert_eq!(s.selection_range(), 3..3);
+        s.apply(LabelOp::DeleteBackward);
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "**");
+        // One more stroke collapses the emptied span.
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "");
+        assert_eq!(s.selection_range(), 0..0);
+    }
+
+    #[test]
+    fn backspace_after_bolds_closing_sigil_keeps_bold() {
+        let mut s = session("**foo**");
+        s.anchor = 7;
+        s.focus = 7;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "**fo**");
+        assert_eq!(s.selection_range(), 4..4);
+    }
+
+    #[test]
+    fn collapsed_superscript_and_subscript_wrap_the_next_input() {
+        for (format, expected) in [
+            (FormatKind::Superscript, "{.sup 2}"),
+            (FormatKind::Subscript, "{.sub 2}"),
+        ] {
+            let mut s = session("");
+            s.anchor = 0;
+            s.focus = 0;
+            s.apply(LabelOp::Format { format });
+            s.apply(LabelOp::InsertText {
+                text: "2".to_string(),
+            });
+            assert_eq!(s.source(), expected);
+        }
+    }
+
+    #[test]
+    fn backspace_after_a_subscript_span_deletes_inside_it() {
+        // `~~` must win over `~` in delimiter detection, and `~` must
+        // still be found when the span is subscript.
+        let mut s = session("~foo~");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "~fo~");
+        let mut s = session("~~foo~~");
+        s.anchor = 7;
+        s.focus = 7;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "~~fo~~");
+    }
+
+    #[test]
+    fn color_span_wraps_and_unwraps_the_selection() {
+        let mut s = session("hello");
+        s.anchor = 0;
+        s.focus = 5;
+        let red = || LabelOp::Format {
+            format: FormatKind::Color("#f00".to_string()),
+        };
+        s.apply(red());
+        assert_eq!(s.source(), "{#f00 hello}");
+        // Re-applying the identical colour unwraps.
+        s.apply(red());
+        assert_eq!(s.source(), "hello");
+    }
+
+    #[test]
+    fn color_toggles_off_and_recolors_in_place() {
+        // Identical colour (case-insensitive) strips the span.
+        let mut s = session("{#f00 ab}");
+        s.anchor = 0;
+        s.focus = 9;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#F00".to_string()),
+        });
+        assert_eq!(s.source(), "ab");
+        // A different colour rewrites the head, keeping the content.
+        let mut s = session("{#f00 ab}");
+        s.anchor = 0;
+        s.focus = 9;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#00ff00".to_string()),
+        });
+        assert_eq!(s.source(), "{#00ff00 ab}");
+    }
+
+    #[test]
+    fn pending_color_and_size_wrap_the_next_input() {
+        let mut s = session("");
+        s.anchor = 0;
+        s.focus = 0;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#3366cc".to_string()),
+        });
+        // A second colour replaces the pending one, not stacks.
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#c0392b".to_string()),
+        });
+        s.apply(LabelOp::Format {
+            format: FormatKind::Size(17.0),
+        });
+        s.apply(LabelOp::InsertText {
+            text: "big".to_string(),
+        });
+        assert_eq!(s.source(), "{#c0392b {.17 big}}");
+    }
+
+    #[test]
+    fn backspace_after_a_span_closer_deletes_inside_the_span() {
+        let mut s = session("{#f00 ab}");
+        s.anchor = 9;
+        s.focus = 9;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "{#f00 a}");
+        assert_eq!(s.selection_range(), 7..7);
+        // A literal-brace string is not a span: the `}` deletes.
+        let mut s = session("{foo}");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "{foo");
+    }
+
+    #[test]
+    fn delete_forward_before_a_span_opener_deletes_inside_the_span() {
+        let mut s = session("{.17 ab}");
+        s.anchor = 0;
+        s.focus = 0;
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "{.17 b}");
+        assert_eq!(s.selection_range(), 0..0);
+    }
+
+    #[test]
+    fn subscript_styles_within_a_word() {
+        // The `{.sub …}` class span — unlike `~…~` — needs no
+        // surrounding whitespace.
+        let mut s = session("HO");
+        s.anchor = 1;
+        s.focus = 1;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Subscript,
+        });
+        s.apply(LabelOp::InsertText {
+            text: "2".to_string(),
+        });
+        assert_eq!(s.source(), "H{.sub 2}O");
+    }
+
+    #[test]
+    fn clear_color_strips_the_span_but_keeps_its_text() {
+        // Over a selection.
+        let mut s = session("{#f00 ab} and {#0f0 cd}");
+        s.anchor = 0;
+        s.focus = 9;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        assert_eq!(s.source(), "ab and {#0f0 cd}");
+        // At a caret nested inside colour and size spans, only the
+        // colour layer goes.
+        let mut s = session("{#f00 {.17 ab}}");
+        s.anchor = 12;
+        s.focus = 12;
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        assert_eq!(s.source(), "{.17 ab}");
+        assert_eq!(s.selection_range(), 6..6);
+        // With no colour anywhere, a pending colour drops instead.
+        let mut s = session("ab");
+        s.anchor = 1;
+        s.focus = 1;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#f00".to_string()),
+        });
+        s.apply(LabelOp::Format {
+            format: FormatKind::ClearColor,
+        });
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "axb");
+    }
+
+    #[test]
+    fn code_block_fences_and_unfences() {
+        let mut s = session("x = 1");
+        s.anchor = 0;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::CodeBlock,
+        });
+        assert_eq!(s.source(), "```\nx = 1\n```");
+        s.apply(LabelOp::Format {
+            format: FormatKind::CodeBlock,
+        });
+        assert_eq!(s.source(), "x = 1");
+    }
+
+    #[test]
+    fn horizontal_rule_inserts_with_blank_lines_and_room_to_continue() {
+        // At the document's end the rule keeps the line and opens a
+        // paragraph after itself — somewhere to keep typing.
+        let mut s = session("foo");
+        s.anchor = 3;
+        s.focus = 3;
+        s.apply(LabelOp::Format {
+            format: FormatKind::HorizontalRule,
+        });
+        assert_eq!(s.source(), "foo\n\n---\n\n");
+        assert_eq!(s.selection_range(), 10..10);
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "foo\n\n---\n\nx");
+
+        // Mid-document the surrounding text survives; an existing
+        // newline is topped up to a blank line.
+        let mut s = session("foo\nbar");
+        s.anchor = 3;
+        s.focus = 3;
+        s.apply(LabelOp::Format {
+            format: FormatKind::HorizontalRule,
+        });
+        assert_eq!(s.source(), "foo\n\n---\n\nbar");
+        assert_eq!(s.selection_range(), 9..9);
+
+        // Already separated: no doubling of the blank lines.
+        let mut s = session("foo\n\nbar");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::HorizontalRule,
+        });
+        assert_eq!(s.source(), "foo\n\n---\n\nbar");
+        assert_eq!(s.selection_range(), 10..10);
+    }
+
+    #[test]
+    fn delete_forward_before_an_opening_sigil_deletes_inside_the_span() {
+        let mut s = session("*foo*");
+        s.anchor = 0;
+        s.focus = 0;
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "*oo*");
+        assert_eq!(s.selection_range(), 0..0);
+    }
+
+    #[test]
+    fn backspace_deletes_a_literal_asterisk_normally() {
+        let mut s = session("2 * 3*");
+        s.anchor = 6;
+        s.focus = 6;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "2 * 3");
+    }
+
+    #[test]
+    fn unwrap_tolerates_partial_span_selections() {
+        // Span heads and closers are invisible on screen, so a mouse
+        // drag across an underlined word may catch both, one, or
+        // neither of them; every variant must unwrap, not wrap again.
+        let underlined = "{.underline text}";
+        let end = underlined.len();
+        for (a, b) in [(0, end), (12, 16), (0, 16), (12, end)] {
+            let mut s = session(underlined);
+            s.anchor = a;
+            s.focus = b;
+            s.apply(LabelOp::Format {
+                format: FormatKind::Underline,
+            });
+            assert_eq!(s.source(), "text", "selection {a}..{b}");
+            assert_eq!(s.selection_range(), 0..4, "selection {a}..{b}");
+        }
+        // Plain text still wraps.
+        let mut s = session("text");
+        s.anchor = 0;
+        s.focus = 4;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Underline,
+        });
+        assert_eq!(s.source(), "{.underline text}");
+    }
+
+    #[test]
+    fn caret_toggle_off_exits_or_splits_the_span() {
+        // At the span's end the toggle steps past the closer; typed
+        // text keeps its formatting, future text is plain.
+        let mut s = session("{.em ab}");
+        s.anchor = 7;
+        s.focus = 7;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "{.em ab}");
+        assert_eq!(s.selection_range(), 8..8);
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "{.em ab}x");
+
+        // Mid-span the toggle splits the span around the caret.
+        let mut s = session("{.em ab}");
+        s.anchor = 6;
+        s.focus = 6;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "{.em a}{.em b}");
+        assert_eq!(s.selection_range(), 7..7);
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "{.em a}x{.em b}");
+
+        // At the span's start the toggle steps before the opener.
+        let mut s = session("{.em ab}");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "{.em ab}");
+        assert_eq!(s.selection_range(), 0..0);
+
+        // Just past the closer, toggling back on re-enters the span
+        // rather than pending a new sibling.
+        let mut s = session("{.em ab}");
+        s.anchor = 8;
+        s.focus = 8;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "{.em ab}");
+        assert_eq!(s.selection_range(), 7..7);
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "{.em abx}");
+    }
+
+    #[test]
+    fn caret_recolor_splits_and_pends_the_new_colour() {
+        let mut s = session("{#f00 ab}");
+        s.anchor = 7;
+        s.focus = 7;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Color("#0f0".to_string()),
+        });
+        // The typed text keeps its colour; the new colour pends.
+        assert_eq!(s.source(), "{#f00 a}{#f00 b}");
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "{#f00 a}{#0f0 x}{#f00 b}");
+    }
+
+    #[test]
+    fn reported_style_follows_the_caret_across_span_boundaries() {
+        let mut s = session("{.em ab}");
+        s.collapse_to(6); // mid-span
+        assert!(s.state().style.italic);
+        s.collapse_to(7); // just before the closer — still inside
+        assert!(s.state().style.italic);
+        s.collapse_to(8); // just past the closer — off
+        assert!(!s.state().style.italic);
+        // Toggling off at the span's end reports off immediately,
+        // without waiting for the next keystroke.
+        s.collapse_to(7);
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert!(!s.state().style.italic);
+        // A pending format lights its toggle before any text lands.
+        s.apply(LabelOp::Format {
+            format: FormatKind::Bold,
+        });
+        assert!(s.state().style.bold);
+    }
+
+    #[test]
+    fn emptying_a_class_span_collapses_it() {
+        let mut s = session("{.em a}");
+        s.anchor = 6;
+        s.focus = 6;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "{.em }");
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "");
+        assert_eq!(s.selection_range(), 0..0);
+    }
+
+    #[test]
+    fn set_text_resyncs_without_touching_original() {
+        // An undo lands mid-session: the working text follows the
+        // restored document, the caret clamps inside it, and a
+        // pending format doesn't survive.
+        let mut s = session("typed text");
+        s.apply(LabelOp::Format {
+            format: FormatKind::Bold,
+        });
+        s.apply(LabelOp::SetText {
+            text: "ab".to_string(),
+        });
+        assert_eq!(s.source(), "ab");
+        assert_eq!(s.selection_range(), 2..2);
+        assert!(s.pending.is_empty());
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        assert_eq!(s.source(), "abx");
+        // Cancel still rolls back to what the session opened with.
+        s.revert();
+        assert_eq!(s.source(), "typed text");
+    }
+
+    #[test]
+    fn delete_backward_removes_a_char() {
+        let mut s = session("abc");
+        s.anchor = 2;
+        s.focus = 2;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "ac");
+    }
+
+    #[test]
+    fn heading_toggles_on_a_line() {
+        let mut s = session("title");
+        s.anchor = 0;
+        s.focus = 5;
+        s.apply(LabelOp::Format {
+            format: FormatKind::Heading(2),
+        });
+        assert_eq!(s.source(), "## title");
+        s.apply(LabelOp::Format {
+            format: FormatKind::Heading(2),
+        });
+        assert_eq!(s.source(), "title");
+    }
+
+    #[test]
+    fn bullet_list_marks_each_line() {
+        let mut s = session("one\ntwo");
+        s.anchor = 0;
+        s.focus = 7;
+        s.apply(LabelOp::Format {
+            format: FormatKind::BulletList,
+        });
+        assert_eq!(s.source(), "- one\n- two");
+    }
+
+    #[test]
+    fn enter_continues_and_outdents_a_list() {
+        let mut s = session("- one");
+        s.anchor = 5;
+        s.focus = 5;
+        s.apply(LabelOp::InsertParagraph);
+        assert_eq!(s.source(), "- one\n- ");
+        // Enter on the now-empty item drops its marker.
+        s.apply(LabelOp::InsertParagraph);
+        assert_eq!(s.source(), "- one\n");
+    }
+
+    #[test]
+    fn ordered_list_numbers_up() {
+        let mut s = session("- one\n- two");
+        s.anchor = 0;
+        s.focus = 11;
+        s.apply(LabelOp::Format {
+            format: FormatKind::OrderedList,
+        });
+        assert_eq!(s.source(), "1. one\n2. two");
+    }
+}

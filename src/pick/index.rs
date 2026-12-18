@@ -314,6 +314,32 @@ impl PickIndex {
         self.hits_at(p).iter().find_map(Hit::id)
     }
 
+    /// Every recorded entry's scope path and device-space bounds, in draw
+    /// order. Unlike the query methods this neither dedups nor unions:
+    /// a label drawn as several glyph runs appears once per run, and the
+    /// caller unions by identity. For hosts that inventory what a frame
+    /// shows — the viewer's label editor lists every label's rect — rather
+    /// than hit-test a point.
+    pub fn scan(&self) -> impl Iterator<Item = (PickPath<'_>, Rect)> + '_ {
+        self.entries.iter().enumerate().map(|(i, e)| {
+            (
+                PickPath::new(&self.scopes, e.scope),
+                rect_of(&self.leaves[i]),
+            )
+        })
+    }
+
+    /// The scope path a node names — for the scene wrapper pairing its
+    /// side-recorded rich labels with the paths queries report.
+    pub(crate) fn scope_path(&self, node: ScopeNode) -> PickPath<'_> {
+        PickPath::new(&self.scopes, node)
+    }
+
+    /// The scope node a drawing is currently inside.
+    pub(crate) fn current_scope(&self) -> ScopeNode {
+        self.scopes.current()
+    }
+
     /// Every hit whose bounds intersect `rect`, topmost first.
     ///
     /// Bounds-level: a mark whose box clips the rect but whose geometry
@@ -549,6 +575,33 @@ mod tests {
     /// The index has to be movable to a worker thread for the tree build to
     /// be offloadable at all. It is deliberately not `Sync`: the lazy tree
     /// and the query scratch buffers live behind `RefCell`.
+    #[test]
+    fn scan_reports_every_entry_in_draw_order() {
+        let mut ix = PickIndex::new();
+        let marker = primitives::circle(Point::new(0.0, 0.0), 4.0);
+        for (name, x) in [("a", 10.0), ("b", 20.0)] {
+            let scope = PickScope::group("plot").with_name(name);
+            ix.push_scope(&scope);
+            ix.record_fill(
+                FillRule::NonZero,
+                Affine::translate((x, x)),
+                &marker,
+                PickId::Id(x as u32),
+            );
+            ix.pop_scope();
+        }
+
+        let entries: Vec<_> = ix.scan().collect();
+        assert_eq!(entries.len(), 2);
+        let names: Vec<_> = entries
+            .iter()
+            .map(|(path, _)| path.find("plot").and_then(|s| s.name()).unwrap())
+            .collect();
+        assert_eq!(names, ["a", "b"]);
+        assert!(entries[0].1.contains(Point::new(10.0, 10.0)));
+        assert!(entries[1].1.contains(Point::new(20.0, 20.0)));
+    }
+
     #[test]
     fn the_index_is_send() {
         fn assert_send<T: Send>() {}

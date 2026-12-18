@@ -1,0 +1,593 @@
+// Boot and wiring, for one window showing one document.
+//
+// Everything that is a policy decision rather than a picture lives here: what
+// opening means, what the menu items do, and what the export dialog asks for.
+//
+// There is no tab strip and no notion of a document other than *this* one.
+// Opening a second file opens a second window — which on macOS AppKit groups
+// into a real tab bar, since every window carries the same tabbing identifier.
+// So the code that used to switch between canvases is gone rather than hidden:
+// a window's document is fixed for its whole life, and Rust reads it off the
+// window rather than taking it as an argument.
+
+import { PlotView } from './view.js';
+import { ThemePanel } from './theme.js';
+
+const { invoke } = window.__TAURI__.core;
+const { listen } = window.__TAURI__.event;
+const { getCurrentWebview } = window.__TAURI__.webview;
+const { getCurrentWindow } = window.__TAURI__.window;
+
+/** Whether the menu's own accelerators fire, which is macOS only. */
+const APPLE = navigator.userAgent.includes('Mac OS X');
+
+/** Largest side a rasterized export can have, from the crate's own limit. */
+const MAX_EXPORT_PX = 16384;
+
+/** Compression choices per format, default first — these are the core
+ *  writers' own options (`PngCompression`, `TiffCompression`). WebP's
+ *  writer takes no knobs and the vector formats compress nothing, so
+ *  neither gets the row. */
+const COMPRESSION = {
+  png: [
+    ['balanced', 'Balanced (default)'],
+    ['fast', 'Fast'],
+    ['small', 'Small'],
+    ['none', 'None'],
+  ],
+  tiff: [
+    ['deflate', 'Deflate (default)'],
+    ['lzw', 'LZW'],
+    ['packbits', 'PackBits'],
+    ['none', 'None'],
+  ],
+};
+
+const dom = {
+  plot: document.getElementById('plot'),
+  empty: document.getElementById('empty'),
+  banner: document.getElementById('banner'),
+  bannerText: document.getElementById('banner-text'),
+  bannerClose: document.getElementById('banner-close'),
+  drop: document.getElementById('drop'),
+  toast: document.getElementById('toast'),
+  openEmpty: document.getElementById('open-empty'),
+  dialog: document.getElementById('export-dialog'),
+  form: document.getElementById('export-form'),
+  closeDialog: document.getElementById('close-dialog'),
+  closeHeading: document.getElementById('close-heading'),
+  closeForm: document.getElementById('close-form'),
+  closeDiscard: document.getElementById('close-discard'),
+  closeCancel: document.getElementById('close-cancel'),
+  format: document.getElementById('format'),
+  width: document.getElementById('width'),
+  height: document.getElementById('height'),
+  unit: document.getElementById('unit'),
+  dpi: document.getElementById('dpi'),
+  dpiField: document.getElementById('dpi-field'),
+  quality: document.getElementById('quality'),
+  qualityField: document.getElementById('quality-field'),
+  compression: document.getElementById('compression'),
+  compressionField: document.getElementById('compression-field'),
+  svgFields: document.getElementById('svg-fields'),
+  outlineText: document.getElementById('outline-text'),
+  embedFonts: document.getElementById('embed-fonts'),
+  note: document.getElementById('export-note'),
+  cancel: document.getElementById('export-cancel'),
+};
+
+/** What this window shows, or `null` while it shows nothing. */
+let current = null;
+let dark = false;
+let toastTimer = null;
+
+const view = new PlotView(dom.plot, {
+  onError: (text) => warn(text),
+  // A fresh frame is fresh geometry: the scope highlight and the label
+  // overlays re-query their rects against it.
+  onFrame: () => {
+    themePanel.updateHighlight();
+    themePanel.refreshLabelSlots();
+  },
+});
+
+const themePanel = new ThemePanel({
+  refreshView: () => view.refresh(),
+  // Live edit: send the whole theme and labels back and redraw. Both are
+  // small — a few KB of JSON — so there is no per-field patch protocol.
+  onApply: async (theme, labels) => {
+    // Await the install: refresh() must not race the render thread, or the
+    // frame can be drawn against the document that was just replaced.
+    try {
+      // `dirty` keeps the title's star honest: undoing every edit back to
+      // the saved state clears it, even though set_* was called.
+      const dirty = themePanel.isDirty;
+      const scope = themePanel.scopeParam();
+      await Promise.all([
+        invoke('set_theme', { scope, theme, dirty }),
+        invoke('set_labels', { scope, labels, dirty }),
+      ]);
+    } catch (error) {
+      warn(String(error));
+      return;
+    }
+    view.refresh();
+  },
+});
+
+// ─── The document ───────────────────────────────────────────────────────────
+
+/** Show `info` in this window, or nothing when it is `null`. */
+function show(info) {
+  current = info;
+  dom.empty.hidden = info !== null;
+  dom.plot.hidden = info === null;
+
+  if (info === null) {
+    view.deactivate();
+    themePanel.clear();
+    hideBanner();
+    return;
+  }
+  if (info.stale) warn(`This document could not be reloaded.\n${info.stale}`);
+  else hideBanner();
+  view.invalidate();
+  view.activate();
+  themePanel.load({ fresh: true });
+}
+
+/**
+ * Report whatever an open request could not do.
+ *
+ * The documents that *did* open become windows of their own, arranged by Rust,
+ * so there is nothing for this window to do with them.
+ */
+function reportFailures(outcome) {
+  if (!outcome || outcome.failed.length === 0) return;
+  warn(outcome.failed.map((failure) => `${failure.path}\n${failure.message}`).join('\n\n'));
+}
+
+async function openDialog() {
+  try {
+    reportFailures(await invoke('open_dialog'));
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
+async function openPaths(paths) {
+  if (paths.length === 0) return;
+  try {
+    reportFailures(await invoke('open_paths', { paths }));
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
+// ─── Theme ──────────────────────────────────────────────────────────────────
+
+async function setDark(next) {
+  dark = next;
+  try {
+    await invoke('set_dark', { dark });
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
+/** Write the document back with the edited theme (⌘S / the Save menu item).
+ *  Answers whether the save happened — the close-confirm flow only closes
+ *  when it did. */
+async function saveTheme() {
+  try {
+    await invoke('save_document');
+    themePanel.markSaved();
+    toast('Saved.');
+    return true;
+  } catch (error) {
+    warn(String(error));
+    return false;
+  }
+}
+
+/**
+ * A click on the plot with the theme editor open filters the sidebar to the
+ * element under the cursor. Rust holds the pick index for the frame on
+ * screen, so the coordinates go over as CSS pixels and are scaled there.
+ */
+dom.plot.addEventListener('click', async (event) => {
+  if (current === null) return;
+  // In label-edit mode a bare-canvas click commits any open editing
+  // session, then activates the scope under the cursor; the slot
+  // overlays handle their own clicks. Label-edit mode stands alone —
+  // the sidebar need not be open for it.
+  if (themePanel.labelEdit) {
+    if (themePanel.session) {
+      themePanel.endLabelSession(true);
+      return;
+    }
+    themePanel.handleEditClick(event.offsetX, event.offsetY);
+    return;
+  }
+  if (!themePanel.visible) return;
+  try {
+    const hit = await invoke('pick_theme_element', { x: event.offsetX, y: event.offsetY });
+    if (!hit) return;
+    // The click names both what was hit and where it lives: scope the
+    // sidebar to that patch, then filter to the element within it.
+    if (hit.patch) await themePanel.setScope(hit.patch);
+    if (hit.path) themePanel.focusPath(hit.path);
+  } catch {
+    // A stale or absent pick index answers null; anything else is not worth
+    // a banner.
+  }
+});
+
+// ─── Reporting ──────────────────────────────────────────────────────────────
+
+function warn(text) {
+  dom.bannerText.textContent = text;
+  dom.banner.hidden = false;
+}
+
+function hideBanner() {
+  dom.banner.hidden = true;
+  dom.bannerText.textContent = '';
+}
+
+function toast(text) {
+  dom.toast.textContent = text;
+  dom.toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    dom.toast.hidden = true;
+  }, 4000);
+}
+
+// ─── Export ─────────────────────────────────────────────────────────────────
+
+/** Fill the dialog from this document and show it. */
+function showExport() {
+  if (current === null) return;
+
+  // The default is what is on screen, at print resolution: device pixels
+  // divided by the screen's dpi (96 × devicePixelRatio, per view.js) keeps
+  // the physical size, and 300 dpi then renders that size sharper than the
+  // screen does.
+  if (view.size) {
+    dom.unit.value = 'in';
+    dom.dpi.value = '300';
+    dom.width.value = (view.size.width / view.size.dpi).toFixed(2);
+    dom.height.value = (view.size.height / view.size.dpi).toFixed(2);
+  } else if (current.hint_width && current.hint_height) {
+    // No frame yet: the writer's own size is the fallback — it is what the
+    // plot was composed for. Hints are in points.
+    dom.unit.value = 'in';
+    dom.width.value = (current.hint_width / 72).toFixed(2);
+    dom.height.value = (current.hint_height / 72).toFixed(2);
+  }
+  syncExportFields();
+  dom.dialog.showModal();
+}
+
+/** Show only the options the chosen format has, and say what it will produce. */
+function syncExportFields() {
+  const format = dom.format.value;
+  const raster = ['png', 'jpeg', 'tiff', 'webp'].includes(format);
+  const pixelUnit = dom.unit.value === 'px';
+
+  dom.qualityField.hidden = format !== 'jpeg';
+  dom.svgFields.hidden = format !== 'svg';
+  // The compression choices belong to the format, so repopulate only when
+  // it changes — this runs on every size-field keystroke, and a rebuild
+  // would reset the choice each time. The default sits first.
+  const choices = COMPRESSION[format];
+  dom.compressionField.hidden = !choices;
+  if (choices && dom.compression.dataset.format !== format) {
+    dom.compression.dataset.format = format;
+    dom.compression.textContent = '';
+    for (const [value, label] of choices) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = label;
+      dom.compression.appendChild(option);
+    }
+  }
+  // A vector file has no resolution of its own, so dpi is only asked for when
+  // it is what turns a pixel count into a size.
+  dom.dpiField.hidden = !raster && !pixelUnit;
+
+  const dpi = Number(dom.dpi.value) || 96;
+  const width = Number(dom.width.value);
+  const height = Number(dom.height.value);
+  const perInch = { in: 1, mm: 1 / 25.4, pt: 1 / 72, px: 1 / dpi }[dom.unit.value];
+
+  if (!(width > 0 && height > 0 && perInch > 0)) {
+    dom.note.textContent = 'Width and height must both be positive.';
+    return;
+  }
+
+  const inchesWide = width * perInch;
+  const inchesHigh = height * perInch;
+  if (raster) {
+    const px = Math.round(inchesWide * dpi);
+    const py = Math.round(inchesHigh * dpi);
+    dom.note.textContent =
+      px > MAX_EXPORT_PX || py > MAX_EXPORT_PX
+        ? `${px} × ${py} px is past the ${MAX_EXPORT_PX} px limit — reduce the size or the resolution.`
+        : `${px} × ${py} pixels, ${inchesWide.toFixed(2)} × ${inchesHigh.toFixed(2)} in.`;
+  } else {
+    dom.note.textContent = `${(inchesWide * 72).toFixed(0)} × ${(inchesHigh * 72).toFixed(
+      0,
+    )} pt, ${inchesWide.toFixed(2)} × ${inchesHigh.toFixed(2)} in.`;
+  }
+}
+
+async function runExport() {
+  if (current === null) return;
+  const spec = {
+    format: dom.format.value,
+    width: Number(dom.width.value),
+    height: Number(dom.height.value),
+    unit: dom.unit.value,
+    dpi: Number(dom.dpi.value) || 96,
+    jpeg_quality: Number(dom.quality.value) || 90,
+    compression: dom.compressionField.hidden ? null : dom.compression.value,
+    outline_text: dom.outlineText.checked,
+    embed_fonts: dom.embedFonts.checked,
+  };
+  try {
+    const report = await invoke('export_document', {
+      spec,
+      suggestedName: current.title,
+    });
+    const size = `${(report.bytes / 1024).toFixed(0)} kB`;
+    const warnings =
+      report.warnings.length > 0
+        ? `\n${report.warnings.length} warning(s): ${report.warnings.join(', ')}`
+        : '';
+    toast(`Wrote ${report.path} — ${report.width} × ${report.height}, ${size}.${warnings}`);
+  } catch (error) {
+    // Closing the dialog is not a failure worth reporting.
+    if (String(error).includes('canceled')) return;
+    warn(String(error));
+  }
+}
+
+// ─── Wiring ─────────────────────────────────────────────────────────────────
+
+dom.openEmpty.addEventListener('click', openDialog);
+dom.bannerClose.addEventListener('click', hideBanner);
+
+dom.cancel.addEventListener('click', () => dom.dialog.close());
+dom.form.addEventListener('submit', (event) => {
+  event.preventDefault();
+  dom.dialog.close();
+  runExport();
+});
+for (const element of [dom.format, dom.unit, dom.width, dom.height, dom.dpi]) {
+  element.addEventListener('input', syncExportFields);
+  element.addEventListener('change', syncExportFields);
+}
+
+/** Menu items and their keyboard equivalents reach the same actions. */
+function act(id) {
+  switch (id) {
+    case 'open':
+      openDialog();
+      break;
+    case 'export':
+      showExport();
+      break;
+    case 'toggle-dark':
+      setDark(!dark);
+      break;
+    case 'reload':
+      view.refresh();
+      break;
+    case 'save':
+      saveTheme();
+      break;
+    case 'toggle-theme-panel':
+      themePanel.toggleMode('theme');
+      break;
+    case 'toggle-label-panel':
+      themePanel.toggleMode('labels');
+      break;
+    case 'undo':
+      themePanel.undo();
+      break;
+    case 'redo':
+      themePanel.redo();
+      break;
+    default:
+      break;
+  }
+}
+
+// Sent to the focused window only, so ⌘E exports the plot being looked at
+// rather than every open one.
+listen('menu-action', (event) => act(event.payload));
+
+// Inversion is window-wide, so the window that was clicked is not the only one
+// that has to redraw.
+listen('theme-changed', (event) => {
+  dark = Boolean(event.payload);
+  view.refresh();
+});
+
+// This window was empty and has been given a document.
+listen('document-bound', (event) => show(event.payload));
+
+// Rust held a close on a dirty document and asks here, because the choice
+// may be "save", which only this window's edit state can do honestly. Don't
+// Save and a successful Save destroy the window outright — `close()` would
+// only come back through this same question.
+listen('confirm-close', () => {
+  if (current === null || dom.closeDialog.open) return;
+  dom.closeHeading.textContent = `Do you want to save the changes to "${current.title}"?`;
+  dom.closeDialog.showModal();
+});
+
+dom.closeCancel.addEventListener('click', () => {
+  dom.closeDialog.close();
+  // If the held close was a quit asking, Cancel stands it down.
+  invoke('cancel_quit');
+});
+
+// Don't Save and a successful Save report *before* going away — after
+// destroy() this webview is dead and the invoke would never reach Rust. When
+// the held close was a quit asking, the quit resumes once no other dirty
+// document remains, and the exit itself tears the window down; otherwise the
+// window destroys itself.
+const resolveClose = async () => {
+  if (!(await invoke('quit_if_clean'))) getCurrentWindow().destroy();
+};
+
+dom.closeDiscard.addEventListener('click', () => {
+  dom.closeDialog.close();
+  resolveClose();
+});
+
+dom.closeForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  saveTheme().then((saved) => {
+    // A failed save keeps the window; the banner says why.
+    if (!saved) return;
+    dom.closeDialog.close();
+    resolveClose();
+  });
+});
+
+// ⌘D is Don't Save, as in every macOS save sheet. Escape cancelling is the
+// dialog element's own.
+dom.closeDialog.addEventListener('keydown', (event) => {
+  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'd') {
+    event.preventDefault();
+    dom.closeDiscard.click();
+  }
+});
+
+listen('document-reloaded', (event) => {
+  if (current === null || event.payload.id !== current.id) return;
+  current = event.payload;
+  hideBanner();
+  view.refresh();
+  // The file on disk wins over any edits in flight — in every scope.
+  themePanel.load({ fresh: true });
+});
+
+listen('document-reload-failed', (event) => {
+  const { id, message: text } = event.payload;
+  if (current === null || id !== current.id) return;
+  current = { ...current, stale: text };
+  warn(`This document could not be reloaded.\n${text}`);
+});
+
+// Tauri's own drag-drop is enabled, which *suppresses* HTML5 drag and drop in
+// the webview — so a `drop` listener would never fire and this is the only
+// route. The filter is on the extension because a folder or a stray file
+// dropped on a viewer should be ignored, not reported.
+getCurrentWebview().onDragDropEvent((event) => {
+  const { type, paths } = event.payload;
+  if (type === 'enter' || type === 'over') {
+    dom.drop.hidden = false;
+    return;
+  }
+  dom.drop.hidden = true;
+  if (type === 'drop') {
+    openPaths((paths ?? []).filter((path) => path.toLowerCase().endsWith('.hep')));
+  }
+});
+
+// The webview's own context menu — Reload, Inspect Element — is the single
+// most obvious tell that a window is a browser. There is nothing selectable
+// here for a menu to act on anyway.
+window.addEventListener('contextmenu', (event) => event.preventDefault());
+
+// ⌘. dismisses a sheet on macOS, which `<dialog>` does not do for itself.
+window.addEventListener('keydown', (event) => {
+  if (event.key !== '.' || !(event.metaKey || event.ctrlKey)) return;
+  const sheet = [dom.dialog, dom.closeDialog].find((dialog) => dialog.open);
+  if (sheet) {
+    event.preventDefault();
+    sheet.close();
+  }
+});
+
+// The menu's accelerators are drawn on every platform but only *fire* on
+// macOS, where the menu belongs to the application. Elsewhere the menu is the
+// window's, and a keystroke goes to the webview — which never hands it back to
+// the message loop the menu would be translated in, so Ctrl+O does nothing
+// while File ▸ Open works. Binding the same keys here closes the gap through
+// the same `act` the menu routes to. Only off macOS: there the native
+// accelerator already fired, and a second handler would open two dialogs for
+// one ⌘O.
+if (!APPLE) {
+  const SHORTCUTS = {
+    o: 'open',
+    e: 'export',
+    r: 'reload',
+    s: 'save',
+    j: 'toggle-theme-panel',
+    l: 'toggle-label-panel',
+  };
+
+  window.addEventListener('keydown', (event) => {
+    if (!event.ctrlKey || event.altKey || event.metaKey) return;
+    const key = event.key.toLowerCase();
+
+    if (key === 'z') {
+      event.preventDefault();
+      act(event.shiftKey ? 'redo' : 'undo');
+      return;
+    }
+    if (event.shiftKey) {
+      if (key === 'i') {
+        event.preventDefault();
+        act('toggle-dark');
+      }
+      return;
+    }
+    if (SHORTCUTS[key]) {
+      event.preventDefault();
+      act(SHORTCUTS[key]);
+    } else if (key === 'w') {
+      // Closing is the window's own, not a document action, so it does not go
+      // through `act`. Rust closes the document when the window is destroyed.
+      event.preventDefault();
+      getCurrentWindow().close();
+    }
+  });
+}
+
+// ─── Boot ───────────────────────────────────────────────────────────────────
+
+async function boot() {
+  let attachment;
+  try {
+    // A window created for a document is bound to it before it exists, so
+    // this is an answer rather than a race.
+    attachment = await invoke('attach');
+  } catch (error) {
+    warn(String(error));
+    show(null);
+    return;
+  }
+
+  dark = attachment.dark;
+
+  // The plot's theme starts where the desktop is, and stops following it the
+  // moment somebody says otherwise: a document's own light or dark is a
+  // property of the picture, not of the desktop. Only the *first* window
+  // decides — a later one adopts what the app is already in, which is why the
+  // request is skipped when it would change nothing.
+  const desktopDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+  if (desktopDark !== dark) {
+    await setDark(desktopDark);
+  }
+
+  show(attachment.document ?? null);
+}
+
+boot();

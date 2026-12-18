@@ -151,6 +151,7 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
 /// into it. Also the `"fit"` channel's value type — one vocabulary shared
 /// by channel and default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ImageFit {
     /// Fill the box on both axes, distorting the image.
     Stretch,
