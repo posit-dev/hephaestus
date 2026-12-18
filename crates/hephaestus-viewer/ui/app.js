@@ -447,6 +447,41 @@ async function runExport() {
   }
 }
 
+/**
+ * Install this document's theme on every other open document (⇧⌘T). The
+ * other windows hear it over `theme-applied` and redraw themselves.
+ */
+async function applyThemeToAll() {
+  if (current === null) return;
+  try {
+    const count = await invoke('apply_theme_to_all');
+    toast(
+      count === 0
+        ? 'No other documents open.'
+        : `Applied this theme to ${count} document${count === 1 ? '' : 's'}.`,
+    );
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
+/**
+ * Discard every edit since the document was last read (⇧⌘R), then redraw
+ * and re-read the sidebar — the same follow-up a reload gets.
+ */
+async function revertToOriginal() {
+  if (current === null) return;
+  try {
+    await invoke('revert_to_original');
+    toast('Reverted to the saved document.');
+  } catch (error) {
+    warn(String(error));
+    return;
+  }
+  view.refresh();
+  themePanel.load({ fresh: true });
+}
+
 /** Copy the plot to the clipboard as PDF + SVG (+ PNG where a GPU allows). */
 async function copyPlot() {
   if (current === null) return;
@@ -507,8 +542,11 @@ function act(id) {
     case 'toggle-dark':
       setDark(!dark);
       break;
-    case 'reload':
-      view.refresh();
+    case 'apply-theme-all':
+      applyThemeToAll();
+      break;
+    case 'revert-to-original':
+      revertToOriginal();
       break;
     case 'save':
       saveTheme();
@@ -602,6 +640,15 @@ listen('document-reloaded', (event) => {
   themePanel.load({ fresh: true });
 });
 
+// Another window installed its theme on this document: redraw and re-read
+// the sidebar, exactly as a reload does — the document changed out from
+// under this window.
+listen('theme-applied', (event) => {
+  if (current === null || event.payload.id !== current.id) return;
+  view.refresh();
+  themePanel.load({ fresh: true });
+});
+
 listen('document-reload-failed', (event) => {
   const { id, message: text } = event.payload;
   if (current === null || id !== current.id) return;
@@ -652,7 +699,6 @@ if (!APPLE) {
   const SHORTCUTS = {
     o: 'open',
     e: 'export',
-    r: 'reload',
     s: 'save',
     j: 'toggle-theme-panel',
     l: 'toggle-label-panel',
@@ -680,6 +726,12 @@ if (!APPLE) {
       } else if (key === 'd') {
         event.preventDefault();
         act('resize-window');
+      } else if (key === 't') {
+        event.preventDefault();
+        act('apply-theme-all');
+      } else if (key === 'r') {
+        event.preventDefault();
+        act('revert-to-original');
       }
       return;
     }

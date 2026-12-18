@@ -47,6 +47,11 @@ pub const EVENT_RELOADED: &str = "document-reloaded";
 /// the last one that read cleanly.
 pub const EVENT_RELOAD_FAILED: &str = "document-reload-failed";
 
+/// Emitted once per document when another window's theme was installed on
+/// it. Payload is the document's [`TabInfo`]; a window showing it redraws
+/// and re-reads its sidebar, exactly as it answers a reload.
+pub const EVENT_THEME_APPLIED: &str = "theme-applied";
+
 /// Start the render thread and return the handle to its inbox.
 pub fn spawn(app: AppHandle) -> mpsc::Sender<Request> {
     let (sender, receiver) = mpsc::channel();
@@ -206,6 +211,24 @@ impl Worker {
                     reply,
                 } => {
                     let result = self.apply_theme(tab, selection, scope);
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::ApplyThemeToAll { tab, reply } => {
+                    let _ = reply.send(self.apply_theme_to_all(tab));
+                }
+                Request::RevertToOriginal { tab, reply } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| {
+                            let bytes = doc.bytes.clone();
+                            doc.reload(bytes)
+                        });
                     if result.is_ok() {
                         self.retitle(tab);
                     }
@@ -587,6 +610,35 @@ impl Worker {
                 Ok(serde_json::json!({ "kind": "part", "name": name }))
             }
         }
+    }
+
+    /// Install `tab`'s whole base-theme state — base, layered parts and
+    /// provenance — on every other open document, and answer how many
+    /// took it. Each window showing one is told and retitled: only the
+    /// window that asked knows it happened, and a changed document
+    /// carries the dirty star.
+    fn apply_theme_to_all(&mut self, tab: TabId) -> Result<usize, ViewerError> {
+        let stack = self
+            .docs
+            .iter()
+            .find(|doc| doc.id == tab)
+            .ok_or(ViewerError::NoSuchTab(tab.0))?
+            .theme_stack();
+        let mut applied = Vec::new();
+        for doc in &mut self.docs {
+            if doc.id == tab {
+                continue;
+            }
+            doc.adopt_theme(stack.clone());
+            applied.push(doc.id);
+        }
+        for id in &applied {
+            self.retitle(*id);
+            if let Some(doc) = self.docs.iter().find(|doc| doc.id == *id) {
+                let _ = self.app.emit(EVENT_THEME_APPLIED, tab_info(doc));
+            }
+        }
+        Ok(applied.len())
     }
 
     /// Replace one document's labels with the sidebar's edits.

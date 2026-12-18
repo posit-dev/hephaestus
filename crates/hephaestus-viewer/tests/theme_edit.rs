@@ -785,6 +785,61 @@ fn installing_a_base_replays_the_adjustments() {
 }
 
 #[test]
+fn adopting_a_theme_syncs_base_parts_and_provenance() {
+    let mut source = fixture_doc(fixture_path());
+    source.install_base_theme(
+        Theme::dark(),
+        hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
+    );
+    source
+        .apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
+        .unwrap();
+
+    let mut target = fixture_doc(fixture_path());
+    target.adopt_theme(source.theme_stack());
+
+    // The stack crosses whole: the base reads as the picker's, the
+    // adjustments ride along as its pristine-plus-edit state, and the
+    // `extends` diff stays available.
+    assert_eq!(target.base_theme(), source.base_theme());
+    assert!(target.dirty);
+    assert_eq!(target.theme_info_json(), source.theme_info_json());
+    assert_eq!(
+        target.adjustments_yaml(None).unwrap(),
+        source.adjustments_yaml(None).unwrap(),
+        "the adjustments layer did not survive the adoption"
+    );
+    // And it draws the same theme.
+    assert_eq!(target.theme_json(), source.theme_json());
+}
+
+#[test]
+fn reverting_discards_every_edit_and_clears_the_star() {
+    let mut doc = fixture_doc(fixture_path());
+    let original = doc.base_theme().clone();
+    doc.install_base_theme(
+        Theme::dark(),
+        hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
+    );
+    doc.apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
+        .unwrap();
+    assert!(doc.dirty);
+
+    let bytes = doc.bytes.clone();
+    doc.reload(bytes).expect("the document's own bytes read");
+
+    assert_eq!(doc.base_theme(), &original);
+    assert!(!doc.dirty);
+    let info = doc.theme_info_json();
+    assert_eq!(info["base"], serde_json::Value::Null);
+    assert_eq!(info["parts"], serde_json::json!([]));
+    assert_eq!(
+        doc.adjustments_yaml(None).unwrap().trim(),
+        "api_version: theme/1.0"
+    );
+}
+
+#[test]
 fn restoring_the_document_theme_replays_the_adjustments() {
     let mut doc = fixture_doc(fixture_path());
     doc.install_base_theme(

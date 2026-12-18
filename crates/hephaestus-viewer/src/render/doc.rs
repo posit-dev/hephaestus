@@ -564,6 +564,20 @@ impl LabelEdits {
     }
 }
 
+/// A document's base-theme state, cloned so another open document can
+/// adopt it wholesale: the base, the named parts layered over it, the
+/// base's provenance and its pre-edit copy.
+///
+/// Boxed the way `OpenDoc` boxes the same fields — a `Theme` is 46 KB by
+/// value, and this crosses between documents whole.
+#[derive(Clone)]
+pub struct ThemeStack {
+    base: Theme,
+    parts: Vec<(Box<ThemePart>, String)>,
+    origin: Option<crate::channel::BaseOrigin>,
+    pristine: Option<Box<Theme>>,
+}
+
 /// A document, its composition, and what it takes to re-theme and re-read it.
 ///
 /// This is the type the whole render-thread design exists for: a
@@ -843,6 +857,42 @@ impl OpenDoc {
         self.pick = None;
         self.apply_theme();
         true
+    }
+
+    /// The whole base-theme state, cloned for another document to
+    /// adopt — Edit ▸ Apply Theme to All Documents.
+    ///
+    /// Everything comes along rather than just the effective theme: the
+    /// layered parts stay layers (removable one at a time rather than
+    /// folded in), and the provenance and pristine copy keep the themes
+    /// bar's base label and the `extends` diff export working on the
+    /// adopting document exactly as on the source.
+    pub fn theme_stack(&self) -> ThemeStack {
+        ThemeStack {
+            base: self.base_theme.clone(),
+            parts: self.theme_parts.clone(),
+            origin: self.base_origin.clone(),
+            pristine: self.pristine_base.clone(),
+        }
+    }
+
+    /// Install another open document's base-theme state as this
+    /// document's own — Edit ▸ Apply Theme to All Documents.
+    ///
+    /// The stack arrives finished, so unlike [`Self::install_base_theme`]
+    /// nothing replays: this document's adjustments over its previous
+    /// base retire rather than doubling up. `doc_theme` is deliberately
+    /// untouched — it is the way back to what *this* file came with.
+    /// Marks the document dirty and drops the pick index, as
+    /// [`Self::set_base_theme`] does.
+    pub fn adopt_theme(&mut self, stack: ThemeStack) {
+        self.base_theme = stack.base;
+        self.theme_parts = stack.parts;
+        self.base_origin = stack.origin;
+        self.pristine_base = stack.pristine;
+        self.dirty = true;
+        self.pick = None;
+        self.apply_theme();
     }
 
     /// Add a theme part to the layers over the base theme and
@@ -1826,7 +1876,7 @@ impl OpenDoc {
     /// The base theme with the applied theme part merged over it —
     /// what is on screen before any dark-mode inversion, and what the
     /// sidebar shows and the YAML export serializes.
-    fn effective_theme(&self) -> Theme {
+    pub fn effective_theme(&self) -> Theme {
         self.theme_parts
             .iter()
             .fold(self.base_theme.clone(), |theme, entry| {

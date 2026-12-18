@@ -124,6 +124,8 @@ pub fn run() {
             commands::set_theme,
             commands::list_themes,
             commands::apply_theme,
+            commands::apply_theme_to_all,
+            commands::revert_to_original,
             commands::remove_theme_part,
             commands::theme_info,
             commands::import_theme,
@@ -355,6 +357,30 @@ fn resolve(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
     }
 }
 
+/// What the About panel shows: the bundle's own icon, the product name,
+/// the crate's version with the build's commit as the build number, and
+/// the copyright line. The fields macOS's panel has no slot for —
+/// authors, comments, website — are left unset rather than written for
+/// the other platforms' panels alone.
+fn about_metadata<R: Runtime>(app: &AppHandle<R>) -> tauri::menu::AboutMetadata<'_> {
+    let name = app
+        .config()
+        .product_name
+        .clone()
+        .unwrap_or_else(|| app.package_info().name.to_string());
+    tauri::menu::AboutMetadata {
+        name: Some(name),
+        version: Some(app.package_info().version.to_string()),
+        short_version: option_env!("HEPHAESTUS_GIT_HASH").map(str::to_string),
+        copyright: Some("Copyright © 2026 Posit Software, PBC".to_string()),
+        credits: Some(app.package_info().description.to_string()),
+        // The About panel shows the icon at 256 px, and the window icon
+        // tops out at 128 — embed the @2x master rather than upscale.
+        icon: tauri::image::Image::from_bytes(include_bytes!("../icons/128x128@2x.png")).ok(),
+        ..Default::default()
+    }
+}
+
 /// The application menu.
 ///
 /// Every item the frontend owns carries an id it recognizes; the rest are the
@@ -375,13 +401,30 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+Shift+E"),
     )?;
-    let reload = MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?;
     let toggle_dark = MenuItem::with_id(
         app,
         "toggle-dark",
         "Invert Theme",
         true,
         Some("CmdOrCtrl+Shift+I"),
+    )?;
+    // The one app-wide edit: the theme the focused window is showing —
+    // base, layered parts and provenance — becomes every open document's.
+    let apply_theme_all = MenuItem::with_id(
+        app,
+        "apply-theme-all",
+        "Apply Theme to All",
+        true,
+        Some("CmdOrCtrl+Shift+T"),
+    )?;
+    // The escape hatch: everything the document carries back to what
+    // the file held when it was last read.
+    let revert_to_original = MenuItem::with_id(
+        app,
+        "revert-to-original",
+        "Revert to Original",
+        true,
+        Some("CmdOrCtrl+Shift+R"),
     )?;
     let toggle_theme_panel = MenuItem::with_id(
         app,
@@ -431,8 +474,6 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &export,
             &export_all,
             &PredefinedMenuItem::separator(app)?,
-            &reload,
-            &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::close_window(app, None)?,
             #[cfg(not(target_os = "macos"))]
             &PredefinedMenuItem::quit(app, None)?,
@@ -463,6 +504,9 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &PredefinedMenuItem::copy(app, None)?,
             &copy_plot,
             &PredefinedMenuItem::select_all(app, None)?,
+            &PredefinedMenuItem::separator(app)?,
+            &apply_theme_all,
+            &revert_to_original,
         ],
     )?;
 
@@ -489,7 +533,11 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
                 app.package_info().name.clone(),
                 true,
                 &[
-                    &PredefinedMenuItem::about(app, None, None)?,
+                    &PredefinedMenuItem::about(
+                        app,
+                        Some("About HEP Editor"),
+                        Some(about_metadata(app)),
+                    )?,
                     &PredefinedMenuItem::separator(app)?,
                     &PredefinedMenuItem::services(app, None)?,
                     &PredefinedMenuItem::separator(app)?,

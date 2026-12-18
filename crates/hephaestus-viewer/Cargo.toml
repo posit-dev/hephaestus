@@ -57,7 +57,8 @@ hephaestus = { path = "../..", default-features = false, features = [
 # `ThemeRegistry` / `ThemeLoader` / `Brand` directly.
 agalma = { path = "../../../agalma", features = ["yaml", "brand"] }
 
-tauri = { version = "2", features = [] }
+# image-png: decode the embedded @2x master icon for the About panel.
+tauri = { version = "2", features = ["image-png"] }
 # System font enumeration for the theme sidebar's family picker. The same
 # version parley uses, so it adds nothing to the tree.
 fontique = "0.9"

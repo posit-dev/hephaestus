@@ -655,6 +655,44 @@ pub async fn set_theme(
         .await
 }
 
+/// Install this window's document's theme on every other open document.
+///
+/// The whole base-theme state crosses — base, layered parts and
+/// provenance — so each document's themes bar reads exactly what this
+/// window's does, diff exports included. Answers how many other
+/// documents there were to take it, for the toast. The documents
+/// themselves are told over [`crate::render::EVENT_THEME_APPLIED`],
+/// since only this window knows it asked.
+#[tauri::command]
+pub async fn apply_theme_to_all(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+) -> Result<usize, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::ApplyThemeToAll { tab, reply })
+        .await
+}
+
+/// Discard every edit made to this window's document since it was last
+/// read from disk: theme base, parts, adjustments, labels and patch
+/// overrides all go back, and the dirty star with them.
+///
+/// Rebuilds from the bytes the document was last read as rather than
+/// re-reading the file — reverting is about the edits, not about whatever
+/// the file has become since. The window refreshes itself on the reply;
+/// no other window shows this document, so nothing is broadcast.
+#[tauri::command]
+pub async fn revert_to_original(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+) -> Result<(), ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::RevertToOriginal { tab, reply })
+        .await
+}
+
 /// The themes the picker can offer: the built-in variants, then the
 /// registry's entries.
 ///

@@ -384,6 +384,16 @@ pub enum Request {
         scope: Option<String>,
         reply: Reply<serde_json::Value>,
     },
+    /// Install `tab`'s effective theme as the base of every other open
+    /// document — the one theme action whose scope is the app rather
+    /// than a window. The reply is how many documents took it, for the
+    /// toast.
+    ApplyThemeToAll { tab: TabId, reply: Reply<usize> },
+    /// Discard every edit the document carries — theme stack, labels,
+    /// patch overrides — by rebuilding it from the bytes it was last
+    /// read from, without touching the disk. Reload semantics minus the
+    /// read: the file's current contents are irrelevant.
+    RevertToOriginal { tab: TabId, reply: Reply<()> },
     /// Remove the theme part at `index` from the layers over the
     /// scope's base — the document's, or the patch's override stack.
     /// `false` when there is no such layer — a reload or a base swap
