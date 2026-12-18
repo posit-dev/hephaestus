@@ -15,8 +15,9 @@ pub use agalma::theme::*;
 pub use agalma::yaml;
 #[cfg(feature = "theme-yaml")]
 pub use agalma::yaml::{
-    export_theme, export_theme_diff, export_theme_part, load_theme, load_theme_part, LoadedTheme,
-    ThemeLoader, ThemeRegistry, ThemeSource, ThemeYamlError, ThemeYamlMeta, API_VERSION,
+    export_theme, export_theme_diff, export_theme_part, export_theme_part_diff, load_theme,
+    load_theme_part, theme_schema_json, with_meta, LoadedTheme, ThemeKind, ThemeLoader,
+    ThemeRegistry, ThemeSearchPath, ThemeSource, ThemeYamlError, ThemeYamlMeta, API_VERSION,
 };
 
 /// Translate a [`FontSpec`]'s pinned fields into [`crate::text::TextStyle`]

@@ -484,6 +484,303 @@ pub async fn set_theme(
         .await
 }
 
+/// The themes the picker can offer: the built-in variants, then the
+/// registry's entries.
+///
+/// Window-independent, like [`list_fonts`]: the registry is a fact about
+/// the machine's theme folders, not about any document, so this touches
+/// no render thread. The scan runs on every call — the picker calls it
+/// as it opens — so a file dropped into a theme folder appears without
+/// a restart.
+#[tauri::command]
+pub async fn list_themes() -> Result<serde_json::Value, ViewerError> {
+    use hephaestus::plot::theme::ThemeSearchPath;
+    let registry = ThemeSearchPath::from_environment()
+        .scan()
+        .map_err(|e| ViewerError::Rejected(format!("the theme folders could not be read: {e}")))?;
+    Ok(theme_list_json(&registry))
+}
+
+/// The picker payload: `builtins` (always present), `themes` (the
+/// registry's entries, sorted by name) and `shadowed` (entries a
+/// higher-precedence folder hid), as JSON.
+fn theme_list_json(registry: &hephaestus::plot::theme::ThemeRegistry) -> serde_json::Value {
+    let builtins: Vec<_> = BUILTIN_THEMES
+        .iter()
+        .map(|(name, label)| serde_json::json!({ "name": name, "label": label }))
+        .collect();
+    let themes: Vec<_> = registry
+        .entries()
+        .map(|(name, meta, path)| {
+            let kind = match registry.kind(name) {
+                Some(hephaestus::plot::theme::ThemeKind::Theme) => "theme",
+                _ => "part",
+            };
+            serde_json::json!({
+                "name": name,
+                "kind": kind,
+                "description": meta.description,
+                "version": meta.version,
+                "path": path.display().to_string(),
+            })
+        })
+        .collect();
+    let shadowed: Vec<_> = registry
+        .shadowed()
+        .map(|(name, path)| serde_json::json!({ "name": name, "path": path.display().to_string() }))
+        .collect();
+    serde_json::json!({ "builtins": builtins, "themes": themes, "shadowed": shadowed })
+}
+
+/// The built-in variants the picker lists ahead of the registry
+/// entries: `(name, picker label)`.
+const BUILTIN_THEMES: &[(&str, &str)] = &[
+    ("default", "Default"),
+    ("dark", "Dark"),
+    ("minimal", "Minimal"),
+    ("classic", "Classic"),
+    ("bw", "BW"),
+    ("void", "Void"),
+];
+
+/// Apply a theme from the picker to this window's document: a full
+/// theme replaces the base, a theme part layers over it.
+///
+/// Exactly one of `name` (a registry entry), `builtin` (a built-in
+/// variant) or `document` (the theme the file came with, back after a
+/// picker base replaced it) selects the theme. `scope` is the sidebar's
+/// editing scope: `None` applies to the document, a patch id layers a
+/// part over that patch's override (a full theme is refused there — a
+/// patch inherits the composition's base). Which of the two outcomes
+/// happens is the selection's own kind, not the caller's
+/// choice — a part-kind registry entry applies as a layer however it
+/// was picked. The selection crosses the channel as a name rather than
+/// a loaded theme (see [`crate::channel::ThemeSelection`]). Answers
+/// `{kind: "base" | "part", name}` so the sidebar can update its
+/// themes bar.
+#[tauri::command]
+pub async fn apply_theme(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    name: Option<String>,
+    builtin: Option<String>,
+    document: Option<bool>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    let selection = match (name, builtin, document.unwrap_or(false)) {
+        (Some(name), None, false) => crate::channel::ThemeSelection::Registry(name),
+        (None, Some(name), false) => {
+            let &(name, _) = BUILTIN_THEMES
+                .iter()
+                .find(|(n, _)| *n == name)
+                .ok_or_else(|| ViewerError::Rejected(format!("unknown built-in theme `{name}`")))?;
+            crate::channel::ThemeSelection::Builtin(name)
+        }
+        (None, None, true) => crate::channel::ThemeSelection::Document,
+        _ => {
+            return Err(ViewerError::Rejected(
+                "exactly one of `name`, `builtin` or `document` selects a theme".into(),
+            ))
+        }
+    };
+    render
+        .ask(|reply| Request::ApplyTheme {
+            tab,
+            selection,
+            scope,
+            reply,
+        })
+        .await
+}
+
+/// Remove the theme part at `index` from the layers over the scope's
+/// base — the document's, or the patch's override stack. `false` when
+/// there is no such layer — the parts list the click came from can be
+/// stale after a reload or a base swap cleared them.
+#[tauri::command]
+pub async fn remove_theme_part(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    index: usize,
+    scope: Option<String>,
+) -> Result<bool, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::RemoveThemePart {
+            tab,
+            index,
+            scope,
+            reply,
+        })
+        .await
+}
+
+/// The scope's base-theme provenance and applied parts, for the
+/// sidebar's themes bar: `{base, parts, can_diff}`. A patch scope
+/// answers a null base — it inherits the composition's theme.
+#[tauri::command]
+pub async fn theme_info(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::GetThemeInfo { tab, scope, reply })
+        .await
+}
+
+/// Ask for a theme file with the system's open dialog and apply it: a
+/// full theme replaces the base, a theme part layers over it, and a
+/// `_brand.yml` synthesizes a base from the brand's palette and
+/// typography.
+///
+/// `scope` is the sidebar's editing scope: `None` imports onto the
+/// document's base, a patch id layers a part over that patch's
+/// override.
+///
+/// Cancelling is not a failure, as in [`open_dialog`]: it answers
+/// `null`. A successful answer is `{kind: "base" | "part", name}`, as
+/// in [`apply_theme`].
+#[tauri::command]
+pub async fn import_theme(
+    app: AppHandle,
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Import theme")
+        .add_filter("Theme", &["yml", "yaml"])
+        .pick_file(move |chosen| {
+            let _ = tx.send(chosen);
+        });
+    let Some(path) = rx
+        .await
+        .map_err(|_| ViewerError::Dropped)?
+        .and_then(|file| file.into_path().ok())
+    else {
+        return Ok(serde_json::Value::Null);
+    };
+    render
+        .ask(|reply| Request::ApplyTheme {
+            tab,
+            selection: crate::channel::ThemeSelection::ImportFile(path),
+            scope,
+            reply,
+        })
+        .await
+}
+
+/// The agalma theme format's JSON Schema, for the sidebar YAML
+/// editor's linting, completion and hover. Window-independent, like
+/// [`list_themes`]: the schema is a fact about the format, not about
+/// any document.
+#[tauri::command]
+pub fn theme_yaml_schema() -> String {
+    hephaestus::plot::theme::theme_schema_json()
+}
+
+/// Serialize this window's document's adjustments layer as theme-part
+/// YAML, for the sidebar's YAML editor: at document scope the
+/// difference between the effective theme and the base it started
+/// from, at a patch scope the patch's override part. An empty layer
+/// answers an empty string.
+#[tauri::command]
+pub async fn get_adjustments_yaml(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+) -> Result<String, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::GetAdjustmentsYaml { tab, scope, reply })
+        .await
+}
+
+/// Parse `yaml` as a theme part and install it as this window's
+/// document's adjustments layer, replacing what the sidebar or a
+/// previous application put there: folded over the base at document
+/// scope, or installed as the patch's override. The error carries the
+/// parser's line and column when it located the problem in the text.
+#[tauri::command]
+pub async fn apply_adjustments_yaml(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    scope: Option<String>,
+    yaml: String,
+) -> Result<(), crate::channel::AdjustmentsError> {
+    let tab = tab_for(&window)
+        .map_err(|error| crate::channel::AdjustmentsError::message(error.to_string()))?;
+    render
+        .ask_with(
+            |reply| Request::ApplyAdjustmentsYaml {
+                tab,
+                scope,
+                yaml,
+                reply,
+            },
+            |error| crate::channel::AdjustmentsError::message(error.to_string()),
+        )
+        .await
+}
+
+/// Serialize this window's document's theme as theme YAML and ask
+/// where to write it.
+///
+/// `mode` is `standalone` (self-contained), `diff` (sparse, with
+/// `extends` naming the base the theme was picked from) or `part`
+/// (the same difference, naming no base). `meta` carries the document
+/// metadata keys the frontend's dialog collected. The diff modes need
+/// a base with provenance — one installed from the picker or an
+/// import — and fail against a document-carried theme. Cancelling the
+/// save dialog is not a failure: it answers `null` rather than the
+/// written path.
+#[tauri::command]
+pub async fn export_theme(
+    app: AppHandle,
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    mode: crate::channel::ThemeExportMode,
+    meta: Option<crate::channel::ThemeMeta>,
+) -> Result<serde_json::Value, ViewerError> {
+    let tab = tab_for(&window)?;
+    let (yaml, document) = render
+        .ask(|reply| Request::ExportTheme {
+            tab,
+            mode,
+            meta: meta.unwrap_or_default(),
+            reply,
+        })
+        .await?;
+    let stem = std::path::Path::new(&document)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "plot".to_string());
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Export theme")
+        .set_file_name(format!("{stem}-theme.yaml"))
+        .add_filter("Theme", &["yaml"])
+        .save_file(move |chosen| {
+            let _ = tx.send(chosen);
+        });
+    let Some(path) = rx
+        .await
+        .map_err(|_| ViewerError::Dropped)?
+        .and_then(|file| file.into_path().ok())
+    else {
+        return Ok(serde_json::Value::Null);
+    };
+    std::fs::write(&path, yaml).map_err(|e| ViewerError::io(&path, e))?;
+    Ok(serde_json::json!(path.display().to_string()))
+}
+
 /// Map a click on the canvas to whatever is under it.
 ///
 /// `x` and `y` are CSS pixels relative to the canvas element, as a pointer

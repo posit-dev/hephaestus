@@ -707,3 +707,196 @@ fn plot_labels_are_patch_scope_not_document_scope() {
         );
     });
 }
+
+#[test]
+fn adjustments_yaml_round_trips_a_part() {
+    let mut doc = fixture_doc(fixture_path());
+    // A fresh document carries no adjustments: an empty layer.
+    assert_eq!(
+        doc.adjustments_yaml(None).unwrap().trim(),
+        "api_version: theme/1.0"
+    );
+
+    doc.apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
+        .unwrap();
+
+    // The layer reads back as the difference it made…
+    let reread = doc.adjustments_yaml(None).unwrap();
+    assert!(
+        reread.contains("title") && reread.contains("1.6"),
+        "the applied part did not read back: {reread}"
+    );
+    // …and a comment-only document — what an emptied editor sends —
+    // clears it.
+    doc.apply_adjustments_yaml(None, "# nothing\n").unwrap();
+    assert_eq!(
+        doc.adjustments_yaml(None).unwrap().trim(),
+        "api_version: theme/1.0"
+    );
+}
+
+#[test]
+fn adjustments_yaml_syntax_error_reports_its_line() {
+    let mut doc = fixture_doc(fixture_path());
+    let error = doc
+        .apply_adjustments_yaml(None, "title:\n  size: [unclosed\n")
+        .unwrap_err();
+    // The failure is where the unclosed sequence ran out, line 3;
+    // line 2 appears in the message only as context.
+    assert_eq!(error.line, Some(3), "no parser line in {error:?}");
+    assert_eq!(error.column, Some(1));
+}
+
+#[test]
+fn adjustments_yaml_semantic_error_reports_its_key_path() {
+    let mut doc = fixture_doc(fixture_path());
+    let error = doc
+        .apply_adjustments_yaml(None, "bogus_key: 1\n")
+        .unwrap_err();
+    // A document that parses but doesn't fit the vocabulary names the
+    // key in the message and points at no line.
+    assert!(error.line.is_none(), "a key-path error claimed a line");
+    assert!(
+        error.message.contains("bogus_key"),
+        "the key path is missing from {error:?}"
+    );
+}
+
+#[test]
+fn installing_a_base_replays_the_adjustments() {
+    let mut doc = fixture_doc(fixture_path());
+    doc.apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
+        .unwrap();
+
+    doc.install_base_theme(
+        Theme::dark(),
+        hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
+    );
+
+    // The layer reads back against the new anchor, unchanged…
+    let reread = doc.adjustments_yaml(None).unwrap();
+    assert!(
+        reread.contains("title") && reread.contains("1.6"),
+        "the adjustments did not survive the base swap: {reread}"
+    );
+    // …and the provenance moved to the installed base.
+    let info = doc.theme_info_json();
+    assert_eq!(info["base"], "dark");
+}
+
+#[test]
+fn restoring_the_document_theme_replays_the_adjustments() {
+    let mut doc = fixture_doc(fixture_path());
+    doc.install_base_theme(
+        Theme::dark(),
+        hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
+    );
+    doc.apply_adjustments_yaml(None, "title: { size: 1.7 }\n")
+        .unwrap();
+
+    assert!(doc.restore_doc_theme());
+
+    // Edits made over the picker base are still there against the
+    // restored document theme, and the provenance is gone again.
+    let reread = doc.adjustments_yaml(None).unwrap();
+    assert!(
+        reread.contains("title") && reread.contains("1.7"),
+        "the adjustments did not survive the restore: {reread}"
+    );
+    assert_eq!(doc.theme_info_json()["base"], serde_json::Value::Null);
+}
+
+#[test]
+fn adjustments_yaml_patch_scope_edits_the_override() {
+    let (mut doc, _path) = two_patch_doc();
+    let patch = "a".to_string();
+
+    // No override yet: an empty layer.
+    assert_eq!(
+        doc.adjustments_yaml(Some(&patch)).unwrap().trim(),
+        "api_version: theme/1.0"
+    );
+
+    doc.apply_adjustments_yaml(Some(&patch), "title: { size: 1.4 }\n")
+        .unwrap();
+    let reread = doc.adjustments_yaml(Some(&patch)).unwrap();
+    assert!(
+        reread.contains("title") && reread.contains("1.4"),
+        "the patch override did not read back: {reread}"
+    );
+
+    // The document scope is untouched by the patch's layer.
+    assert_eq!(
+        doc.adjustments_yaml(None).unwrap().trim(),
+        "api_version: theme/1.0"
+    );
+}
+
+/// The keywords `ui/yaml-schema.js` handles — walking refs and
+/// branches for completion and hover, and interpreting the rest in
+/// its CSP-safe validator. A schema keyword outside this set
+/// silently degrades the editor, so the generator growing one fails
+/// here.
+const SCHEMA_KEYWORDS: &[&str] = &[
+    "$schema",
+    "$id",
+    "$ref",
+    "title",
+    "description",
+    "type",
+    "properties",
+    "items",
+    "additionalProperties",
+    "propertyNames",
+    "required",
+    "enum",
+    "const",
+    "anyOf",
+    "pattern",
+    "minimum",
+    "maximum",
+    "minItems",
+    "maxItems",
+    "minProperties",
+    "maxProperties",
+    "definitions",
+];
+
+/// Walk a schema object; keys under `properties` / `definitions` are
+/// names, not keywords, so only their values are audited.
+fn audit_schema(schema: &serde_json::Value, unknown: &mut Vec<String>) {
+    let Some(object) = schema.as_object() else {
+        return;
+    };
+    for (key, value) in object {
+        match key.as_str() {
+            "properties" | "definitions" => {
+                if let Some(map) = value.as_object() {
+                    for sub in map.values() {
+                        audit_schema(sub, unknown);
+                    }
+                }
+            }
+            known if SCHEMA_KEYWORDS.contains(&known) => audit_schema(value, unknown),
+            other => {
+                if !unknown.iter().any(|seen| seen == other) {
+                    unknown.push(other.to_string());
+                }
+                audit_schema(value, unknown);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_schema_stays_within_the_yaml_editors_keyword_subset() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&hephaestus::plot::theme::theme_schema_json())
+            .expect("the schema is JSON");
+    let mut unknown = Vec::new();
+    audit_schema(&schema, &mut unknown);
+    assert!(
+        unknown.is_empty(),
+        "schema keywords ui/yaml-schema.js does not walk: {unknown:?}"
+    );
+}

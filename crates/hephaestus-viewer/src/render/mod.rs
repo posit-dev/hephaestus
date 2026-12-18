@@ -25,7 +25,7 @@ use hephaestus::backend::hybrid::HybridRenderer;
 use hephaestus::backend::MAX_TEXTURE_DIMENSION;
 use hephaestus::geometry::Size;
 use hephaestus::pick::PickIndexScene;
-use hephaestus::plot::theme::{Theme, ThemePart};
+use hephaestus::plot::theme::{LoadedTheme, Theme, ThemeLoader, ThemePart, ThemeSearchPath};
 use hephaestus::png::{encode_png, PngCompression};
 use hephaestus::scene::recording::RecordingScene;
 use hephaestus::scene::SceneBuilder;
@@ -184,6 +184,94 @@ impl Worker {
                     reply,
                 } => {
                     let result = self.set_theme(tab, scope, theme, dirty);
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::ApplyTheme {
+                    tab,
+                    selection,
+                    scope,
+                    reply,
+                } => {
+                    let result = self.apply_theme(tab, selection, scope);
+                    if result.is_ok() {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::RemoveThemePart {
+                    tab,
+                    index,
+                    scope,
+                    reply,
+                } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| match &scope {
+                            None => Ok(doc.remove_theme_part(index)),
+                            Some(patch) => doc.remove_patch_part(patch, index),
+                        });
+                    if matches!(result, Ok(true)) {
+                        self.retitle(tab);
+                    }
+                    let _ = reply.send(result);
+                }
+                Request::GetThemeInfo { tab, scope, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| doc.theme_info_json_for(scope.as_deref()));
+                    let _ = reply.send(result);
+                }
+                Request::ExportTheme {
+                    tab,
+                    mode,
+                    meta,
+                    reply,
+                } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| {
+                            doc.export_theme_yaml(mode, &meta)
+                                .map(|yaml| (yaml, doc.title()))
+                        });
+                    let _ = reply.send(result);
+                }
+                Request::GetAdjustmentsYaml { tab, scope, reply } => {
+                    let result = self
+                        .docs
+                        .iter()
+                        .find(|doc| doc.id == tab)
+                        .ok_or(ViewerError::NoSuchTab(tab.0))
+                        .and_then(|doc| doc.adjustments_yaml(scope.as_deref()));
+                    let _ = reply.send(result);
+                }
+                Request::ApplyAdjustmentsYaml {
+                    tab,
+                    scope,
+                    yaml,
+                    reply,
+                } => {
+                    let result = self
+                        .docs
+                        .iter_mut()
+                        .find(|doc| doc.id == tab)
+                        .ok_or_else(|| {
+                            crate::channel::AdjustmentsError::message(
+                                ViewerError::NoSuchTab(tab.0).to_string(),
+                            )
+                        })
+                        .and_then(|doc| doc.apply_adjustments_yaml(scope.as_deref(), &yaml));
                     if result.is_ok() {
                         self.retitle(tab);
                     }
@@ -414,6 +502,81 @@ impl Worker {
         // better — an undo back to the saved theme is not an unsaved edit.
         doc.dirty = dirty;
         Ok(())
+    }
+
+    /// Load the theme a picker selection or import names and apply it
+    /// to one document: a full theme replaces the base, a theme part
+    /// layers over it. Runs here rather than on the command side
+    /// because the loaded theme is 46 KB by value — moving one through
+    /// an async command overflows a tokio worker's 2 MiB stack in a
+    /// debug build.
+    ///
+    /// The registry scan repeats what `list_themes` just did; it is a
+    /// directory read plus a YAML header parse per file, and it means
+    /// a theme edited on disk between the picker's scan and the click
+    /// is applied as it now reads.
+    fn apply_theme(
+        &mut self,
+        tab: TabId,
+        selection: crate::channel::ThemeSelection,
+        scope: Option<String>,
+    ) -> Result<serde_json::Value, ViewerError> {
+        use crate::channel::{BaseOrigin, ThemeSelection};
+        let doc = self
+            .docs
+            .iter_mut()
+            .find(|doc| doc.id == tab)
+            .ok_or(ViewerError::NoSuchTab(tab.0))?;
+        if matches!(selection, ThemeSelection::Document) {
+            if scope.is_some() {
+                return Err(ViewerError::Rejected(
+                    "a patch inherits the composition's base theme".into(),
+                ));
+            }
+            return match doc.restore_doc_theme() {
+                true => Ok(serde_json::json!({ "kind": "base", "name": "document" })),
+                false => Err(ViewerError::Rejected(
+                    "the base is already the document's own theme".into(),
+                )),
+            };
+        }
+        let (loaded, origin, font_warnings) = match selection {
+            ThemeSelection::Builtin(name) => {
+                (builtin_theme(name)?, BaseOrigin::Builtin(name), Vec::new())
+            }
+            ThemeSelection::Registry(name) => {
+                let registry = theme_registry()?;
+                let loaded = registry
+                    .load(&name)
+                    .map_err(|e| ViewerError::Rejected(e.to_string()))?;
+                (loaded, BaseOrigin::Registry(name), Vec::new())
+            }
+            ThemeSelection::ImportFile(path) => {
+                let (loaded, warnings) = load_import(&path)?;
+                (loaded, BaseOrigin::File(path), warnings)
+            }
+            ThemeSelection::Document => unreachable!("handled above"),
+        };
+        match loaded {
+            LoadedTheme::Theme(theme) => {
+                if scope.is_some() {
+                    return Err(ViewerError::Rejected(
+                        "a patch inherits the composition's base theme".into(),
+                    ));
+                }
+                let name = origin.label();
+                doc.install_base_theme(theme, origin);
+                Ok(serde_json::json!({ "kind": "base", "name": name, "fonts": font_warnings }))
+            }
+            LoadedTheme::Part(part) => {
+                let name = origin.label();
+                match &scope {
+                    None => doc.push_theme_part(Box::new(part), name.clone()),
+                    Some(patch) => doc.push_patch_part(patch, Box::new(part), name.clone())?,
+                }
+                Ok(serde_json::json!({ "kind": "part", "name": name }))
+            }
+        }
     }
 
     /// Replace one document's labels with the sidebar's edits.
@@ -769,4 +932,111 @@ fn frame_geometry(spec: &FrameSpec) -> Result<(u32, u32, f64), ViewerError> {
         height.clamp(1, MAX_TEXTURE_DIMENSION),
         dpi,
     ))
+}
+
+/// The environment's theme registry: `AGALMA_THEME_PATH` plus the XDG
+/// config folder, scanned on demand.
+fn theme_registry() -> Result<hephaestus::plot::theme::ThemeRegistry, ViewerError> {
+    ThemeSearchPath::from_environment()
+        .scan()
+        .map_err(|e| ViewerError::Rejected(format!("the theme folders could not be read: {e}")))
+}
+
+/// The built-in variant named `name`, spelled as its constructor.
+fn builtin_theme(name: &str) -> Result<LoadedTheme, ViewerError> {
+    let theme = match name {
+        "default" => Theme::default(),
+        "dark" => Theme::dark(),
+        "minimal" => Theme::minimal(),
+        "classic" => Theme::classic(),
+        "bw" => Theme::bw(),
+        "void" => Theme::void(),
+        _ => {
+            return Err(ViewerError::Rejected(format!(
+                "unknown built-in theme `{name}`"
+            )))
+        }
+    };
+    Ok(LoadedTheme::Theme(theme))
+}
+
+/// Read an imported theme file. A file named `_brand.yml` — or one the
+/// theme loader rejects but the brand parser accepts — becomes a
+/// synthesized theme; anything else loads as theme YAML, resolving
+/// `extends: "@name"` against the registry. The report strings are a
+/// brand import's font-priming failures, empty for anything else.
+fn load_import(path: &std::path::Path) -> Result<(LoadedTheme, Vec<String>), ViewerError> {
+    if path.file_name().is_some_and(|n| n == "_brand.yml") {
+        let (theme, warnings) = brand_theme(path)?;
+        return Ok((LoadedTheme::Theme(theme), warnings));
+    }
+    let registry = theme_registry()?;
+    let resolver = registry.resolver();
+    match ThemeLoader::file(path).resolver(&resolver).load() {
+        Ok((loaded, _)) => Ok((loaded, Vec::new())),
+        Err(error) => match brand_theme(path) {
+            Ok((theme, warnings)) => Ok((LoadedTheme::Theme(theme), warnings)),
+            Err(_) => Err(ViewerError::Rejected(format!(
+                "{}: {error}",
+                path.display()
+            ))),
+        },
+    }
+}
+
+/// Synthesize a theme from a `_brand.yml` document: the light mapping
+/// always — dark mode is a display mode, and the installed base is the
+/// un-inverted theme. The brand's `typography.fonts` declarations are
+/// primed into the font collection; the report strings say what did
+/// not resolve, for the sidebar to show.
+fn brand_theme(path: &std::path::Path) -> Result<(Theme, Vec<String>), ViewerError> {
+    let brand = agalma::brand::Brand::from_yaml_file(path)
+        .map_err(|e| ViewerError::Rejected(format!("{}: {e}", path.display())))?;
+    let warnings = prime_brand_fonts(&brand, path);
+    Ok((brand.theme(), warnings))
+}
+
+/// Register the fonts a brand declares. Google and Bunny sources are
+/// fetched (cached on disk across runs); a `file` source's local paths
+/// read relative to the brand file; a URL file entry is reported
+/// rather than fetched. A system family needs nothing. Every failure
+/// degrades to a report line — a font that doesn't resolve renders
+/// with the fallback chain, which is still a working plot.
+fn prime_brand_fonts(brand: &agalma::brand::Brand, path: &std::path::Path) -> Vec<String> {
+    use agalma::brand::BrandFontSource;
+    let mut warnings = Vec::new();
+    for font in &brand.fonts {
+        let family = &font.family;
+        match font.source {
+            BrandFontSource::Google => {
+                if let Err(e) = hephaestus::text::fetch_google_font(family) {
+                    warnings.push(format!("{family}: {e}"));
+                }
+            }
+            BrandFontSource::Bunny => {
+                if let Err(e) = hephaestus::text::fetch_bunny_font(family) {
+                    warnings.push(format!("{family}: {e}"));
+                }
+            }
+            BrandFontSource::File => {
+                let dir = path.parent().map(std::path::Path::to_path_buf);
+                for file in &font.files {
+                    if file.path.starts_with("http://") || file.path.starts_with("https://") {
+                        warnings.push(format!("{family}: {} is a URL, not fetched", file.path));
+                        continue;
+                    }
+                    let local = dir.as_ref().map(|d| d.join(&file.path)).unwrap_or_default();
+                    match hephaestus::text::register_font_path(&local) {
+                        Ok(0) | Err(_) => {
+                            warnings
+                                .push(format!("{family}: {} did not register", local.display()));
+                        }
+                        Ok(_) => {}
+                    }
+                }
+            }
+            BrandFontSource::System | BrandFontSource::Unspecified => {}
+        }
+    }
+    warnings
 }

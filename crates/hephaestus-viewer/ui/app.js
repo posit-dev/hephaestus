@@ -93,6 +93,7 @@ const view = new PlotView(dom.plot, {
 
 const themePanel = new ThemePanel({
   refreshView: () => view.refresh(),
+  notify: { warn, toast },
   // Live edit: send the whole theme and labels back and redraw. Both are
   // small — a few KB of JSON — so there is no per-field patch protocol.
   onApply: async (theme, labels) => {

@@ -26,7 +26,9 @@
 #[cfg(feature = "google-fonts")]
 pub mod google_fonts;
 #[cfg(feature = "google-fonts")]
-pub use google_fonts::{fetch_google_font, google_font_cache_dir, GoogleFontError};
+pub use google_fonts::{
+    fetch_bunny_font, fetch_google_font, google_font_cache_dir, GoogleFontError,
+};
 
 pub mod rich;
 pub(crate) mod shape_common;

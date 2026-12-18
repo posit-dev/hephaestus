@@ -114,7 +114,7 @@ webp = ["dep:image-webp"]
 # CSS2 API, caches downloaded font files in the platform cache dir, and
 # registers them with the running font context. Synchronous network call
 # on cache miss; cache hits are offline.
-google-fonts = ["dep:ureq", "dep:directories"]
+google-fonts = ["dep:ureq", "dep:directories", "dep:wuff"]
 # JSON (and any other serde-based format) round-tripping for the plot
 # theme system. `peniko/serde` transitively enables `kurbo/serde` and
 # `color/serde`, which covers `Color` (= `peniko::Color`) and the
@@ -290,6 +290,10 @@ clipper2-rust = "1.1"
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.
 ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
 directories = { version = "5", optional = true }
+# WOFF/WOFF2 → sfnt transcoding for web-font sources that don't serve
+# bare TTF (fonts.bunny.net always serves WOFF2). The same decoder the
+# wasm clients carry, on the same trimmed feature set.
+wuff = { version = "0.2", optional = true, default-features = false, features = ["brotli", "z"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "29", optional = true, default-features = false, features = ["metal"] }

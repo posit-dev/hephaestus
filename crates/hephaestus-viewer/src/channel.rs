@@ -17,6 +17,123 @@ use tokio::sync::oneshot;
 use crate::error::ViewerError;
 use crate::render::export::{ExportReport, ExportSpec};
 
+/// Where a document's base theme came from, for the YAML export's
+/// `extends` spelling. Recorded when a base is installed from the theme
+/// picker or an import; a theme the document itself carried has no
+/// provenance, so only the standalone and part exports apply to it.
+#[derive(Debug, Clone)]
+pub enum BaseOrigin {
+    /// A built-in variant, named the way `extends` resolves it (`bw`, …).
+    Builtin(&'static str),
+    /// A registry theme, named with the sigil `extends: "@name"` wants.
+    Registry(String),
+    /// A theme synthesized from a `_brand.yml` import: a layer over
+    /// `Theme::default`, so the diff names `default` as its base.
+    Brand,
+    /// A theme YAML file, named by its path — meaningful only where the
+    /// file still lives, which is the common case for an exported overlay
+    /// that stays beside what it styles.
+    File(PathBuf),
+}
+
+impl BaseOrigin {
+    /// The `extends` value the loader resolves back to this base.
+    pub fn extends(&self) -> String {
+        match self {
+            Self::Builtin(name) => (*name).to_string(),
+            Self::Registry(name) => format!("@{name}"),
+            Self::Brand => "default".to_string(),
+            Self::File(path) => path.display().to_string(),
+        }
+    }
+
+    /// The picker's label for this base: a name for everything but a
+    /// file, which displays its path.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Builtin(name) => (*name).to_string(),
+            Self::Registry(name) => name.clone(),
+            Self::Brand => "_brand.yml".to_string(),
+            Self::File(path) => path.display().to_string(),
+        }
+    }
+}
+
+/// What a picker selection or an import names, before anything is
+/// loaded. The load happens on the render thread — a `Theme` is 46 KB
+/// by value, and constructing or moving one on a tokio worker's 2 MiB
+/// stack overflows it in a debug build, so a command forwards the
+/// *name* and only the render thread ever holds the theme.
+#[derive(Debug, Clone)]
+pub enum ThemeSelection {
+    /// A built-in variant, by name (`default`, `dark`, `minimal`,
+    /// `classic`, `bw`, `void`).
+    Builtin(&'static str),
+    /// A registry theme, by its `name:` key.
+    Registry(String),
+    /// A file picked in the import dialog — theme YAML, or a
+    /// `_brand.yml` to synthesize from.
+    ImportFile(PathBuf),
+    /// The theme the document itself came with, kept aside when a
+    /// picker or import selection first replaced it.
+    Document,
+}
+
+/// The metadata keys a theme YAML export carries (`name`,
+/// `description`, `version`), as the frontend's export dialog collects
+/// them. A blank field is `None` and omitted from the document.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct ThemeMeta {
+    /// The document's display name — the key a registry indexes by.
+    pub name: Option<String>,
+    /// A free-text description.
+    pub description: Option<String>,
+    /// A version tag, held as a string.
+    pub version: Option<String>,
+}
+
+/// Which shape [`Request::ExportTheme`] writes: a self-contained
+/// document, a sparse overlay carrying `extends`, or the same
+/// difference as a part document naming no base.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeExportMode {
+    /// Every slot spelled out, sealed `complete: true`.
+    Standalone,
+    /// Only what differs from the base, opening with `extends`. Needs a
+    /// base with provenance, since the document has to name it.
+    Diff,
+    /// The same difference, as a theme part with no `extends`. Naming
+    /// no base, it needs no provenance either: the anchor is the
+    /// document's own theme when no picker base is installed.
+    Part,
+}
+
+/// A failure to apply the adjustments YAML, shaped for the editor that
+/// sent it: the message, plus the 1-based line and column when the
+/// parser located the problem in the text itself.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AdjustmentsError {
+    /// What went wrong, including the theme key path when the document
+    /// parsed but a value did not fit its slot.
+    pub message: String,
+    /// The 1-based line the parser pointed at, when it pointed.
+    pub line: Option<usize>,
+    /// The 1-based column the parser pointed at, when it pointed.
+    pub column: Option<usize>,
+}
+
+impl AdjustmentsError {
+    /// A plain rejection with no text location.
+    pub fn message(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            line: None,
+            column: None,
+        }
+    }
+}
+
 /// Identity of one open document, as the frontend refers to it.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -213,6 +330,71 @@ pub enum Request {
         dirty: bool,
         reply: Reply<()>,
     },
+    /// Load the theme a selection names and apply it: a full theme
+    /// replaces the document's base, a theme part layers over it.
+    ///
+    /// Loading runs on the render thread deliberately (see
+    /// [`ThemeSelection`]). The reply is `{kind: "base" | "part",
+    /// name}` — which of the two happened is the loaded document's own
+    /// kind, not the picker's choice.
+    ApplyTheme {
+        tab: TabId,
+        selection: ThemeSelection,
+        /// `None` applies to the document's base; `Some(patch)` layers
+        /// a part over that patch's override.
+        scope: Option<String>,
+        reply: Reply<serde_json::Value>,
+    },
+    /// Remove the theme part at `index` from the layers over the
+    /// scope's base — the document's, or the patch's override stack.
+    /// `false` when there is no such layer — a reload or a base swap
+    /// can have cleared them since the parts list was drawn.
+    RemoveThemePart {
+        tab: TabId,
+        index: usize,
+        scope: Option<String>,
+        reply: Reply<bool>,
+    },
+    /// Report the scope's base-theme provenance and applied parts, for
+    /// the sidebar's themes bar: `{base, parts, can_diff}`. A patch
+    /// scope answers a null base and `can_diff: false` — it inherits
+    /// the composition's theme and has nothing to diff against.
+    GetThemeInfo {
+        tab: TabId,
+        scope: Option<String>,
+        reply: Reply<serde_json::Value>,
+    },
+    /// Serialize the document's effective theme (base plus any applied
+    /// part) as theme YAML in the requested mode, carrying `meta`'s
+    /// keys. The reply is the YAML plus the document's name, for the
+    /// save dialog's default file name.
+    ExportTheme {
+        tab: TabId,
+        mode: ThemeExportMode,
+        meta: ThemeMeta,
+        reply: Reply<(String, String)>,
+    },
+    /// Serialize the scope's adjustments layer as theme-part YAML, for
+    /// the sidebar's YAML editor: at document scope the difference
+    /// between the effective theme and the base it started from, at a
+    /// patch scope the patch's override part. An empty layer answers an
+    /// empty string.
+    GetAdjustmentsYaml {
+        tab: TabId,
+        scope: Option<String>,
+        reply: Reply<String>,
+    },
+    /// Parse `yaml` as a theme part and install it as the scope's
+    /// adjustments layer, folding over the scope's base and retiring
+    /// any named parts — the same materialization a sidebar edit
+    /// performs. The reply's error carries the parser's line and
+    /// column when it located the problem in the text.
+    ApplyAdjustmentsYaml {
+        tab: TabId,
+        scope: Option<String>,
+        yaml: String,
+        reply: oneshot::Sender<Result<(), AdjustmentsError>>,
+    },
     /// Map a click on the canvas to the theme-tree path of whatever is
     /// under it, for the sidebar to filter to.
     ///
@@ -315,6 +497,22 @@ impl Render {
         let (tx, rx) = oneshot::channel();
         self.send(make(tx))?;
         rx.await.map_err(|_| ViewerError::Dropped)?
+    }
+
+    /// Queue a request whose reply carries an error type other than
+    /// [`ViewerError`] and wait for its answer. The transport failures
+    /// this side can still produce are [`ViewerError`], mapped into
+    /// the caller's error type by `wrap`.
+    pub async fn ask_with<T, E>(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<T, E>>) -> Request,
+        wrap: impl FnOnce(ViewerError) -> E,
+    ) -> Result<T, E> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(error) = self.send(make(tx)) {
+            return Err(wrap(error));
+        }
+        rx.await.map_err(|_| wrap(ViewerError::Dropped))?
     }
 
     /// Queue a frame request and wait for the bytes.

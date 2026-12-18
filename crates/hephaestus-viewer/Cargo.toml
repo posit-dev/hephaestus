@@ -27,11 +27,15 @@ rust-version = "1.88"
 # not already in the tree (`skrifa` via parley, `flate2` via png), and `jpeg` /
 # `tiff` / `webp` cost only their codecs, so export covers every format the
 # crate writes. `serde` derives `Serialize`/`Deserialize` for the theme types
-# the sidebar reads and writes as JSON.
+# the sidebar reads and writes as JSON, and `theme-yaml` brings the theme
+# registry, loader and exporters the sidebar's themes bar is built on.
 #
 # Deliberately absent: `vello` (a second rasterizer, with a draw cap),
-# `window` / `canvas` / `webgl` (Tauri owns the window), `google-fonts` (a
-# desktop enumerates its own).
+# `window` / `canvas` / `webgl` (Tauri owns the window). `google-fonts`
+# is present for one caller: a `_brand.yml` import primes the families
+# its `typography.fonts` declares (Google and Bunny sources fetched,
+# file sources read off disk) — the documents themselves still resolve
+# against the machine.
 hephaestus = { path = "../..", default-features = false, features = [
     "document-read",
     "document-write",
@@ -43,7 +47,15 @@ hephaestus = { path = "../..", default-features = false, features = [
     "svg",
     "pdf",
     "serde",
+    "theme-yaml",
+    "google-fonts",
 ] }
+
+# The theme registry, YAML loader / exporter, and `_brand.yml` import the
+# sidebar's theme picker is built on. `yaml` is forwarded by hephaestus's
+# `theme-yaml` feature as well; declared here because this crate calls
+# `ThemeRegistry` / `ThemeLoader` / `Brand` directly.
+agalma = { path = "../../../agalma", features = ["yaml", "brand"] }
 
 tauri = { version = "2", features = [] }
 # System font enumeration for the theme sidebar's family picker. The same

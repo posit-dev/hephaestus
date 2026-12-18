@@ -24,6 +24,8 @@
 // 'richtext' node kind — see RICH_TEXT_FIELDS and fillRichText. `locale` is
 // absent from the schema, and the Rust side carries it over on `set_theme`.
 
+import { schemaExtensions } from './yaml-schema.js';
+
 const { invoke } = window.__TAURI__.core;
 
 /** Edits are applied live, debounced so a dragged slider is one render. */
@@ -1543,7 +1545,7 @@ function fuzzyMatch(text, query) {
 // ─── The panel ────────────────────────────────────────────────────────────
 
 export class ThemePanel {
-  constructor({ onApply, refreshView } = {}) {
+  constructor({ onApply, refreshView, notify } = {}) {
     this.onApply = onApply;
     // Placeholder injection changes the layout, so entering, moving and
     // leaving label-edit mode must all redraw.
@@ -1551,6 +1553,7 @@ export class ThemePanel {
 
     this.root = document.getElementById('theme-panel');
     this.filter = document.getElementById('theme-filter');
+    this.filterStrip = document.getElementById('filter-strip');
     this.tree = document.getElementById('theme-tree');
 
     const { sections, byPath, legendFields } = buildSchema();
@@ -1603,6 +1606,71 @@ export class ThemePanel {
     this.scopeSelect = document.getElementById('theme-scope');
     this.scopeSelect.addEventListener('change', () => this.setScope(this.scopeSelect.value));
     this.highlight = document.getElementById('scope-highlight');
+
+    // The themes bar: a base picked from the complete themes (the
+    // built-ins and the theme-kind registry entries) and, below it,
+    // the theme parts layered over the base — added from the part-kind
+    // entries, removed individually. Applying anything there swaps the
+    // whole theme at once, so it works outside the tree's undo
+    // history — see afterRegistryChange.
+    this.notify = notify ?? { warn: () => {}, toast: () => {} };
+    this.themesBar = document.getElementById('themes-bar');
+    this.themeHeading = document.getElementById('theme-heading');
+    this.themesPicker = document.getElementById('themes-picker');
+    this.themesBase = document.getElementById('themes-base');
+    this.themesExport = document.getElementById('themes-export');
+    this.partsStack = document.getElementById('parts-stack');
+    this.partsAdd = document.getElementById('parts-add');
+    // `{base, parts, can_diff}` as `theme_info` last answered.
+    this.themeInfo = null;
+    // The bars' open dropdown and which button owns it ('picker' |
+    // 'parts' | 'export'), so another button re-aims it rather than
+    // closing.
+    this.themesMenu = null;
+    this.themesMenuKind = null;
+    this.themesPicker.addEventListener('click', () => this.toggleThemesMenu('picker'));
+    this.themesExport.addEventListener('click', () => this.toggleThemesMenu('export'));
+    this.partsAdd.addEventListener('click', () => this.toggleThemesMenu('parts'));
+
+    // The YAML view: the adjustments layer edited as a theme-part
+    // document rather than through the tree. `yamlCm` is the
+    // CodeMirror EditorView once built; `yamlApplying` marks the
+    // load() an apply of our own triggered, which must not re-seed the
+    // editor out from under the cursor; `yamlPending` is an edit that
+    // landed mid-apply and owes another one.
+    this.yamlToggle = document.getElementById('yaml-toggle');
+    this.yamlView = document.getElementById('yaml-view');
+    this.yamlError = document.getElementById('yaml-error');
+    this.yamlEditorEl = document.getElementById('yaml-editor');
+    this.yamlMode = false;
+    this.yamlCm = null;
+    this.yamlKit = null;
+    this.yamlTimer = null;
+    this.yamlApplying = false;
+    this.yamlPending = false;
+    // The resolved CodeMirror module (yamlModule caches the import
+    // promise) and whether showYamlError left a mark in the text.
+    this.kit = null;
+    this.yamlMarked = false;
+    this.yamlToggle.addEventListener('click', () => this.setYamlMode(!this.yamlMode));
+
+    // The export metadata sheet: name / description / version, written
+    // into the YAML as inert keys. `metaMode` is the export mode the
+    // open sheet is collecting for.
+    this.metaDialog = document.getElementById('theme-meta-dialog');
+    this.metaForm = document.getElementById('theme-meta-form');
+    this.metaName = document.getElementById('theme-meta-name');
+    this.metaDesc = document.getElementById('theme-meta-desc');
+    this.metaVersion = document.getElementById('theme-meta-version');
+    this.metaMode = null;
+    this.metaForm.addEventListener('submit', (event) => {
+      event.preventDefault();
+      this.metaDialog.close();
+      this.exportTheme(this.metaMode);
+    });
+    document
+      .getElementById('theme-meta-cancel')
+      .addEventListener('click', () => this.metaDialog.close());
 
     // The two editors share the one sidebar, switched by the tabs up top;
     // the visible tab *is* the mode. The Labels tab turns label-edit mode
@@ -1782,8 +1850,10 @@ export class ThemePanel {
       this.closePicker();
     });
     document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape' && this.picker) {
+      if (event.key !== 'Escape') return;
+      if (this.picker || this.themesMenu) {
         this.closePicker();
+        this.closeThemesMenu();
         event.stopPropagation();
       }
     });
@@ -1868,10 +1938,30 @@ export class ThemePanel {
     this.renderScopeSwitcher();
     this.render();
     this.updateHighlight();
+    this.refreshThemesBar();
+    // The YAML editor is a projection of the theme: any load that
+    // isn't the follow-up to our own apply re-derives it. Our own
+    // apply's load must not — that would move the user's cursor.
+    if (this.yamlMode && !this.yamlApplying) await this.seedYaml();
   }
 
   clear() {
     this.closePicker();
+    this.closeThemesMenu();
+    if (this.yamlTimer) {
+      clearTimeout(this.yamlTimer);
+      this.yamlTimer = null;
+    }
+    if (this.yamlCm) {
+      this.yamlCm.destroy();
+      this.yamlCm = null;
+    }
+    this.yamlMode = false;
+    this.yamlMarked = false;
+    this.yamlView.hidden = true;
+    this.filter.hidden = false;
+    this.yamlToggle.setAttribute('aria-pressed', 'false');
+    this.themeInfo = null;
     this.theme = null;
     this.documentTheme = null;
     this.labels = null;
@@ -1890,6 +1980,168 @@ export class ThemePanel {
   /** The scope parameter the Rust commands take: null for the document. */
   scopeParam() {
     return this.scope === 'document' ? null : this.scope;
+  }
+
+  /** The vendored CodeMirror bundle, imported on first use so the
+   *  tree never pays for it. */
+  async yamlModule() {
+    this.yamlKit ??= import('./vendor/codemirror-yaml.js');
+    return this.yamlKit;
+  }
+
+  /** Swap the tree for a YAML editor over the same adjustments layer
+   *  (and back). Entering re-derives the document from the theme;
+   *  leaving flushes any debounced edit and reloads the tree, so the
+   *  two never hold state at once. */
+  async setYamlMode(on) {
+    if (on === this.yamlMode) return;
+    if (on) {
+      if (this.theme === null) await this.load();
+      if (this.theme === null) return;
+      this.yamlMode = true;
+      this.filter.hidden = true;
+      this.tree.hidden = true;
+      this.yamlView.hidden = false;
+      this.yamlToggle.setAttribute('aria-pressed', 'true');
+      await this.seedYaml();
+    } else {
+      this.yamlMode = false;
+      this.yamlToggle.setAttribute('aria-pressed', 'false');
+      if (this.yamlTimer) {
+        clearTimeout(this.yamlTimer);
+        this.yamlTimer = null;
+        await this.applyYaml();
+      }
+      this.yamlView.hidden = true;
+      this.filter.hidden = false;
+      this.tree.hidden = false;
+      await this.load();
+    }
+  }
+
+  /** Fetch the scope's adjustments as YAML and (re)build the editor
+   *  with them. Called on entering the mode and whenever the theme
+   *  changes hands elsewhere — a scope switch, a reload — since the
+   *  editor is a projection of the theme, not a store of it. */
+  async seedYaml() {
+    let yaml;
+    try {
+      yaml = await invoke('get_adjustments_yaml', { scope: this.scopeParam() });
+    } catch {
+      return; // No document — the editor stays empty.
+    }
+    // An empty layer arrives as the api_version header alone, which
+    // is also the right starting point for hand-authoring. The
+    // fallback should never fire — it guards a broken command, not an
+    // empty layer.
+    if (yaml.trim() === '') {
+      yaml = 'api_version: theme/1.0\n';
+    }
+    const kit = (this.kit = await this.yamlModule());
+    // Schema-driven linting / completion / hover; [] when the schema
+    // can't be had, leaving the editor exactly as capable as before.
+    const assist = await schemaExtensions(kit, (message) => this.notify.warn(message));
+    // The dark theme is picked as the editor is built; a system
+    // appearance change takes effect on the next open.
+    const dark = matchMedia('(prefers-color-scheme: dark)').matches;
+    const state = kit.EditorState.create({
+      doc: yaml,
+      extensions: [
+        // The assist precedes basicSetup deliberately: basicSetup's
+        // completion keymap is itself Prec.highest, and keymaps of
+        // equal precedence are won by the earlier extension — the
+        // assist's Enter binding only beats accept-on-Enter from
+        // here.
+        assist,
+        kit.basicSetup,
+        kit.yaml(),
+        dark ? kit.oneDark : [],
+        kit.EditorView.updateListener.of((update) => {
+          if (update.docChanged) this.scheduleYamlApply();
+        }),
+      ],
+    });
+    if (this.yamlCm) this.yamlCm.destroy();
+    this.yamlCm = new kit.EditorView({ state, parent: this.yamlEditorEl });
+    this.showYamlError(null);
+  }
+
+  /** Debounce applying what the editor holds; 400 ms is long enough
+   *  to type a value without re-rendering under each keystroke. */
+  scheduleYamlApply() {
+    if (this.yamlTimer) clearTimeout(this.yamlTimer);
+    this.yamlTimer = setTimeout(() => {
+      this.yamlTimer = null;
+      this.applyYaml();
+    }, 400);
+  }
+
+  /** Install the editor's document as the scope's adjustments layer.
+   *  One flight at a time: an edit that lands mid-apply reschedules
+   *  itself rather than racing. A successful apply reloads the tree's
+   *  model — the fold retires any applied parts — and invalidates the
+   *  saved baseline, as afterRegistryChange does. */
+  async applyYaml() {
+    if (!this.yamlCm) return;
+    if (this.yamlApplying) {
+      this.yamlPending = true;
+      return;
+    }
+    this.yamlApplying = true;
+    try {
+      await invoke('apply_adjustments_yaml', {
+        scope: this.scopeParam(),
+        yaml: this.yamlCm.state.doc.toString(),
+      });
+      this.showYamlError(null);
+      this.savedJson = '';
+      await this.load();
+      this.refreshThemesBar();
+      this.refreshView();
+    } catch (error) {
+      this.showYamlError(error);
+    } finally {
+      this.yamlApplying = false;
+      if (this.yamlPending) {
+        this.yamlPending = false;
+        this.scheduleYamlApply();
+      }
+    }
+  }
+
+  /** Show an apply failure in the banner below the editor, and mark
+   *  its location in the text when the parser gave one; a null error
+   *  clears both. The mark is a forced diagnostic, so the schema
+   *  linter's next pass replaces it — editing to fix the problem
+   *  clears the mark, which is the right lifecycle for it. Clearing
+   *  happens only when a mark was set: writing empty diagnostics on
+   *  every successful apply cleared the gutter under the linter,
+   *  flickering it on each keystroke. */
+  showYamlError(error) {
+    const clear = error === null || error === undefined;
+    this.yamlError.hidden = clear;
+    const kit = this.kit;
+    const view = this.yamlCm;
+    if (clear) {
+      if (this.yamlMarked && kit && view) {
+        view.dispatch(kit.setDiagnostics(view.state, []));
+        this.yamlMarked = false;
+      }
+      return;
+    }
+    const message = error.message ?? String(error);
+    this.yamlError.textContent = message;
+    if (!kit || !view) return;
+    if (!Number.isInteger(error.line) || !Number.isInteger(error.column)) return;
+    // serde_yaml's 1-based line/column, clamped into the document: a
+    // parse failure can point one past the last line or column.
+    const doc = view.state.doc;
+    const line = doc.line(Math.min(Math.max(error.line, 1), doc.lines));
+    const from = Math.min(line.from + error.column - 1, line.to);
+    view.dispatch(
+      kit.setDiagnostics(view.state, [{ from, to: from, severity: 'error', message }]),
+    );
+    this.yamlMarked = true;
   }
 
   /** Switch which layer the tree edits, preserving each scope's undo
@@ -2006,11 +2258,15 @@ export class ThemePanel {
       if (this.theme === null) return;
     }
     if (mode === 'theme' && this.session) await this.endLabelSession(true);
+    if (mode === 'labels' && this.yamlMode) await this.setYamlMode(false);
     this.mode = mode;
     const labels = mode === 'labels';
     this.tabTheme.setAttribute('aria-selected', String(!labels));
     this.tabLabels.setAttribute('aria-selected', String(labels));
-    this.filter.hidden = labels;
+    this.filterStrip.hidden = labels;
+    this.themesBar.hidden = labels;
+    this.themeHeading.hidden = labels;
+    this.partsStack.hidden = labels;
     this.tree.hidden = labels;
     this.labelsView.hidden = !labels;
     this.editingSlot = null;
@@ -2523,6 +2779,320 @@ export class ThemePanel {
     this.openMenu.hidden = true;
     this.openMenu = null;
     document.removeEventListener('mousedown', this.menuAway);
+  }
+
+  // ─── Theme registry ───────────────────────────────────────────────
+
+  /** Sync the themes bar with the scope's provenance: the base
+   *  theme's name (or "Document theme" when the base is the file's
+   *  own), the applied parts fanned as a stack beneath it in
+   *  application order, and the buttons' enabled state. In a patch
+   *  scope the base and export go inert — a patch inherits the
+   *  composition's theme — and only the parts stack operates. */
+  async refreshThemesBar() {
+    const scope = this.scopeParam();
+    let info = null;
+    try {
+      info = await invoke('theme_info', { scope });
+    } catch {
+      // No document — the bars stay disabled.
+    }
+    this.themeInfo = info;
+    const patch = scope !== null;
+    this.themesPicker.disabled = patch || info === null;
+    this.themesExport.disabled = patch || info === null;
+    this.partsAdd.disabled = info === null;
+    this.themesBase.textContent = patch
+      ? 'Inherit from composition'
+      : (info?.base ?? 'Document theme');
+    this.partsStack.querySelectorAll('.part-layer').forEach((layer) => layer.remove());
+    const parts = info?.parts ?? [];
+    parts.forEach((name, index) => {
+      const layer = el('span', 'part-layer');
+      layer.appendChild(el('span', 'part-name', name));
+      const clear = el('button', '', '×');
+      clear.type = 'button';
+      clear.title = `Remove ${name}`;
+      clear.addEventListener('click', () => this.removeThemePart(index));
+      layer.appendChild(clear);
+      this.partsStack.insertBefore(layer, this.partsAdd);
+    });
+  }
+
+  /** One row of a themes dropdown: a title, an optional dimmed
+   *  description under it, and a click that closes the menu first. */
+  themeMenuRow(title, desc, onClick) {
+    const row = el('button', 'tmenu-row', title);
+    row.type = 'button';
+    if (desc) row.appendChild(el('span', 'tmenu-desc', desc));
+    row.addEventListener('click', () => {
+      this.closeThemesMenu();
+      onClick();
+    });
+    return row;
+  }
+
+  /** Open `menu` below `anchor`, dismissing on the next press outside
+   *  it. The element lives on `document.body`: the panel clips what
+   *  overflows it. */
+  openThemesMenu(menu, anchor, kind) {
+    this.closeThemesMenu();
+    document.body.appendChild(menu);
+    // Clamp against the window's right edge — the bar's buttons are
+    // near it, and the panel's own edge is never far.
+    const left = Math.min(
+      anchor.getBoundingClientRect().left,
+      window.innerWidth - menu.offsetWidth - 8,
+    );
+    menu.style.left = `${Math.max(8, left)}px`;
+    menu.style.top = `${anchor.getBoundingClientRect().bottom + 4}px`;
+    this.themesMenu = menu;
+    this.themesMenuKind = kind;
+    this.themesMenuAway = (event) => {
+      if (menu.contains(event.target)) return;
+      // contains, not ===: the press lands on a span inside the
+      // button, and treating that as an away-press makes the button's
+      // own click reopen the menu it just closed.
+      if (anchor.contains(event.target)) return;
+      this.closeThemesMenu();
+    };
+    document.addEventListener('mousedown', this.themesMenuAway);
+  }
+
+  /** Dismiss the themes dropdown and its away listener, if any. */
+  closeThemesMenu() {
+    if (!this.themesMenu) return;
+    this.themesMenu.remove();
+    this.themesMenu = null;
+    this.themesMenuKind = null;
+    document.removeEventListener('mousedown', this.themesMenuAway);
+  }
+
+  /** The three menu buttons share one dropdown: pressed while its own
+   *  menu is open it closes, pressed while another's is it re-aims. */
+  toggleThemesMenu(kind) {
+    if (this.themesMenuKind === kind) {
+      this.closeThemesMenu();
+      return;
+    }
+    if (kind === 'picker') this.openThemePickerMenu();
+    else if (kind === 'parts') this.openPartsMenu();
+    else this.openThemeExportMenu();
+  }
+
+  /** The theme picker: the complete themes only — built-in variants
+   *  first, then the theme-kind registry entries, then the file
+   *  import. Theme parts are the parts row's business. The scan runs
+   *  as the menu opens, so a file dropped into a theme folder appears
+   *  at once. */
+  async openThemePickerMenu() {
+    let list;
+    try {
+      list = await invoke('list_themes');
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    const menu = el('div', 'themes-menu');
+    // A named base replaced the document's own theme, which is kept
+    // aside for exactly this row.
+    if (this.themeInfo?.base) {
+      menu.appendChild(el('div', 'tmenu-head', 'This document'));
+      menu.appendChild(
+        this.themeMenuRow('Document theme', 'The theme this file came with', () =>
+          this.applyTheme({ document: true }),
+        ),
+      );
+    }
+    menu.appendChild(el('div', 'tmenu-head', 'Built-in'));
+    for (const builtin of list.builtins) {
+      menu.appendChild(
+        this.themeMenuRow(builtin.label, null, () => this.applyTheme({ builtin: builtin.name })),
+      );
+    }
+    const themes = list.themes.filter((theme) => theme.kind === 'theme');
+    if (themes.length > 0) {
+      menu.appendChild(el('div', 'tmenu-head', 'Registry'));
+      for (const theme of themes) {
+        const row = this.themeMenuRow(
+          theme.version ? `${theme.name} ${theme.version}` : theme.name,
+          theme.description,
+          () => this.applyTheme({ name: theme.name }),
+        );
+        row.title = theme.path;
+        menu.appendChild(row);
+      }
+    }
+    if (list.shadowed.length > 0) {
+      const n = list.shadowed.length;
+      menu.appendChild(
+        el(
+          'div',
+          'tmenu-note',
+          `${n} theme${n === 1 ? '' : 's'} shadowed by an earlier theme folder`,
+        ),
+      );
+    }
+    menu.appendChild(el('hr', 'tmenu-rule'));
+    menu.appendChild(
+      this.themeMenuRow('Import from file…', 'A theme YAML file or _brand.yml', () =>
+        this.importTheme(),
+      ),
+    );
+    this.openThemesMenu(menu, this.themesPicker, 'picker');
+  }
+
+  /** The add-part menu: every part-kind registry entry, layered over
+   *  the base in pick order. */
+  async openPartsMenu() {
+    let list;
+    try {
+      list = await invoke('list_themes');
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    const menu = el('div', 'themes-menu');
+    const parts = list.themes.filter((theme) => theme.kind === 'part');
+    if (parts.length === 0) {
+      menu.appendChild(el('div', 'tmenu-note', 'No theme parts in the registry'));
+    }
+    for (const part of parts) {
+      const row = this.themeMenuRow(
+        part.version ? `${part.name} ${part.version}` : part.name,
+        part.description,
+        () => this.applyTheme({ name: part.name }),
+      );
+      row.title = part.path;
+      menu.appendChild(row);
+    }
+    menu.appendChild(el('hr', 'tmenu-rule'));
+    menu.appendChild(
+      this.themeMenuRow('Import from file…', 'A theme part YAML file', () => this.importTheme()),
+    );
+    this.openThemesMenu(menu, this.partsAdd, 'parts');
+  }
+
+  /** The export menu: the three YAML shapes, each through the
+   *  metadata sheet first. The extends mode measures against the base
+   *  the theme was picked from, so it waits on a base with provenance;
+   *  the part names no base and diffs against the document's own theme,
+   *  so it is always available. */
+  openThemeExportMenu() {
+    const canDiff = Boolean(this.themeInfo?.can_diff);
+    const menu = el('div', 'themes-menu');
+    menu.appendChild(
+      this.themeMenuRow('Standalone file', 'A complete, self-contained theme', () =>
+        this.openThemeMeta('standalone'),
+      ),
+    );
+    const diff = this.themeMenuRow(
+      'Extends the base',
+      canDiff ? 'Only the differences, with extends' : 'Pick a base theme first',
+      () => this.openThemeMeta('diff'),
+    );
+    diff.disabled = !canDiff;
+    menu.appendChild(diff);
+    menu.appendChild(
+      this.themeMenuRow('Theme part', 'The differences, naming no base', () =>
+        this.openThemeMeta('part'),
+      ),
+    );
+    this.openThemesMenu(menu, this.themesExport, 'export');
+  }
+
+  /** Apply a picker selection: `{name}` for a registry theme,
+   *  `{builtin}` for a variant, to the sidebar's current scope.
+   *  Whether it lands as base or layer is the theme's own kind — the
+   *  answer says which happened. */
+  async applyTheme(selection) {
+    let applied;
+    try {
+      applied = await invoke('apply_theme', { ...selection, scope: this.scopeParam() });
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    // A brand import's font-priming failures: the theme applied, these
+    // families render with the fallback chain.
+    if (applied?.fonts?.length) {
+      this.notify.warn(`Some fonts did not resolve: ${applied.fonts.join('; ')}`);
+    }
+    await this.afterRegistryChange();
+  }
+
+  /** Import a theme file or `_brand.yml` into the current scope; a
+   *  cancelled dialog answers null and changes nothing. */
+  async importTheme() {
+    let applied;
+    try {
+      applied = await invoke('import_theme', { scope: this.scopeParam() });
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    if (applied === null) return;
+    if (applied.fonts?.length) {
+      this.notify.warn(`Some fonts did not resolve: ${applied.fonts.join('; ')}`);
+    }
+    await this.afterRegistryChange();
+  }
+
+  /** Remove the theme part at `index` from the scope's layers. */
+  async removeThemePart(index) {
+    try {
+      await invoke('remove_theme_part', { index, scope: this.scopeParam() });
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    await this.afterRegistryChange();
+  }
+
+  /** A registry change swapped the whole theme at once: reload the
+   *  tree, sync the bar and redraw. The undo history no longer
+   *  describes the theme and the document differs from disk whatever
+   *  the sidebar does next, so the saved baseline is invalidated —
+   *  `isDirty` then holds until a save, matching the star Rust already
+   *  set. */
+  async afterRegistryChange() {
+    // The registry action replaces the theme wholesale; the YAML view
+    // would otherwise hold a document diffed against the old base.
+    if (this.yamlMode) await this.setYamlMode(false);
+    await this.load();
+    this.savedJson = '';
+    await this.refreshThemesBar();
+    this.refreshView();
+  }
+
+  /** Open the metadata sheet for an export in `mode`, fields blank:
+   *  the document is about the new theme, not the base it came from. */
+  openThemeMeta(mode) {
+    this.metaMode = mode;
+    this.metaName.value = '';
+    this.metaDesc.value = '';
+    this.metaVersion.value = '';
+    this.metaDialog.showModal();
+    this.metaName.focus();
+  }
+
+  /** Write the theme as YAML in `mode`, with the metadata sheet's
+   *  keys; a cancelled save dialog answers null and writes nothing. */
+  async exportTheme(mode) {
+    const blank = (value) => (value.trim() === '' ? null : value.trim());
+    const meta = {
+      name: blank(this.metaName.value),
+      description: blank(this.metaDesc.value),
+      version: blank(this.metaVersion.value),
+    };
+    let written;
+    try {
+      written = await invoke('export_theme', { mode, meta });
+    } catch (error) {
+      this.notify.warn(String(error));
+      return;
+    }
+    if (written !== null) this.notify.toast(`Theme exported to ${written}`);
   }
 
   /** Sync the Custom styles section with the sheet and the caret's

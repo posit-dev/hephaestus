@@ -33,7 +33,7 @@ function rustSources(dir = 'src') {
   return out;
 }
 
-const MODULES = ['ui/app.js', 'ui/view.js', 'ui/frame.js', 'ui/theme.js'];
+const MODULES = ['ui/app.js', 'ui/view.js', 'ui/frame.js', 'ui/theme.js', 'ui/yaml-schema.js'];
 
 const failures = [];
 const checks = [];
@@ -147,6 +147,25 @@ check('every invoked command is registered in Rust', () => {
     // up is here — `pub fn` in a lib target draws no dead-code warning.
     assert(invoked.has(name), `Rust registers ${name}, which the frontend never invokes`);
   }
+});
+
+check('the theme picker’s built-ins are agalma’s own list', () => {
+  // The picker's built-in group is hand-copied from agalma's variant
+  // table — the names are what `extends` resolves, so a drift offers a
+  // theme the loader would reject.
+  const wordsPath = join(root, '..', '..', '..', 'agalma', 'src', 'yaml', 'words.rs');
+  assert(existsSync(wordsPath), 'the agalma sibling checkout is missing');
+  const agalma = [
+    ...readFileSync(wordsPath, 'utf8').matchAll(/\("(\w+)", Theme::\w+\),?/g),
+  ].map((match) => match[1]);
+  const commands = read('src/commands.rs');
+  const table = commands.match(/const BUILTIN_THEMES: &\[\(&str, &str\)\] = &\[([\s\S]*?)\];/);
+  assert(table, 'src/commands.rs has no BUILTIN_THEMES table');
+  const viewer = [...table[1].matchAll(/\("(\w+)", "\w+"\)/g)].map((match) => match[1]);
+  assert(
+    JSON.stringify(viewer) === JSON.stringify(agalma),
+    `built-ins drifted: viewer has ${viewer}, agalma has ${agalma}`,
+  );
 });
 
 check('every event listened for is one Rust emits', () => {
@@ -654,6 +673,25 @@ const editorCalls = source.match(/(?<!return )this\.(editor|sidesEditor)\(/g) ??
     editorCalls.length === keyedCalls.length + noChipCalls.length,
     `${editorCalls.length - keyedCalls.length - noChipCalls.length} editor() call site(s) pass no chip key`,
   );
+});
+
+check('the YAML editor’s vendored bundle exports what the UI uses', () => {
+  const bundle = read('ui/vendor/codemirror-yaml.js');
+  // The names the UI takes off the kit, `kit.X` — theme.js builds the
+  // editor, yaml-schema.js the assist — against the bundle's own
+  // export list, minified aliases and all.
+  const used = new Set(
+    ['ui/theme.js', 'ui/yaml-schema.js'].flatMap((file) =>
+      [...read(file).matchAll(/kit\.(\w+)/g)].map((match) => match[1]),
+    ),
+  );
+  assert(used.size > 0, 'nothing uses the CodeMirror kit — the check lost its anchor');
+  for (const name of used) {
+    assert(
+      new RegExp(`as ${name}[},]`).test(bundle),
+      `the UI uses kit.${name}, which codemirror-yaml.js does not export`,
+    );
+  }
 });
 
 // ─── Reporting ──────────────────────────────────────────────────────────────

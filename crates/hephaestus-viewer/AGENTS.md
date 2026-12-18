@@ -620,6 +620,80 @@ so a missing icon is a build failure rather than a bundling one.
   path through `plot::pick::theme_path`. One cost to know: every frame pays
   a vector replay for the index. If that shows up in profiles, recording
   could become conditional on the sidebar being open.
+- ~~A theme registry~~ **Built.** The bar above the theme tree picks a base
+  from the six built-ins and the theme-kind entries of whatever
+  `ThemeSearchPath::from_environment()` scans (`AGALMA_THEME_PATH` +
+  `~/.config/agalma/themes`, re-scanned as the picker opens); a row below
+  it layers part-kind entries over the base, added and removed
+  individually (`OpenDoc.theme_parts`, merged in order). The kind split
+  is agalma's `ThemeRegistry::kind` — the loader's own kind rule applied
+  to the scanned source without loading it, since it has to run on a
+  tokio worker. The bar also imports a theme YAML file or a `_brand.yml`
+  (synthesized over `Theme::default`, so its export diff says
+  `extends: default`) and exports the effective theme as standalone
+  YAML, a sparse diff with `extends`, or the same diff as a part
+  (`agalma`'s `export_theme_part_diff`). In a patch scope the base
+  picker goes inert ("Inherit from composition") and the parts UI
+  layers onto the patch instead: `OpenDoc.patch_parts` holds the named
+  stack, its fold (`ThemePart::merged_over`) becomes the plots' single
+  override, and a sidebar override edit retires the stack exactly as a
+  base edit retires the document's layers. Replacing the base keeps the
+  theme it replaced aside (`OpenDoc.doc_theme`, captured on the first
+  replacement so sidebar edits made before it belong to what comes
+  back), and the picker leads with a "Document theme" row that
+  restores it. Either swap replays the adjustments layer onto the new
+  base — the effective theme's diff against its anchor, round-tripped
+  through `export_theme_part_diff` / `load_theme_part` and merged over
+  the replacement — so picking a base never discards an edit. Two
+  pieces of state make the
+  diff modes possible: `OpenDoc.base_origin` (provenance — builtin /
+  registry / brand / file) and `pristine_base`, the base as installed
+  before sidebar edits; a document-carried theme has neither, and the
+  `extends` mode refuses, since it has no base to name. The part mode
+  names no base, so it never refuses: it diffs against the adjustments
+  anchor — `pristine_base` while one is installed, `opened_theme`
+  otherwise. The parts fold into the theme a save writes — a
+  `.hep` has no spelling for the layered structure. One trap: `Theme` is
+  46 KB by value. It and `ThemePart` cross the channel and sit on
+  `OpenDoc` **boxed**, and picker/import selections cross as a *name*
+  (`ThemeSelection`) with the load itself running on the render thread —
+  an unboxed `OpenDoc` overflows document decoding, and a `Theme` moving
+  through an async command overflows a tokio worker's 2 MiB stack, both
+  in debug builds.
+- ~~Adjustments as YAML~~ **Built.** The toggle beside the Adjustments
+  heading swaps the tree for a CodeMirror 6 editor (vendored as a
+  pre-bundled ES module in `ui/vendor/`, regenerated per its README —
+  the frontend stays no-build-step) holding the scope's adjustments as
+  a theme-part document: at document scope the diff of the effective
+  theme against the *anchor* base — `pristine_base` while a picker
+  base is installed, the new `opened_theme` (captured at open/reload)
+  otherwise — and at a patch scope the override part verbatim. Edits
+  apply debounced (`load_theme_part` parse, fold over the anchor,
+  install — retiring named parts exactly as a sidebar edit does), and
+  a parse failure answers an `AdjustmentsError` carrying the
+  serde_yaml line/column pulled out of its message (`yaml_location`),
+  and the banner below the editor shows the message while a forced
+  diagnostic (`setDiagnostics`) marks the spot in the text, until the
+  schema linter's next pass replaces it — an edit to fix the problem
+  clears its own mark. Two rules keep
+  the editor honest as a *projection* rather than a store: any
+  `load()` that isn't the follow-up to the editor's own apply re-seeds
+  it (the `yamlApplying` flag protects the cursor), and a registry-bar
+  action exits YAML mode first. An empty layer serializes to the
+  `api_version` header alone — the editor's starting document, and a
+  no-op when applied back. The editor is schema-assisted: `ui/yaml-schema.js`
+  builds linting (CST syntax errors, then a duck-typed walk of
+  agalma's `theme_schema_json`, delivered by the window-independent
+  `theme_yaml_schema` command — no ajv, since it compiles validators
+  with `new Function`, which the webview's CSP refuses), completion
+  (indentation-based, since a half-typed key attaches to the wrong
+  CST level) and hover (CST-based)
+  directly on the draft-07 schema — no language server. `bestErrors`
+  keeps only the most actionable failure at each path (unknown key >
+  enum/pattern > const > type) and a `theme_edit` test fails if the schema generator
+  ever emits a keyword the walker doesn't handle. `ui/vendor/smoke.mjs`
+  exercises the module against a toy schema, off the vendored bundle
+  alone.
 - **Hover tooltips and zoom/pan.** Tooltips want `with_picking` on the render
   thread and a `pick_at` command; the index answers from the frame on screen,
   so there is nothing to read back.

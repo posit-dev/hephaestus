@@ -58,15 +58,64 @@
     <aside id="theme-panel" hidden>
       <div id="theme-head">
         <div id="panel-tabs" role="tablist">
-          <button id="tab-theme" type="button" role="tab" aria-selected="true">Theme</button>
+          <button id="tab-theme" type="button" role="tab" aria-selected="true">Styling</button>
           <button id="tab-labels" type="button" role="tab" aria-selected="false">Labels</button>
         </div>
         <!-- Which layer the tree edits: the document theme, or one patch's
              override. Hidden for single-patch documents. -->
         <select id="theme-scope" hidden title="Editing scope"></select>
+      </div>
+      <!-- The theme pane's own top section: the theme registry. A base
+           picked from the complete themes — the built-ins and the
+           theme-kind registry entries — plus file import / YAML export
+           (the borderless icon at the right). The applied theme parts
+           extend straight down from the base button as a connected
+           stack, one layer per part in application order, each
+           removable; the dashed bottom layer adds another. Only the
+           Styling tab shows it; the Labels tab hides it. -->
+      <h2 id="theme-heading" class="pane-heading">Theme</h2>
+      <div id="themes-bar">
+        <div id="theme-stack">
+          <button id="themes-picker" type="button" title="Choose a theme">
+            <span id="themes-base">Document theme</span>
+          </button>
+          <div id="parts-stack">
+            <button id="parts-add" type="button" title="Layer a theme part over the base">Add part…</button>
+          </div>
+        </div>
+        <span class="themes-spacer"></span>
+        <button id="themes-export" type="button" title="Export the theme as YAML"
+                aria-label="Export the theme as YAML">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 1.5v8.5" />
+            <path d="M4.75 4.5 8 1.5l3.25 3" />
+            <path d="M2.5 9.5v3.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V9.5" />
+          </svg>
+        </button>
+      </div>
+      <!-- Below the registry section, with the tree it filters; the
+           divider marks where manual editing begins. The Labels tab
+           hides the strip. -->
+      <div id="filter-strip">
+        <div id="adjustments-head">
+          <h2 id="adjustments-heading" class="pane-heading">Adjustments</h2>
+          <button id="yaml-toggle" type="button" aria-pressed="false"
+                  title="Edit the adjustments as a theme-part YAML document">YAML</button>
+        </div>
         <input id="theme-filter" type="search" placeholder="Filter elements" />
       </div>
       <div id="theme-tree" role="tree"></div>
+      <!-- The adjustments layer as a theme-part YAML document, edited
+           directly. The tree and this view never hold state at once:
+           entering re-derives the document from the theme, leaving
+           reloads the tree from what was applied. -->
+      <div id="yaml-view" hidden>
+        <div id="yaml-editor"></div>
+        <!-- Below the editor, so the banner appearing and disappearing
+             never shifts the text under the cursor. -->
+        <p id="yaml-error" role="alert" hidden></p>
+      </div>
       <div id="labels-view" hidden>
         <p id="labels-hint">
           Click a label below or on the canvas to edit it in place. Empty
@@ -239,6 +288,38 @@
         <menu>
           <button id="export-cancel" type="button">Cancel</button>
           <button id="export-go" type="submit" value="export">Export…</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- The theme export's metadata: optional, written into the YAML as
+         the inert name / description / version keys. A registry indexes
+         a theme by its name, which is the one field that matters there. -->
+    <dialog id="theme-meta-dialog">
+      <form id="theme-meta-form" method="dialog">
+        <h2>Export theme</h2>
+
+        <label>
+          Name
+          <input id="theme-meta-name" type="text" placeholder="my-theme" />
+        </label>
+        <label>
+          Description
+          <input id="theme-meta-desc" type="text" />
+        </label>
+        <label>
+          Version
+          <input id="theme-meta-version" type="text" placeholder="1.0" />
+        </label>
+
+        <p id="theme-meta-note">
+          Optional — recorded in the file as metadata. A theme registry
+          indexes a theme by its name.
+        </p>
+
+        <menu>
+          <button id="theme-meta-cancel" type="button">Cancel</button>
+          <button id="theme-meta-go" type="submit" value="export">Export…</button>
         </menu>
       </form>
     </dialog>

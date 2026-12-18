@@ -562,6 +562,42 @@ pub struct OpenDoc {
     /// Never mutated, so each mode is derived from a clone. Inverting the live
     /// theme in place works once and drifts on the second identical call.
     base_theme: Theme,
+    /// The theme exactly as the document was opened or last reloaded.
+    /// The adjustments YAML's diff anchor while no picker base is
+    /// installed: `set_base_theme` mutates `base_theme` under sidebar
+    /// edits, so the pre-edit document theme would otherwise be
+    /// unrecoverable. Boxed like `pristine_base`.
+    opened_theme: Box<Theme>,
+    /// Theme parts layered over `base_theme` in application order —
+    /// later parts merge over earlier ones — each with its display
+    /// name (the registry name or the file it was imported from).
+    ///
+    /// Applied without touching the base, which is what separates them
+    /// from a sidebar edit: each layer is a named overlay the parts
+    /// list can remove again, not a mutation of the document's theme.
+    /// A save folds them into the written theme — a `.hep` carries one
+    /// theme and has no spelling for the layered structure.
+    ///
+    /// Each part boxed, as is `pristine_base`: a part is 50 KB by
+    /// value, and document decoding already runs close to a test
+    /// thread's stack.
+    theme_parts: Vec<(Box<ThemePart>, String)>,
+    /// Where `base_theme` came from — a built-in, a registry theme, a
+    /// brand file, a theme file — for the YAML export's `extends`.
+    /// `None` while the base is the document's own.
+    base_origin: Option<crate::channel::BaseOrigin>,
+    /// The base exactly as installed, before any sidebar edits. The
+    /// `base` argument of the two diff exports: a diff has to be taken
+    /// against the theme the user started from, not the one they have
+    /// since edited. Boxed — a `Theme` is 46 KB by value.
+    pristine_base: Option<Box<Theme>>,
+    /// The theme in place before a picker or import selection first
+    /// replaced the base, so the picker's "Document theme" row can put
+    /// it back. Captured on that first replacement — not at open —
+    /// because sidebar edits made before then belong to what is
+    /// restored. Cleared on reload, whose theme is the new document's
+    /// own. Boxed like `pristine_base`.
+    doc_theme: Option<Box<Theme>>,
     /// Whether the inverted theme is in use.
     pub dark: bool,
     /// Bumped on every successful reload, so a frame the frontend receives
@@ -591,6 +627,13 @@ pub struct OpenDoc {
     /// for the same reason as `labels` — [`Self::save`] re-reads the
     /// composition from `bytes`, and the edits have to be replayed onto it.
     patch_themes: HashMap<String, Option<ThemePart>>,
+    /// The named theme parts layered over a patch's inherited theme,
+    /// by patch id, in application order. The fold of a stack is what
+    /// `patch_themes` holds; the stack survives so the parts list can
+    /// remove one layer by index. A sidebar override edit retires the
+    /// stack — it materializes the merged result, as it does for the
+    /// document scope's layers.
+    patch_parts: HashMap<String, Vec<(Box<ThemePart>, String)>>,
     /// Patch-scoped label edits, by patch id. See `patch_themes`.
     patch_labels: HashMap<String, LabelEdits>,
     /// The hit index built for the most recent frame, if one has been drawn
@@ -619,7 +662,12 @@ impl OpenDoc {
             bytes,
             comp: read.composition,
             hints: read.hints,
+            opened_theme: Box::new(base_theme.clone()),
             base_theme,
+            theme_parts: Vec::new(),
+            base_origin: None,
+            pristine_base: None,
+            doc_theme: None,
             dark,
             generation: 0,
             stale: None,
@@ -627,6 +675,7 @@ impl OpenDoc {
             dirty: false,
             labels,
             patch_themes: HashMap::new(),
+            patch_parts: HashMap::new(),
             patch_labels: HashMap::new(),
             pick: None,
             session: None,
@@ -650,6 +699,7 @@ impl OpenDoc {
         self.labels = LabelEdits::read(&read.composition);
         self.bytes = bytes;
         self.base_theme = read.composition.theme_ref().clone();
+        *self.opened_theme = self.base_theme.clone();
         self.comp = read.composition;
         self.hints = read.hints;
         self.writer_version = read.writer_version;
@@ -657,7 +707,12 @@ impl OpenDoc {
         self.stale = None;
         self.dirty = false;
         self.patch_themes.clear();
+        self.patch_parts.clear();
         self.patch_labels.clear();
+        self.theme_parts.clear();
+        self.base_origin = None;
+        self.pristine_base = None;
+        self.doc_theme = None;
         self.pick = None;
         self.comp
             .set_image_base_dir(self.path.parent().map(std::path::Path::to_path_buf));
@@ -689,14 +744,16 @@ impl OpenDoc {
 
     /// The document's theme as JSON, for the sidebar to render.
     ///
-    /// Always the un-inverted theme: dark mode is a display mode this window
-    /// is in, not a fact about the document, so the sidebar shows and edits
-    /// the one theme regardless of which mode is on screen.
+    /// The effective theme — the base with any applied theme part
+    /// merged in — so the tree shows what is on screen. Always the
+    /// un-inverted theme: dark mode is a display mode this window is
+    /// in, not a fact about the document, so the sidebar shows and
+    /// edits the one theme regardless of which mode is on screen.
     pub fn theme_json(&self) -> serde_json::Value {
         // Every field is a plain value with no fallible conversion in it —
         // nothing in `Theme` returns `Err` from `serde_json::Serializer`,
         // and a `Value` has no depth limit to blow.
-        serde_json::to_value(&self.base_theme).expect("Theme serializes infallibly")
+        serde_json::to_value(self.effective_theme()).expect("Theme serializes infallibly")
     }
 
     /// Install `theme` as the document's base theme and re-render with it.
@@ -708,10 +765,235 @@ impl OpenDoc {
     /// new theme has moved: the next click waits for the frame the new theme
     /// produces rather than answering against the old one.
     pub fn set_base_theme(&mut self, theme: Theme) {
+        // The sidebar edits the effective theme it was shown, so an edit
+        // made while parts are applied installs the merged result as the
+        // new base and retires the layers — they have been folded in.
         self.base_theme = theme;
+        self.theme_parts.clear();
         self.dirty = true;
         self.pick = None;
         self.apply_theme();
+    }
+
+    /// Install a whole theme from the picker or an import as the
+    /// document's base, recording the provenance and pristine copy the
+    /// YAML diff exports need. The adjustments made over the previous
+    /// base replay onto the new one (see [`Self::replay_adjustments`]),
+    /// and the applied theme parts stay: they are layers over
+    /// *whatever* the base is, and swapping the base underneath them
+    /// is exactly what layering is for. Marks the document dirty and
+    /// drops the pick index, as [`Self::set_base_theme`] does.
+    pub fn install_base_theme(&mut self, theme: Theme, origin: crate::channel::BaseOrigin) {
+        if self.doc_theme.is_none() {
+            self.doc_theme = Some(Box::new(self.base_theme.clone()));
+        }
+        let replayed = self.replay_adjustments(theme.clone());
+        self.pristine_base = Some(Box::new(theme));
+        self.base_origin = Some(origin);
+        self.base_theme = replayed;
+        self.dirty = true;
+        self.pick = None;
+        self.apply_theme();
+    }
+
+    /// Put back the theme the document came with, kept aside by the
+    /// first picker or import base. `false` when there is nothing to
+    /// restore — the base is already the document's own. Adjustments
+    /// made over the picker base replay onto the restored theme, as
+    /// they do onto any base swap (see [`Self::replay_adjustments`]);
+    /// the applied parts stay layered too. The provenance goes, since
+    /// a restored document theme again has nothing to `extends`.
+    pub fn restore_doc_theme(&mut self) -> bool {
+        let Some(theme) = self.doc_theme.take() else {
+            return false;
+        };
+        self.base_theme = self.replay_adjustments(*theme);
+        self.base_origin = None;
+        self.pristine_base = None;
+        self.dirty = true;
+        self.pick = None;
+        self.apply_theme();
+        true
+    }
+
+    /// Add a theme part to the layers over the base theme and
+    /// re-render. Marks the document dirty and drops the pick index,
+    /// as [`Self::set_base_theme`] does.
+    pub fn push_theme_part(&mut self, part: Box<ThemePart>, origin: String) {
+        self.theme_parts.push((part, origin));
+        self.dirty = true;
+        self.pick = None;
+        self.apply_theme();
+    }
+
+    /// Remove the theme part at `index` and re-render. `false` when
+    /// there is no such layer — the parts list and the click that
+    /// asked can disagree after a reload or a new base cleared them.
+    pub fn remove_theme_part(&mut self, index: usize) -> bool {
+        if index >= self.theme_parts.len() {
+            return false;
+        }
+        self.theme_parts.remove(index);
+        self.dirty = true;
+        self.pick = None;
+        self.apply_theme();
+        true
+    }
+
+    /// The base theme's provenance and the applied parts' names, as
+    /// the sidebar's themes bar displays them: `{base, parts,
+    /// can_diff}`. `can_diff` gates the `extends` export mode, which
+    /// needs a named base to diff against; the part mode names no base
+    /// and diffs against the document's own theme, so it is always
+    /// available.
+    pub fn theme_info_json(&self) -> serde_json::Value {
+        let parts: Vec<_> = self.theme_parts.iter().map(|entry| &entry.1).collect();
+        serde_json::json!({
+            "base": self.base_origin.as_ref().map(crate::channel::BaseOrigin::label),
+            "parts": parts,
+            "can_diff": self.base_origin.is_some(),
+        })
+    }
+
+    /// The scope's provenance and applied parts for the themes bar:
+    /// [`Self::theme_info_json`] for the document scope, or a patch's
+    /// part stack — a patch has no base of its own (it inherits the
+    /// composition's theme) and nothing to diff against.
+    pub fn theme_info_json_for(
+        &self,
+        scope: Option<&str>,
+    ) -> Result<serde_json::Value, ViewerError> {
+        let Some(patch) = scope else {
+            return Ok(self.theme_info_json());
+        };
+        self.require_patch(patch)?;
+        let empty = Vec::new();
+        let stack = self.patch_parts.get(patch).unwrap_or(&empty);
+        let parts: Vec<_> = stack.iter().map(|entry| &entry.1).collect();
+        Ok(serde_json::json!({
+            "base": serde_json::Value::Null,
+            "parts": parts,
+            "can_diff": false,
+        }))
+    }
+
+    /// Serialize the effective theme as theme YAML in `mode`, carrying
+    /// `meta`'s keys. The diff mode measures against the base as
+    /// installed and names it the way the loader resolves it, so it
+    /// requires the base to have provenance — a document-carried theme
+    /// has nothing to `extends`. The part mode names no base, so it
+    /// needs none: it diffs against [`Self::adjustments_anchor`], the
+    /// installed base while one carries provenance and the theme the
+    /// document opened with otherwise.
+    pub fn export_theme_yaml(
+        &self,
+        mode: crate::channel::ThemeExportMode,
+        meta: &crate::channel::ThemeMeta,
+    ) -> Result<String, ViewerError> {
+        use crate::channel::ThemeExportMode;
+        use hephaestus::plot::theme::{
+            export_theme, export_theme_diff, export_theme_part_diff, with_meta, ThemeYamlMeta,
+        };
+        let theme = self.effective_theme();
+        let yaml = match mode {
+            ThemeExportMode::Standalone => export_theme(&theme),
+            ThemeExportMode::Diff => {
+                let (Some(origin), Some(pristine)) = (&self.base_origin, &self.pristine_base)
+                else {
+                    return Err(ViewerError::Rejected(
+                        "no base theme to diff against — pick a base from the theme \
+                         registry first"
+                            .into(),
+                    ));
+                };
+                export_theme_diff(&theme, pristine, &origin.extends())
+            }
+            ThemeExportMode::Part => export_theme_part_diff(&theme, self.adjustments_anchor()),
+        };
+        Ok(with_meta(
+            &yaml,
+            &ThemeYamlMeta {
+                name: meta.name.clone(),
+                description: meta.description.clone(),
+                version: meta.version.clone(),
+            },
+        ))
+    }
+
+    /// The scope's adjustments layer as theme-part YAML, for the
+    /// sidebar's YAML editor. At document scope the difference between
+    /// the effective theme and the base it started from — the
+    /// installed base while one carries provenance, the theme the
+    /// document opened with otherwise — so sidebar edits and applied
+    /// parts read back as the overlay they are. At a patch scope the
+    /// patch's override part, verbatim. An empty layer is the
+    /// `api_version` header alone — the document the editor starts
+    /// from, and applying it back is a no-op.
+    pub fn adjustments_yaml(&self, scope: Option<&str>) -> Result<String, ViewerError> {
+        use hephaestus::plot::theme::{export_theme_part, export_theme_part_diff, API_VERSION};
+        match scope {
+            None => Ok(export_theme_part_diff(
+                &self.effective_theme(),
+                self.adjustments_anchor(),
+            )),
+            Some(patch) => {
+                self.require_patch(patch)?;
+                Ok(
+                    match self.patch_themes.get(patch).and_then(Option::as_ref) {
+                        Some(part) => export_theme_part(part),
+                        None => format!("api_version: {API_VERSION}\n"),
+                    },
+                )
+            }
+        }
+    }
+
+    /// Parse `yaml` as a theme part and install it as the scope's
+    /// adjustments layer, re-rendering with it. At document scope the
+    /// part folds over the base the adjustments were diffed against
+    /// and becomes the base — retiring the applied parts, as a sidebar
+    /// edit does; at a patch scope it becomes the patch's override,
+    /// retiring the patch's named stack likewise. A blank or
+    /// comment-only document clears the layer.
+    pub fn apply_adjustments_yaml(
+        &mut self,
+        scope: Option<&str>,
+        yaml: &str,
+    ) -> Result<(), crate::channel::AdjustmentsError> {
+        let part = parse_adjustments_yaml(yaml)?;
+        match scope {
+            None => {
+                let merged = self.adjustments_anchor().merge(&part);
+                self.set_base_theme(merged);
+                Ok(())
+            }
+            Some(patch) => self
+                .set_patch_theme(patch, Some(part))
+                .map_err(|error| crate::channel::AdjustmentsError::message(error.to_string())),
+        }
+    }
+
+    /// The base the adjustments YAML diffs against and folds over: the
+    /// installed base while one carries provenance, the theme the
+    /// document opened with otherwise.
+    fn adjustments_anchor(&self) -> &Theme {
+        self.pristine_base.as_deref().unwrap_or(&self.opened_theme)
+    }
+
+    /// `base` with the current adjustments layer folded in: the
+    /// difference between the effective theme and the base it is
+    /// diffed against, replayed over a new base so a swap keeps what
+    /// the user adjusted. The layer is computed through the same
+    /// export/parse pair the YAML editor round-trips, so what
+    /// survives a swap is exactly what the editor shows. An empty
+    /// layer merges to nothing. The applied parts' values are in the
+    /// difference too, and merge again idempotently when the parts
+    /// themselves layer over the result.
+    fn replay_adjustments(&self, base: Theme) -> Theme {
+        use hephaestus::plot::theme::{export_theme_part_diff, load_theme_part};
+        let yaml = export_theme_part_diff(&self.effective_theme(), self.adjustments_anchor());
+        let part = load_theme_part(&yaml).expect("the exporter's own output parses");
+        base.merge(&part)
     }
 
     /// Install `labels` as the document's label edits and re-render with
@@ -820,7 +1102,61 @@ impl OpenDoc {
     /// Layer `part` over the document theme on every plot of `patch`
     /// (`None` clears the override), and re-render. Marks the document
     /// dirty and drops the pick index, as [`Self::set_base_theme`] does.
+    ///
+    /// The sidebar's edit materializes the override it was shown, so
+    /// any named parts the registry UI layered onto the patch are
+    /// retired — folded in, as the document scope's layers are on a
+    /// base edit.
     pub fn set_patch_theme(
+        &mut self,
+        patch: &str,
+        part: Option<ThemePart>,
+    ) -> Result<(), ViewerError> {
+        self.patch_parts.remove(patch);
+        self.install_patch_override(patch, part)
+    }
+
+    /// Add a theme part to the stack layered over `patch`'s inherited
+    /// theme and re-render, as [`Self::push_theme_part`] does for the
+    /// document scope. The plots' override becomes the stack's fold.
+    pub fn push_patch_part(
+        &mut self,
+        patch: &str,
+        part: Box<ThemePart>,
+        name: String,
+    ) -> Result<(), ViewerError> {
+        self.require_patch(patch)?;
+        let stack = self.patch_parts.entry(patch.to_string()).or_default();
+        stack.push((part, name));
+        let merged = fold_part_stack(stack);
+        self.install_patch_override(patch, Some(merged))
+    }
+
+    /// Remove the part at `index` from `patch`'s stack and re-render.
+    /// `false` when there is no such layer — the parts list the click
+    /// came from can be stale, as [`Self::remove_theme_part`] says of
+    /// the document scope. An emptied stack clears the override.
+    pub fn remove_patch_part(&mut self, patch: &str, index: usize) -> Result<bool, ViewerError> {
+        self.require_patch(patch)?;
+        let Some(stack) = self.patch_parts.get_mut(patch) else {
+            return Ok(false);
+        };
+        if index >= stack.len() {
+            return Ok(false);
+        }
+        stack.remove(index);
+        let merged = if stack.is_empty() {
+            None
+        } else {
+            Some(fold_part_stack(stack))
+        };
+        self.install_patch_override(patch, merged)?;
+        Ok(true)
+    }
+
+    /// Install `part` as the override on every plot of `patch`,
+    /// recording it for [`Self::save`]'s replay.
+    fn install_patch_override(
         &mut self,
         patch: &str,
         part: Option<ThemePart>,
@@ -1324,7 +1660,9 @@ impl OpenDoc {
         let mut comp = read.composition;
         comp.set_image_base_dir(self.path.parent().map(std::path::Path::to_path_buf));
         self.carry_loaded_images(&mut comp);
-        comp.set_theme(self.base_theme.clone());
+        // The written theme folds the applied part in — a `.hep` carries
+        // one theme and has no spelling for the layered structure.
+        comp.set_theme(self.effective_theme());
         self.labels.apply_to(&mut comp);
         self.replay_patch_edits(&mut comp);
 
@@ -1445,11 +1783,23 @@ impl OpenDoc {
 
     /// The document's theme, or its inverted form.
     fn theme_for(&self, dark: bool) -> Theme {
+        let theme = self.effective_theme();
         if dark {
-            self.base_theme.clone().invert()
+            theme.invert()
         } else {
-            self.base_theme.clone()
+            theme
         }
+    }
+
+    /// The base theme with the applied theme part merged over it —
+    /// what is on screen before any dark-mode inversion, and what the
+    /// sidebar shows and the YAML export serializes.
+    fn effective_theme(&self) -> Theme {
+        self.theme_parts
+            .iter()
+            .fold(self.base_theme.clone(), |theme, entry| {
+                theme.merge(&entry.0)
+            })
     }
 
     /// Directory whose changes could be this document's.
@@ -1467,6 +1817,51 @@ impl OpenDoc {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string())
     }
+}
+
+/// Parse the sidebar's adjustments document as a theme part. A blank
+/// or comment-only document is an empty part — clearing the editor
+/// clears the adjustments. A syntax error carries the parser's line
+/// and column over to the editor; a document that parses but doesn't
+/// fit the theme vocabulary reports its key path in the message alone.
+fn parse_adjustments_yaml(yaml: &str) -> Result<ThemePart, crate::channel::AdjustmentsError> {
+    let blank = yaml
+        .lines()
+        .all(|line| line.trim().is_empty() || line.trim_start().starts_with('#'));
+    if blank {
+        return Ok(ThemePart::default());
+    }
+    hephaestus::plot::theme::load_theme_part(yaml).map_err(|error| {
+        let message = error.to_string();
+        let (line, column) = yaml_location(&message).unzip();
+        crate::channel::AdjustmentsError {
+            message,
+            line,
+            column,
+        }
+    })
+}
+
+/// The first `(line, column)` a serde_yaml error message carries, as
+/// 1-based numbers — the ` at line 4 column 9` its Display appends
+/// where the failure lies. Later locations in the message are context
+/// ("while parsing a flow sequence at …"), not the failure.
+fn yaml_location(message: &str) -> Option<(usize, usize)> {
+    let at = message.find(" at line ")? + " at line ".len();
+    let (line, column) = message[at..].split_once(" column ")?;
+    let line = line.trim().parse().ok()?;
+    let column: String = column.chars().take_while(|c| c.is_ascii_digit()).collect();
+    Some((line, column.parse().ok()?))
+}
+
+/// Fold a patch's part stack into the one override part the plots
+/// carry: each part layered over the fold of the ones before it.
+fn fold_part_stack(stack: &[(Box<ThemePart>, String)]) -> ThemePart {
+    let mut merged = (*stack[0].0).clone();
+    for entry in &stack[1..] {
+        merged = entry.0.merged_over(&merged);
+    }
+    merged
 }
 
 /// A sibling path to write to before renaming over `path`, so a save that
