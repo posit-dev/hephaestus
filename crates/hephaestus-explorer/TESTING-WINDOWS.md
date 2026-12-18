@@ -290,6 +290,18 @@ and no registered application, because `regsvr32` had been run by hand before
 the installer ever had. So: do step 9, then come back and try the preview pane
 again. If it works after installing, that is the whole story.
 
+**8c. Clipboard copy.** In the viewer, open the document and press
+**Ctrl+Shift+C** (or Edit ▸ Copy Plot), then paste into PowerPoint and into
+any other app handy. Expected: PowerPoint takes the **SVG** flavor — the
+object stays sharp when resized, and right-click → *Convert to Shape* is
+offered — and apps with no SVG support fall back to the PNG. The copy
+registers two formats, `image/svg+xml` and `PNG`; the SVG name in
+particular is only believed, not confirmed, against a real Office install.
+If PowerPoint pastes pixels where vectors were expected, the name is wrong:
+run a clipboard inspector (or `Get-Clipboard -Format` won't help; use
+InsideClipboard / Free Clipboard Viewer) after a copy and report exactly
+which registered formats are present.
+
 Please report which of the two changed anything, even if neither did.
 
 While you are there: does a fast drag of the divider feel laggy? There is

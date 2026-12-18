@@ -79,15 +79,35 @@ tokio = { version = "1", default-features = false, features = ["sync"] }
 # save performs.
 notify-debouncer-full = "0.7"
 
+# Dragging the plot out of the window as a file (`drag_plot`). Platform glue
+# only — macOS `NSPasteboard` drag, Windows `IDropSource` — over a raw window
+# handle, so it adds no second copy of anything Tauri already links. Pinned
+# exact: 2.2.0 moved to gtk 0.19, and two crates linking `gtk-3` is a hard
+# resolution conflict against this Tauri's 0.18 — unpin when Tauri does.
+drag = "=2.1.1"
+
 # One call apiece, and only to undo something a release build does to itself:
 # `windows_subsystem = "windows"` keeps a console from appearing behind the
-# app, which also silences the trace output. Already in the tree via Tauri.
+# app, which also silences the trace output. `DataExchange` + `Memory` are the
+# multi-flavor clipboard write in `clipboard.rs`. Already in the tree via
+# Tauri.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
 ] }
+
+# The multi-flavor pasteboard write in `clipboard.rs`: Tauri's clipboard
+# plugin offers a single flavor, and a copy worth pasting into Keynote and
+# PowerPoint alike is several. The same versions Tauri itself pulls, so this
+# adds no crate to the tree.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", features = ["NSPasteboard"] }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -103,3 +123,9 @@ lto = "thin"
 zygos = { path = "../../../zygos" }
 agalma = { path = "../../../agalma" }
 graphe = { path = "../../../graphe" }
+
+# Same git-source gap as the root workspace: agalma's zygos dependency is a
+# git rev, which `[patch.crates-io]` leaves alone, so it would link a second
+# zygos instance beside the sibling checkout.
+[patch."https://github.com/posit-dev/zygos"]
+zygos = { path = "../../../zygos" }

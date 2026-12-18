@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use crate::error::ViewerError;
-use crate::render::export::{ExportReport, ExportSpec};
+use crate::render::export::{ClipboardPayloads, ExportReport, ExportSpec};
 
 /// Where a document's base theme came from, for the YAML export's
 /// `extends` spelling. Recorded when a base is installed from the theme
@@ -232,6 +232,21 @@ pub struct FrameSpec {
     pub seq: u32,
 }
 
+/// The size the window is showing a document at, in the frame wire's terms:
+/// device pixels, and `96 × devicePixelRatio` for the dpi. Copy and drag
+/// render their payloads at this size — what you see is what you get — since
+/// a document *reflows* at a new size rather than scaling, so the natural
+/// size would be a different layout from the one on screen.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+pub struct ViewGeometry {
+    /// Device pixels across.
+    pub width: u32,
+    /// Device pixels down.
+    pub height: u32,
+    /// `96 × devicePixelRatio`.
+    pub dpi: f64,
+}
+
 /// A unit of work for the render thread.
 pub enum Request {
     /// Read these files and open a tab for each.
@@ -268,6 +283,20 @@ pub enum Request {
         spec: ExportSpec,
         path: PathBuf,
         reply: Reply<ExportReport>,
+    },
+    /// Render a document into the per-format payloads a clipboard copy puts
+    /// on the pasteboard.
+    ///
+    /// Only the bytes cross back; writing them to the system clipboard is
+    /// the command's job, since the render thread owns documents, not system
+    /// services.
+    CopyPayloads {
+        tab: TabId,
+        /// The size the window is showing the document at, which the
+        /// payloads are rendered to. `None` falls back to the document's
+        /// natural size.
+        geometry: Option<ViewGeometry>,
+        reply: Reply<ClipboardPayloads>,
     },
     /// Re-read a document from disk.
     ///

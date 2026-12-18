@@ -196,6 +196,81 @@ pub async fn export_document(
         .await
 }
 
+/// What a clipboard copy put up, for the toast.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CopyReport {
+    /// The flavors now on the clipboard, best first (`PDF`, `SVG`, `PNG`).
+    pub formats: Vec<String>,
+    /// Whatever the writers could not express exactly, as in
+    /// [`ExportReport::warnings`].
+    pub warnings: Vec<String>,
+}
+
+/// Copy this window's document to the clipboard as parallel flavors.
+///
+/// The render thread produces the payloads — every clipboard destination
+/// then picks the flavor it likes best — and the pasteboard write happens
+/// here rather than there, since a native clipboard call can block and the
+/// render thread owns documents, not system services.
+#[tauri::command]
+pub async fn copy_plot(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    geometry: Option<crate::channel::ViewGeometry>,
+) -> Result<CopyReport, ViewerError> {
+    let tab = tab_for(&window)?;
+    let payloads = render
+        .ask(|reply| Request::CopyPayloads {
+            tab,
+            geometry,
+            reply,
+        })
+        .await?;
+    let warnings = payloads.warnings.clone();
+    let formats = crate::clipboard::write(&payloads)?
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    Ok(CopyReport { formats, warnings })
+}
+
+/// Drag this window's document out of the window as a file.
+///
+/// Shares the clipboard copy's payloads; the gesture is Alt+drag on the
+/// canvas (Shift for the raster flavor). The native drag starts on the main
+/// thread, which the `drag` crate's macOS half assumes without checking.
+#[tauri::command]
+pub async fn drag_plot(
+    app: AppHandle,
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    format: Option<crate::drag::DragFormat>,
+    geometry: Option<crate::channel::ViewGeometry>,
+) -> Result<(), ViewerError> {
+    crate::drag::check_supported()?;
+    let tab = tab_for(&window)?;
+    let payloads = render
+        .ask(|reply| Request::CopyPayloads {
+            tab,
+            geometry,
+            reply,
+        })
+        .await?;
+    let title = window.title().unwrap_or_else(|_| "plot".into());
+    let stem = title.strip_suffix(".hep").unwrap_or(&title);
+    let file = crate::drag::materialize(
+        stem,
+        &payloads,
+        format.unwrap_or(crate::drag::DragFormat::Auto),
+    )?;
+    // The PNG flavor is rendered at the window's own size — the plot as
+    // shown where the gesture began — so it doubles as the cursor image.
+    let icon = payloads.png.clone();
+    app.run_on_main_thread(move || crate::drag::begin(&window, file, icon))
+        .map_err(|error| ViewerError::Rejected(error.to_string()))?;
+    Ok(())
+}
+
 /// Read this window's document's theme as JSON, for the sidebar to render.
 ///
 /// Always the un-inverted theme the document carries: dark mode is a display

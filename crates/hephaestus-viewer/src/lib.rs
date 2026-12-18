@@ -25,7 +25,9 @@
 //! [`PlotComposition`]: hephaestus::plot::PlotComposition
 
 pub mod channel;
+pub mod clipboard;
 pub mod commands;
+pub mod drag;
 pub mod error;
 pub mod render;
 pub mod watch;
@@ -103,6 +105,8 @@ pub fn run() {
             commands::render_frame,
             commands::set_dark,
             commands::export_document,
+            commands::copy_plot,
+            commands::drag_plot,
             commands::get_theme,
             commands::get_labels,
             commands::list_scopes,
@@ -383,6 +387,15 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+L"),
     )?;
+    // Copy Plot sits beside the platform's own Copy, which stays for text
+    // selection; Shift distinguishes the two.
+    let copy_plot = MenuItem::with_id(
+        app,
+        "copy-plot",
+        "Copy Plot",
+        true,
+        Some("CmdOrCtrl+Shift+C"),
+    )?;
     let undo = MenuItem::with_id(app, "undo", "Undo", true, Some("CmdOrCtrl+Z"))?;
     let redo = MenuItem::with_id(app, "redo", "Redo", true, Some("CmdOrCtrl+Shift+Z"))?;
 
@@ -421,6 +434,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &redo,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::copy(app, None)?,
+            &copy_plot,
             &PredefinedMenuItem::select_all(app, None)?,
         ],
     )?;

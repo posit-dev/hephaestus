@@ -445,6 +445,99 @@ the same thing for the same reason.
 That is the crate's degradation channel — a flattened sweep gradient, a font
 that could not be embedded — and dropping it would make those silent.
 
+## Clipboard copy
+
+Edit ▸ Copy Plot (⌘⇧C) puts the open document on the system clipboard as
+**parallel flavors**, so a paste into Keynote, PowerPoint or Illustrator
+lands as vectors. The flavors carry the plot **at the size the window is
+showing it** — what you see is what you get. The pasteboard negotiates
+types, never sizes, and a document *reflows* at a new size rather than
+scaling, so sizing the payloads to the document's natural size would paste
+a different layout from the one copied. The vector flavors hold the view's
+size in points; the PNG is rendered at 144 dpi over the same point size —
+twice the pixels at an identical layout — which is generous enough that a
+destination downscales, and downscaling is visually lossless.
+
+The mechanics otherwise follow export's rules:
+`render::export::clipboard_payloads` starts from `fresh_composition` (dark
+mode included, via `theme_for`), hands the vector backends points at
+72 dpi, and treats the PNG as best-effort — `copy_payloads` ignores a
+`start_renderer` failure rather than failing the copy, because the
+destinations that matter most take the PDF and need no GPU. With no view
+geometry the sizing falls back to export's rule: the writer's recorded
+hint, then `natural_size(72)`.
+
+Two things are deliberately somewhere other than the obvious place:
+
+- **The pasteboard write is the command's, not the render thread's**
+  (`clipboard.rs`, called from `commands::copy_plot`). A native clipboard
+  call can block on a system round-trip, and the render thread owns
+  documents, not system services. What crosses the channel is payload bytes,
+  which is all `CopyPayloads`'s reply carries.
+- **Tauri's clipboard plugin is not used.** It writes a single flavor, and
+  a copy worth pasting into both Keynote and PowerPoint is several — so the
+  writes are hand-rolled: `NSPasteboard` UTIs on macOS (`com.adobe.pdf`
+  first — flavor order is preference order — then `public.svg-image`,
+  `public.png`), registered formats on Windows (`image/svg+xml`, `PNG` —
+  the names Office itself writes; Windows has no standard PDF flavor, so
+  the PDF goes unoffered there). Linux declines: GTK's clipboard needs a
+  main-context ownership Tauri does not expose, and a fake was worse than a
+  refusal.
+
+The flavors are offered **eagerly**, not lazily (promised flavors /
+`WM_RENDERFORMAT`): the payloads are small and already rendered by the time
+the clipboard is touched, and a lazy provider has to outlive the copy, which
+is real machinery for no saving. That is the follow-up if profiling ever
+says otherwise.
+
+`tests/clipboard_payloads.rs` pins the well-formedness and natural sizing of
+the vector flavors; actual pasting is manual, and the Windows half — where
+the registered SVG format name wants confirming against a real Office
+install — belongs on the same machine pass as
+`../hephaestus-explorer/TESTING-WINDOWS.md`.
+
+## Drag-out
+
+Alt+drag on the canvas (Shift for the raster flavor) drags the plot out as
+a **file** — into a slide deck, a Finder folder, anything that takes a file
+drop. Where the clipboard offers parallel flavors and lets the destination
+pick, a dragged file list is *N items*, so the drag carries exactly one:
+PDF on macOS, SVG elsewhere, PNG when Shift is held. The payloads are the
+clipboard copy's (`Request::CopyPayloads` again); `drag.rs` adds only the
+two things a drag needs beyond them — materializing the payload at a real
+path (the OS is handed a path, not bytes) and starting the native drag.
+
+Three decisions to know before touching it:
+
+- **The crate is `drag = "=2.1.1"`, pinned exact.** 2.2.0 moved to gtk
+  0.19, and two crates linking `gtk-3` is a hard resolution conflict
+  against this Tauri's 0.18. Unpin when Tauri's gtk moves.
+- **`begin` runs on the main thread** (`run_on_main_thread` in
+  `commands::drag_plot`): the crate's macOS half assumes one with
+  `new_unchecked`, and its Windows half is modal anyway. The frontend
+  invokes the command on `mousedown` and the render happens first — the
+  tens of milliseconds before the OS takes the gesture over are invisible
+  while the button is held.
+- **Each drag gets its own scratch directory, reclaimed by age.** A drop
+  callback does not fire on every platform, and emptying one shared
+  directory before refilling it would delete the file of a drag still in
+  flight from another window — so `materialize` numbers a fresh directory
+  per drag under the per-process root and removes only directories older
+  than an hour.
+- **Linux declines, early.** `commands::drag_plot` refuses through
+  `drag::check_supported` before anything is rendered or materialized, so
+  the refusal reaches the frontend as an error toast rather than a log
+  line — the same call GTK's clipboard forces on the copy path.
+- **The cursor is the PNG payload.** The payloads are rendered at the
+  view's geometry (see the clipboard section), so the PNG flavor already
+  *is* the plot as the window is showing it — right aspect, right layout,
+  dark mode included — and `drag_plot` hands it straight to `drag::begin`.
+
+The gesture is modifier-based because there is deliberately no toolbar to
+hang a drag handle on; the canvas's `title` attribute is the discoverability
+story. `tests/drag_files.rs` covers the materialization; the gesture itself
+is manual, on the same machine pass as the clipboard paste checks.
+
 ## Building and checking
 
 The **Tauri CLI is not needed for `cargo build`**: the frontend is plain ES

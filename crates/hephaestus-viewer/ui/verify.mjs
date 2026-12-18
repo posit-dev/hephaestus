@@ -334,6 +334,30 @@ check('every menu item reaches something that handles it', () => {
   }
 });
 
+check('every frontend-handled menu item has an off-macOS keybinding', () => {
+  // Menu accelerators only *fire* on macOS, where the menu is the
+  // application's; elsewhere the keystroke goes to the webview, so app.js
+  // binds the same keys through the same `act`. An item missing there works
+  // from the menu but not from the keyboard — exactly the kind of half-done
+  // wiring nothing else reports.
+  const lib = read('src/lib.rs');
+  const app = read('ui/app.js');
+
+  const dispatch = lib.slice(lib.indexOf('fn dispatch_menu'));
+  const ids = [...lib.matchAll(/MenuItem::with_id\(\s*app,\s*"([^"]+)"/g)]
+    .map((m) => m[1])
+    .filter((id) => !dispatch.includes(`id == "${id}"`));
+
+  const fallback = app.slice(app.indexOf('if (!APPLE)'));
+  assert(fallback.includes('keydown'), 'the off-macOS keybinding block is gone');
+  for (const id of ids) {
+    assert(
+      fallback.includes(`'${id}'`),
+      `menu item "${id}" has no keybinding in the off-macOS block`,
+    );
+  }
+});
+
 check('macOS windows are tabbed together by a shared identifier', () => {
   // The whole of the native tab bar is this: windows sharing a tabbing
   // identifier are grouped by AppKit. Lose it and every document becomes a

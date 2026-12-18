@@ -320,6 +320,124 @@ pub fn export(
     })
 }
 
+/// One copy of the open document in each shape a clipboard destination can
+/// ask for.
+///
+/// The payloads carry the plot at the size the window is showing it — what
+/// you see is what you get, and a document *reflows* at a new size rather
+/// than scaling, so the natural size would be a different layout from the
+/// one copied. The vector flavors hold that size in points; the raster one
+/// is rendered generously over it (see [`CLIPBOARD_DPI`]), which is also
+/// what a drag uses as its cursor. `png` is `None` where no GPU adapter
+/// could be had; the vector flavors need none.
+#[derive(Debug, Clone)]
+pub struct ClipboardPayloads {
+    /// The document as a fixed vector page.
+    pub pdf: Vec<u8>,
+    /// The document as editable vector markup.
+    pub svg: Vec<u8>,
+    /// A high-resolution raster fallback, and the drag's cursor image.
+    pub png: Option<Vec<u8>>,
+    /// Whatever the writers could not express exactly, as in
+    /// [`ExportReport::warnings`].
+    pub warnings: Vec<String>,
+}
+
+/// Resolution the clipboard's PNG flavor is rendered at: twice the natural
+/// point size, so a destination downscales — which is visually lossless —
+/// rather than upscaling a picture picked blind.
+const CLIPBOARD_DPI: f64 = 2.0 * POINTS_PER_INCH;
+
+/// Render `doc` once per clipboard flavor, at the size the window is
+/// showing it.
+///
+/// The view's geometry converts to points at its dpi, so the copied plot is
+/// the one on screen; with no geometry the sizing falls back to export's
+/// rule — the writer's recorded hint when there is one, the composition's
+/// own natural size otherwise. The vector formats are solved at 72 dpi so
+/// their points *are* the unit, and the PNG at [`CLIPBOARD_DPI`] over the
+/// same point size, which leaves the solved layout identical.
+pub fn clipboard_payloads(
+    doc: &OpenDoc,
+    renderer: Option<&mut HybridRenderer>,
+    geometry: Option<crate::channel::ViewGeometry>,
+) -> Result<ClipboardPayloads, ViewerError> {
+    let mut comp = doc.fresh_composition()?;
+    let background = doc.background();
+    let size = match geometry {
+        Some(geometry) => {
+            if !geometry.dpi.is_finite() || geometry.dpi <= 0.0 {
+                return Err(ViewerError::Rejected(format!(
+                    "{} is not a usable resolution",
+                    geometry.dpi
+                )));
+            }
+            Size::new(
+                f64::from(geometry.width) / geometry.dpi * POINTS_PER_INCH,
+                f64::from(geometry.height) / geometry.dpi * POINTS_PER_INCH,
+            )
+        }
+        None => match doc.hints.size {
+            Some((width, height)) => Size::new(width, height),
+            None => comp.natural_size(POINTS_PER_INCH),
+        },
+    };
+    let dpi = POINTS_PER_INCH;
+    let mut warnings = Vec::new();
+
+    let pdf = {
+        let config = PdfConfig::new().background(Some(background));
+        let mut scene = PdfScene::with_config(size, dpi, config);
+        comp.render(&mut scene, size, dpi);
+        warnings.extend(describe(scene.warnings()));
+        encode_pdf(&scene)
+    };
+
+    let svg = {
+        let config = SvgConfig::new()
+            .background(Some(background))
+            .units(SvgUnits::Pt)
+            .pick_ids(false);
+        let mut scene = SvgScene::with_config(size, dpi, config);
+        comp.render(&mut scene, size, dpi);
+        warnings.extend(describe(scene.warnings()));
+        encode_svg(&scene).into_bytes()
+    };
+
+    let png = match renderer {
+        Some(renderer) => {
+            let scale = CLIPBOARD_DPI / POINTS_PER_INCH;
+            let w = ((size.width * scale).round() as u32).max(1);
+            let h = ((size.height * scale).round() as u32).max(1);
+            let max = f64::from(MAX_TEXTURE_DIMENSION);
+            if f64::from(w) > max || f64::from(h) > max {
+                warnings.push(format!(
+                    "the PNG flavor was skipped: {w} × {h} px is past the \
+                     {MAX_TEXTURE_DIMENSION} px a texture can hold"
+                ));
+                None
+            } else {
+                let pixels_size = Size::new(f64::from(w), f64::from(h));
+                renderer.scene().clear();
+                comp.render(renderer.scene(), pixels_size, CLIPBOARD_DPI);
+                let mut pixels = vec![0u8; (w as usize) * (h as usize) * 4];
+                renderer.render_to_buffer(w, h, background, &mut pixels)?;
+                let encoded = encode_png(w, h, &pixels, PngCompression::Fast, Some(CLIPBOARD_DPI))
+                    .map_err(ViewerError::Encode)?;
+                Some(encoded)
+            }
+        }
+        None => None,
+    };
+
+    Ok(ClipboardPayloads {
+        pdf,
+        svg,
+        png,
+        warnings,
+    })
+}
+
 /// Turn a backend's warning list into text the export report can carry.
 fn describe<W: std::fmt::Debug>(warnings: &[W]) -> Vec<String> {
     warnings.iter().map(|w| format!("{w:?}")).collect()

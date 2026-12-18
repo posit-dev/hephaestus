@@ -842,3 +842,9 @@ required-features = ["vello", "vello-hybrid", "png"]
 zygos = { path = "../zygos" }
 agalma = { path = "../agalma" }
 graphe = { path = "../graphe" }
+
+# agalma depends on zygos by git rev, and a `[patch.crates-io]` entry does
+# not rewrite a git source — without this the build links two zygos
+# instances and the same nominal type stops unifying across the two.
+[patch."https://github.com/posit-dev/zygos"]
+zygos = { path = "../zygos" }

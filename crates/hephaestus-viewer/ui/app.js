@@ -197,6 +197,9 @@ async function saveTheme() {
  * screen, so the coordinates go over as CSS pixels and are scaled there.
  */
 dom.plot.addEventListener('click', async (event) => {
+  // An Alt-modified gesture is a drag-out, not a pick; the click that a
+  // short drag still produces must not fall through to the theme editor.
+  if (event.altKey) return;
   if (current === null) return;
   // In label-edit mode a bare-canvas click commits any open editing
   // session, then activates the scope under the cursor; the slot
@@ -222,6 +225,24 @@ dom.plot.addEventListener('click', async (event) => {
     // A stale or absent pick index answers null; anything else is not worth
     // a banner.
   }
+});
+
+/**
+ * Alt+drag on the canvas drags the plot out as a file — the platform's
+ * vector flavor, or PNG with Shift. There is no HTML5 drag here: Tauri's
+ * own drag-drop handling suppresses it, so the native drag is started
+ * Rust-side and the OS owns the gesture from there.
+ */
+dom.plot.addEventListener('mousedown', (event) => {
+  if (!event.altKey || event.button !== 0 || current === null) return;
+  event.preventDefault();
+  // The payloads — and so the cursor — are rendered at the view's own
+  // size: what you see is what you get, and a document reflows at a new
+  // size rather than scaling.
+  invoke('drag_plot', {
+    format: event.shiftKey ? 'png' : 'auto',
+    geometry: view.size,
+  }).catch((error) => warn(String(error)));
 });
 
 // ─── Reporting ──────────────────────────────────────────────────────────────
@@ -355,6 +376,23 @@ async function runExport() {
   }
 }
 
+/** Copy the plot to the clipboard as PDF + SVG (+ PNG where a GPU allows). */
+async function copyPlot() {
+  if (current === null) return;
+  try {
+    // Rendered at the view's own size: what you see is what you get, and a
+    // document reflows at a new size rather than scaling.
+    const report = await invoke('copy_plot', { geometry: view.size });
+    const warnings =
+      report.warnings.length > 0
+        ? `\n${report.warnings.length} warning(s): ${report.warnings.join(', ')}`
+        : '';
+    toast(`Copied as ${report.formats.join(', ')} — paste it where it is going.${warnings}`);
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
 // ─── Wiring ─────────────────────────────────────────────────────────────────
 
 dom.openEmpty.addEventListener('click', openDialog);
@@ -379,6 +417,9 @@ function act(id) {
       break;
     case 'export':
       showExport();
+      break;
+    case 'copy-plot':
+      copyPlot();
       break;
     case 'toggle-dark':
       setDark(!dark);
@@ -547,6 +588,9 @@ if (!APPLE) {
       if (key === 'i') {
         event.preventDefault();
         act('toggle-dark');
+      } else if (key === 'c') {
+        event.preventDefault();
+        act('copy-plot');
       }
       return;
     }

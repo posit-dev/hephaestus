@@ -157,6 +157,13 @@ impl Worker {
                 } => {
                     let _ = reply.send(self.export(tab, &spec, &path));
                 }
+                Request::CopyPayloads {
+                    tab,
+                    geometry,
+                    reply,
+                } => {
+                    let _ = reply.send(self.copy_payloads(tab, geometry));
+                }
                 Request::Attach { tab, reply } => {
                     let document = tab
                         .and_then(|tab| self.docs.iter().find(|doc| doc.id == tab))
@@ -798,6 +805,30 @@ impl Worker {
             .find(|doc| doc.id == tab)
             .expect("checked above");
         export::export(doc, renderer, spec, path)
+    }
+
+    /// Render a document into the clipboard's per-format payloads.
+    ///
+    /// Unlike [`Self::export`], a missing adapter is not an error: the PNG
+    /// flavor is best-effort, so a failure to start the renderer leaves it
+    /// out of the payloads rather than failing the copy — Keynote and
+    /// Illustrator take the PDF, which needs no GPU.
+    fn copy_payloads(
+        &mut self,
+        tab: TabId,
+        geometry: Option<crate::channel::ViewGeometry>,
+    ) -> Result<export::ClipboardPayloads, ViewerError> {
+        if !self.docs.iter().any(|doc| doc.id == tab) {
+            return Err(ViewerError::NoSuchTab(tab.0));
+        }
+        let _ = self.start_renderer();
+        let renderer = self.renderer.as_mut();
+        let doc = self
+            .docs
+            .iter()
+            .find(|doc| doc.id == tab)
+            .expect("checked above");
+        export::clipboard_payloads(doc, renderer, geometry)
     }
 
     /// Re-read a document from disk.
