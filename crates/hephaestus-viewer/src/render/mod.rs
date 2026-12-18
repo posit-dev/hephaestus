@@ -157,6 +157,9 @@ impl Worker {
                 } => {
                     let _ = reply.send(self.export(tab, &spec, &path));
                 }
+                Request::ExportAll { spec, dir, reply } => {
+                    let _ = reply.send(Ok(self.export_all(&spec, &dir)));
+                }
                 Request::CopyPayloads {
                     tab,
                     geometry,
@@ -805,6 +808,23 @@ impl Worker {
             .find(|doc| doc.id == tab)
             .expect("checked above");
         export::export(doc, renderer, spec, path)
+    }
+
+    /// Write every open document into one folder.
+    ///
+    /// Unlike [`Self::export`], a renderer that will not start is not a
+    /// hard failure: one document failing — for that reason or any other —
+    /// must not stop the rest, so the failure lands in the report against
+    /// each raster export that needed it.
+    fn export_all(
+        &mut self,
+        spec: &export::ExportSpec,
+        dir: &std::path::Path,
+    ) -> export::ExportAllReport {
+        if spec.format.is_raster() {
+            let _ = self.start_renderer();
+        }
+        export::export_all(&self.docs, self.renderer.as_mut(), spec, dir)
     }
 
     /// Render a document into the clipboard's per-format payloads.

@@ -445,6 +445,18 @@ the same thing for the same reason.
 That is the crate's degradation channel — a flattened sweep gradient, a font
 that could not be embedded — and dropping it would make those silent.
 
+**Export All… (⌘⇧E) is the one app-scoped export.** Its dialog is the single
+export's with "Every open document" pre-checked, but it asks for a *folder*
+and the render thread walks every open document, writing each at the same
+size and format, named after its own file with the format's extension — a
+shared stem gets a `-2` suffix rather than an overwrite, and one document
+failing lands in `ExportAllReport::failed` without stopping the rest. Hence
+also the request carrying no tab, the single exception to the window-is-the-
+document rule. The folder picker (`pick_folder.rs`) is hand-rolled on macOS
+— an `NSOpenPanel` with its button relabeled "Export" — because the dialog
+plugin exposes no prompt setter and an "Open" button reads wrong in a save
+flow; elsewhere the plugin's picker stands.
+
 ## Clipboard copy
 
 Edit ▸ Copy Plot (⌘⇧C) puts the open document on the system clipboard as

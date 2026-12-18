@@ -29,6 +29,7 @@ pub mod clipboard;
 pub mod commands;
 pub mod drag;
 pub mod error;
+pub mod pick_folder;
 pub mod render;
 pub mod watch;
 pub mod windows;
@@ -105,6 +106,7 @@ pub fn run() {
             commands::render_frame,
             commands::set_dark,
             commands::export_document,
+            commands::export_all_documents,
             commands::copy_plot,
             commands::drag_plot,
             commands::resize_window_by,
@@ -366,6 +368,13 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let open = MenuItem::with_id(app, "open", "Open…", true, Some("CmdOrCtrl+O"))?;
     let save = MenuItem::with_id(app, "save", "Save", true, Some("CmdOrCtrl+S"))?;
     let export = MenuItem::with_id(app, "export", "Export…", true, Some("CmdOrCtrl+E"))?;
+    let export_all = MenuItem::with_id(
+        app,
+        "export-all",
+        "Export All…",
+        true,
+        Some("CmdOrCtrl+Shift+E"),
+    )?;
     let reload = MenuItem::with_id(app, "reload", "Reload", true, Some("CmdOrCtrl+R"))?;
     let toggle_dark = MenuItem::with_id(
         app,
@@ -420,6 +429,7 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &PredefinedMenuItem::separator(app)?,
             &save,
             &export,
+            &export_all,
             &PredefinedMenuItem::separator(app)?,
             &reload,
             &PredefinedMenuItem::separator(app)?,

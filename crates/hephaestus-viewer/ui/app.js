@@ -72,6 +72,8 @@ const dom = {
   svgFields: document.getElementById('svg-fields'),
   outlineText: document.getElementById('outline-text'),
   embedFonts: document.getElementById('embed-fonts'),
+  all: document.getElementById('export-all'),
+  go: document.getElementById('export-go'),
   note: document.getElementById('export-note'),
   resizeDialog: document.getElementById('resize-dialog'),
   resizeForm: document.getElementById('resize-form'),
@@ -314,9 +316,12 @@ function toast(text) {
 
 // ─── Export ─────────────────────────────────────────────────────────────────
 
-/** Fill the dialog from this document and show it. */
-function showExport() {
-  if (current === null) return;
+/** Fill the dialog from this document and show it. `all` pre-checks the
+ *  every-document box, which is what the Export All… menu item opens. */
+function showExport(all = false) {
+  if (current === null && !all) return;
+
+  dom.all.checked = all;
 
   // The default is what is on screen, at print resolution: device pixels
   // divided by the screen's dpi (96 × devicePixelRatio, per view.js) keeps
@@ -327,7 +332,7 @@ function showExport() {
     dom.dpi.value = '300';
     dom.width.value = (view.size.width / view.size.dpi).toFixed(2);
     dom.height.value = (view.size.height / view.size.dpi).toFixed(2);
-  } else if (current.hint_width && current.hint_height) {
+  } else if (current && current.hint_width && current.hint_height) {
     // No frame yet: the writer's own size is the fallback — it is what the
     // plot was composed for. Hints are in points.
     dom.unit.value = 'in';
@@ -365,6 +370,10 @@ function syncExportFields() {
   // it is what turns a pixel count into a size.
   dom.dpiField.hidden = !raster && !pixelUnit;
 
+  // Export All writes one file per open document at this same size and
+  // format, so the submit button says where it is going.
+  dom.go.textContent = dom.all.checked ? 'Choose a folder…' : 'Export…';
+
   const dpi = Number(dom.dpi.value) || 96;
   const width = Number(dom.width.value);
   const height = Number(dom.height.value);
@@ -389,10 +398,15 @@ function syncExportFields() {
       0,
     )} pt, ${inchesWide.toFixed(2)} × ${inchesHigh.toFixed(2)} in.`;
   }
+
+  if (dom.all.checked) {
+    dom.note.textContent +=
+      ' One file per open document, named after its own file.';
+  }
 }
 
 async function runExport() {
-  if (current === null) return;
+  if (current === null && !dom.all.checked) return;
   const spec = {
     format: dom.format.value,
     width: Number(dom.width.value),
@@ -405,6 +419,17 @@ async function runExport() {
     embed_fonts: dom.embedFonts.checked,
   };
   try {
+    if (dom.all.checked) {
+      const report = await invoke('export_all_documents', { spec });
+      const failed =
+        report.failed.length > 0
+          ? `\n${report.failed.length} failed: ${report.failed
+              .map((failure) => `${failure.name} — ${failure.error}`)
+              .join(', ')}`
+          : '';
+      toast(`Wrote ${report.written.length} file(s) to ${report.dir}.${failed}`);
+      return;
+    }
     const report = await invoke('export_document', {
       spec,
       suggestedName: current.title,
@@ -456,7 +481,7 @@ dom.resizeForm.addEventListener('submit', (event) => {
   dom.resizeDialog.close();
   runResize();
 });
-for (const element of [dom.format, dom.unit, dom.width, dom.height, dom.dpi]) {
+for (const element of [dom.format, dom.unit, dom.width, dom.height, dom.dpi, dom.all]) {
   element.addEventListener('input', syncExportFields);
   element.addEventListener('change', syncExportFields);
 }
@@ -469,6 +494,9 @@ function act(id) {
       break;
     case 'export':
       showExport();
+      break;
+    case 'export-all':
+      showExport(true);
       break;
     case 'copy-plot':
       copyPlot();
@@ -643,6 +671,9 @@ if (!APPLE) {
       if (key === 'i') {
         event.preventDefault();
         act('toggle-dark');
+      } else if (key === 'e') {
+        event.preventDefault();
+        act('export-all');
       } else if (key === 'c') {
         event.preventDefault();
         act('copy-plot');

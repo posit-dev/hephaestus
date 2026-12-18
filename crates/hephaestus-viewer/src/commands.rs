@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 
 use crate::channel::{Attachment, FrameSpec, OpenOutcome, Render, Request};
 use crate::error::ViewerError;
-use crate::render::export::{ExportFormat, ExportReport, ExportSpec};
+use crate::render::export::{ExportAllReport, ExportFormat, ExportReport, ExportSpec};
 use crate::render::frame;
 use crate::windows::{self, DirtyTabs, Quitting, WindowMap};
 
@@ -193,6 +193,27 @@ pub async fn export_document(
             path,
             reply,
         })
+        .await
+}
+
+/// Ask for a folder, then write every open document into it, each named
+/// after its own file with the format's extension.
+///
+/// The one export command whose scope is the app rather than a window: no
+/// tab is looked up because every document is in it.
+#[tauri::command]
+pub async fn export_all_documents(
+    app: AppHandle,
+    render: State<'_, Render>,
+    spec: ExportSpec,
+) -> Result<ExportAllReport, ViewerError> {
+    let title = format!("Export every plot as {}", spec.format.label());
+    let dir = crate::pick_folder::pick(&app, &title)
+        .await?
+        .ok_or(ViewerError::Canceled)?;
+
+    render
+        .ask(|reply| Request::ExportAll { spec, dir, reply })
         .await
 }
 

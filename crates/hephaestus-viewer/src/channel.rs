@@ -15,7 +15,7 @@ use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 use crate::error::ViewerError;
-use crate::render::export::{ClipboardPayloads, ExportReport, ExportSpec};
+use crate::render::export::{ClipboardPayloads, ExportAllReport, ExportReport, ExportSpec};
 
 /// Where a document's base theme came from, for the YAML export's
 /// `extends` spelling. Recorded when a base is installed from the theme
@@ -283,6 +283,16 @@ pub enum Request {
         spec: ExportSpec,
         path: PathBuf,
         reply: Reply<ExportReport>,
+    },
+    /// Write every open document into one folder, each named after its own
+    /// file.
+    ///
+    /// The one request whose scope is the app rather than a window, which
+    /// is why it carries no tab.
+    ExportAll {
+        spec: ExportSpec,
+        dir: PathBuf,
+        reply: Reply<ExportAllReport>,
     },
     /// Render a document into the per-format payloads a clipboard copy puts
     /// on the pasteboard.

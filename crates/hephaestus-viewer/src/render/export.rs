@@ -6,7 +6,8 @@
 //! solved layout cached against the size it was drawn at, and an export is
 //! almost never the size on screen.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use hephaestus::backend::hybrid::HybridRenderer;
 use hephaestus::backend::MAX_TEXTURE_DIMENSION;
@@ -436,6 +437,83 @@ pub fn clipboard_payloads(
         png,
         warnings,
     })
+}
+
+/// The folder an export-everything pass wrote into, and how each document
+/// fared.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ExportAllReport {
+    /// Where the files landed.
+    pub dir: String,
+    /// One per document written, in tab order.
+    pub written: Vec<ExportReport>,
+    /// One per document that failed — a failure is reported here rather
+    /// than aborting the pass, so the rest still land.
+    pub failed: Vec<FailedExport>,
+}
+
+/// A document an export-everything pass could not write.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct FailedExport {
+    /// The document's own file name, so the failure can be told apart from
+    /// the successes.
+    pub name: String,
+    /// Why it failed.
+    pub error: String,
+}
+
+/// Write every open document into `dir`, each named after its own file with
+/// the format's extension.
+///
+/// Two open documents can share a stem (the same name in different
+/// folders); a collision is answered with a `-2`, `-3`, … suffix rather
+/// than an overwrite.
+pub fn export_all(
+    docs: &[OpenDoc],
+    mut renderer: Option<&mut HybridRenderer>,
+    spec: &ExportSpec,
+    dir: &Path,
+) -> ExportAllReport {
+    let mut taken = HashSet::new();
+    let mut written = Vec::new();
+    let mut failed = Vec::new();
+    for doc in docs {
+        let name = doc
+            .path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".into());
+        let stem = doc
+            .path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "plot".into());
+        let path = target_path(dir, &stem, spec.format.extension(), &mut taken);
+        match export(doc, renderer.as_deref_mut(), spec, &path) {
+            Ok(report) => written.push(report),
+            Err(error) => failed.push(FailedExport {
+                name,
+                error: error.to_string(),
+            }),
+        }
+    }
+    ExportAllReport {
+        dir: dir.display().to_string(),
+        written,
+        failed,
+    }
+}
+
+/// The file a document named `stem` is written to inside `dir`, suffixed
+/// when the plain name is already spoken for in this pass.
+fn target_path(dir: &Path, stem: &str, extension: &str, taken: &mut HashSet<String>) -> PathBuf {
+    let mut candidate = format!("{stem}.{extension}");
+    let mut counter = 2;
+    while !taken.insert(candidate.clone()) {
+        candidate = format!("{stem}-{counter}.{extension}");
+        counter += 1;
+    }
+    dir.join(candidate)
 }
 
 /// Turn a backend's warning list into text the export report can carry.
