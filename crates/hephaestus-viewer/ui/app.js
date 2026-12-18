@@ -73,6 +73,13 @@ const dom = {
   outlineText: document.getElementById('outline-text'),
   embedFonts: document.getElementById('embed-fonts'),
   note: document.getElementById('export-note'),
+  resizeDialog: document.getElementById('resize-dialog'),
+  resizeForm: document.getElementById('resize-form'),
+  resizeWidth: document.getElementById('resize-width'),
+  resizeHeight: document.getElementById('resize-height'),
+  resizeUnit: document.getElementById('resize-unit'),
+  resizeNote: document.getElementById('resize-note'),
+  resizeCancel: document.getElementById('resize-cancel'),
   cancel: document.getElementById('export-cancel'),
 };
 
@@ -245,6 +252,45 @@ dom.plot.addEventListener('mousedown', (event) => {
   }).catch((error) => warn(String(error)));
 });
 
+// ─── Window size ────────────────────────────────────────────────────────────
+
+/** CSS pixels per unit, at the canvas's own 96-per-inch. */
+const CSS_PX_PER = { in: 96, mm: 96 / 25.4, pt: 96 / 72 };
+
+/**
+ * Fill the resize dialog from the view's current size and show it. Copy and
+ * drag render at the view's size, so an exact canvas size makes them
+ * deterministic.
+ */
+function showResize() {
+  if (view.size) {
+    dom.resizeUnit.value = 'in';
+    dom.resizeWidth.value = (view.size.width / view.size.dpi).toFixed(2);
+    dom.resizeHeight.value = (view.size.height / view.size.dpi).toFixed(2);
+  }
+  dom.resizeNote.textContent = 'The canvas becomes exactly this size; the window grows around it.';
+  dom.resizeDialog.showModal();
+}
+
+/** Resize the window by the delta between the asked-for and current canvas. */
+async function runResize() {
+  const perCssPx = CSS_PX_PER[dom.resizeUnit.value];
+  const width = Number(dom.resizeWidth.value) * perCssPx;
+  const height = Number(dom.resizeHeight.value) * perCssPx;
+  if (!(width > 0 && height > 0)) {
+    warn('Width and height must both be positive.');
+    return;
+  }
+  try {
+    await invoke('resize_window_by', {
+      dw: width - dom.plot.clientWidth,
+      dh: height - dom.plot.clientHeight,
+    });
+  } catch (error) {
+    warn(String(error));
+  }
+}
+
 // ─── Reporting ──────────────────────────────────────────────────────────────
 
 function warn(text) {
@@ -404,6 +450,12 @@ dom.form.addEventListener('submit', (event) => {
   dom.dialog.close();
   runExport();
 });
+dom.resizeCancel.addEventListener('click', () => dom.resizeDialog.close());
+dom.resizeForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  dom.resizeDialog.close();
+  runResize();
+});
 for (const element of [dom.format, dom.unit, dom.width, dom.height, dom.dpi]) {
   element.addEventListener('input', syncExportFields);
   element.addEventListener('change', syncExportFields);
@@ -420,6 +472,9 @@ function act(id) {
       break;
     case 'copy-plot':
       copyPlot();
+      break;
+    case 'resize-window':
+      showResize();
       break;
     case 'toggle-dark':
       setDark(!dark);
@@ -550,7 +605,7 @@ window.addEventListener('contextmenu', (event) => event.preventDefault());
 // ⌘. dismisses a sheet on macOS, which `<dialog>` does not do for itself.
 window.addEventListener('keydown', (event) => {
   if (event.key !== '.' || !(event.metaKey || event.ctrlKey)) return;
-  const sheet = [dom.dialog, dom.closeDialog].find((dialog) => dialog.open);
+  const sheet = [dom.dialog, dom.resizeDialog, dom.closeDialog].find((dialog) => dialog.open);
   if (sheet) {
     event.preventDefault();
     sheet.close();
@@ -591,6 +646,9 @@ if (!APPLE) {
       } else if (key === 'c') {
         event.preventDefault();
         act('copy-plot');
+      } else if (key === 'd') {
+        event.preventDefault();
+        act('resize-window');
       }
       return;
     }

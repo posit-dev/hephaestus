@@ -496,6 +496,18 @@ the registered SVG format name wants confirming against a real Office
 install — belongs on the same machine pass as
 `../hephaestus-explorer/TESTING-WINDOWS.md`.
 
+**View ▸ Set Window Size… (⇧⌘D) is the determinism knob.** The payloads are
+rendered at the view's size, so dialing the canvas to an exact size — 7 × 5
+inches, say — makes a copy or a drag reproducible. The command takes a
+*delta* (`resize_window_by`), because the dialog's unit is the canvas and
+only the frontend knows how much of the window is not canvas: titlebar,
+toolbar, an open sidebar. The dialog offers no px unit on purpose — a CSS
+pixel is the canvas's own unit and a device pixel is the monitor's. A size
+the screen cannot hold is **refused, with the largest fitting size named**:
+macOS would otherwise silently clamp the window smaller, leaving the canvas
+— and the next copy — a different size from the one asked for; Windows does
+not clamp at all, so the check is also the only consistent behavior.
+
 ## Drag-out
 
 Alt+drag on the canvas (Shift for the raster flavor) drags the plot out as

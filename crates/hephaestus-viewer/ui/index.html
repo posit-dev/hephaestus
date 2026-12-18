@@ -304,6 +304,43 @@
       </form>
     </dialog>
 
+    <!-- Set the canvas to an exact size by resizing the window around it.
+         The unit is physical — there is no px here on purpose: a CSS pixel
+         is the canvas's own unit, and a device pixel depends on the
+         monitor. Copy and drag render at the view's size, so this is what
+         makes them deterministic. -->
+    <dialog id="resize-dialog">
+      <form id="resize-form" method="dialog">
+        <h2>Set Window Size</h2>
+
+        <div class="row">
+          <label>
+            Width
+            <input id="resize-width" type="number" min="0.01" step="0.01" value="7" />
+          </label>
+          <label>
+            Height
+            <input id="resize-height" type="number" min="0.01" step="0.01" value="5" />
+          </label>
+          <label>
+            Unit
+            <select id="resize-unit">
+              <option value="in">inches</option>
+              <option value="mm">mm</option>
+              <option value="pt">points</option>
+            </select>
+          </label>
+        </div>
+
+        <p id="resize-note"></p>
+
+        <menu>
+          <button id="resize-cancel" type="button">Cancel</button>
+          <button id="resize-go" type="submit" value="resize">Resize</button>
+        </menu>
+      </form>
+    </dialog>
+
     <!-- The theme export's metadata: optional, written into the YAML as
          the inert name / description / version keys. A registry indexes
          a theme by its name, which is the one field that matters there. -->

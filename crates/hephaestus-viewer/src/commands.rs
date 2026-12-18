@@ -271,6 +271,59 @@ pub async fn drag_plot(
     Ok(())
 }
 
+/// Grow or shrink this window by `dw` × `dh` CSS pixels.
+///
+/// A delta rather than an absolute size: the caller's unit is the *canvas*,
+/// and only the frontend knows how much of the window is not canvas
+/// (titlebar, toolbar, an open sidebar). Sizing the canvas exactly is what
+/// makes a copy or a drag deterministic, since both render at the view's
+/// size.
+#[tauri::command]
+pub async fn resize_window_by(window: WebviewWindow, dw: f64, dh: f64) -> Result<(), ViewerError> {
+    if !dw.is_finite() || !dh.is_finite() {
+        return Err(ViewerError::Rejected(
+            "a window cannot be resized by a non-finite amount".into(),
+        ));
+    }
+    let scale = window
+        .scale_factor()
+        .map_err(|error| ViewerError::Rejected(error.to_string()))?;
+    let size = window
+        .inner_size()
+        .map_err(|error| ViewerError::Rejected(error.to_string()))?
+        .to_logical::<f64>(scale);
+    let target = tauri::LogicalSize::new((size.width + dw).max(1.0), (size.height + dh).max(1.0));
+
+    // Refuse what the screen cannot hold rather than letting the OS decide:
+    // macOS silently clamps the window to the screen, which would leave the
+    // canvas — and the next copy — a different size from the one asked for,
+    // with nothing saying so. Windows does not clamp at all, so the check
+    // is the only consistent behavior.
+    if let Some(monitor) = window
+        .current_monitor()
+        .map_err(|error| ViewerError::Rejected(error.to_string()))?
+    {
+        let work = monitor.work_area().size.to_logical::<f64>(scale);
+        if target.width > work.width || target.height > work.height {
+            // Points as well as CSS pixels, since the dialog thinks in
+            // physical units: 1 pt is 96/72 CSS px.
+            return Err(ViewerError::Rejected(format!(
+                "a {:.0} × {:.0} px window does not fit on this screen — \
+                 the most that fits is about {:.0} × {:.0} px ({:.0} × {:.0} pt)",
+                target.width,
+                target.height,
+                work.width,
+                work.height,
+                work.width * 72.0 / 96.0,
+                work.height * 72.0 / 96.0,
+            )));
+        }
+    }
+    window
+        .set_size(target)
+        .map_err(|error| ViewerError::Rejected(error.to_string()))
+}
+
 /// Read this window's document's theme as JSON, for the sidebar to render.
 ///
 /// Always the un-inverted theme the document carries: dark mode is a display

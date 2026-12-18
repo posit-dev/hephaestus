@@ -107,6 +107,7 @@ pub fn run() {
             commands::export_document,
             commands::copy_plot,
             commands::drag_plot,
+            commands::resize_window_by,
             commands::get_theme,
             commands::get_labels,
             commands::list_scopes,
@@ -396,6 +397,16 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+Shift+C"),
     )?;
+    // Set Window Size makes a copy or drag deterministic: the payloads are
+    // rendered at the view's size, so dialing the canvas to an exact size
+    // dials them to an exact size.
+    let resize_window = MenuItem::with_id(
+        app,
+        "resize-window",
+        "Set Window Size…",
+        true,
+        Some("CmdOrCtrl+Shift+D"),
+    )?;
     let undo = MenuItem::with_id(app, "undo", "Undo", true, Some("CmdOrCtrl+Z"))?;
     let redo = MenuItem::with_id(app, "redo", "Redo", true, Some("CmdOrCtrl+Shift+Z"))?;
 
@@ -422,7 +433,13 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         app,
         "View",
         true,
-        &[&toggle_dark, &toggle_theme_panel, &toggle_label_panel],
+        &[
+            &toggle_dark,
+            &toggle_theme_panel,
+            &toggle_label_panel,
+            &PredefinedMenuItem::separator(app)?,
+            &resize_window,
+        ],
     )?;
 
     let edit = Submenu::with_items(

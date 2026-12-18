@@ -628,6 +628,7 @@ button {
    than appearing centred, and its corners are square where it meets the
    titlebar. */
 #export-dialog,
+#resize-dialog,
 #theme-meta-dialog,
 #close-dialog {
   margin: 0 auto;
@@ -649,6 +650,7 @@ button {
 
 @media (prefers-reduced-motion: reduce) {
   #export-dialog,
+  #resize-dialog,
   #theme-meta-dialog,
   #close-dialog {
     animation: none;
@@ -656,12 +658,14 @@ button {
 }
 
 #export-dialog::backdrop,
+#resize-dialog::backdrop,
 #theme-meta-dialog::backdrop,
 #close-dialog::backdrop {
   background: rgb(0 0 0 / 22%);
 }
 
 #export-form,
+#resize-form,
 #theme-meta-form,
 #close-form {
   display: grid;
