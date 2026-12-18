@@ -153,6 +153,9 @@ pub struct SessionState {
     /// carries no flag for code since the resolved style cannot tell
     /// a `.code` span from any other monospace face.
     pub code: bool,
+    /// A link tag encloses the caret, so the toolbar's link button
+    /// can light up and offer removal instead of insertion.
+    pub link: bool,
     /// The explicit size at the caret in points, from a `{.N …}`
     /// span or a pending size. `None` reads as "auto".
     pub size: Option<f32>,
@@ -224,6 +227,20 @@ pub enum LabelOp {
     },
     /// Enter: paragraph break, continuing a list/quote prefix.
     InsertParagraph,
+    /// Insert a link: a non-empty selection becomes the link's text, a
+    /// collapsed caret gets a placeholder text selected for overtyping.
+    InsertLink {
+        /// The destination URL.
+        dest: String,
+    },
+    /// Remove the link the caret sits in, keeping its text.
+    RemoveLink,
+    /// Insert an image at the caret (replacing any selection), with an
+    /// alt-text placeholder selected for overtyping.
+    InsertImage {
+        /// The image's location, verbatim in the tag.
+        dest: String,
+    },
     /// Toggle inline formatting on the selection.
     Format {
         /// Which format.
@@ -325,6 +342,9 @@ impl LabelSession {
             LabelOp::Move { dir, extend } => self.move_cursor(dir, extend),
             LabelOp::Select { x, y, mode, extend } => self.select_from_point(x, y, mode, extend),
             LabelOp::InsertParagraph => self.insert_paragraph(),
+            LabelOp::InsertLink { dest } => self.insert_link(&dest),
+            LabelOp::RemoveLink => self.remove_link(),
+            LabelOp::InsertImage { dest } => self.insert_image(&dest),
             LabelOp::Format { format } => self.format(format),
             LabelOp::Preedit { text } => self.set_preedit(&text),
             LabelOp::SetText { text } => {
@@ -405,6 +425,57 @@ impl LabelSession {
         self.collapse_to(range.start + text.len());
     }
 
+    /// Insert a link to `dest`. A non-empty selection becomes the
+    /// link's text, with the caret landing past the closer; a
+    /// collapsed caret inserts a placeholder text selected for
+    /// overtyping.
+    pub fn insert_link(&mut self, dest: &str) {
+        self.pending.clear();
+        let range = self.selection_range();
+        if range.is_empty() {
+            let placeholder = "link text";
+            self.source
+                .replace_range(range.clone(), &format!("[{placeholder}]({dest})"));
+            self.anchor = range.start + 1;
+            self.focus = self.anchor + placeholder.len();
+        } else {
+            let selected = range.end - range.start;
+            self.source.insert_str(range.end, &format!("]({dest})"));
+            self.source.insert(range.start, '[');
+            self.collapse_to(range.start + selected + dest.len() + 4);
+        }
+    }
+
+    /// Remove the link the caret sits in: the tag unwraps to its
+    /// text, the caret keeping its place within it. A caret outside a
+    /// link changes nothing. Images are exempt — unwrapping one is
+    /// not the link button's gesture.
+    pub fn remove_link(&mut self) {
+        self.pending.clear();
+        let caret = self.focus;
+        let Some(tag) = link_tag_enclosing(&self.source, caret) else {
+            return;
+        };
+        let text = self.source[tag.text.clone()].to_string();
+        self.source.replace_range(tag.whole.clone(), &text);
+        // A caret in the text keeps its offset; one in the markup
+        // lands at the text's end.
+        let within = caret.saturating_sub(tag.text.start).min(text.len());
+        self.collapse_to(tag.whole.start + within);
+    }
+
+    /// Insert an image naming `dest` at the caret (replacing any
+    /// selection), its alt-text placeholder selected for overtyping.
+    pub fn insert_image(&mut self, dest: &str) {
+        self.pending.clear();
+        let range = self.selection_range();
+        let placeholder = "alt text";
+        self.source
+            .replace_range(range.clone(), &format!("![{placeholder}]({dest})"));
+        self.anchor = range.start + 2;
+        self.focus = self.anchor + placeholder.len();
+    }
+
     /// Backspace: the selection, else the previous *visible* char.
     /// A caret just past a closing sigil deletes the last char inside
     /// the span, keeping the formatting; an emptied span's sigil pair
@@ -422,6 +493,28 @@ impl LabelSession {
             }
             self.pending.clear();
             if self.remove_empty_span_at(range.start) {
+                return;
+            }
+            if self.remove_empty_link_tag_at(range.start) {
+                return;
+            }
+            // A caret just past a tag's closer: an image goes whole —
+            // its markup is not visible text — while a link loses the
+            // last char of its visible text, keeping the markup; a
+            // one-char text collapses the tag with it.
+            if let Some(tag) = link_tag_ending_at(&self.source, range.start) {
+                if tag.image || tag.text.len() <= 1 {
+                    let start = tag.whole.start;
+                    self.source.replace_range(tag.whole.clone(), "");
+                    self.collapse_to(start);
+                } else {
+                    let mut start = tag.text.end - 1;
+                    while !self.source.is_char_boundary(start) {
+                        start -= 1;
+                    }
+                    self.source.replace_range(start..tag.text.end, "");
+                    self.collapse_to(start);
+                }
                 return;
             }
             if let Some(content_end) = closing_span_before(&self.source, range.start) {
@@ -454,6 +547,9 @@ impl LabelSession {
             self.pending.clear();
             self.source.replace_range(range.clone(), "");
             self.collapse_to(range.start);
+            // Deleting exactly a link's text leaves an empty tag,
+            // which collapses with it.
+            self.remove_empty_link_tag_at(range.start);
         }
     }
 
@@ -468,6 +564,27 @@ impl LabelSession {
             }
             self.pending.clear();
             if self.remove_empty_span_at(range.start) {
+                return;
+            }
+            if self.remove_empty_link_tag_at(range.start) {
+                return;
+            }
+            // A caret on a tag's opener mirrors backspace past its
+            // closer: an image goes whole, a link loses the first
+            // char of its visible text.
+            if let Some(tag) = link_tag_starting_at(&self.source, range.start) {
+                if tag.image || tag.text.len() <= 1 {
+                    let start = tag.whole.start;
+                    self.source.replace_range(tag.whole.clone(), "");
+                    self.collapse_to(start);
+                } else {
+                    let mut end = tag.text.start + 1;
+                    while !self.source.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    self.source.replace_range(tag.text.start..end, "");
+                    self.collapse_to(range.start);
+                }
                 return;
             }
             if let Some(content_start) = opening_span_after(&self.source, range.start) {
@@ -500,6 +617,9 @@ impl LabelSession {
             self.pending.clear();
             self.source.replace_range(range.clone(), "");
             self.collapse_to(range.start);
+            // Deleting exactly a link's text leaves an empty tag,
+            // which collapses with it.
+            self.remove_empty_link_tag_at(range.start);
         }
     }
 
@@ -540,6 +660,29 @@ impl LabelSession {
             }
         }
         false
+    }
+
+    /// When the caret sits where a link's text was — `[](dest)`
+    /// emptied by deletion — drop the whole tag, as an emptied span
+    /// collapses in one stroke. Images are exempt: an empty alt still
+    /// draws the image. Returns true when it did.
+    fn remove_empty_link_tag_at(&mut self, caret: usize) -> bool {
+        let bytes = self.source.as_bytes();
+        if bytes.get(caret.wrapping_sub(1)) != Some(&b'[')
+            || bytes.get(caret) != Some(&b']')
+            || bytes.get(caret + 1) != Some(&b'(')
+        {
+            return false;
+        }
+        let Some(tag) = parse_link_tag(&self.source, caret - 1) else {
+            return false;
+        };
+        if tag.image || !tag.text.is_empty() {
+            return false;
+        }
+        self.source.replace_range(tag.whole.clone(), "");
+        self.collapse_to(tag.whole.start);
+        true
     }
 
     /// Move the caret; `extend` grows the selection instead.
@@ -1149,6 +1292,7 @@ impl LabelSession {
             has_selection: !self.selection_range().is_empty(),
             style,
             code,
+            link: link_tag_enclosing(&self.source, caret).is_some(),
             size,
             color_value,
             classes,
@@ -1572,6 +1716,121 @@ fn opening_sigil_after(source: &str, caret: usize) -> Option<usize> {
     None
 }
 
+/// A `[text](dest)` link or `![alt](dest)` image tag's layout in the
+/// source.
+struct LinkTag {
+    /// Byte range of the visible text (a link) or the alt text (an
+    /// image).
+    text: Range<usize>,
+    /// Byte range of the whole tag, the `!` included for an image.
+    whole: Range<usize>,
+    /// True for an image (a `!` leads the bracket pair).
+    image: bool,
+}
+
+/// Parse the link or image tag opening at `start` — `!` or `[` — with
+/// brackets and parens matched by nesting depth. `None` for a lone
+/// bracket or a malformed tail, which deletion treats as plain text.
+fn parse_link_tag(source: &str, start: usize) -> Option<LinkTag> {
+    let bytes = source.as_bytes();
+    let bracket = match bytes.get(start) {
+        Some(b'!') if bytes.get(start + 1) == Some(&b'[') => start + 1,
+        Some(b'[') => start,
+        _ => return None,
+    };
+    // A `!` immediately before the bracket makes the tag an image,
+    // whether the parse began on the `!` or the bracket.
+    let image = bracket != start || (start > 0 && bytes[start - 1] == b'!');
+    let whole_start = if image { bracket - 1 } else { bracket };
+    let mut depth = 0usize;
+    let mut i = bracket + 1;
+    let text_end = loop {
+        if i >= source.len() {
+            return None;
+        }
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                if depth == 0 {
+                    break i;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    };
+    if bytes.get(text_end + 1) != Some(&b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut j = text_end + 2;
+    let whole_end = loop {
+        if j >= source.len() {
+            return None;
+        }
+        match bytes[j] {
+            b'(' => depth += 1,
+            b')' => {
+                if depth == 0 {
+                    break j + 1;
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        j += 1;
+    };
+    Some(LinkTag {
+        text: bracket + 1..text_end,
+        whole: whole_start..whole_end,
+        image,
+    })
+}
+
+/// The link or image tag ending exactly at `caret` — the caret just
+/// past the closing `)`.
+fn link_tag_ending_at(source: &str, caret: usize) -> Option<LinkTag> {
+    if !source[..caret].ends_with(')') {
+        return None;
+    }
+    for (i, c) in source[..caret].char_indices().rev() {
+        if c != '[' && c != '!' {
+            continue;
+        }
+        if let Some(tag) = parse_link_tag(source, i) {
+            if tag.whole.end == caret {
+                return Some(tag);
+            }
+        }
+    }
+    None
+}
+
+/// The link or image tag opening exactly at `caret` — the caret on
+/// its `!` or `[`.
+fn link_tag_starting_at(source: &str, caret: usize) -> Option<LinkTag> {
+    parse_link_tag(source, caret)
+}
+
+/// The link tag enclosing `caret` — anywhere inside it past the
+/// opening bracket, markup included, as `enclosing_span` reads span
+/// containment. Images don't count: a link's button has no business
+/// unwrapping an image.
+fn link_tag_enclosing(source: &str, caret: usize) -> Option<LinkTag> {
+    for (i, c) in source.char_indices() {
+        if c != '[' && c != '!' {
+            continue;
+        }
+        if let Some(tag) = parse_link_tag(source, i) {
+            if !tag.image && tag.whole.start < caret && caret <= tag.whole.end {
+                return Some(tag);
+            }
+        }
+    }
+    None
+}
+
 /// The markdown line prefix a new line continues: any combination of
 /// quote markers, then a list marker. Ordered markers increment.
 fn continuation_prefix(before: &str) -> String {
@@ -1670,6 +1929,187 @@ mod tests {
             text: "y".to_string(),
         });
         assert_eq!(s.source(), "a{.em xy}b");
+    }
+
+    #[test]
+    fn link_wraps_a_selection() {
+        let mut s = session("see the docs");
+        s.anchor = 4;
+        s.focus = 12;
+        s.apply(LabelOp::InsertLink {
+            dest: "https://example.com".to_string(),
+        });
+        assert_eq!(s.source(), "see [the docs](https://example.com)");
+        // The caret lands past the closer, ready to type on.
+        assert_eq!(s.selection_range(), s.source().len()..s.source().len());
+    }
+
+    #[test]
+    fn link_at_a_collapsed_caret_selects_its_placeholder() {
+        let mut s = session("see ");
+        s.anchor = 4;
+        s.focus = 4;
+        s.apply(LabelOp::InsertLink {
+            dest: "https://example.com".to_string(),
+        });
+        assert_eq!(s.source(), "see [link text](https://example.com)");
+        assert_eq!(s.selection_range(), 5..14);
+        // Overtyping replaces the placeholder, keeping the link.
+        s.apply(LabelOp::InsertText {
+            text: "the docs".to_string(),
+        });
+        assert_eq!(s.source(), "see [the docs](https://example.com)");
+    }
+
+    #[test]
+    fn image_inserts_with_its_alt_selected() {
+        let mut s = session("a plot: ");
+        s.anchor = 8;
+        s.focus = 8;
+        s.apply(LabelOp::InsertImage {
+            dest: "fig.png".to_string(),
+        });
+        assert_eq!(s.source(), "a plot: ![alt text](fig.png)");
+        assert_eq!(s.selection_range(), 10..18);
+    }
+
+    #[test]
+    fn image_replaces_a_selection() {
+        let mut s = session("a stale plot");
+        s.anchor = 2;
+        s.focus = 7;
+        s.apply(LabelOp::InsertImage {
+            dest: "fig.png".to_string(),
+        });
+        assert_eq!(s.source(), "a ![alt text](fig.png) plot");
+    }
+
+    #[test]
+    fn backspace_past_an_image_drops_the_whole_tag() {
+        let mut s = session("a ![alt text](fig.png) b");
+        s.anchor = 22;
+        s.focus = 22;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "a  b");
+        assert_eq!(s.selection_range(), 2..2);
+    }
+
+    #[test]
+    fn delete_forward_on_an_image_drops_the_whole_tag() {
+        let mut s = session("a ![alt](fig.png) b");
+        s.anchor = 2;
+        s.focus = 2;
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "a  b");
+    }
+
+    #[test]
+    fn backspace_past_a_link_deletes_visible_text_only() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.anchor = 35;
+        s.focus = 35;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "see [the doc](https://example.com) end");
+        // The caret lands inside the text, so the next stroke is an
+        // ordinary char deletion.
+        assert_eq!(s.selection_range(), 12..12);
+    }
+
+    #[test]
+    fn backspace_on_a_one_char_link_drops_the_whole_tag() {
+        let mut s = session("a [b](https://x) c");
+        s.anchor = 16;
+        s.focus = 16;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "a  c");
+    }
+
+    #[test]
+    fn delete_forward_on_a_link_deletes_visible_text_only() {
+        let mut s = session("[the docs](https://example.com).");
+        s.anchor = 0;
+        s.focus = 0;
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "[he docs](https://example.com).");
+    }
+
+    #[test]
+    fn deleting_a_links_text_collapses_the_tag() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.anchor = 5;
+        s.focus = 13;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "see  end");
+        assert_eq!(s.selection_range(), 4..4);
+    }
+
+    #[test]
+    fn deleting_an_images_alt_keeps_the_tag() {
+        let mut s = session("a ![alt text](fig.png) b");
+        s.anchor = 4;
+        s.focus = 12;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "a ![](fig.png) b");
+    }
+
+    #[test]
+    fn the_state_reports_a_link_at_the_caret() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.collapse_to(8);
+        assert!(s.state().link, "a caret in the text wears the link");
+        s.collapse_to(30);
+        assert!(s.state().link, "a caret in the markup wears the link");
+        s.collapse_to(4);
+        assert!(!s.state().link, "a caret before the tag wears nothing");
+        s.collapse_to(s.source().len());
+        assert!(!s.state().link, "a caret past the tag wears nothing");
+        // An image is not a link.
+        let mut s = session("a ![alt](fig.png) b");
+        s.collapse_to(5);
+        assert!(!s.state().link, "an image does not light the link button");
+    }
+
+    #[test]
+    fn remove_link_unwraps_the_tag_keeping_text_and_caret() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.collapse_to(10);
+        s.apply(LabelOp::RemoveLink);
+        assert_eq!(s.source(), "see the docs end");
+        // The caret keeps its offset within the kept text.
+        assert_eq!(s.selection_range(), 9..9);
+        assert!(!s.state().link);
+    }
+
+    #[test]
+    fn remove_link_from_the_markup_lands_at_the_texts_end() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.collapse_to(20);
+        s.apply(LabelOp::RemoveLink);
+        assert_eq!(s.source(), "see the docs end");
+        assert_eq!(s.selection_range(), 12..12);
+    }
+
+    #[test]
+    fn remove_link_outside_a_link_changes_nothing() {
+        let mut s = session("see [the docs](https://example.com) end");
+        s.collapse_to(0);
+        s.apply(LabelOp::RemoveLink);
+        assert_eq!(s.source(), "see [the docs](https://example.com) end");
+        assert_eq!(s.selection_range(), 0..0);
+        // Nor does a caret in an image.
+        let mut s = session("a ![alt](fig.png) b");
+        s.collapse_to(5);
+        s.apply(LabelOp::RemoveLink);
+        assert_eq!(s.source(), "a ![alt](fig.png) b");
+    }
+
+    #[test]
+    fn backspace_through_plain_parens_is_unaffected() {
+        let mut s = session("(note)");
+        s.anchor = 6;
+        s.focus = 6;
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "(note");
     }
 
     #[test]

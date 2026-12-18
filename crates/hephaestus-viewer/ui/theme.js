@@ -1737,6 +1737,9 @@ export class ThemePanel {
     // would otherwise read as focus leaving the bar and end the
     // session, selection included.
     this.barPointerDown = false;
+    // True while the insert-image file dialog is up: its focus grab is
+    // not a click-away, so the blur handler leaves the session alone.
+    this.fileDialogOpen = false;
     this.formatBar.addEventListener('mousedown', () => {
       this.barPointerDown = true;
     });
@@ -1790,6 +1793,64 @@ export class ThemePanel {
         this.labelInput.focus();
       });
     }
+    // Insert link / image. The link button opens a menu asking for the
+    // URL — the one bar control that takes real focus, safe because the
+    // session's blur handler spares focus landing inside the bar. While
+    // the caret sits in a link the button is active, and pressing it
+    // removes the link instead — the toggle pattern the inline-format
+    // buttons follow. The image button asks the host for a file with
+    // the system dialog and inserts what it picks; a cancelled dialog
+    // inserts nothing.
+    this.linkBtn = this.formatBar.querySelector('#insert-link-btn');
+    this.linkMenu = this.formatBar.querySelector('#link-menu');
+    this.linkUrl = this.linkMenu.querySelector('#link-url');
+    this.linkBtn.addEventListener('mousedown', (event) => event.preventDefault());
+    this.linkBtn.addEventListener('click', () => {
+      if (this.lastLabelState?.link) {
+        this.sessionOp({ kind: 'remove_link' });
+        this.closeBarMenu();
+        this.labelInput.focus();
+        return;
+      }
+      if (this.linkMenu.hidden) {
+        this.openBarMenu(this.linkMenu, this.linkBtn);
+        this.linkUrl.value = '';
+        this.linkUrl.focus();
+      } else {
+        this.closeBarMenu();
+      }
+    });
+    const insertLink = () => {
+      const dest = this.linkUrl.value.trim();
+      if (dest) this.sessionOp({ kind: 'insert_link', dest });
+      this.closeBarMenu();
+      this.labelInput.focus();
+    };
+    this.linkMenu.querySelector('#link-insert').addEventListener('click', insertLink);
+    this.linkUrl.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        insertLink();
+      } else if (event.key === 'Escape') {
+        this.closeBarMenu();
+        this.labelInput.focus();
+      }
+    });
+    const imageBtn = this.formatBar.querySelector('#insert-image-btn');
+    imageBtn.addEventListener('mousedown', (event) => event.preventDefault());
+    imageBtn.addEventListener('click', async () => {
+      // The file dialog takes the window's focus, which blurs the
+      // session's input — the flag tells the blur handler this is the
+      // bar's own doing, not a click-away.
+      this.fileDialogOpen = true;
+      try {
+        const dest = await invoke('pick_image');
+        if (dest) this.sessionOp({ kind: 'insert_image', dest });
+      } finally {
+        this.fileDialogOpen = false;
+      }
+      this.labelInput.focus();
+    });
     // Custom style-sheet classes as a collapsible section: every
     // class the sheet defines, each with an independent span and
     // block toggle. Unlike the single-value controls above classes
@@ -2331,7 +2392,7 @@ export class ThemePanel {
       const editing = this.session && sameField(this.session.slot, slot);
       const box = el('div', `label-slot${editing ? ' editing' : ''}`);
       place(box, slot.rect);
-      box.title = slot.text ?? '';
+      box.title = slot.plain ?? slot.text ?? '';
       box.addEventListener('mousedown', (event) => {
         event.preventDefault();
         event.stopPropagation();
@@ -2365,7 +2426,7 @@ export class ThemePanel {
       const text = el(
         'span',
         'label-item-text',
-        slot.placeholder ? 'Empty — click to add' : (slot.text ?? ''),
+        slot.placeholder ? 'Empty — click to add' : (slot.plain ?? slot.text ?? ''),
       );
       if (slot.placeholder) text.classList.add('placeholder');
       item.append(name, text);
@@ -2737,6 +2798,11 @@ export class ThemePanel {
     // so picking it again reads as the toggle-off it is.
     this.headingBtn.setAttribute('aria-pressed', String(level !== null));
     this.headingBtn.innerHTML = level ? `<b>H${level}</b>` : '<b>H</b>';
+    // The link button wears the caret's link: active while one is
+    // worn, when pressing it removes the link rather than asking for
+    // a URL — the title says which click it is.
+    this.linkBtn.setAttribute('aria-pressed', String(Boolean(state.link)));
+    this.linkBtn.title = state.link ? 'Remove link' : 'Insert link';
     for (const item of this.headingMenu.querySelectorAll('button[data-level]')) {
       item.setAttribute('aria-pressed', String(parseInt(item.dataset.level, 10) === level));
     }
@@ -2757,13 +2823,16 @@ export class ThemePanel {
 
   /** Open one of the format bar's dropdown menus below its anchor,
    *  closing on the next press anywhere else. Fixed positioning: the
-   *  button group's overflow would clip a menu laid out inside it. */
+   *  button group's overflow would clip a menu laid out inside it.
+   *  The left edge clamps into the window — the link menu is wider
+   *  than its button and would otherwise overflow to the right. */
   openBarMenu(menu, anchor) {
     this.closeBarMenu();
     const rect = anchor.getBoundingClientRect();
-    menu.style.left = `${rect.left}px`;
-    menu.style.top = `${rect.bottom + 4}px`;
+    // Shown before measuring: a hidden menu has no width.
     menu.hidden = false;
+    menu.style.left = `${Math.max(8, Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${rect.bottom + 4}px`;
     this.openMenu = menu;
     this.menuAway = (event) => {
       if (menu.contains(event.target)) return;
@@ -3288,6 +3357,7 @@ export class ThemePanel {
       setTimeout(() => {
         if (!this.session) return;
         if (this.barPointerDown) return;
+        if (this.fileDialogOpen) return;
         if (this.formatBar.contains(document.activeElement)) return;
         if (this.pickerEl?.contains(document.activeElement)) return;
         this.endLabelSession(true);

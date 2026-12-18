@@ -188,6 +188,14 @@
                 <button type="button" data-block='"code_block"' title="Code block" aria-pressed="false">```</button>
                 <button type="button" data-block='"horizontal_rule"' title="Horizontal rule">―</button>
               </div>
+              <div class="btn-group" role="group" aria-label="Insert">
+                <!-- The link button opens a menu asking for the URL —
+                     the one bar control that takes real focus, safe
+                     because the session's blur handler spares focus
+                     landing inside the bar. -->
+                <button type="button" id="insert-link-btn" title="Insert link"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M6.5 9.5a3 3 0 0 0 4.2.3l2-2a3 3 0 1 0-4.2-4.3L7.4 4.6"/><path d="M9.5 6.5a3 3 0 0 0-4.2-.3l-2 2a3 3 0 1 0 4.2 4.3l1.1-1.1"/></svg></button>
+                <button type="button" id="insert-image-btn" title="Insert image"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><circle cx="5.5" cy="6.5" r="1.4"/><path d="M2 12l3.5-3.5 2.5 2.5 3-3L14.5 12" stroke-linejoin="round"/></svg></button>
+              </div>
               <div id="heading-menu" class="bar-menu" hidden>
                 <button type="button" data-level="1">Heading 1</button>
                 <button type="button" data-level="2">Heading 2</button>
@@ -195,6 +203,10 @@
                 <button type="button" data-level="4">Heading 4</button>
                 <button type="button" data-level="5">Heading 5</button>
                 <button type="button" data-level="6">Heading 6</button>
+              </div>
+              <div id="link-menu" class="bar-menu" hidden>
+                <input type="text" id="link-url" placeholder="https://…" autocomplete="off" aria-label="Link URL" />
+                <button type="button" id="link-insert">Insert link</button>
               </div>
             </div>
           </section>

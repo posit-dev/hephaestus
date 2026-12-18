@@ -76,6 +76,10 @@ pub struct LabelSlot {
     /// The current text; `None` for an empty slot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// The text with all markdown markup removed — what a UI without a
+    /// renderer shows as the label's preview. `None` for an empty slot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plain: Option<String>,
     /// True for an empty slot offered so it can be created. Reachable
     /// from the sidebar's list only — nothing is drawn on the canvas.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -218,6 +222,31 @@ fn text_of(doc: &OpenDoc, scope: Option<&str>, pointer: &str) -> Option<String> 
         .pointer(pointer)
         .and_then(|v| v.as_str())
         .map(str::to_string)
+}
+
+/// Reduce a label's markdown source to its plain text: every text, code
+/// and math payload with all markup dropped — formatting sigils, span
+/// markers (`{.red …}` parses away rather than leaking its syntax),
+/// link destinations. Link text stays; an image contributes nothing.
+/// All whitespace, including breaks and block boundaries, collapses to
+/// single spaces.
+fn plain_text(source: &str) -> String {
+    use hephaestus::text::rich::parser::{parse, RichEvent};
+    let mut out = String::new();
+    for event in parse(source) {
+        let payload = match event {
+            RichEvent::Text(s) | RichEvent::Code(s) => s,
+            RichEvent::InlineMath(s) | RichEvent::DisplayMath(s) => s,
+            _ => continue,
+        };
+        for word in payload.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+    }
+    out
 }
 
 /// The Labels-JSON pointer of a slot's field path — `["axis","left"]` is
@@ -1299,11 +1328,13 @@ impl OpenDoc {
                 let key = serde_json::to_string(&field).expect("array JSON serializes");
                 let rect = to_css(*bounds.get(&(scope.clone(), key))?);
                 let pointer = field_pointer(&field);
+                let text = text_of(self, scope.as_deref(), &pointer);
                 Some(LabelSlot {
                     scope: scope.clone(),
                     field,
                     rect: Some(rect),
-                    text: text_of(self, scope.as_deref(), &pointer),
+                    plain: text.as_deref().map(plain_text),
+                    text,
                     placeholder: false,
                 })
             })
@@ -1331,6 +1362,7 @@ impl OpenDoc {
                     field,
                     rect: None,
                     text: None,
+                    plain: None,
                     placeholder: true,
                 });
             }
@@ -1870,4 +1902,48 @@ fn temp_path_for(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     path.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plain_text;
+
+    #[test]
+    fn plain_source_passes_through() {
+        assert_eq!(plain_text("hello world"), "hello world");
+    }
+
+    #[test]
+    fn span_markers_vanish() {
+        assert_eq!(plain_text("{.red warning} ahead"), "warning ahead");
+        assert_eq!(plain_text("{#c0392b red} x"), "red x");
+    }
+
+    #[test]
+    fn formatting_sigils_vanish() {
+        assert_eq!(plain_text("a **bold** and *em* move"), "a bold and em move");
+        assert_eq!(plain_text("run `cargo test` now"), "run cargo test now");
+    }
+
+    #[test]
+    fn link_keeps_text_drops_url() {
+        assert_eq!(
+            plain_text("see [the docs](https://example.com) here"),
+            "see the docs here"
+        );
+    }
+
+    #[test]
+    fn image_contributes_nothing() {
+        assert_eq!(plain_text("a ![plot](fig.png) b"), "a b");
+    }
+
+    #[test]
+    fn blocks_collapse_to_one_line() {
+        assert_eq!(
+            plain_text("# Title\n\nfirst\n\nsecond"),
+            "Title first second"
+        );
+        assert_eq!(plain_text("- one\n- two"), "one two");
+    }
 }

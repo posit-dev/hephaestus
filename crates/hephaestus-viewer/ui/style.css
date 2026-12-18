@@ -332,6 +332,29 @@ button {
   font-weight: 600;
 }
 
+/* The link menu is a row — a URL field beside its insert button. */
+#format-bar #link-menu {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+}
+
+#format-bar #link-menu input {
+  width: 210px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+#format-bar #link-menu button {
+  width: auto;
+  white-space: nowrap;
+}
+
 #format-bar .bar-menu [data-level="1"] { font-size: 15px; }
 #format-bar .bar-menu [data-level="2"] { font-size: 14px; }
 #format-bar .bar-menu [data-level="3"] { font-size: 13px; }

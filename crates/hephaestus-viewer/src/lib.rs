@@ -111,6 +111,7 @@ pub fn run() {
             commands::label_edit_begin,
             commands::label_edit_op,
             commands::label_edit_end,
+            commands::pick_image,
             commands::list_fonts,
             commands::font_info,
             commands::set_theme,

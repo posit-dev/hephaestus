@@ -308,6 +308,28 @@ pub async fn label_edit_end(
         .await
 }
 
+/// Ask for an image file with the system's open dialog — the label
+/// editor's image button. Cancelling is not a failure, as in
+/// [`open_dialog`]: it answers `null`. A pick answers the path as a
+/// string, to be named verbatim in the markdown tag the frontend
+/// inserts.
+#[tauri::command]
+pub async fn pick_image(app: AppHandle) -> Result<Option<String>, ViewerError> {
+    let (tx, rx) = oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Insert image")
+        .add_filter("Image", &["png", "jpg", "jpeg", "tif", "tiff", "webp"])
+        .pick_file(move |chosen| {
+            let _ = tx.send(chosen);
+        });
+    let path = rx
+        .await
+        .map_err(|_| ViewerError::Dropped)?
+        .and_then(|file| file.into_path().ok());
+    Ok(path.map(|p| p.to_string_lossy().into_owned()))
+}
+
 /// The document's label text — title, subtitle, caption, axis titles and
 /// legend titles — for the sidebar's Labels section.
 #[tauri::command]
