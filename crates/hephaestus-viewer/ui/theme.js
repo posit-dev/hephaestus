@@ -2234,7 +2234,6 @@ export class ThemePanel {
   renderScopeSwitcher() {
     const sel = this.scopeSelect;
     sel.textContent = '';
-    const patches = this.scopes.filter((entry) => entry.kind === 'Patch');
     // One patch and no nesting: the switcher would offer a choice between
     // two names for the same thing.
     sel.hidden = this.scopes.length <= 1;
@@ -2242,18 +2241,31 @@ export class ThemePanel {
     doc.value = 'document';
     sel.appendChild(doc);
     for (const entry of this.scopes) {
-      const indent = '  '.repeat(entry.depth);
+      // Non-breaking spaces: an <option>'s leading ASCII whitespace is
+      // collapsed away, which would flatten the tree. Everything indents
+      // one level under "Document", then one per nesting depth.
+      const indent = '\u00A0\u00A0'.repeat(entry.depth + 1);
+      // A textual icon for the entry's nature: ⧉ a composition,
+      // ∿ a plot, ▤ a table, ▢ an empty patch.
+      const icon =
+        entry.kind === 'Composition'
+          ? '⧉'
+          : entry.has_table
+            ? '▤'
+            : entry.plot_count > 0
+              ? '∿'
+              : '▢';
       const label =
         entry.kind === 'Patch'
-          ? `${indent}${entry.label}${entry.label === entry.id ? '' : ` (${entry.id})`}`
-          : `${indent}▸ ${entry.label}`;
+          ? `${indent}${icon} ${entry.label}${entry.label === entry.id ? '' : ` (${entry.id})`}`
+          : `${indent}${icon} ${entry.label}`;
       const opt = el('option', '', label);
       opt.value = entry.id;
-      // Nested compositions own chrome but no theme — grouping rows only.
-      opt.disabled = entry.kind !== 'Patch';
       sel.appendChild(opt);
     }
-    sel.value = patches.some((entry) => entry.id === this.scope) ? this.scope : 'document';
+    // The current scope is a valid selection whenever it names any
+    // entry — a composition as much as a patch.
+    sel.value = this.scopes.some((entry) => entry.id === this.scope) ? this.scope : 'document';
   }
 
   /** Dim everything outside the scoped patch, or hide the dimming when the

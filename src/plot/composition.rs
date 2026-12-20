@@ -144,6 +144,9 @@ pub struct ScopeEntry {
     pub label: String,
     /// How many plots are attached (always 0 for compositions).
     pub plot_count: usize,
+    /// Whether the patch holds a table (always false for compositions).
+    /// A patch holds at most one, and its labels read as the table's.
+    pub has_table: bool,
 }
 
 /// What a [`ScopeEntry`] addresses.
@@ -1219,23 +1222,32 @@ impl PlotComposition {
 
     /// The composition's title, if any.
     pub fn title_ref(&self) -> Option<&str> {
-        self.chrome
-            .get(&self.root_id)
-            .and_then(|c| c.title.as_deref())
+        self.title_for(self.root_id.as_str())
     }
 
     /// The composition's subtitle, if any.
     pub fn subtitle_ref(&self) -> Option<&str> {
-        self.chrome
-            .get(&self.root_id)
-            .and_then(|c| c.subtitle.as_deref())
+        self.subtitle_for(self.root_id.as_str())
     }
 
     /// The composition's caption, if any.
     pub fn caption_ref(&self) -> Option<&str> {
-        self.chrome
-            .get(&self.root_id)
-            .and_then(|c| c.caption.as_deref())
+        self.caption_for(self.root_id.as_str())
+    }
+
+    /// Read the title of the composition named `id`, if any.
+    pub fn title_for(&self, id: &str) -> Option<&str> {
+        self.chrome.get(id).and_then(|c| c.title.as_deref())
+    }
+
+    /// Read the subtitle of the composition named `id`, if any.
+    pub fn subtitle_for(&self, id: &str) -> Option<&str> {
+        self.chrome.get(id).and_then(|c| c.subtitle.as_deref())
+    }
+
+    /// Read the caption of the composition named `id`, if any.
+    pub fn caption_for(&self, id: &str) -> Option<&str> {
+        self.chrome.get(id).and_then(|c| c.caption.as_deref())
     }
 
     /// Replace the composition's subtitle. Flags the layout dirty.
@@ -1334,6 +1346,30 @@ impl PlotComposition {
     /// chrome row. Flags the layout dirty.
     pub fn clear_title_at(&mut self, id: &str) {
         self.chrome_mut(id).title = None;
+    }
+
+    /// Replace the subtitle of the composition named `id`. Flags the
+    /// layout dirty.
+    pub fn set_subtitle_at(&mut self, id: &str, s: impl Into<String>) {
+        self.chrome_mut(id).subtitle = Some(s.into());
+    }
+
+    /// Clear the subtitle of the composition named `id`, releasing its
+    /// chrome row. Flags the layout dirty.
+    pub fn clear_subtitle_at(&mut self, id: &str) {
+        self.chrome_mut(id).subtitle = None;
+    }
+
+    /// Replace the caption of the composition named `id`. Flags the
+    /// layout dirty.
+    pub fn set_caption_at(&mut self, id: &str, s: impl Into<String>) {
+        self.chrome_mut(id).caption = Some(s.into());
+    }
+
+    /// Clear the caption of the composition named `id`, releasing its
+    /// chrome row. Flags the layout dirty.
+    pub fn clear_caption_at(&mut self, id: &str) {
+        self.chrome_mut(id).caption = None;
     }
 
     /// Set a shared axis title on `side` — one label for the whole
@@ -1540,26 +1576,59 @@ impl PlotComposition {
     /// real label but renders greyed, italic and underlined; it is viewer
     /// chrome, never written to a document. Flags the layout dirty.
     pub fn set_title_placeholder(&mut self, text: Option<String>) {
-        self.root_chrome_mut().title_placeholder = text;
+        let id = self.root_id.clone();
+        self.set_title_placeholder_at(&id, text);
     }
 
     /// Set or clear the subtitle's placeholder stand-in. Flags the layout
     /// dirty.
     pub fn set_subtitle_placeholder(&mut self, text: Option<String>) {
-        self.root_chrome_mut().subtitle_placeholder = text;
+        let id = self.root_id.clone();
+        self.set_subtitle_placeholder_at(&id, text);
     }
 
     /// Set or clear the caption's placeholder stand-in. Flags the layout
     /// dirty.
     pub fn set_caption_placeholder(&mut self, text: Option<String>) {
-        self.root_chrome_mut().caption_placeholder = text;
+        let id = self.root_id.clone();
+        self.set_caption_placeholder_at(&id, text);
     }
 
     /// Set or clear the placeholder stand-in for the shared axis title on
     /// `side`. Flags the layout dirty.
     pub fn set_axis_title_placeholder(&mut self, side: AxisSide, text: Option<String>) {
+        let id = self.root_id.clone();
+        self.set_axis_title_placeholder_at(&id, side, text);
+    }
+
+    /// Set or clear the title placeholder stand-in of the composition
+    /// named `id`. Flags the layout dirty.
+    pub fn set_title_placeholder_at(&mut self, id: &str, text: Option<String>) {
+        self.chrome_mut(id).title_placeholder = text;
+    }
+
+    /// Set or clear the subtitle placeholder stand-in of the composition
+    /// named `id`. Flags the layout dirty.
+    pub fn set_subtitle_placeholder_at(&mut self, id: &str, text: Option<String>) {
+        self.chrome_mut(id).subtitle_placeholder = text;
+    }
+
+    /// Set or clear the caption placeholder stand-in of the composition
+    /// named `id`. Flags the layout dirty.
+    pub fn set_caption_placeholder_at(&mut self, id: &str, text: Option<String>) {
+        self.chrome_mut(id).caption_placeholder = text;
+    }
+
+    /// Set or clear the placeholder stand-in for the shared axis title
+    /// on `side` of the composition named `id`. Flags the layout dirty.
+    pub fn set_axis_title_placeholder_at(
+        &mut self,
+        id: &str,
+        side: AxisSide,
+        text: Option<String>,
+    ) {
         let idx = super::plot::axis_side_index(side);
-        self.root_chrome_mut().axis_title_placeholders[idx] = text;
+        self.chrome_mut(id).axis_title_placeholders[idx] = text;
     }
 
     /// Set or clear the placeholder stand-in for the composition's
@@ -1890,6 +1959,13 @@ impl PlotComposition {
 
     /// Walk the template and list every addressable scope — patches and
     /// nested compositions — in placement order, with nesting depth.
+    /// The id the root composition's chrome is keyed under — the scope
+    /// the document-level accessors (`title_ref`, `set_title`, …) read
+    /// and write.
+    pub fn root_id(&self) -> &str {
+        &self.root_id
+    }
+
     /// This is the structural view the template's privacy otherwise
     /// denies outside crates; spacers are omitted.
     pub fn scope_tree(&self) -> Vec<ScopeEntry> {
@@ -1897,6 +1973,7 @@ impl PlotComposition {
             template: &CompositionTemplate,
             depth: usize,
             plots: &HashMap<String, Vec<Plot>>,
+            tables: &HashMap<String, crate::plot::table::Table>,
             out: &mut Vec<ScopeEntry>,
         ) {
             for placement in &template.placements {
@@ -1914,6 +1991,7 @@ impl PlotComposition {
                             depth,
                             label,
                             plot_count: list.map_or(0, Vec::len),
+                            has_table: tables.contains_key(id.as_str()),
                         });
                     }
                     ElementTemplate::Spacer => {}
@@ -1929,14 +2007,15 @@ impl PlotComposition {
                             kind: ScopeKind::Composition,
                             depth,
                             plot_count: 0,
+                            has_table: false,
                         });
-                        walk(nested, depth + 1, plots, out);
+                        walk(nested, depth + 1, plots, tables, out);
                     }
                 }
             }
         }
         let mut out = Vec::new();
-        walk(&self.template, 0, &self.plots, &mut out);
+        walk(&self.template, 0, &self.plots, &self.tables, &mut out);
         out
     }
 

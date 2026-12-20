@@ -98,19 +98,25 @@ pub struct LabelSlots {
 /// The stored text of one label field — patch scopes read their own edit
 /// layer first. `pointer` leads with `/`.
 /// The editable slot a pick path's label part names, if it is one:
-/// `(scope, field)` with the patch-scope routing shared by
+/// `(scope, field)` with the scope routing shared by
 /// [`OpenDoc::label_slots_css`] and session lookup — patch-scoped
 /// labels edit the first plot of the patch, so only that plot's
-/// copies of a label are offered.
+/// copies of a label are offered, and a nested composition's chrome
+/// edits the composition itself. `root_id` is the root composition's
+/// id: its chrome is the document scope, not a composition scope.
 fn slot_identity(
     path: &PlotPath,
     legend_index: &HashMap<String, usize>,
+    root_id: &str,
 ) -> Option<(Option<String>, serde_json::Value)> {
     let part = path.part()?;
     let plot_scope = match path.plot() {
         Some((_, index)) if index != 0 => None,
         Some((id, _)) => Some(Some(id.to_string())),
-        None => Some(None),
+        None => Some(match path.composition() {
+            Some(id) if id != root_id => Some(id.to_string()),
+            _ => None,
+        }),
     };
     let side_name = |slot| match theme_channel_side(slot) {
         Some((0, 0)) => Some("bottom"),
@@ -316,6 +322,34 @@ fn set_json_pointer(
     set(root, field, value);
 }
 
+/// True when `scope` names a nested composition in `comp`'s scope tree
+/// rather than a patch.
+fn is_composition_scope(comp: &PlotComposition, scope: &str) -> bool {
+    comp.scope_tree()
+        .iter()
+        .any(|entry| entry.kind == hephaestus::plot::ScopeKind::Composition && entry.id == scope)
+}
+
+/// The patch ids a scope's theme override installs onto: the patch
+/// itself for a patch scope, every descendant patch for a nested
+/// composition.
+fn scope_patches(comp: &PlotComposition, scope: &str) -> Vec<String> {
+    let tree = comp.scope_tree();
+    let Some(position) = tree.iter().position(|entry| entry.id == scope) else {
+        return Vec::new();
+    };
+    let entry = &tree[position];
+    if entry.kind == hephaestus::plot::ScopeKind::Patch {
+        return vec![scope.to_string()];
+    }
+    tree[position + 1..]
+        .iter()
+        .take_while(|e| e.depth > entry.depth)
+        .filter(|e| e.kind == hephaestus::plot::ScopeKind::Patch)
+        .map(|e| e.id.clone())
+        .collect()
+}
+
 /// The text content of a document's labels, as the sidebar last set it.
 ///
 /// Kept beside the composition rather than only inside it for the same
@@ -419,6 +453,40 @@ impl LabelEdits {
                     .collect(),
             }],
             ..Self::default()
+        }
+    }
+
+    /// Read the chrome labels of the composition named `id` — a nested
+    /// composition's scope. Legend titles stay with the document scope,
+    /// and the composition's patches hold their own labels.
+    pub fn read_chrome(comp: &PlotComposition, id: &str) -> Self {
+        Self {
+            title: comp.title_for(id).map(str::to_string),
+            subtitle: comp.subtitle_for(id).map(str::to_string),
+            caption: comp.caption_for(id).map(str::to_string),
+            axis_titles: TITLE_SIDES.map(|side| comp.axis_title_for(id, side).map(str::to_string)),
+            legend_titles: Vec::new(),
+            table_labels: Vec::new(),
+        }
+    }
+
+    /// Replay the edits onto the chrome of the composition named `id` —
+    /// the composition scope's version of [`Self::apply_to_plot`].
+    pub fn apply_to_chrome(&self, comp: &mut PlotComposition, id: &str) {
+        match &self.title {
+            Some(text) => comp.set_title_at(id, text),
+            None => comp.clear_title_at(id),
+        }
+        match &self.subtitle {
+            Some(text) => comp.set_subtitle_at(id, text),
+            None => comp.clear_subtitle_at(id),
+        }
+        match &self.caption {
+            Some(text) => comp.set_caption_at(id, text),
+            None => comp.clear_caption_at(id),
+        }
+        for (side, value) in TITLE_SIDES.into_iter().zip(&self.axis_titles) {
+            comp.set_axis_title_at(id, side, value.clone());
         }
     }
 
@@ -984,7 +1052,7 @@ impl OpenDoc {
         let Some(patch) = scope else {
             return Ok(self.theme_info_json());
         };
-        self.require_patch(patch)?;
+        self.require_scope(patch)?;
         let empty = Vec::new();
         let stack = self.patch_parts.get(patch).unwrap_or(&empty);
         let parts: Vec<_> = stack.iter().map(|entry| &entry.1).collect();
@@ -1055,7 +1123,7 @@ impl OpenDoc {
                 self.adjustments_anchor(),
             )),
             Some(patch) => {
-                self.require_patch(patch)?;
+                self.require_scope(patch)?;
                 Ok(
                     match self.patch_themes.get(patch).and_then(Option::as_ref) {
                         Some(part) => export_theme_part(part),
@@ -1199,17 +1267,22 @@ impl OpenDoc {
         let over = match scope {
             None => serde_json::Value::Null,
             Some(patch) => {
-                self.require_patch(patch)?;
-                let over = self
-                    .comp
-                    .plots_in(patch)
-                    .first()
-                    .and_then(Plot::theme_override_ref)
-                    .or_else(|| {
-                        self.comp
-                            .table(patch)
-                            .and_then(|table| table.theme_override_ref())
-                    });
+                self.require_scope(patch)?;
+                // A nested composition carries its override on its own
+                // chrome; a patch on its first plot, or on its table.
+                let over = if self.is_composition_scope(patch) {
+                    self.comp.theme_override_for(patch)
+                } else {
+                    self.comp
+                        .plots_in(patch)
+                        .first()
+                        .and_then(Plot::theme_override_ref)
+                        .or_else(|| {
+                            self.comp
+                                .table(patch)
+                                .and_then(|table| table.theme_override_ref())
+                        })
+                };
                 match over {
                     Some(part) => serde_json::to_value(part).expect("ThemePart serializes"),
                     None => serde_json::Value::Null,
@@ -1245,7 +1318,7 @@ impl OpenDoc {
         part: Box<ThemePart>,
         name: String,
     ) -> Result<(), ViewerError> {
-        self.require_patch(patch)?;
+        self.require_scope(patch)?;
         let stack = self.patch_parts.entry(patch.to_string()).or_default();
         stack.push((part, name));
         let merged = fold_part_stack(stack);
@@ -1257,7 +1330,7 @@ impl OpenDoc {
     /// came from can be stale, as [`Self::remove_theme_part`] says of
     /// the document scope. An emptied stack clears the override.
     pub fn remove_patch_part(&mut self, patch: &str, index: usize) -> Result<bool, ViewerError> {
-        self.require_patch(patch)?;
+        self.require_scope(patch)?;
         let Some(stack) = self.patch_parts.get_mut(patch) else {
             return Ok(false);
         };
@@ -1281,31 +1354,45 @@ impl OpenDoc {
         patch: &str,
         part: Option<ThemePart>,
     ) -> Result<(), ViewerError> {
-        self.require_patch(patch)?;
-        let count = self.comp.plots_in(patch).len();
-        for index in 0..count {
-            self.comp
-                .update_plot_at(patch, index, |plot| plot.set_theme_override(part.clone()));
-        }
-        // A table in the patch scopes the same way: its cells style
-        // through the override, and label editing reaches its markdown
-        // flags only through it.
-        self.comp
-            .update_table(patch, |table| table.set_theme_override(part.clone()));
+        self.require_scope(patch)?;
+        Self::install_scope_override(&mut self.comp, patch, &part);
         self.patch_themes.insert(patch.to_string(), part);
         self.dirty = true;
         self.pick = None;
         Ok(())
     }
 
-    /// A patch scope's stored label edits, or the patch's own read when
-    /// nothing has been edited. A patch holding a table reads as the
-    /// table — the table's free-text cells are the scope's title /
-    /// subtitle / caption — and any plot sharing the patch has no labels
-    /// of its own to offer, as the slots would collide.
+    /// Install a scope's theme override on `comp`. A nested composition
+    /// takes the override on its own chrome (`set_theme_override_at`)
+    /// and cascades it to every plot and table inside it; a patch takes
+    /// it on its plots, and on its table — a table's cells style
+    /// through the override, and label editing reaches a table's
+    /// markdown flags only through it.
+    fn install_scope_override(comp: &mut PlotComposition, scope: &str, part: &Option<ThemePart>) {
+        if is_composition_scope(comp, scope) {
+            comp.set_theme_override_at(scope, part.clone());
+        }
+        for patch in scope_patches(comp, scope) {
+            let count = comp.plots_in(&patch).len();
+            for index in 0..count {
+                comp.update_plot_at(&patch, index, |plot| plot.set_theme_override(part.clone()));
+            }
+            comp.update_table(&patch, |table| table.set_theme_override(part.clone()));
+        }
+    }
+
+    /// A scope's stored label edits, or the scope's own read when nothing
+    /// has been edited. A nested composition reads its chrome labels; a
+    /// patch holding a table reads as the table — the table's free-text
+    /// cells are the scope's title / subtitle / caption — and any plot
+    /// sharing the patch has no labels of its own to offer, as the slots
+    /// would collide.
     fn patch_label_edits(&self, patch: &str) -> LabelEdits {
         if let Some(edits) = self.patch_labels.get(patch) {
             return edits.clone();
+        }
+        if self.is_composition_scope(patch) {
+            return LabelEdits::read_chrome(&self.comp, patch);
         }
         if let Some(table) = self.comp.table(patch) {
             return LabelEdits::read_table(table);
@@ -1324,7 +1411,7 @@ impl OpenDoc {
         match scope {
             None => Ok(self.labels_json()),
             Some(patch) => {
-                self.require_patch(patch)?;
+                self.require_scope(patch)?;
                 let edits = self.patch_label_edits(patch);
                 Ok(self.labels_json_of(&edits, Vec::new()))
             }
@@ -1344,7 +1431,7 @@ impl OpenDoc {
                 self.set_labels(labels);
             }
             Some(patch) => {
-                self.require_patch(patch)?;
+                self.require_scope(patch)?;
                 Self::apply_patch_labels(&mut self.comp, patch, &labels);
                 self.patch_labels.insert(patch.to_string(), labels);
                 self.dirty = true;
@@ -1354,11 +1441,14 @@ impl OpenDoc {
         Ok(())
     }
 
-    /// Write a patch scope's edits onto the composition: onto the table
-    /// when the patch holds one (a table patch's free-text slots are the
-    /// table's cells), onto the first plot otherwise.
+    /// Write a scope's edits onto the composition: onto the chrome when
+    /// the scope is a nested composition, onto the table when the patch
+    /// holds one (a table patch's free-text slots are the table's
+    /// cells), onto the first plot otherwise.
     fn apply_patch_labels(comp: &mut PlotComposition, patch: &str, edits: &LabelEdits) {
-        if comp.table(patch).is_some() {
+        if is_composition_scope(comp, patch) {
+            edits.apply_to_chrome(comp, patch);
+        } else if comp.table(patch).is_some() {
             comp.update_table(patch, |table| edits.apply_to_table(table));
         } else {
             comp.update_plot(patch, |plot| edits.apply_to_plot(plot));
@@ -1374,7 +1464,17 @@ impl OpenDoc {
         if pick.generation != self.generation {
             return None;
         }
-        let rect = self.comp.last_layout()?.bounds_of(id)?;
+        let layout = self.comp.last_layout()?;
+        // The layout keys regions by patch id, so a composition scope's
+        // bounds are the union of its descendant patches'.
+        let rect = if is_composition_scope(&self.comp, id) {
+            scope_patches(&self.comp, id)
+                .iter()
+                .filter_map(|patch| layout.bounds_of(patch))
+                .reduce(|acc, rect| acc.union(rect))?
+        } else {
+            layout.bounds_of(id)?
+        };
         let scale = (pick.spec.dpi / 96.0) * if pick.spec.draft { 0.5 } else { 1.0 };
         Some([
             rect.x0 / scale,
@@ -1424,7 +1524,8 @@ impl OpenDoc {
         let mut bounds: HashMap<(Option<String>, String), Rect> = HashMap::new();
         for (raw, rect) in pick.scene.index().scan() {
             let path = PlotPath::new(raw);
-            let Some((scope, field)) = slot_identity(&path, &legend_index) else {
+            let Some((scope, field)) = slot_identity(&path, &legend_index, self.comp.root_id())
+            else {
                 continue;
             };
             let key = (scope.clone(), field.to_string());
@@ -1516,18 +1617,20 @@ impl OpenDoc {
         Some(LabelSlots { labels })
     }
 
-    /// Error when `patch` names no patch in the composition's scope tree.
-    fn require_patch(&self, patch: &str) -> Result<(), ViewerError> {
-        let known = self
-            .comp
-            .scope_tree()
-            .iter()
-            .any(|entry| entry.kind == hephaestus::plot::ScopeKind::Patch && entry.id == patch);
+    /// Error when `scope` names no patch or nested composition in the
+    /// composition's scope tree.
+    fn require_scope(&self, scope: &str) -> Result<(), ViewerError> {
+        let known = self.comp.scope_tree().iter().any(|entry| entry.id == scope);
         if known {
             Ok(())
         } else {
-            Err(ViewerError::Rejected(format!("no patch named '{patch}'")))
+            Err(ViewerError::Rejected(format!("no scope named '{scope}'")))
         }
+    }
+
+    /// True when `scope` names a nested composition rather than a patch.
+    fn is_composition_scope(&self, scope: &str) -> bool {
+        is_composition_scope(&self.comp, scope)
     }
 
     /// Record the hit index built while drawing this document's most recent
@@ -1578,7 +1681,22 @@ impl OpenDoc {
             .find_map(|hit| theme_path(&PlotPath::new(hit.path)));
         let patch = hits
             .iter()
-            .find_map(|hit| PlotPath::new(hit.path).plot().map(|(id, _)| id.to_string()));
+            .find_map(|hit| PlotPath::new(hit.path).plot().map(|(id, _)| id.to_string()))
+            .or_else(|| {
+                // A table's hits name the table's patch, not a plot's.
+                hits.iter()
+                    .find_map(|hit| PlotPath::new(hit.path).table().map(str::to_string))
+            })
+            .or_else(|| {
+                // A nested composition's chrome carries no plot: the
+                // scope it activates is the composition itself.
+                hits.iter().find_map(|hit| {
+                    PlotPath::new(hit.path)
+                        .composition()
+                        .filter(|id| *id != self.comp.root_id())
+                        .map(str::to_string)
+                })
+            });
         Some((theme, patch))
     }
 
@@ -1629,6 +1747,23 @@ impl OpenDoc {
     fn session_stand_in(&mut self, scope: Option<&str>, field: &[serde_json::Value], on: bool) {
         let text = on.then(|| "\u{A0}".to_string());
         let head = field.first().and_then(serde_json::Value::as_str);
+        // A composition scope's stand-ins land on its chrome, a patch
+        // scope's on the first plot's, the document's on the root chrome.
+        if let Some(id) = scope.filter(|s| self.is_composition_scope(s)) {
+            match head {
+                Some("title") => self.comp.set_title_placeholder_at(id, text),
+                Some("subtitle") => self.comp.set_subtitle_placeholder_at(id, text),
+                Some("caption") => self.comp.set_caption_placeholder_at(id, text),
+                Some("axis") => {
+                    if let Some(side) = field.get(1).and_then(serde_json::Value::as_str) {
+                        self.comp
+                            .set_axis_title_placeholder_at(id, wire_side(side), text);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         match (scope, head) {
             (None, Some("title")) => self.comp.set_title_placeholder(text),
             (None, Some("subtitle")) => self.comp.set_subtitle_placeholder(text),
@@ -1731,7 +1866,7 @@ impl OpenDoc {
         let want = (session.scope.clone(), session.field.clone());
         for (path, run, to_device) in pick.scene.rich_labels() {
             let path = PlotPath::new(path);
-            let Some(identity) = slot_identity(&path, &legend_index) else {
+            let Some(identity) = slot_identity(&path, &legend_index, comp.root_id()) else {
                 continue;
             };
             if identity.0 == want.0 && identity.1 == serde_json::Value::from(want.1.clone()) {
@@ -1886,10 +2021,7 @@ impl OpenDoc {
     /// inside `self.comp` and a fresh read doesn't have them.
     fn replay_patch_edits(&self, comp: &mut PlotComposition) {
         for (patch, part) in &self.patch_themes {
-            for index in 0..comp.plots_in(patch).len() {
-                comp.update_plot_at(patch, index, |plot| plot.set_theme_override(part.clone()));
-            }
-            comp.update_table(patch, |table| table.set_theme_override(part.clone()));
+            Self::install_scope_override(comp, patch, part);
         }
         for (patch, edits) in &self.patch_labels {
             Self::apply_patch_labels(comp, patch, edits);

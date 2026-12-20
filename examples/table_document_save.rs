@@ -5,7 +5,7 @@
 //! Run with `--features document-write`.
 
 use hephaestus::color::{rgb8, Color};
-use hephaestus::composition::{beside, Patch};
+use hephaestus::composition::{beside, stack, Patch};
 use hephaestus::document::{unsupported_items, write_composition, WriteOptions};
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
 use hephaestus::plot::theme::{Element, RectElement, TableCellTheme, Theme, ThemeColor};
@@ -13,7 +13,11 @@ use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom, Table, TableCell
 use hephaestus::scales::chrome::AxisSide;
 
 fn main() {
-    let comp = || beside(Patch::new("summary"), Patch::new("price"));
+    // A nested composition: the table and plot live under a named group,
+    // with a small second table as a top-level sibling, so scope pickers
+    // have a hierarchy to show.
+    let inner = || beside(Patch::new("summary"), Patch::new("price")).id("figures");
+    let comp = || stack(inner(), Patch::new("notes"));
 
     use TableCellKind::*;
     let cell = |kind, row, col, text: &str| TableCell::new(kind, row, col, text);
@@ -91,6 +95,18 @@ fn main() {
         .stub_column(0)
         .anatomy_chrome(true);
 
+    // A small second table at the top level, so the document holds two
+    // table patches at different nesting depths.
+    let notes = Table::new(&comp(), "notes").cells(vec![
+        cell(Title, 0, 0, "Session notes").span(1, 2),
+        cell(ColumnLabel, 1, 0, "Day"),
+        cell(ColumnLabel, 1, 1, "Close"),
+        cell(Body { row: 0 }, 2, 0, "Thu"),
+        cell(Body { row: 0 }, 2, 1, "71.20"),
+        cell(Body { row: 1 }, 3, 0, "Fri"),
+        cell(Body { row: 1 }, 3, 1, "72.41"),
+    ]);
+
     let xs: Vec<f64> = (0..40).map(|i| i as f64 * 2.5).collect();
     let ys: Vec<f64> = xs
         .iter()
@@ -140,6 +156,7 @@ fn main() {
         .add_scale("time", scale::continuous(0.0..=100.0))
         .add_scale("price", scale::continuous(20.0..=90.0))
         .with_table(table)
+        .with_table(notes)
         .with_plot(plot);
 
     for issue in view.validate() {

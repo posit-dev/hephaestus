@@ -1057,3 +1057,175 @@ fn table_label_session_body(anatomy: bool) {
         vec![serde_json::json!("title")],
     ));
 }
+
+// ─── Composition scopes ─────────────────────────────────────────────
+
+/// A nested-composition document: patch "a" (a titled plot) beside
+/// patch "b" inside a composition named "inner".
+fn nested_doc() -> (OpenDoc, PathBuf) {
+    use hephaestus::composition::{beside, Composition, Patch, Span};
+    use hephaestus::plot::{Plot, PlotComposition};
+
+    let inner = || beside(Patch::new("a"), Patch::new("b")).id("inner");
+    let layout = || {
+        Composition::empty(1, 2)
+            .place(1, 1, Span::cell(), inner())
+            .place(1, 2, Span::cell(), Patch::new("c"))
+    };
+    let mut comp = PlotComposition::new(&layout());
+    comp.attach_plot(Plot::new(&layout(), "a"));
+    comp.attach_plot(Plot::new(&layout(), "b").title("Right"));
+    let bytes =
+        hephaestus::document::write_composition(&comp, &hephaestus::document::WriteOptions::new())
+            .expect("the composition writes");
+
+    let path = std::env::temp_dir().join(format!("hephaestus-test-{}.hep", std::process::id()));
+    let doc = OpenDoc::open(TabId(3), path.clone(), bytes, false).expect("the document reads");
+    (doc, path)
+}
+
+#[test]
+fn a_composition_scope_edits_chrome_and_cascades_theme() {
+    use hephaestus::color::rgb;
+    use hephaestus::plot::theme::ThemePart;
+    use hephaestus::PalettePart;
+
+    let (mut doc, path) = nested_doc();
+
+    // The scope tree names the composition between its patches.
+    let tree = doc.comp.scope_tree();
+    let inner = tree.iter().find(|e| e.id == "inner").expect("inner");
+    assert_eq!(inner.kind, hephaestus::plot::ScopeKind::Composition);
+
+    // Labels route to the composition's chrome.
+    let labels = doc.labels_json_for(Some("inner")).unwrap();
+    assert_eq!(labels["title"], serde_json::json!(null));
+    let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
+        "title": "Figures",
+        "caption": "Both panels",
+    }))
+    .unwrap();
+    doc.set_labels_for(Some("inner"), edits).unwrap();
+    assert_eq!(doc.comp.title_for("inner"), Some("Figures"));
+    assert_eq!(doc.comp.caption_for("inner"), Some("Both panels"));
+    // The patches inside keep their own labels.
+    assert_eq!(doc.comp.plot("b").unwrap().title_ref(), Some("Right"));
+
+    // A theme override lands on the composition's chrome and cascades
+    // to every plot inside — and not outside it.
+    let part = ThemePart {
+        palette: Some(PalettePart {
+            paper: Some(rgb(1.0, 0.0, 0.0)),
+            ink: Some(rgb(0.0, 0.0, 0.0)),
+            accent: Some(rgb(0.0, 0.0, 1.0)),
+            ..PalettePart::default()
+        }),
+        ..ThemePart::default()
+    };
+    doc.set_patch_theme("inner", Some(part)).unwrap();
+    assert!(doc.comp.theme_override_for("inner").is_some());
+    assert!(doc.comp.plots_in("a")[0].theme_override_ref().is_some());
+    assert!(doc.comp.plots_in("b")[0].theme_override_ref().is_some());
+    // The sidebar reads the composition's override back from its chrome.
+    let payload = doc.theme_json_for(Some("inner")).unwrap();
+    assert!(!payload["override"]["palette"]["paper"].is_null());
+
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_composition_label_session_opens_through_the_scope_override() {
+    big_stack(|| {
+        let (mut doc, path) = nested_doc();
+        // Give the composition a title to edit.
+        let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
+            "title": "Figures",
+        }))
+        .unwrap();
+        doc.set_labels_for(Some("inner"), edits).unwrap();
+        record_frame(&mut doc, 800, 400, 96.0);
+
+        // The drawn title surfaces as the composition scope's own slot —
+        // distinct from patch b's plot title, which shares the field.
+        let slots = doc
+            .label_slots_css(Some("inner"))
+            .expect("a frame is recorded");
+        let title = slots
+            .labels
+            .iter()
+            .find(|slot| {
+                slot.field == vec![serde_json::json!("title")]
+                    && slot.scope.as_deref() == Some("inner")
+            })
+            .expect("the composition's title slot is listed");
+        assert!(!title.placeholder);
+
+        // Plain text first; markdown through the scope's override second.
+        assert!(
+            !doc.begin_label_session(Some("inner".to_string()), vec![serde_json::json!("title")],)
+        );
+        let part = hephaestus::plot::theme::ThemePart {
+            title: Some(Element::Set(hephaestus::plot::theme::TextElementPart {
+                value: hephaestus::plot::theme::TextElement {
+                    markdown: Some(true),
+                    ..Default::default()
+                },
+                clears: Vec::new(),
+            })),
+            ..Default::default()
+        };
+        doc.set_patch_theme("inner", Some(part))
+            .expect("the override installs");
+        record_frame(&mut doc, 800, 400, 96.0);
+        assert!(
+            doc.begin_label_session(Some("inner".to_string()), vec![serde_json::json!("title")],)
+        );
+
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[test]
+fn a_composition_scope_highlights_its_patches() {
+    big_stack(|| {
+        let (mut doc, path) = nested_doc();
+        record_frame(&mut doc, 800, 400, 96.0);
+        // The composition's highlight region is the union of the patches
+        // inside it — "a" and "b" side by side, nothing of "c".
+        let inner = doc.scope_rect_css("inner").expect("inner has bounds");
+        let a = doc.scope_rect_css("a").expect("a has bounds");
+        let b = doc.scope_rect_css("b").expect("b has bounds");
+        assert_eq!(inner[0], a[0].min(b[0]));
+        assert_eq!(inner[1], a[1].min(b[1]));
+        let right = (a[0] + a[2]).max(b[0] + b[2]);
+        let bottom = (a[1] + a[3]).max(b[1] + b[3]);
+        assert!((inner[0] + inner[2] - right).abs() < 1e-6);
+        assert!((inner[1] + inner[3] - bottom).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(path);
+    });
+}
+
+#[test]
+fn a_click_on_a_table_activates_its_patch() {
+    big_stack(|| {
+        let mut doc = table_doc(fixture_path());
+        record_frame(&mut doc, 640, 400, 96.0);
+        // The table title's slot rect is in CSS pixels over the canvas;
+        // its center is a point that hits the table and nothing else.
+        let slots = doc
+            .label_slots_css(Some("summary"))
+            .expect("a frame is recorded");
+        let rect = slots
+            .labels
+            .iter()
+            .find(|slot| slot.field == vec![serde_json::json!("title")])
+            .and_then(|slot| slot.rect)
+            .expect("the title slot has bounds");
+        let (theme, patch) = doc
+            .pick_at(rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0)
+            .expect("a hit under the point");
+        assert_eq!(patch.as_deref(), Some("summary"));
+        assert_eq!(theme.as_deref(), Some("table.title"));
+    });
+}
