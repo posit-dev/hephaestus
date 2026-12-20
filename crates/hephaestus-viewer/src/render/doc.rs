@@ -12,7 +12,7 @@ use hephaestus::pick::PickIndexScene;
 use hephaestus::plot::pick::{theme_channel_side, theme_path, PlotPart, PlotPath};
 use hephaestus::plot::scale::AxisSide;
 use hephaestus::plot::theme::{Theme, ThemePart};
-use hephaestus::plot::{Plot, PlotComposition, TableTextSlot};
+use hephaestus::plot::{Plot, PlotComposition, Table, TableTextSlot};
 use hephaestus::scene::recording::RecordingScene;
 
 use crate::channel::{FrameSpec, TabId};
@@ -105,7 +105,6 @@ pub struct LabelSlots {
 fn slot_identity(
     path: &PlotPath,
     legend_index: &HashMap<String, usize>,
-    table_index: &HashMap<String, usize>,
 ) -> Option<(Option<String>, serde_json::Value)> {
     let part = path.part()?;
     let plot_scope = match path.plot() {
@@ -120,11 +119,21 @@ fn slot_identity(
         Some((1, _)) => Some("right"),
         _ => None,
     };
-    // Table labels belong to the document scope, wherever the table is
-    // drawn — like legend titles, addressed by attach order.
+    // Table labels belong to the table's own patch scope, like a plot's.
+    // A table's free-text slots *are* the patch's title / subtitle /
+    // caption; only the labels a plot has no counterpart for (footnote,
+    // stub head, and the grid-addressed cells) live under `tables[0]` —
+    // a patch holds at most one table, so the index is always 0.
     let table_field = |key: &str| {
-        let index = *table_index.get(path.table()?)?;
-        Some((None, serde_json::json!(["tables", index, key])))
+        let patch = path.table()?;
+        Some((
+            Some(patch.to_string()),
+            serde_json::json!(["tables", 0, key]),
+        ))
+    };
+    let table_text = |key: &str| {
+        let patch = path.table()?;
+        Some((Some(patch.to_string()), serde_json::json!([key])))
     };
     match part {
         PlotPart::Title => Some((plot_scope?, serde_json::json!(["title"]))),
@@ -140,27 +149,27 @@ fn slot_identity(
             let index = *legend_index.get(path.scale()?)?;
             Some((None, serde_json::json!(["legends", index, "title"])))
         }
-        PlotPart::TableTitle => table_field("title"),
-        PlotPart::TableSubtitle => table_field("subtitle"),
-        PlotPart::TableCaption => table_field("caption"),
+        PlotPart::TableTitle => table_text("title"),
+        PlotPart::TableSubtitle => table_text("subtitle"),
+        PlotPart::TableCaption => table_text("caption"),
         PlotPart::TableFootnote => table_field("footnote"),
         PlotPart::TableColumnLabel => {
-            let index = *table_index.get(path.table()?)?;
             // The item a column-label cell carries is its grid column.
             let col = path.item()?;
+            let patch = path.table()?;
             Some((
-                None,
-                serde_json::json!(["tables", index, "columns", col.to_string()]),
+                Some(patch.to_string()),
+                serde_json::json!(["tables", 0, "columns", col.to_string()]),
             ))
         }
         PlotPart::TableStubHead => table_field("stub_head"),
         PlotPart::TableSpanner => {
-            let index = *table_index.get(path.table()?)?;
             // A spanner's item is the grid column it starts at.
             let col = path.item()?;
+            let patch = path.table()?;
             Some((
-                None,
-                serde_json::json!(["tables", index, "spanners", col.to_string()]),
+                Some(patch.to_string()),
+                serde_json::json!(["tables", 0, "spanners", col.to_string()]),
             ))
         }
         _ => None,
@@ -321,22 +330,19 @@ pub struct LabelEdits {
     pub axis_titles: [Option<String>; 4],
     /// One entry per composition legend, in attach order.
     pub legend_titles: Vec<Option<String>>,
-    /// One entry per composition table, in attach order. Like legend
-    /// titles, table labels belong to the document scope wherever the
-    /// table is drawn.
+    /// The scope's table labels. Populated at patch scope only: a table
+    /// belongs to its patch, so the document scope carries none.
     pub table_labels: Vec<TableLabelEdits>,
 }
 
-/// One table's editable text: the free-text slots a plot's title /
-/// subtitle / caption parallel, plus the column headers that parallel
-/// axis titles.
+/// One table's editable text beyond the patch scope's own free-text
+/// slots: a table's title / subtitle / caption are the patch's, so what
+/// remains here is the footnote, the stub head, and the grid-addressed
+/// labels that parallel axis titles.
 #[derive(Clone, Default)]
 pub struct TableLabelEdits {
     /// The patch the table is attached to.
     pub patch: String,
-    pub title: Option<String>,
-    pub subtitle: Option<String>,
-    pub caption: Option<String>,
     pub footnote: Option<String>,
     /// The corner cell above the stub column.
     pub stub_head: Option<String>,
@@ -347,11 +353,33 @@ pub struct TableLabelEdits {
     pub spanners: std::collections::BTreeMap<u16, Option<String>>,
 }
 
+impl TableLabelEdits {
+    /// Write the edits onto `table`. Table labels live in cells rather
+    /// than in optional chrome slots, so "unset" writes an empty cell
+    /// rather than clearing anything.
+    pub fn apply_to(&self, table: &mut Table) {
+        let cells = [
+            (TableTextSlot::Footnote, &self.footnote),
+            (TableTextSlot::StubHead, &self.stub_head),
+        ];
+        for (slot, value) in cells {
+            table.set_slot_text(slot, value.as_deref().unwrap_or(""));
+        }
+        for (col, value) in &self.columns {
+            table.set_column_label(*col, value.as_deref().unwrap_or(""));
+        }
+        for (col, value) in &self.spanners {
+            table.set_spanner(*col, value.as_deref().unwrap_or(""));
+        }
+    }
+}
+
 impl LabelEdits {
     /// Read the labels a document shows at document scope: the composition
     /// chrome's own values. A plot's labels are the patch scope's content
     /// and stay out of the document scope — the composition grid is the
-    /// one authority on what is figure-level.
+    /// one authority on what is figure-level — and a table's labels
+    /// belong to the table's patch scope likewise.
     pub fn read(comp: &PlotComposition) -> Self {
         Self {
             title: comp.title_ref().map(str::to_string),
@@ -363,27 +391,34 @@ impl LabelEdits {
                 .into_iter()
                 .map(|(_, _, title)| title.map(str::to_string))
                 .collect(),
-            table_labels: comp
-                .tables()
-                .map(|(patch, table)| TableLabelEdits {
-                    patch: patch.to_string(),
-                    title: table.slot_text(TableTextSlot::Title).map(str::to_string),
-                    subtitle: table.slot_text(TableTextSlot::Subtitle).map(str::to_string),
-                    caption: table.slot_text(TableTextSlot::Caption).map(str::to_string),
-                    footnote: table.slot_text(TableTextSlot::Footnote).map(str::to_string),
-                    stub_head: table.slot_text(TableTextSlot::StubHead).map(str::to_string),
-                    columns: table
-                        .column_labels()
-                        .into_iter()
-                        .map(|(col, text)| (col, Some(text.to_string())))
-                        .collect(),
-                    spanners: table
-                        .spanner_labels()
-                        .into_iter()
-                        .map(|(col, text)| (col, Some(text.to_string())))
-                        .collect(),
-                })
-                .collect(),
+            table_labels: Vec::new(),
+        }
+    }
+
+    /// Read one table's own labels — the patch scope of a table patch.
+    /// The table's title / subtitle / caption cells are the scope's own
+    /// free-text slots; the rest rides in the one `table_labels` row.
+    pub fn read_table(table: &Table) -> Self {
+        Self {
+            title: table.slot_text(TableTextSlot::Title).map(str::to_string),
+            subtitle: table.slot_text(TableTextSlot::Subtitle).map(str::to_string),
+            caption: table.slot_text(TableTextSlot::Caption).map(str::to_string),
+            table_labels: vec![TableLabelEdits {
+                patch: table.patch_id().to_string(),
+                footnote: table.slot_text(TableTextSlot::Footnote).map(str::to_string),
+                stub_head: table.slot_text(TableTextSlot::StubHead).map(str::to_string),
+                columns: table
+                    .column_labels()
+                    .into_iter()
+                    .map(|(col, text)| (col, Some(text.to_string())))
+                    .collect(),
+                spanners: table
+                    .spanner_labels()
+                    .into_iter()
+                    .map(|(col, text)| (col, Some(text.to_string())))
+                    .collect(),
+            }],
+            ..Self::default()
         }
     }
 
@@ -491,9 +526,6 @@ impl LabelEdits {
                     };
                     Ok(TableLabelEdits {
                         patch: patch.clone(),
-                        title: text(row.get("title"))?,
-                        subtitle: text(row.get("subtitle"))?,
-                        caption: text(row.get("caption"))?,
                         footnote: text(row.get("footnote"))?,
                         stub_head: text(row.get("stub_head"))?,
                         columns: col_map("columns")?,
@@ -538,28 +570,35 @@ impl LabelEdits {
         for (index, title) in self.legend_titles.iter().enumerate() {
             comp.set_legend_title(index, title.clone());
         }
+        self.apply_table_labels(comp);
+    }
+
+    /// Replay the edits onto one table — the table patch scope's version
+    /// of [`Self::apply_to_plot`]: the scope's title / subtitle / caption
+    /// are the table's cells, and a table has no axes. Table labels live
+    /// in cells rather than in optional chrome slots, so "unset" writes
+    /// an empty cell rather than clearing anything.
+    pub fn apply_to_table(&self, table: &mut Table) {
+        let cells = [
+            (TableTextSlot::Title, &self.title),
+            (TableTextSlot::Subtitle, &self.subtitle),
+            (TableTextSlot::Caption, &self.caption),
+        ];
+        for (slot, value) in cells {
+            table.set_slot_text(slot, value.as_deref().unwrap_or(""));
+        }
+        for row in &self.table_labels {
+            row.apply_to(table);
+        }
+    }
+
+    /// Replay the table rows onto `comp`, routed by each row's patch.
+    /// Document-scope edits carry no table rows — a table's labels are
+    /// the patch scope's content — so this is the patch scope's half of
+    /// [`Self::apply_to_plot`], factored for the save replay.
+    pub fn apply_table_labels(&self, comp: &mut PlotComposition) {
         for table in &self.table_labels {
-            comp.update_table(&table.patch, |t| {
-                // Table labels live in cells rather than in optional
-                // chrome slots, so "unset" writes an empty cell rather
-                // than clearing anything.
-                let cells = [
-                    (TableTextSlot::Title, &table.title),
-                    (TableTextSlot::Subtitle, &table.subtitle),
-                    (TableTextSlot::Caption, &table.caption),
-                    (TableTextSlot::Footnote, &table.footnote),
-                    (TableTextSlot::StubHead, &table.stub_head),
-                ];
-                for (slot, value) in cells {
-                    t.set_slot_text(slot, value.as_deref().unwrap_or(""));
-                }
-                for (col, value) in &table.columns {
-                    t.set_column_label(*col, value.as_deref().unwrap_or(""));
-                }
-                for (col, value) in &table.spanners {
-                    t.set_spanner(*col, value.as_deref().unwrap_or(""));
-                }
-            });
+            comp.update_table(&table.patch, |t| table.apply_to(t));
         }
     }
 }
@@ -1133,9 +1172,6 @@ impl OpenDoc {
                 };
                 serde_json::json!({
                     "patch": table.patch,
-                    "title": table.title,
-                    "subtitle": table.subtitle,
-                    "caption": table.caption,
                     "footnote": table.footnote,
                     "stub_head": table.stub_head,
                     "columns": col_map(&table.columns),
@@ -1156,20 +1192,25 @@ impl OpenDoc {
     /// The theme JSON for a scope: the document's theme alone for the
     /// document scope, or `{document, override}` for a patch — the sidebar
     /// edits the override layer and resolves inheritance against the
-    /// document. A patch without plots answers a null override; there is
-    /// nothing to carry one until a plot lands there.
+    /// document. A patch with neither plots nor a table answers a null
+    /// override; there is nothing to carry one until content lands there.
     pub fn theme_json_for(&self, scope: Option<&str>) -> Result<serde_json::Value, ViewerError> {
         let document = self.theme_json();
         let over = match scope {
             None => serde_json::Value::Null,
             Some(patch) => {
                 self.require_patch(patch)?;
-                match self
+                let over = self
                     .comp
                     .plots_in(patch)
                     .first()
                     .and_then(Plot::theme_override_ref)
-                {
+                    .or_else(|| {
+                        self.comp
+                            .table(patch)
+                            .and_then(|table| table.theme_override_ref())
+                    });
+                match over {
                     Some(part) => serde_json::to_value(part).expect("ThemePart serializes"),
                     None => serde_json::Value::Null,
                 }
@@ -1246,33 +1287,53 @@ impl OpenDoc {
             self.comp
                 .update_plot_at(patch, index, |plot| plot.set_theme_override(part.clone()));
         }
+        // A table in the patch scopes the same way: its cells style
+        // through the override, and label editing reaches its markdown
+        // flags only through it.
+        self.comp
+            .update_table(patch, |table| table.set_theme_override(part.clone()));
         self.patch_themes.insert(patch.to_string(), part);
         self.dirty = true;
         self.pick = None;
         Ok(())
     }
 
+    /// A patch scope's stored label edits, or the patch's own read when
+    /// nothing has been edited. A patch holding a table reads as the
+    /// table — the table's free-text cells are the scope's title /
+    /// subtitle / caption — and any plot sharing the patch has no labels
+    /// of its own to offer, as the slots would collide.
+    fn patch_label_edits(&self, patch: &str) -> LabelEdits {
+        if let Some(edits) = self.patch_labels.get(patch) {
+            return edits.clone();
+        }
+        if let Some(table) = self.comp.table(patch) {
+            return LabelEdits::read_table(table);
+        }
+        self.comp
+            .plot(patch)
+            .map(LabelEdits::read_plot)
+            .unwrap_or_default()
+    }
+
     /// The labels JSON for a scope: the document's chrome-vs-single-plot
-    /// routing for the document scope, a patch's first plot's own labels
-    /// (and no legend rows) for a patch.
+    /// routing for the document scope, a patch's own labels — its first
+    /// plot's and its table's — for a patch (and no legend rows: legend
+    /// titles belong to the document).
     pub fn labels_json_for(&self, scope: Option<&str>) -> Result<serde_json::Value, ViewerError> {
         match scope {
             None => Ok(self.labels_json()),
             Some(patch) => {
                 self.require_patch(patch)?;
-                let edits = self
-                    .patch_labels
-                    .get(patch)
-                    .cloned()
-                    .or_else(|| self.comp.plot(patch).map(LabelEdits::read_plot))
-                    .unwrap_or_default();
+                let edits = self.patch_label_edits(patch);
                 Ok(self.labels_json_of(&edits, Vec::new()))
             }
         }
     }
 
     /// Install label edits for a scope and re-render. Patch edits land on
-    /// the patch's first plot; document edits route as [`LabelEdits::apply_to`].
+    /// the patch's first plot and on its table; document edits route as
+    /// [`LabelEdits::apply_to`].
     pub fn set_labels_for(
         &mut self,
         scope: Option<&str>,
@@ -1284,14 +1345,24 @@ impl OpenDoc {
             }
             Some(patch) => {
                 self.require_patch(patch)?;
-                self.comp
-                    .update_plot(patch, |plot| labels.apply_to_plot(plot));
+                Self::apply_patch_labels(&mut self.comp, patch, &labels);
                 self.patch_labels.insert(patch.to_string(), labels);
                 self.dirty = true;
                 self.pick = None;
             }
         }
         Ok(())
+    }
+
+    /// Write a patch scope's edits onto the composition: onto the table
+    /// when the patch holds one (a table patch's free-text slots are the
+    /// table's cells), onto the first plot otherwise.
+    fn apply_patch_labels(comp: &mut PlotComposition, patch: &str, edits: &LabelEdits) {
+        if comp.table(patch).is_some() {
+            comp.update_table(patch, |table| edits.apply_to_table(table));
+        } else {
+            comp.update_plot(patch, |plot| edits.apply_to_plot(plot));
+        }
     }
 
     /// A patch's on-canvas bounds in CSS pixels, for the sidebar's scope
@@ -1346,12 +1417,6 @@ impl OpenDoc {
             .into_iter()
             .map(|(i, scale, _)| (scale.to_string(), i))
             .collect();
-        let table_index: HashMap<String, usize> = self
-            .comp
-            .tables()
-            .enumerate()
-            .map(|(i, (id, _))| (id.to_string(), i))
-            .collect();
 
         // Walk the frame once: label parts become editable slots, unioned
         // per scope+field — one label is often several glyph runs.
@@ -1359,7 +1424,7 @@ impl OpenDoc {
         let mut bounds: HashMap<(Option<String>, String), Rect> = HashMap::new();
         for (raw, rect) in pick.scene.index().scan() {
             let path = PlotPath::new(raw);
-            let Some((scope, field)) = slot_identity(&path, &legend_index, &table_index) else {
+            let Some((scope, field)) = slot_identity(&path, &legend_index) else {
                 continue;
             };
             let key = (scope.clone(), field.to_string());
@@ -1398,12 +1463,7 @@ impl OpenDoc {
         let scope_id = scope.map(str::to_string);
         let edits = match scope {
             None => self.labels.clone(),
-            Some(patch) => self
-                .patch_labels
-                .get(patch)
-                .cloned()
-                .or_else(|| self.comp.plot(patch).map(LabelEdits::read_plot))
-                .unwrap_or_default(),
+            Some(patch) => self.patch_label_edits(patch),
         };
         let empty = |field: Vec<serde_json::Value>, filled: bool, labels: &mut Vec<LabelSlot>| {
             if !filled {
@@ -1418,19 +1478,25 @@ impl OpenDoc {
             }
         };
         use serde_json::json;
-        empty(vec![json!("title")], edits.title.is_some(), &mut labels);
-        empty(
-            vec![json!("subtitle")],
-            edits.subtitle.is_some(),
-            &mut labels,
-        );
-        empty(vec![json!("caption")], edits.caption.is_some(), &mut labels);
-        for (index, side) in ["left", "right", "bottom", "top"].into_iter().enumerate() {
+        // A table patch offers no empty slots: a table has no axes, and
+        // a cell that doesn't exist can't be created by editing — cells
+        // are the producer's grid, so only what is drawn is editable.
+        let table_patch = scope.is_some_and(|patch| self.comp.table(patch).is_some());
+        if !table_patch {
+            empty(vec![json!("title")], edits.title.is_some(), &mut labels);
             empty(
-                vec![json!("axis"), json!(side)],
-                edits.axis_titles[index].is_some(),
+                vec![json!("subtitle")],
+                edits.subtitle.is_some(),
                 &mut labels,
             );
+            empty(vec![json!("caption")], edits.caption.is_some(), &mut labels);
+            for (index, side) in ["left", "right", "bottom", "top"].into_iter().enumerate() {
+                empty(
+                    vec![json!("axis"), json!(side)],
+                    edits.axis_titles[index].is_some(),
+                    &mut labels,
+                );
+            }
         }
         if scope.is_none() {
             for index in 0..self.comp.legend_labels().len() {
@@ -1662,15 +1728,10 @@ impl OpenDoc {
             .into_iter()
             .map(|(i, scale, _)| (scale.to_string(), i))
             .collect();
-        let table_index: HashMap<String, usize> = comp
-            .tables()
-            .enumerate()
-            .map(|(i, (id, _))| (id.to_string(), i))
-            .collect();
         let want = (session.scope.clone(), session.field.clone());
         for (path, run, to_device) in pick.scene.rich_labels() {
             let path = PlotPath::new(path);
-            let Some(identity) = slot_identity(&path, &legend_index, &table_index) else {
+            let Some(identity) = slot_identity(&path, &legend_index) else {
                 continue;
             };
             if identity.0 == want.0 && identity.1 == serde_json::Value::from(want.1.clone()) {
@@ -1828,9 +1889,10 @@ impl OpenDoc {
             for index in 0..comp.plots_in(patch).len() {
                 comp.update_plot_at(patch, index, |plot| plot.set_theme_override(part.clone()));
             }
+            comp.update_table(patch, |table| table.set_theme_override(part.clone()));
         }
         for (patch, edits) in &self.patch_labels {
-            comp.update_plot(patch, |plot| edits.apply_to_plot(plot));
+            Self::apply_patch_labels(comp, patch, edits);
         }
     }
 

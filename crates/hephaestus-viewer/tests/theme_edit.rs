@@ -488,6 +488,13 @@ fn big_stack(f: impl FnOnce() + Send + 'static) {
 /// A document whose content is a table, built and written in-code so the
 /// table-label seam has a fixture without a new binary file.
 fn table_doc(path: PathBuf) -> OpenDoc {
+    table_doc_anatomy(path, false)
+}
+
+/// The fixture, in either insertion mode: with `anatomy` the table's
+/// free-text cells occupy the patch's shared anatomy bands (aligned
+/// with a neighbor's chrome) rather than the table's own grid.
+fn table_doc_anatomy(path: PathBuf, anatomy: bool) -> OpenDoc {
     use hephaestus::composition::{beside, Patch};
     use hephaestus::document::{write_composition, WriteOptions};
     use hephaestus::plot::{PlotComposition, Table, TableCell, TableCellKind};
@@ -505,7 +512,10 @@ fn table_doc(path: PathBuf) -> OpenDoc {
         TableCell::new(Body { row: 0 }, 3, 2, "+1.2%"),
         TableCell::new(Caption, 4, 0, "Source: simulated").span(1, 3),
     ];
-    let table = Table::new(&comp(), "summary").cells(cells).stub_column(0);
+    let table = Table::new(&comp(), "summary")
+        .cells(cells)
+        .stub_column(0)
+        .anatomy_chrome(anatomy);
     let view = PlotComposition::new(&comp())
         .theme(Theme::minimal())
         .with_table(table);
@@ -522,12 +532,19 @@ fn table_labels_round_trip_body() {
     use hephaestus_viewer::render::doc::LabelEdits;
 
     let mut doc = table_doc(fixture_path());
+    // Table labels are the table's patch scope's content: the document
+    // scope carries none, and on the "summary" patch the table's
+    // free-text cells are the scope's own title / subtitle / caption.
     let json = doc.labels_json();
+    assert_eq!(json["tables"], serde_json::json!([]));
+    let json = doc
+        .labels_json_for(Some("summary"))
+        .expect("the patch reads");
+    assert_eq!(json["title"], serde_json::json!("Ticker summary"));
+    assert_eq!(json["caption"], serde_json::json!("Source: simulated"));
+    // A table has no axes: no axis titles are offered.
+    assert_eq!(json["axis"]["left"], serde_json::json!(null));
     assert_eq!(json["tables"][0]["patch"], serde_json::json!("summary"));
-    assert_eq!(
-        json["tables"][0]["title"],
-        serde_json::json!("Ticker summary")
-    );
     assert_eq!(
         json["tables"][0]["columns"]["1"],
         serde_json::json!("Close")
@@ -536,20 +553,23 @@ fn table_labels_round_trip_body() {
     // An edit through the same JSON the sidebar sends lands on the cells,
     // the title slot and the column headers alike.
     let edits = LabelEdits::from_json(&serde_json::json!({
+        "title": "Edited",
+        "caption": "Source: simulated",
         "tables": [{
             "patch": "summary",
-            "title": "Edited",
-            "caption": "Source: simulated",
             "stub_head": "Symbol",
             "columns": { "1": "Last", "2": "Δ day" },
             "spanners": { "1": "Trading session" }
         }]
     }))
     .expect("labels JSON parses");
-    doc.set_labels_for(None, edits).expect("the edit applies");
+    doc.set_labels_for(Some("summary"), edits)
+        .expect("the edit applies");
 
-    let json = doc.labels_json();
-    assert_eq!(json["tables"][0]["title"], serde_json::json!("Edited"));
+    let json = doc
+        .labels_json_for(Some("summary"))
+        .expect("the patch reads");
+    assert_eq!(json["title"], serde_json::json!("Edited"));
     assert_eq!(json["tables"][0]["stub_head"], serde_json::json!("Symbol"));
     assert_eq!(json["tables"][0]["columns"]["1"], serde_json::json!("Last"));
     assert_eq!(
@@ -570,15 +590,17 @@ fn table_labels_surface_as_editable_slots() {
 fn table_labels_surface_body() {
     let mut doc = table_doc(fixture_path());
     record_frame(&mut doc, 640, 400, 96.0);
-    let slots = doc.label_slots_css(None).expect("a frame is recorded");
+    let slots = doc
+        .label_slots_css(Some("summary"))
+        .expect("a frame is recorded");
     let fields: Vec<_> = slots
         .labels
         .iter()
         .map(|slot| serde_json::Value::from(slot.field.clone()))
         .collect();
     for want in [
-        serde_json::json!(["tables", 0, "title"]),
-        serde_json::json!(["tables", 0, "caption"]),
+        serde_json::json!(["title"]),
+        serde_json::json!(["caption"]),
         serde_json::json!(["tables", 0, "stub_head"]),
         serde_json::json!(["tables", 0, "spanners", "1"]),
         serde_json::json!(["tables", 0, "columns", "1"]),
@@ -586,6 +608,19 @@ fn table_labels_surface_body() {
     ] {
         assert!(fields.contains(&want), "missing editable slot {want}");
     }
+    // Every table slot belongs to the table's own patch scope.
+    for slot in &slots.labels {
+        assert_eq!(slot.scope.as_deref(), Some("summary"), "{:?}", slot.field);
+    }
+    // No axis-title or empty slots: a table has no axes, and cells that
+    // don't exist can't be created by editing.
+    assert!(
+        !fields
+            .iter()
+            .any(|f| f.get(0).and_then(|k| k.as_str()) == Some("axis")),
+        "a table patch offers no axis titles"
+    );
+    assert!(slots.labels.iter().all(|slot| !slot.placeholder));
     // Body cells are data, not labels: no slot addresses them.
     assert!(
         !fields
@@ -594,20 +629,19 @@ fn table_labels_surface_body() {
         "body cells must not be editable slots"
     );
 
-    // A table's slots read down the same shape as a plot's: the free
-    // text first (footnote below caption), the grid-addressed labels
-    // last — column headers, spanners, stub head.
-    let table_fields: Vec<String> = slots
+    // The slots read down the chrome's own shape: the free text first,
+    // the grid-addressed labels last — column headers, spanners, stub
+    // head.
+    let fields: Vec<String> = slots
         .labels
         .iter()
-        .filter(|slot| slot.field.first().and_then(|v| v.as_str()) == Some("tables"))
         .map(|slot| serde_json::to_string(&slot.field).unwrap())
         .collect();
     assert_eq!(
-        table_fields,
+        fields,
         vec![
-            r#"["tables",0,"title"]"#,
-            r#"["tables",0,"caption"]"#,
+            r#"["title"]"#,
+            r#"["caption"]"#,
             r#"["tables",0,"columns","1"]"#,
             r#"["tables",0,"columns","2"]"#,
             r#"["tables",0,"spanners","1"]"#,
@@ -954,4 +988,72 @@ fn the_schema_stays_within_the_yaml_editors_keyword_subset() {
         unknown.is_empty(),
         "schema keywords ui/yaml-schema.js does not walk: {unknown:?}"
     );
+}
+
+#[test]
+fn a_table_label_session_opens_through_the_patch_override() {
+    big_stack(|| table_label_session_body(false));
+}
+
+#[test]
+fn an_anatomy_table_label_session_opens_through_the_patch_override() {
+    big_stack(|| table_label_session_body(true));
+}
+
+/// The session-open flow in either insertion mode: the slots surface
+/// identically whether the table's free-text cells sit in its own grid
+/// or in the patch's shared anatomy bands.
+fn table_label_session_body(anatomy: bool) {
+    let mut doc = table_doc_anatomy(fixture_path(), anatomy);
+    record_frame(&mut doc, 640, 400, 96.0);
+
+    // The slots are the patch's, under the same fields in both modes.
+    let slots = doc
+        .label_slots_css(Some("summary"))
+        .expect("a frame is recorded");
+    let title = slots
+        .labels
+        .iter()
+        .find(|slot| slot.field == vec![serde_json::json!("title")])
+        .expect("the title slot is listed");
+    assert_eq!(title.scope.as_deref(), Some("summary"));
+
+    // Plain text: begin fails until the cell draws as markdown — the
+    // retained layout is what the cursor binds to.
+    assert!(!doc.begin_label_session(
+        Some("summary".to_string()),
+        vec![serde_json::json!("title")],
+    ));
+
+    // The frontend's retry path: set the slot's markdown flag through
+    // the patch's theme override, then re-open against the next
+    // frame. The override has to reach the *table* — an override
+    // installed on plots alone leaves the cell plain and the session
+    // can never open.
+    let part = hephaestus::plot::theme::ThemePart {
+        table: Some(hephaestus::plot::theme::TableThemePart {
+            title: Some(Element::Set(hephaestus::plot::theme::TextElementPart {
+                value: hephaestus::plot::theme::TextElement {
+                    markdown: Some(true),
+                    ..Default::default()
+                },
+                clears: Vec::new(),
+            })),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    doc.set_patch_theme("summary", Some(part))
+        .expect("the override installs");
+    // The sidebar reads the patch's override back from the table.
+    let theme = doc
+        .theme_json_for(Some("summary"))
+        .expect("the patch has a theme");
+    assert!(theme["override"]["table"]["title"].is_object());
+    record_frame(&mut doc, 640, 400, 96.0);
+
+    assert!(doc.begin_label_session(
+        Some("summary".to_string()),
+        vec![serde_json::json!("title")],
+    ));
 }

@@ -492,6 +492,11 @@ impl Table {
         &self.rows
     }
 
+    /// Install or clear the table's sparse theme override.
+    pub fn set_theme_override(&mut self, part: Option<ThemePart>) {
+        self.theme_override = part;
+    }
+
     /// The table's sparse theme override, if set.
     pub fn theme_override_ref(&self) -> Option<&ThemePart> {
         self.theme_override.as_ref()

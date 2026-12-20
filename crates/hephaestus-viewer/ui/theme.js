@@ -2495,11 +2495,12 @@ export class ThemePanel {
     const [head, rest] = [slot.field[0], slot.field[1]];
     switch (head) {
       case 'title':
-        return ['title'];
       case 'subtitle':
-        return ['subtitle'];
       case 'caption':
-        return ['caption'];
+        // On a patch holding a table the free-text slots are the table's
+        // cells, styled at table.<slot> rather than the plot's <slot>.
+        if (slot.scope && this.labels?.tables?.length) return ['table', head];
+        return [head];
       case 'axis': {
         const side = { bottom: [0, 0], top: [0, 1], left: [1, 0], right: [1, 1] }[rest];
         return side ? ['plot', 'axis', 'by_channel_side', side[0], side[1], 'title'] : null;
@@ -2551,6 +2552,11 @@ export class ThemePanel {
   async openLabelSession(slot) {
     if (this.session) await this.endLabelSession(true);
     this.editingSlot = slot;
+    // Scope first: the markdown setup below writes to the scope's theme
+    // layer, and reads the scope's labels to tell a table patch's slots
+    // from a plot's.
+    const scope = slot.scope ?? 'document';
+    if (scope !== this.scope) await this.setScope(scope);
     if (slot.placeholder) await this.ensureSlotMarkdown(slot);
     const args = { scope: slot.scope ?? null, field: slot.field };
     let ok = await invoke('label_edit_begin', args).catch(() => false);
@@ -2562,8 +2568,6 @@ export class ThemePanel {
       this.editingSlot = null;
       return;
     }
-    const scope = slot.scope ?? 'document';
-    if (scope !== this.scope) await this.setScope(scope);
     this.session = { slot };
     this.setBarEnabled(true);
     this.setEditingLabel(slot);
