@@ -23,8 +23,13 @@ use hephaestus::text::rich::{css_color, EditMove, InlineStyleFlags, RichTextPos,
 
 /// Inline formatting a toolbar button applies. The sigils are the
 /// marquee-flavoured markdown the parser recognises.
+///
+/// Deserializing validates the carried values (see
+/// [`FormatKind::validate`]), so a malformed request from the frontend
+/// fails at the command boundary with a message naming the value
+/// rather than reaching the source as broken markup.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", try_from = "wire::FormatKind")]
 pub enum FormatKind {
     Bold,
     Italic,
@@ -64,7 +69,97 @@ pub enum FormatKind {
     Quote,
 }
 
+/// The frontend's spelling of [`FormatKind`], before validation.
+mod wire {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    pub enum FormatKind {
+        Bold,
+        Italic,
+        Underline,
+        Strikethrough,
+        Code,
+        Superscript,
+        Subscript,
+        Color(String),
+        Size(f32),
+        ClearColor,
+        ClearSize,
+        Class(String),
+        BlockClass(String),
+        Heading(u8),
+        CodeBlock,
+        HorizontalRule,
+        BulletList,
+        OrderedList,
+        Quote,
+    }
+}
+
+impl TryFrom<wire::FormatKind> for FormatKind {
+    type Error = String;
+
+    fn try_from(w: wire::FormatKind) -> Result<Self, String> {
+        use wire::FormatKind as W;
+        let kind = match w {
+            W::Bold => FormatKind::Bold,
+            W::Italic => FormatKind::Italic,
+            W::Underline => FormatKind::Underline,
+            W::Strikethrough => FormatKind::Strikethrough,
+            W::Code => FormatKind::Code,
+            W::Superscript => FormatKind::Superscript,
+            W::Subscript => FormatKind::Subscript,
+            W::Color(c) => FormatKind::Color(c),
+            W::Size(v) => FormatKind::Size(v),
+            W::ClearColor => FormatKind::ClearColor,
+            W::ClearSize => FormatKind::ClearSize,
+            W::Class(name) => FormatKind::Class(name),
+            W::BlockClass(name) => FormatKind::BlockClass(name),
+            W::Heading(level) => FormatKind::Heading(level),
+            W::CodeBlock => FormatKind::CodeBlock,
+            W::HorizontalRule => FormatKind::HorizontalRule,
+            W::BulletList => FormatKind::BulletList,
+            W::OrderedList => FormatKind::OrderedList,
+            W::Quote => FormatKind::Quote,
+        };
+        kind.validate()?;
+        Ok(kind)
+    }
+}
+
+/// The largest text size a size span may carry, in points.
+const MAX_SIZE_PT: f32 = 1000.0;
+
 impl FormatKind {
+    /// Check the value a kind carries is one the source can spell: a
+    /// size that is a positive, finite number of points (at most
+    /// 1000), a heading level of 1–6, a colour the parser recognises as
+    /// a colour, and class names made of the characters a selector
+    /// allows. The error names the offending value.
+    pub fn validate(&self) -> Result<(), String> {
+        match self {
+            FormatKind::Size(v) if !(v.is_finite() && *v > 0.0 && *v <= MAX_SIZE_PT) => {
+                Err(format!(
+                    "text size must be a positive number of points up to {MAX_SIZE_PT}, got {v}"
+                ))
+            }
+            FormatKind::Heading(level) if !(1..=6).contains(level) => {
+                Err(format!("heading level must be 1–6, got {level}"))
+            }
+            FormatKind::Color(spelling) if !is_color_head(&color_head_token(spelling)) => Err(
+                format!("not a colour: {spelling:?} (want #rgb, #rrggbb, @palette or a CSS name)"),
+            ),
+            FormatKind::Class(name) | FormatKind::BlockClass(name) if !is_class_name(name) => Err(
+                format!("not a class name: {name:?} (want ASCII letters, digits, '-' or '_')"),
+            ),
+            // A numeric class head is a size span, not a class.
+            FormatKind::Class(name) if is_size_head(&format!(".{name}")) => {
+                Err(format!("not a class name: {name:?} reads as a text size"))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The class-span head token this kind wears in the source —
     /// `.strong`, `#c0392b`. `None` for block kinds and `ClearColor`.
     fn head(&self) -> Option<String> {
@@ -79,12 +174,7 @@ impl FormatKind {
             // A hex code or palette reference is its own head; a
             // colour name heads a class span, where the cascade's
             // keyword fallback resolves it.
-            FormatKind::Color(spelling)
-                if spelling.starts_with('#') || spelling.starts_with('@') =>
-            {
-                Some(spelling.clone())
-            }
-            FormatKind::Color(name) => Some(format!(".{name}")),
+            FormatKind::Color(spelling) => Some(color_head_token(spelling)),
             // Display prints 17.0 as "17", matching the `.17` shortcut.
             FormatKind::Size(v) if *v > 0.0 => Some(format!(".{v}")),
             FormatKind::Class(name) => Some(format!(".{name}")),
@@ -287,6 +377,10 @@ pub struct LabelSession {
     original: String,
     /// Last keystroke/click — the caret blink restarts from here.
     activity: std::time::Instant,
+    /// The run-local x a run of Up/Down presses keeps returning to, so
+    /// a caret crossing a short line comes back to its column after.
+    /// Any other op ends the run.
+    goal_x: Option<f32>,
 }
 
 impl LabelSession {
@@ -308,6 +402,7 @@ impl LabelSession {
             pending: Vec::new(),
             original: original.clone(),
             activity: std::time::Instant::now(),
+            goal_x: None,
         }
     }
 
@@ -329,9 +424,22 @@ impl LabelSession {
         self.collapse_to(self.source.len());
     }
 
-    /// Apply one operation.
+    /// Apply one operation. Offsets stay on character boundaries of
+    /// the working source whatever the op, and a value the source
+    /// cannot spell (see [`FormatKind::validate`], [`valid_dest`]) is
+    /// ignored rather than written.
     pub fn apply(&mut self, op: LabelOp) {
         self.activity = std::time::Instant::now();
+        if !matches!(
+            op,
+            LabelOp::Move {
+                dir: MoveKind::Up | MoveKind::Down,
+                ..
+            }
+        ) {
+            self.goal_x = None;
+        }
+        self.snap_selection();
         match op {
             LabelOp::InsertText { text } => {
                 self.preedit.clear();
@@ -342,9 +450,10 @@ impl LabelSession {
             LabelOp::Move { dir, extend } => self.move_cursor(dir, extend),
             LabelOp::Select { x, y, mode, extend } => self.select_from_point(x, y, mode, extend),
             LabelOp::InsertParagraph => self.insert_paragraph(),
-            LabelOp::InsertLink { dest } => self.insert_link(&dest),
+            LabelOp::InsertLink { dest } if valid_dest(&dest) => self.insert_link(&dest),
+            LabelOp::InsertImage { dest } if valid_dest(&dest) => self.insert_image(&dest),
+            LabelOp::InsertLink { .. } | LabelOp::InsertImage { .. } => {}
             LabelOp::RemoveLink => self.remove_link(),
-            LabelOp::InsertImage { dest } => self.insert_image(&dest),
             LabelOp::Format { format } => self.format(format),
             LabelOp::Preedit { text } => self.set_preedit(&text),
             LabelOp::SetText { text } => {
@@ -354,6 +463,25 @@ impl LabelSession {
                 self.collapse_to(self.source.len());
             }
         }
+        self.snap_selection();
+    }
+
+    /// Clamp the selection into the working source and back onto
+    /// character boundaries — the invariant every slice of the source
+    /// relies on, whichever layout an offset was mapped through.
+    fn snap_selection(&mut self) {
+        self.anchor = snap_to_char(&self.source, self.anchor);
+        self.focus = snap_to_char(&self.source, self.focus);
+    }
+
+    /// True when the retained layout was shaped from the working
+    /// source. Between an edit and the frame that redraws it the run is
+    /// one edit behind, and its positions no longer describe the
+    /// source.
+    fn run_is_current(&self) -> bool {
+        self.run
+            .as_ref()
+            .is_some_and(|run| run.edit_source() == self.source)
     }
 
     /// Re-acquire the drawn layout after a frame. Returns false when
@@ -363,8 +491,7 @@ impl LabelSession {
         self.run = Some(run);
         self.to_device = to_device;
         self.device_per_css = device_per_css;
-        self.anchor = self.anchor.min(self.source.len());
-        self.focus = self.focus.min(self.source.len());
+        self.snap_selection();
     }
 
     /// True once a frame has supplied the drawn layout.
@@ -398,7 +525,7 @@ impl LabelSession {
 
     fn focus_pos(&self) -> RichTextPos {
         match &self.run {
-            Some(run) => run.edit_pos_at_source(self.focus),
+            Some(run) => pos_at_source(run, self.focus),
             None => RichTextPos {
                 block: 0,
                 offset: 0,
@@ -498,12 +625,23 @@ impl LabelSession {
             if self.remove_empty_link_tag_at(range.start) {
                 return;
             }
+            // An emptied span just behind the caret is invisible: it
+            // goes, and the stroke carries on to the visible char
+            // before it rather than eating the span's closer.
+            if let Some((open, _, close)) =
+                self.empty_span_where(|_, close| close + 1 == range.start)
+            {
+                self.source.replace_range(open..close + 1, "");
+                self.collapse_to(open);
+                self.delete_backward();
+                return;
+            }
             // A caret just past a tag's closer: an image goes whole —
             // its markup is not visible text — while a link loses the
             // last char of its visible text, keeping the markup; a
             // one-char text collapses the tag with it.
             if let Some(tag) = link_tag_ending_at(&self.source, range.start) {
-                if tag.image || tag.text.len() <= 1 {
+                if tag.image || at_most_one_char(&self.source[tag.text.clone()]) {
                     let start = tag.whole.start;
                     self.source.replace_range(tag.whole.clone(), "");
                     self.collapse_to(start);
@@ -569,11 +707,20 @@ impl LabelSession {
             if self.remove_empty_link_tag_at(range.start) {
                 return;
             }
+            // An emptied span just ahead of the caret goes, and the
+            // stroke carries on to the visible char after it rather
+            // than eating the span's opener.
+            if let Some((open, _, close)) = self.empty_span_where(|open, _| open == range.start) {
+                self.source.replace_range(open..close + 1, "");
+                self.collapse_to(open);
+                self.delete_forward();
+                return;
+            }
             // A caret on a tag's opener mirrors backspace past its
             // closer: an image goes whole, a link loses the first
             // char of its visible text.
             if let Some(tag) = link_tag_starting_at(&self.source, range.start) {
-                if tag.image || tag.text.len() <= 1 {
+                if tag.image || at_most_one_char(&self.source[tag.text.clone()]) {
                     let start = tag.whole.start;
                     self.source.replace_range(tag.whole.clone(), "");
                     self.collapse_to(start);
@@ -662,6 +809,15 @@ impl LabelSession {
         false
     }
 
+    /// The innermost recognised span with an empty body whose
+    /// `(open, close)` satisfy `at`, as `(open, body, close)`.
+    fn empty_span_where(&self, at: impl Fn(usize, usize) -> bool) -> Option<(usize, usize, usize)> {
+        spans_in(&self.source)
+            .into_iter()
+            .filter(|&(open, body, close)| body == close && at(open, close))
+            .max_by_key(|&(open, ..)| open)
+    }
+
     /// When the caret sits where a link's text was — `[](dest)`
     /// emptied by deletion — drop the whole tag, as an emptied span
     /// collapses in one stroke. Images are exempt: an empty alt still
@@ -685,14 +841,29 @@ impl LabelSession {
         true
     }
 
-    /// Move the caret; `extend` grows the selection instead.
+    /// Move the caret; `extend` grows the selection instead. A run of
+    /// Up/Down presses keeps the column it started from.
+    ///
+    /// Movement reads the drawn layout, which lags the source by one
+    /// frame after an edit; until the frame lands, horizontal and
+    /// line-edge moves step through the source itself rather than
+    /// through positions that no longer describe it.
     pub fn move_cursor(&mut self, kind: MoveKind, extend: bool) {
         self.pending.clear();
         let Some(run) = self.run.clone() else { return };
-        let pos = run.edit_move(self.focus_pos(), kind.into());
-        // The moved position maps back through the *current* run's
-        // source map; valid because movement doesn't change the text.
-        let offset = run.edit_source_range(pos, pos).start.min(self.source.len());
+        let offset = if self.run_is_current() {
+            let (pos, goal) = run.edit_move_with_goal(self.focus_pos(), kind.into(), self.goal_x);
+            self.goal_x = goal;
+            // The moved position maps back through the current run's
+            // source map; valid because movement doesn't change the
+            // text.
+            self.source_offset_at(&run, pos)
+        } else {
+            match source_move(&self.source, self.focus, kind) {
+                Some(offset) => offset,
+                None => return,
+            }
+        };
         self.focus = offset;
         if !extend {
             self.anchor = offset;
@@ -736,8 +907,10 @@ impl LabelSession {
         }
     }
 
+    /// The working-source offset of a layout position, on a character
+    /// boundary — the layout may have been shaped from an older source.
     fn source_offset_at(&self, run: &RichTextRun, pos: RichTextPos) -> usize {
-        run.edit_source_range(pos, pos).start.min(self.source.len())
+        snap_to_char(&self.source, run.edit_source_range(pos, pos).start)
     }
 
     /// Toggle formatting on the selection. Inline kinds are class
@@ -748,6 +921,9 @@ impl LabelSession {
     /// Block kinds rewrite the prefixes of the lines the selection
     /// touches.
     pub fn format(&mut self, kind: FormatKind) {
+        if kind.validate().is_err() {
+            return;
+        }
         if matches!(kind, FormatKind::ClearColor | FormatKind::ClearSize) {
             self.clear_family(&kind);
         } else if span_wrapper(&kind).is_some() {
@@ -881,7 +1057,13 @@ impl LabelSession {
                 if !same_value(&kind, span_head_token(&self.source, open, body)) {
                     self.pending.push(kind.clone());
                 }
-                if caret == close {
+                if body == close {
+                    // An emptied span holds nothing to keep formatted:
+                    // stepping out of it removes it, rather than
+                    // leaving invisible markup beside the caret.
+                    self.source.replace_range(open..close + 1, "");
+                    self.collapse_to(open);
+                } else if caret == close {
                     self.collapse_to(close + 1);
                 } else if caret == body {
                     self.collapse_to(open);
@@ -932,33 +1114,87 @@ impl LabelSession {
                 return;
             }
         }
-        // Wrap — or unwrap when the selection already wears the span,
-        // growing each side independently to catch an invisible
-        // hugging head or closer.
-        let (n, c) = (wrap_open.len(), wrap_close.len());
-        let mut start = range.start;
-        let mut end = range.end;
-        if start >= n && self.source[..start].ends_with(&wrap_open) {
-            start -= n;
-        }
-        if self.source[end..].starts_with(wrap_close) {
-            end += c;
-        }
-        let inner = &self.source[start..end];
-        if inner.len() >= n + c && inner.starts_with(&wrap_open) && inner.ends_with(wrap_close) {
-            self.source.replace_range(end - c..end, "");
-            self.source.replace_range(start..start + n, "");
-            self.anchor = start;
-            self.focus = end - n - c;
+        self.toggle_span_over(&kind, range, &wrap_open, wrap_close);
+    }
+
+    /// Toggle a unit span kind over a non-empty selection: off when
+    /// every visible character of it already wears the kind, on
+    /// otherwise.
+    ///
+    /// The selection is first grown over invisible markup hugging its
+    /// edges, then made *balanced* — every span it cuts is closed at
+    /// the cut and reopened across it, so the selection holds whole
+    /// spans only and new braces can never cross old ones. Off then
+    /// strips every span of the kind inside it (an enclosing one is cut
+    /// on both sides first); on strips them too and wraps the whole
+    /// selection in one span, so `{.em x} and {.em z}` merges into
+    /// `{.em x and z}` rather than nesting.
+    fn toggle_span_over(
+        &mut self,
+        kind: &FormatKind,
+        range: Range<usize>,
+        wrap_open: &str,
+        wrap_close: &str,
+    ) {
+        let spans = spans_in(&self.source);
+        let (a, b) = grow_over_markup(&spans, range.start, range.end);
+        if a >= b {
             return;
         }
-        self.source.insert_str(range.end, wrap_close);
-        self.source.insert_str(range.start, &wrap_open);
-        self.anchor = range.start;
+        let same = |&(open, body, _): &(usize, usize, usize)| {
+            head_matches(kind, span_head_token(&self.source, open, body))
+        };
+        // Whether each visible byte of the selection sits in a span of
+        // the kind. Heads and closers are markup, not text.
+        let markup = |p: usize| {
+            spans
+                .iter()
+                .any(|&(open, body, close)| (open <= p && p < body) || p == close)
+        };
+        let mut visible = (a..b).filter(|&p| !markup(p)).peekable();
+        if visible.peek().is_none() {
+            return;
+        }
+        let off = visible.all(|p| spans.iter().any(|sp| same(sp) && sp.1 <= p && p < sp.2));
+        // Cut the spans that cross one edge only, and — turning the
+        // kind off — those of the kind enclosing the selection whole.
+        let must_cut = |sp: &(usize, usize, usize)| {
+            let crosses_a = crosses(*sp, a);
+            let crosses_b = crosses(*sp, b);
+            crosses_a != crosses_b || (off && crosses_a && crosses_b && same(sp))
+        };
+        let cut_b = cut_at(&self.source, &spans, b, &must_cut);
+        let cut_a = cut_at(&self.source, &spans, a, &must_cut);
+        self.source.insert_str(b, &cut_b.text);
+        self.source.insert_str(a, &cut_a.text);
+        let start = a + cut_a.closers;
+        let mut end = b + cut_a.text.len() + cut_b.closers;
+        // Strip the kind's spans the balanced selection holds whole.
+        while let Some((open, body, close)) = spans_in(&self.source)
+            .into_iter()
+            .filter(|&(open, body, close)| {
+                open >= start
+                    && close < end
+                    && head_matches(kind, span_head_token(&self.source, open, body))
+            })
+            .max_by_key(|&(open, ..)| open)
+        {
+            self.source.replace_range(close..close + 1, "");
+            self.source.replace_range(open..body, "");
+            end -= body - open + 1;
+        }
+        if off {
+            self.anchor = start;
+            self.focus = end;
+            return;
+        }
+        self.source.insert_str(end, wrap_close);
+        self.source.insert_str(start, wrap_open);
+        self.anchor = start;
         // Land the caret on the closer, not past it: just past the
         // closer is the span's outside (toggling there re-enters), so
         // the state reported for the span just applied would read off.
-        self.focus = range.end + n + c - 1;
+        self.focus = end + wrap_open.len() + wrap_close.len() - 1;
     }
 
     /// The innermost span of `kind`'s family enclosing `caret`
@@ -1092,14 +1328,12 @@ impl LabelSession {
             out.push(match &kind {
                 FormatKind::Heading(level) => {
                     let stripped = strip_heading(line);
-                    if line.len() != stripped.len()
-                        && line.trim_start_matches('#').trim_start_matches(' ').len()
-                            == stripped.len()
-                        && line.starts_with(&"#".repeat(*level as usize))
-                    {
+                    if heading_level(line) == Some(*level) {
                         // Same level again — toggle off.
                         stripped.to_string()
                     } else {
+                        // A plain line gains the heading; a heading of
+                        // another level changes to this one.
                         format!("{} {stripped}", "#".repeat(*level as usize))
                     }
                 }
@@ -1191,8 +1425,8 @@ impl LabelSession {
         if range.is_empty() {
             return Vec::new();
         }
-        let a = run.edit_pos_at_source(range.start);
-        let b = run.edit_pos_at_source(range.end);
+        let a = pos_at_source(run, range.start);
+        let b = pos_at_source(run, range.end);
         run.edit_selection_rects(a, b)
             .unwrap_or_default()
             .into_iter()
@@ -1210,7 +1444,13 @@ impl LabelSession {
     /// Caret rectangle in device px, for painting. `width_px` device.
     pub fn cursor_rect_device(&self, width_px: f32) -> Option<Rect> {
         let run = self.run.as_ref()?;
-        let rect = run.edit_cursor_rect_at_source(self.focus, width_px)?;
+        let at = snap_to_char(run.edit_source(), self.focus);
+        let pos = pos_at_source(run, at);
+        let rect = if pos == run.edit_pos_at_source(at) {
+            run.edit_cursor_rect_at_source(at, width_px)?
+        } else {
+            run.edit_cursor_rect(pos, width_px)?
+        };
         Some(rect_to_device(self.to_device, rect))
     }
 
@@ -1230,7 +1470,7 @@ impl LabelSession {
         // boundaries where glyph positions coincide. Theme-driven
         // styling (a heading's weight) doesn't light the toggles —
         // they reflect the markup the toggles control.
-        let caret = self.focus;
+        let caret = snap_to_char(&self.source, self.focus);
         let inside = |kind: &FormatKind| self.enclosing_span(kind, caret).is_some();
         let mut style = InlineStyleFlags {
             bold: inside(&FormatKind::Bold),
@@ -1308,13 +1548,7 @@ impl LabelSession {
             .find('\n')
             .map_or(self.source.len(), |i| caret + i);
         let line = &self.source[line_start..line_end];
-        let heading = {
-            let hashes = line.bytes().take_while(|&b| b == b'#').count();
-            (1..=6)
-                .contains(&hashes)
-                .then(|| line[hashes..].starts_with(' '))
-                .and_then(|yes| yes.then_some(hashes as u8))
-        };
+        let heading = heading_level(line);
         let bullet_list = line.starts_with("- ");
         let ordered_list = !bullet_list && strip_list_marker(line).len() != line.len();
         // Inside a fence when an odd number of fences precede this
@@ -1351,6 +1585,107 @@ impl LabelSession {
             classes: divs,
         }
     }
+}
+
+/// Keep `comp`'s label-editing mode in step with `session`: on while a
+/// session is open, so the edited label is shaped for in-place editing
+/// — a trailing blank line keeps the empty paragraph the caret lands
+/// on — and off once none is, so labels measure as displayed again.
+/// Idempotent and cheap: the composition is only touched, and its
+/// layout only re-solved, when the mode changes. Call it before each
+/// draw of the composition a session edits.
+pub fn sync_label_editing(
+    session: Option<&LabelSession>,
+    comp: &mut hephaestus::plot::PlotComposition,
+) {
+    comp.set_label_editing(session.is_some());
+}
+
+/// `offset` clamped into `s` and moved back to the start of the
+/// character it falls in.
+fn snap_to_char(s: &str, offset: usize) -> usize {
+    let mut i = offset.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+/// The layout position of source offset `off` in `run`. The facade
+/// resolves an offset at a paragraph's end to the start of the next
+/// one, which puts the caret — and every move from it — a block too
+/// far; the end of the paragraph the offset closes wins instead.
+fn pos_at_source(run: &RichTextRun, off: usize) -> RichTextPos {
+    let off = snap_to_char(run.edit_source(), off);
+    let pos = run.edit_pos_at_source(off);
+    if pos.offset == 0 && pos.block > 0 {
+        let block = pos.block - 1;
+        let end = RichTextPos {
+            block,
+            offset: run.edit_block_text(block).len(),
+        };
+        if run.edit_source_range(end, end).start == off {
+            return end;
+        }
+    }
+    pos
+}
+
+/// Where `kind` moves a caret at `caret` when only the source is known
+/// — a char at a time, a word by whitespace, a line by newlines. Up and
+/// Down need the drawn lines and give `None`.
+fn source_move(source: &str, caret: usize, kind: MoveKind) -> Option<usize> {
+    let caret = snap_to_char(source, caret);
+    let line_start = source[..caret].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = source[caret..]
+        .find('\n')
+        .map_or(source.len(), |i| caret + i);
+    Some(match kind {
+        MoveKind::Left => source[..caret]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i),
+        MoveKind::Right => source[caret..]
+            .chars()
+            .next()
+            .map_or(caret, |c| caret + c.len_utf8()),
+        MoveKind::WordLeft => {
+            let head = source[..caret].trim_end();
+            head.rfind(char::is_whitespace).map_or(0, |i| {
+                i + head[i..].chars().next().map_or(1, char::len_utf8)
+            })
+        }
+        MoveKind::WordRight => {
+            let rest = &source[caret..];
+            let skip = rest.len() - rest.trim_start().len();
+            let word = &rest[skip..];
+            caret + skip + word.find(char::is_whitespace).unwrap_or(word.len())
+        }
+        MoveKind::LineStart => line_start,
+        MoveKind::LineEnd => line_end,
+        MoveKind::DocumentStart => 0,
+        MoveKind::DocumentEnd => source.len(),
+        MoveKind::Up | MoveKind::Down => return None,
+    })
+}
+
+/// Whether a link or image destination fits its tag: no line break,
+/// and parentheses that balance, so the tag's closing `)` stays the
+/// one the session wrote.
+fn valid_dest(dest: &str) -> bool {
+    let mut depth = 0usize;
+    for c in dest.chars() {
+        match c {
+            '\n' | '\r' => return false,
+            '(' => depth += 1,
+            ')' => match depth.checked_sub(1) {
+                Some(d) => depth = d,
+                None => return false,
+            },
+            _ => {}
+        }
+    }
+    depth == 0
 }
 
 fn rect_to_device(to_device: Affine, r: Rect) -> Rect {
@@ -1507,6 +1842,26 @@ fn span_body_start(source: &str, open_idx: usize) -> Option<usize> {
     Some(i)
 }
 
+/// The head token a colour spelling wears: a hex code or palette
+/// reference is its own head, while a colour name heads a class span,
+/// where the cascade's keyword fallback resolves it.
+fn color_head_token(spelling: &str) -> String {
+    if spelling.starts_with('#') || spelling.starts_with('@') {
+        spelling.to_string()
+    } else {
+        format!(".{spelling}")
+    }
+}
+
+/// Whether `name` is a class name a `{.name …}` span head or a
+/// `:::name` fence can carry — the parser's class-name rule.
+fn is_class_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
 /// The trimmed selector token of a span head — `#f00`, `.17`, `.sup`.
 fn span_head_token(source: &str, open: usize, body: usize) -> &str {
     source[open + 1..body].trim()
@@ -1587,6 +1942,77 @@ fn spans_in(source: &str) -> Vec<(usize, usize, usize)> {
         }
     }
     out
+}
+
+/// Whether a cut between bytes at `x` falls inside span `sp` — in its
+/// head or body, or just before its closer.
+fn crosses((open, _, close): (usize, usize, usize), x: usize) -> bool {
+    open < x && x <= close
+}
+
+/// Grow a selection `a..b` outward over invisible markup at its edges —
+/// a head just inside the start or a closer just inside the end — and
+/// inward past markup that would leave a span empty on one side of a
+/// cut: a start sitting before a closer, an end sitting after a head.
+/// Repeats until stable, so nested hugging spans are all caught.
+fn grow_over_markup(spans: &[(usize, usize, usize)], mut a: usize, mut b: usize) -> (usize, usize) {
+    loop {
+        let (a0, b0) = (a, b);
+        for &(open, body, close) in spans {
+            if open < a && a <= body {
+                a = open;
+            } else if a == close && close < b {
+                a = close + 1;
+            }
+            if b == close {
+                b = close + 1;
+            } else if open < b && b <= body && a <= open {
+                b = open;
+            }
+        }
+        if (a, b) == (a0, b0) {
+            return (a, b);
+        }
+    }
+}
+
+/// The markup that splits spans at one cut point.
+struct Cut {
+    /// The closers and reopened heads, inserted at the cut.
+    text: String,
+    /// How many closers lead the text.
+    closers: usize,
+}
+
+/// The [`Cut`] at `x` for `source`'s `spans`: a closer for each span it
+/// splits, innermost first, then their heads again, outermost first.
+/// Starting from the outermost span `must_cut` names, every span nested
+/// inside it that crosses `x` is cut too, so braces stay properly
+/// nested.
+fn cut_at(
+    source: &str,
+    spans: &[(usize, usize, usize)],
+    x: usize,
+    must_cut: &dyn Fn(&(usize, usize, usize)) -> bool,
+) -> Cut {
+    let mut chain: Vec<(usize, usize, usize)> =
+        spans.iter().copied().filter(|&sp| crosses(sp, x)).collect();
+    chain.sort_by_key(|&(open, ..)| open);
+    let Some(first) = chain.iter().position(must_cut) else {
+        return Cut {
+            text: String::new(),
+            closers: 0,
+        };
+    };
+    let cut = &chain[first..];
+    let mut text = "}".repeat(cut.len());
+    for &(open, body, _) in cut {
+        text.push_str(&source[open..body]);
+    }
+    Cut {
+        text,
+        closers: cut.len(),
+    }
 }
 
 /// When the char before `caret` is the `}` closing a colour/size span
@@ -1851,6 +2277,18 @@ fn continuation_prefix(before: &str) -> String {
         }
     }
     prefix
+}
+
+/// The level of a line's ATX heading marker (`### ` is 3), if it has
+/// one.
+fn heading_level(line: &str) -> Option<u8> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    ((1..=6).contains(&hashes) && line[hashes..].starts_with(' ')).then_some(hashes as u8)
+}
+
+/// Whether `text` holds no more than one character.
+fn at_most_one_char(text: &str) -> bool {
+    text.chars().nth(1).is_none()
 }
 
 /// Strip a leading heading marker (`### `), if any.
@@ -2886,5 +3324,380 @@ mod tests {
         let state = s.state();
         assert!(state.style.color);
         assert_eq!(state.color_value.as_deref(), Some("#f00"));
+    }
+
+    // ── Offsets across source and layout ──────────────────────────────
+
+    /// A run shaped from `src` the way an editing session's label is,
+    /// at natural width.
+    fn editable_run(src: &str) -> Rc<RichTextRun> {
+        use hephaestus::color::Color;
+        use hephaestus::text::rich::{RichTextStyleSheet, RichTextWidth};
+        let palette = hephaestus::Palette::new(
+            Color::from_rgba8(255, 255, 255, 255),
+            Color::from_rgba8(0, 0, 0, 255),
+            Color::from_rgba8(51, 105, 232, 255),
+        );
+        Rc::new(RichTextRun::new_editable(
+            src,
+            &hephaestus::text::TextStyle::new(14.0),
+            Color::from_rgba8(0, 0, 0, 255),
+            None,
+            &RichTextStyleSheet::new(),
+            &palette,
+            None,
+            96.0,
+            RichTextWidth::Natural,
+            hephaestus::ImageRegistry::shared_empty(),
+        ))
+    }
+
+    /// A session over `src` bound to a run shaped from it.
+    fn laid_out(src: &str) -> LabelSession {
+        let mut s = session(src);
+        s.refresh(editable_run(src), Affine::IDENTITY, 1.0);
+        s
+    }
+
+    fn mv(s: &mut LabelSession, dir: MoveKind) {
+        s.apply(LabelOp::Move { dir, extend: false });
+    }
+
+    fn assert_on_boundaries(s: &LabelSession) {
+        assert!(s.source().is_char_boundary(s.anchor), "anchor {}", s.anchor);
+        assert!(s.source().is_char_boundary(s.focus), "focus {}", s.focus);
+    }
+
+    #[test]
+    fn arrow_keys_through_multibyte_source_stay_on_char_boundaries() {
+        for src in ["`日本`", "\\*é", "{.em 日本}語", "a 日本 b"] {
+            let mut s = laid_out(src);
+            s.collapse_to(src.len());
+            for _ in 0..src.chars().count() + 2 {
+                mv(&mut s, MoveKind::Left);
+                assert_on_boundaries(&s);
+                let _ = s.state();
+            }
+            let start = s.source_offset_at(
+                &s.run().expect("run").clone(),
+                RichTextPos {
+                    block: 0,
+                    offset: 0,
+                },
+            );
+            assert_eq!(s.focus, start, "{src}: Left reaches the text's start");
+            for dir in [MoveKind::Right, MoveKind::WordRight, MoveKind::LineEnd] {
+                mv(&mut s, dir);
+                assert_on_boundaries(&s);
+                let _ = s.state();
+            }
+        }
+    }
+
+    #[test]
+    fn a_mid_character_offset_snaps_before_any_op_slices_the_source() {
+        let mut s = laid_out("日本");
+        s.anchor = 1;
+        s.focus = 4;
+        let _ = s.state();
+        s.apply(LabelOp::InsertText {
+            text: "x".to_string(),
+        });
+        // The selection snapped to 0..3 — "日" — before the overtype.
+        assert_eq!(s.source(), "x本");
+        assert_on_boundaries(&s);
+    }
+
+    #[test]
+    fn moving_before_the_frame_redraws_steps_through_the_source() {
+        // The run is the last frame's: it has not seen the "日" just
+        // typed, and its positions describe the old source.
+        let mut s = laid_out("ab");
+        s.collapse_to(2);
+        s.apply(LabelOp::InsertText {
+            text: "日".to_string(),
+        });
+        assert_eq!(s.focus, 5);
+        mv(&mut s, MoveKind::Left);
+        assert_eq!(s.focus, 2, "one char back, not into the middle of 日");
+        mv(&mut s, MoveKind::Right);
+        assert_eq!(s.focus, 5);
+        mv(&mut s, MoveKind::LineStart);
+        assert_eq!(s.focus, 0);
+        // Up and Down need drawn lines; until the frame lands they wait.
+        mv(&mut s, MoveKind::Down);
+        assert_eq!(s.focus, 0);
+    }
+
+    #[test]
+    fn clicks_across_a_cjk_line_land_on_char_boundaries() {
+        let src = "日本語の{.strong テキスト}";
+        let mut s = laid_out(src);
+        let width = s.run().expect("run").natural_width();
+        let mut x = -2.0;
+        while x < width + 4.0 {
+            for mode in [SelectMode::Char, SelectMode::Word, SelectMode::Line] {
+                s.apply(LabelOp::Select {
+                    x,
+                    y: 6.0,
+                    mode,
+                    extend: false,
+                });
+                assert_on_boundaries(&s);
+                let _ = s.state();
+                let _ = s.selection_rects_device();
+            }
+            x += 0.7;
+        }
+        // A click mapped through a stale run snaps into the new source.
+        s.source = "日".to_string();
+        s.apply(LabelOp::Select {
+            x: width,
+            y: 6.0,
+            mode: SelectMode::Char,
+            extend: false,
+        });
+        assert_on_boundaries(&s);
+    }
+
+    #[test]
+    fn up_and_down_keep_their_column_across_a_short_line() {
+        let long = "日本語のテキストです";
+        let src = format!("{long}\n\nab\n\n{long}");
+        let mut s = laid_out(&src);
+        s.collapse_to(long.len());
+        mv(&mut s, MoveKind::Down);
+        let short = s.focus;
+        assert!(short <= long.len() + 4, "on the short line: {short}");
+        mv(&mut s, MoveKind::Down);
+        let third = src.len() - long.len();
+        assert!(
+            s.focus >= third + "日本語のテキス".len(),
+            "back at the long column, not the short one's: {} vs line start {third}",
+            s.focus
+        );
+        // Any other op ends the run of vertical moves.
+        mv(&mut s, MoveKind::Left);
+        assert_eq!(s.goal_x, None);
+    }
+
+    // ── Span structure ─────────────────────────────────────────────────
+
+    fn toggle(src: &str, sel: Range<usize>, kind: FormatKind) -> LabelSession {
+        let mut s = session(src);
+        s.anchor = sel.start;
+        s.focus = sel.end;
+        s.apply(LabelOp::Format { format: kind });
+        s
+    }
+
+    #[test]
+    fn italic_across_two_spans_merges_instead_of_corrupting() {
+        let src = "{.em x} and {.em z}";
+        // The visible "x and z": from x to just before the last closer.
+        let mut s = toggle(src, 5..18, FormatKind::Italic);
+        assert_eq!(s.source(), "{.em x and z}");
+        // Again, the whole selection is italic: it turns off.
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "x and z");
+        assert_eq!(s.selection_range(), 0..7);
+    }
+
+    #[test]
+    fn italic_off_across_adjacent_spans_strips_both() {
+        let s = toggle("{.em x}{.em z}", 5..13, FormatKind::Italic);
+        assert_eq!(s.source(), "xz");
+        assert_eq!(s.selection_range(), 0..2);
+    }
+
+    #[test]
+    fn italic_off_inside_a_span_splits_it() {
+        let s = toggle("{.em abc}", 6..7, FormatKind::Italic);
+        assert_eq!(s.source(), "{.em a}b{.em c}");
+        assert_eq!(&s.source()[s.selection_range()], "b");
+        let s = toggle("{.em abc}", 6..8, FormatKind::Italic);
+        assert_eq!(s.source(), "{.em a}bc");
+    }
+
+    #[test]
+    fn a_selection_cutting_another_span_wraps_without_crossing_braces() {
+        // "bc" straddles the strong span's end.
+        let s = toggle("{.strong ab}c", 10..13, FormatKind::Italic);
+        assert_eq!(s.source(), "{.strong a}{.em {.strong b}c}");
+        // Off inside a nested span cuts the inner span too.
+        let s = toggle("{.em {.strong abc}}", 15..16, FormatKind::Italic);
+        assert_eq!(s.source(), "{.em {.strong a}}{.strong b}{.em {.strong c}}");
+    }
+
+    #[test]
+    fn backspace_past_an_emptied_span_deletes_the_char_before_it() {
+        let mut s = session("a{.strong }b");
+        s.collapse_to(11);
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "b");
+        assert_eq!(s.selection_range(), 0..0);
+    }
+
+    #[test]
+    fn delete_forward_before_an_emptied_span_deletes_the_char_after_it() {
+        let mut s = session("a{.strong }b");
+        s.collapse_to(1);
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "a");
+        assert_eq!(s.selection_range(), 1..1);
+    }
+
+    #[test]
+    fn toggling_off_in_an_emptied_span_removes_it() {
+        let mut s = session("{.em a}b");
+        s.collapse_to(6);
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "{.em }b");
+        s.apply(LabelOp::Format {
+            format: FormatKind::Italic,
+        });
+        assert_eq!(s.source(), "b");
+        assert_eq!(s.selection_range(), 0..0);
+        // Nothing invisible is left for the next stroke to break.
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "");
+    }
+
+    // ── Frontend values ───────────────────────────────────────────────
+
+    fn format_op(format: serde_json::Value) -> Result<LabelOp, String> {
+        serde_json::from_value(serde_json::json!({ "kind": "format", "format": format }))
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn out_of_range_values_fail_at_the_boundary_with_a_message() {
+        for (bad, says) in [
+            (serde_json::json!({ "size": 0.0 }), "text size"),
+            (serde_json::json!({ "size": -3.0 }), "text size"),
+            (serde_json::json!({ "size": 5000.0 }), "text size"),
+            (serde_json::json!({ "heading": 0 }), "heading level"),
+            (serde_json::json!({ "heading": 7 }), "heading level"),
+            (serde_json::json!({ "color": "" }), "not a colour"),
+            (serde_json::json!({ "color": "#ggg" }), "not a colour"),
+            (
+                serde_json::json!({ "class": "two words" }),
+                "not a class name",
+            ),
+            (serde_json::json!({ "class": "17" }), "text size"),
+            (serde_json::json!({ "block_class": "" }), "not a class name"),
+        ] {
+            let Err(err) = format_op(bad.clone()) else {
+                panic!("{bad} was accepted");
+            };
+            assert!(err.contains(says), "{bad}: {err}");
+        }
+        for good in [
+            serde_json::json!({ "size": 17.5 }),
+            serde_json::json!({ "heading": 6 }),
+            serde_json::json!({ "color": "#c0392b" }),
+            serde_json::json!({ "color": "red" }),
+            serde_json::json!({ "color": "@accent" }),
+            serde_json::json!({ "class": "intro" }),
+            serde_json::json!("bold"),
+        ] {
+            if let Err(e) = format_op(good.clone()) {
+                panic!("{good}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_invalid_value_applied_directly_changes_nothing() {
+        for kind in [
+            FormatKind::Size(0.0),
+            FormatKind::Size(f32::NAN),
+            FormatKind::Heading(0),
+            FormatKind::Heading(9),
+        ] {
+            let s = toggle("title", 0..5, kind.clone());
+            assert_eq!(s.source(), "title", "{kind:?}");
+        }
+        let mut s = session("see ");
+        s.collapse_to(4);
+        s.apply(LabelOp::InsertLink {
+            dest: "a)b".to_string(),
+        });
+        assert_eq!(s.source(), "see ");
+    }
+
+    #[test]
+    fn a_heading_changes_level_rather_than_toggling_off() {
+        let s = toggle("### title", 0..9, FormatKind::Heading(2));
+        assert_eq!(s.source(), "## title");
+        let s = toggle("## title", 0..8, FormatKind::Heading(3));
+        assert_eq!(s.source(), "### title");
+        let s = toggle("### title", 0..9, FormatKind::Heading(3));
+        assert_eq!(s.source(), "title");
+    }
+
+    #[test]
+    fn a_one_character_multibyte_link_collapses_whole() {
+        let mut s = session("[é](u)");
+        s.collapse_to(s.source().len());
+        s.apply(LabelOp::DeleteBackward);
+        assert_eq!(s.source(), "");
+        let mut s = session("[日](u)");
+        s.collapse_to(0);
+        s.apply(LabelOp::DeleteForward);
+        assert_eq!(s.source(), "");
+    }
+
+    // ── Editing mode ───────────────────────────────────────────────────
+
+    #[test]
+    fn an_open_session_reserves_the_line_a_trailing_blank_opens() {
+        use hephaestus::composition::{beside, Patch};
+        use hephaestus::geometry::Size;
+        use hephaestus::pick::PickIndexScene;
+        use hephaestus::scene::recording::RecordingScene;
+
+        let src = "Title\n\n";
+        let mut theme = hephaestus::plot::theme::Theme::default();
+        theme.text.markdown = Some(true);
+        let mut comp =
+            hephaestus::plot::PlotComposition::new(&beside(Patch::new("a"), Patch::new("b")))
+                .theme(theme);
+        comp.set_title(src);
+
+        // Draw a frame and bind the session to the title's run.
+        let frame = |comp: &mut hephaestus::plot::PlotComposition, s: &mut LabelSession| {
+            let mut scene = PickIndexScene::new(RecordingScene::new(), true);
+            comp.render(&mut scene, Size::new(600.0, 400.0), 96.0);
+            let (_, run, to_device) = scene
+                .rich_labels()
+                .find(|(_, run, _)| run.edit_source() == src)
+                .expect("the title's run is retained");
+            s.refresh(run.clone(), to_device, 1.0);
+        };
+        let caret_drop = |s: &mut LabelSession| {
+            s.collapse_to(0);
+            let top = s.cursor_rect_device(1.0).expect("caret").y0;
+            s.collapse_to(src.len());
+            s.cursor_rect_device(1.0).expect("caret").y0 - top
+        };
+
+        let mut s = session(src);
+        sync_label_editing(Some(&s), &mut comp);
+        assert!(comp.label_editing());
+        frame(&mut comp, &mut s);
+        assert_eq!(s.run().expect("run").edit_block_count(), 2);
+        assert!(
+            caret_drop(&mut s) > 5.0,
+            "the caret sits on the opened line"
+        );
+
+        // With no session the label measures as displayed again.
+        sync_label_editing(None, &mut comp);
+        assert!(!comp.label_editing());
+        frame(&mut comp, &mut s);
+        assert_eq!(s.run().expect("run").edit_block_count(), 1);
     }
 }

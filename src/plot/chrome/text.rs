@@ -20,7 +20,9 @@ use crate::scene::SceneBuilder;
 /// Build a chrome text cell whose measure includes both the shaped
 /// run **and** the element's margin. The slot the layout solver
 /// reserves is therefore sized to text + margin; the draw helper
-/// then insets back to position the text inside.
+/// then insets back to position the text inside. `editable` shapes a
+/// markdown slot the way an in-place editor needs it (see
+/// [`label_rich_run`]), so the reservation matches the editing draw.
 pub(crate) fn text_cell_for_element(
     s: &str,
     el: &crate::plot::theme::TextElement,
@@ -28,6 +30,7 @@ pub(crate) fn text_cell_for_element(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    editable: bool,
 ) -> Cell {
     use crate::plot::theme::text_concrete_defaults;
     let style = text_style_from(
@@ -55,7 +58,7 @@ pub(crate) fn text_cell_for_element(
                     .clone()
                     .or_else(|| text_concrete_defaults().color.clone())
                     .expect("color default");
-                let rich = crate::text::rich::RichTextRun::new_with_images(
+                let rich = label_rich_run(
                     s,
                     &style,
                     color.resolve(&theme.palette),
@@ -63,6 +66,7 @@ pub(crate) fn text_cell_for_element(
                     &theme.palette,
                     dpi,
                     images,
+                    editable,
                 );
                 (rich.natural_width(), rich.natural_height())
             } else {
@@ -73,7 +77,7 @@ pub(crate) fn text_cell_for_element(
                 rot_h: w * sin + h * cos,
             })
         }
-        _ => measure_for_element(s, el, &style, dpi, theme, images),
+        _ => measure_for_element(s, el, &style, dpi, theme, images, editable),
     };
     let margin = el
         .margin
@@ -116,8 +120,9 @@ impl crate::layout::Measure for RotatedBlockMeasure {
 
 /// Shape `s` the same way the draw pass will, so a slot measures at
 /// the size it renders at. A markdown slot measures through
-/// [`crate::text::rich::RichTextRun`]; anything else through
-/// [`crate::text::TextRun`].
+/// [`crate::text::rich::RichTextRun`] — shaped for editing when
+/// `editable` is set, see [`label_rich_run`] — and anything else
+/// through [`crate::text::TextRun`].
 pub(crate) fn measure_for_element(
     s: &str,
     el: &crate::plot::theme::TextElement,
@@ -125,6 +130,7 @@ pub(crate) fn measure_for_element(
     dpi: f64,
     theme: &crate::plot::theme::Theme,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    editable: bool,
 ) -> Box<dyn crate::layout::Measure> {
     use crate::plot::theme::text_concrete_defaults;
     if matches!(el.markdown, Some(true)) {
@@ -133,7 +139,7 @@ pub(crate) fn measure_for_element(
             .clone()
             .or_else(|| text_concrete_defaults().color.clone())
             .expect("color default");
-        return Box::new(crate::text::rich::RichTextRun::new_with_images(
+        return Box::new(label_rich_run(
             s,
             style,
             color.resolve(&theme.palette),
@@ -141,9 +147,46 @@ pub(crate) fn measure_for_element(
             &theme.palette,
             dpi,
             images,
+            editable,
         ));
     }
     Box::new(crate::text::TextRun::new(s, style, dpi))
+}
+
+/// Shape a wrapping chrome label's markdown at natural width. With
+/// `editable` set the run is built for in-place editing
+/// ([`crate::text::rich::RichTextRun::new_editable`]): trailing blank
+/// lines keep their empty paragraphs, so a line the typist just opened
+/// is reserved and holds the caret. Off, it is the ordinary display
+/// run, which is what every label pays for outside an editing session.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn label_rich_run(
+    text: &str,
+    style: &crate::text::TextStyle,
+    fill: crate::color::Color,
+    sheet: &crate::text::rich::RichTextStyleSheet,
+    palette: &crate::plot::theme::Palette,
+    dpi: f64,
+    images: &crate::image_registry::ImageRegistry,
+    editable: bool,
+) -> crate::text::rich::RichTextRun {
+    use crate::text::rich::{RichTextRun, RichTextWidth};
+    if editable {
+        RichTextRun::new_editable(
+            text,
+            style,
+            fill,
+            None,
+            sheet,
+            palette,
+            None,
+            dpi,
+            RichTextWidth::Natural,
+            images,
+        )
+    } else {
+        RichTextRun::new_with_images(text, style, fill, sheet, palette, dpi, images)
+    }
 }
 
 /// Convert a theme [`TextElement`](crate::plot::theme::TextElement)
@@ -455,6 +498,11 @@ pub(crate) enum ChromeRun {
 /// entry is broken at `w` with `align` in the build closure, so a
 /// cached run is only ever broken at its keyed width — callers must
 /// not `set_max_width` the returned run to any other width.
+///
+/// `editable` shapes the run for an in-place editor
+/// ([`crate::text::rich::RichTextRun::new_editable`]) and bypasses the
+/// cache, whose key has no room for the distinction: an editing run
+/// must neither be served a display run nor be served to a display.
 pub(crate) fn chrome_rich_run(
     text: &str,
     style: &crate::text::TextStyle,
@@ -462,8 +510,12 @@ pub(crate) fn chrome_rich_run(
     dpi: f64,
     width: crate::text::rich::RichTextWidth,
     align: agalma::style::HAlign,
+    editable: bool,
 ) -> std::rc::Rc<crate::text::rich::RichTextRun> {
-    use crate::text::rich::{RichKey, RichTextRun, RichTextWidth};
+    use crate::text::rich::RichKey;
+    if editable {
+        return std::rc::Rc::new(shape_chrome_rich(text, style, rc, dpi, width, align, true));
+    }
     let key = RichKey::new(
         text,
         style,
@@ -479,24 +531,44 @@ pub(crate) fn chrome_rich_run(
     );
     CHROME_RICH_CACHE.with(|cache| {
         cache.get_or_shape(key, || {
-            let run = RichTextRun::new_with_backdrop(
-                text,
-                style,
-                rc.fill,
-                rc.base_color.clone(),
-                &rc.sheet,
-                &rc.palette,
-                rc.backdrop,
-                dpi,
-                RichTextWidth::Natural,
-                &rc.images,
-            );
-            if let RichTextWidth::Fixed(w) = width {
-                run.set_max_width(w, align);
-            }
-            run
+            shape_chrome_rich(text, style, rc, dpi, width, align, false)
         })
     })
+}
+
+/// Shape `text` through `rc` and break it at `width` — the uncached
+/// body of [`chrome_rich_run`].
+fn shape_chrome_rich(
+    text: &str,
+    style: &crate::text::TextStyle,
+    rc: &RichChrome,
+    dpi: f64,
+    width: crate::text::rich::RichTextWidth,
+    align: agalma::style::HAlign,
+    editable: bool,
+) -> crate::text::rich::RichTextRun {
+    use crate::text::rich::{RichTextRun, RichTextWidth};
+    let build = if editable {
+        RichTextRun::new_editable
+    } else {
+        RichTextRun::new_with_backdrop
+    };
+    let run = build(
+        text,
+        style,
+        rc.fill,
+        rc.base_color.clone(),
+        &rc.sheet,
+        &rc.palette,
+        rc.backdrop,
+        dpi,
+        RichTextWidth::Natural,
+        &rc.images,
+    );
+    if let RichTextWidth::Fixed(w) = width {
+        run.set_max_width(w, align);
+    }
+    run
 }
 
 impl ChromeRun {
@@ -740,6 +812,8 @@ pub(crate) fn inset_title_rect(rect: Rect, side: AxisSide, gap_px: f64) -> Rect 
 /// (one font line height) rather than the natural string width.
 /// Either way the slot thickens by the theme's title gap on its near
 /// edge, keeping the title clear of the chrome toward the panel.
+/// `editable` measures a markdown title as [`label_rich_run`] shapes
+/// it for an in-place editor.
 pub(crate) fn axis_title_cell(
     title: &str,
     side: AxisSide,
@@ -747,6 +821,7 @@ pub(crate) fn axis_title_cell(
     dpi: f64,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
     placeholder: bool,
+    editable: bool,
 ) -> Cell {
     let (ch, side_idx) = crate::plot::chrome::axis::axis_side_to_channel_side(side);
     let resolved = theme.resolved_axis(ch, side_idx);
@@ -764,7 +839,7 @@ pub(crate) fn axis_title_cell(
         root_pt,
         crate::plot::theme::LengthAnchors::from_theme(theme),
     );
-    let run = measure_for_element(title, &el, &style, dpi, theme, images);
+    let run = measure_for_element(title, &el, &style, dpi, theme, images, editable);
     let gap_px = crate::plot::chrome::linear_axis::pt_to_px(
         resolved.title_gap.resolve(
             crate::plot::chrome::linear_axis::TITLE_GAP_PT,
@@ -899,6 +974,30 @@ pub(crate) fn draw_text_element_in_rect(
     // slot is not markdown.
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
 ) {
+    draw_label_element_in_rect(
+        scene, text, el, rect, palette, parent_pt, anchors, dpi, pick_id, sheet, images, false,
+    );
+}
+
+/// [`draw_text_element_in_rect`] for a slot an in-place editor can
+/// open: `editable` shapes the markdown path as [`label_rich_run`]
+/// does for an editing session, matching what
+/// [`text_cell_for_element`] reserved with the same flag.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_label_element_in_rect(
+    scene: &mut dyn SceneBuilder,
+    text: &str,
+    el: &crate::plot::theme::TextElement,
+    rect: Rect,
+    palette: &crate::plot::theme::Palette,
+    parent_pt: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+    dpi: f64,
+    pick_id: crate::pick::PickId,
+    sheet: Option<&std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
+    images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    editable: bool,
+) {
     // A filter on the element wraps the whole draw — glyph fill,
     // outline pass, decorations — in one filter layer, clipped to the
     // slot inflated by the effect's reach.
@@ -912,6 +1011,7 @@ pub(crate) fn draw_text_element_in_rect(
         |scene| {
             draw_text_element_unfiltered(
                 scene, text, el, rect, palette, parent_pt, anchors, dpi, pick_id, sheet, images,
+                editable,
             );
         },
     );
@@ -933,11 +1033,12 @@ fn draw_text_element_unfiltered(
     pick_id: crate::pick::PickId,
     sheet: Option<&std::sync::Arc<crate::text::rich::RichTextStyleSheet>>,
     images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
+    editable: bool,
 ) {
     use crate::brush::Brush;
     use crate::geometry::{Affine, Vec2};
     use crate::plot::theme::{text_concrete_defaults, HAlign, Rotation, VAlign};
-    use crate::text::rich::{draw_rich_text, HAnchor, RichAnchor, RichTextRun, VAnchor};
+    use crate::text::rich::{draw_rich_text, HAnchor, RichAnchor, VAnchor};
     use crate::text::{draw_text, TextRun};
 
     let defaults = text_concrete_defaults();
@@ -1004,7 +1105,7 @@ fn draw_text_element_unfiltered(
             _ => None,
         };
         let sheet = outlined_sheet.as_ref().unwrap_or(sheet);
-        let rich = std::rc::Rc::new(RichTextRun::new_with_images(
+        let rich = std::rc::Rc::new(label_rich_run(
             text,
             &style,
             base_brush_col,
@@ -1012,6 +1113,7 @@ fn draw_text_element_unfiltered(
             palette,
             dpi,
             images,
+            editable,
         ));
         rich.set_max_width(along_px as f32, align_h);
         let block_w = rich.content_width();
@@ -1185,7 +1287,8 @@ pub(crate) fn draw_axis_title(
 /// draws with [`draw_rich_text`]. `text_stroke` on the axis title's
 /// `TextElement` is not applied here — set `text_stroke` on the
 /// sheet's `paragraph` class if a haloed markdown axis title is
-/// needed.
+/// needed. `editable` shapes the run for an in-place editor, as
+/// [`label_rich_run`] describes.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_axis_title_markdown(
     scene: &mut dyn SceneBuilder,
@@ -1199,10 +1302,11 @@ pub(crate) fn draw_axis_title_markdown(
     rect: Rect,
     side: AxisSide,
     angle: crate::plot::theme::Rotation,
+    editable: bool,
 ) {
     use crate::geometry::{Affine, Vec2};
     use crate::plot::theme::HAlign;
-    use crate::text::rich::{draw_rich_text, HAnchor, RichAnchor, RichTextRun, VAnchor};
+    use crate::text::rich::{draw_rich_text, HAnchor, RichAnchor, VAnchor};
     let cx = (rect.x0 + rect.x1) * 0.5;
     let cy = (rect.y0 + rect.y1) * 0.5;
     let pid = crate::pick::PickId::Skip;
@@ -1213,8 +1317,8 @@ pub(crate) fn draw_axis_title_markdown(
     };
     let resolved_deg = angle.resolve(baseline_deg);
     let theta = (resolved_deg as f64).to_radians();
-    let run = std::rc::Rc::new(RichTextRun::new_with_images(
-        text, style, fill, sheet, palette, dpi, images,
+    let run = std::rc::Rc::new(label_rich_run(
+        text, style, fill, sheet, palette, dpi, images, editable,
     ));
     let anchor = RichAnchor {
         h: HAnchor::Left,
@@ -1429,6 +1533,7 @@ mod tests {
             DPI,
             &crate::image_registry::no_images(),
             false,
+            false,
         );
         let mut flush_theme = Theme::default();
         flush_theme.plot.axis.all.title_gap = Some(crate::plot::theme::Length::Abs(0.0));
@@ -1438,6 +1543,7 @@ mod tests {
             &flush_theme,
             DPI,
             &crate::image_registry::no_images(),
+            false,
             false,
         );
 
@@ -1548,9 +1654,17 @@ mod tests {
 
         // Horizontal side: the gap adds to the title row's height.
         let height = |theme: &Theme| {
-            axis_title_cell("Mileage", AxisSide::Bottom, theme, DPI, &images, false)
-                .into_measure()
-                .height_at(200.0, DPI)
+            axis_title_cell(
+                "Mileage",
+                AxisSide::Bottom,
+                theme,
+                DPI,
+                &images,
+                false,
+                false,
+            )
+            .into_measure()
+            .height_at(200.0, DPI)
         };
         let gained = height(&wide) - height(&base);
         assert!(
@@ -1565,6 +1679,7 @@ mod tests {
             theme,
             DPI,
             &images,
+            false,
             false,
         )
         .into_measure()

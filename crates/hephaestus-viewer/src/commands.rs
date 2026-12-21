@@ -277,8 +277,10 @@ pub async fn drag_plot(
             reply,
         })
         .await?;
+    // The title carries a trailing " *" while the document has unsaved edits.
     let title = window.title().unwrap_or_else(|_| "plot".into());
-    let stem = title.strip_suffix(".hep").unwrap_or(&title);
+    let title = title.strip_suffix(" *").unwrap_or(&title);
+    let stem = title.strip_suffix(".hep").unwrap_or(title);
     let file = crate::drag::materialize(
         stem,
         &payloads,
@@ -527,11 +529,26 @@ pub async fn set_labels(
 /// document, so it takes no state and touches no render thread.
 #[tauri::command]
 pub async fn list_fonts() -> Vec<String> {
-    let mut collection = fontique::Collection::new(fontique::CollectionOptions::default());
-    let mut names: Vec<String> = collection.family_names().map(str::to_owned).collect();
-    names.sort_by_key(|name| name.to_lowercase());
-    names.dedup();
-    names
+    static FAMILIES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    if let Some(names) = FAMILIES.get() {
+        return names.clone();
+    }
+    // Enumerating the system collection is slow; do it off the async workers,
+    // once per process.
+    tokio::task::spawn_blocking(|| {
+        FAMILIES
+            .get_or_init(|| {
+                let mut collection =
+                    fontique::Collection::new(fontique::CollectionOptions::default());
+                let mut names: Vec<String> = collection.family_names().map(str::to_owned).collect();
+                names.sort_by_key(|name| name.to_lowercase());
+                names.dedup();
+                names
+            })
+            .clone()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// One variation axis of a family, for the sidebar's axes picker.
@@ -890,8 +907,11 @@ pub async fn import_theme(
 /// [`list_themes`]: the schema is a fact about the format, not about
 /// any document.
 #[tauri::command]
-pub fn theme_yaml_schema() -> String {
-    hephaestus::plot::theme::theme_schema_json()
+pub async fn theme_yaml_schema() -> String {
+    static SCHEMA: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SCHEMA
+        .get_or_init(hephaestus::plot::theme::theme_schema_json)
+        .clone()
 }
 
 /// Serialize this window's document's adjustments layer as theme-part

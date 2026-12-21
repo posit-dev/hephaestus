@@ -802,10 +802,11 @@ fn installing_a_base_replays_the_adjustments() {
     doc.apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
         .unwrap();
 
-    doc.install_base_theme(
+    doc.try_install_base_theme(
         Theme::dark(),
         hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
-    );
+    )
+    .unwrap();
 
     // The layer reads back against the new anchor, unchanged…
     let reread = doc.adjustments_yaml(None).unwrap();
@@ -821,10 +822,12 @@ fn installing_a_base_replays_the_adjustments() {
 #[test]
 fn adopting_a_theme_syncs_base_parts_and_provenance() {
     let mut source = fixture_doc(fixture_path());
-    source.install_base_theme(
-        Theme::dark(),
-        hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
-    );
+    source
+        .try_install_base_theme(
+            Theme::dark(),
+            hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
+        )
+        .unwrap();
     source
         .apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
         .unwrap();
@@ -851,10 +854,11 @@ fn adopting_a_theme_syncs_base_parts_and_provenance() {
 fn reverting_discards_every_edit_and_clears_the_star() {
     let mut doc = fixture_doc(fixture_path());
     let original = doc.base_theme().clone();
-    doc.install_base_theme(
+    doc.try_install_base_theme(
         Theme::dark(),
         hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
-    );
+    )
+    .unwrap();
     doc.apply_adjustments_yaml(None, "title: { size: 1.6 }\n")
         .unwrap();
     assert!(doc.dirty);
@@ -876,14 +880,15 @@ fn reverting_discards_every_edit_and_clears_the_star() {
 #[test]
 fn restoring_the_document_theme_replays_the_adjustments() {
     let mut doc = fixture_doc(fixture_path());
-    doc.install_base_theme(
+    doc.try_install_base_theme(
         Theme::dark(),
         hephaestus_viewer::channel::BaseOrigin::Builtin("dark"),
-    );
+    )
+    .unwrap();
     doc.apply_adjustments_yaml(None, "title: { size: 1.7 }\n")
         .unwrap();
 
-    assert!(doc.restore_doc_theme());
+    assert!(doc.try_restore_doc_theme().unwrap());
 
     // Edits made over the picker base are still there against the
     // restored document theme, and the provenance is gone again.

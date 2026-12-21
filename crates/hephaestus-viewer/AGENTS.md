@@ -31,12 +31,23 @@ Everything about this crate's shape follows from that:
 
 - **One dedicated OS thread** (`render::spawn`) owns every open document, the
   single `HybridRenderer`, and the watcher. Nothing else touches a composition.
-- **Tauri's managed state is two things**: `Render`, which is a
-  `Mutex<mpsc::Sender<Request>>` and nothing more, and `PendingOpens`, which is
-  a list of paths. `channel.rs` ends with `const _: () =
+- **Tauri's managed state is five things, none of them a document**:
+  `Render`, which is a `Mutex<mpsc::Sender<Request>>` and nothing more;
+  `WindowMap`, which window shows which tab; `PendingOpens`, paths that
+  arrived before `setup` (see below); `DirtyTabs`, the main thread's mirror of
+  which documents have unsaved edits, for the close-confirm; and `Quitting`,
+  whether a close is part of a quit. `channel.rs` ends with `const _: () =
   assert_send::<Request>();` — adding a request field that holds a composition
   or a scene fails there, at compile time, rather than at the line that sends
   it.
+- **A panic costs one document, not the thread.** Every window shares it, so
+  `Worker::dispatch` runs each request behind `catch_unwind`; a panic closes
+  the document the request was about (unwatched, its `DirtyTabs` entry and
+  window binding dropped), banners its window through `document-reload-failed`,
+  and drops the renderer so the next frame builds a fresh one. The panicked
+  `OpenDoc` is never touched again — it may be half-mutated, and it is
+  `!UnwindSafe` by construction, which is why `AssertUnwindSafe` is sound only
+  because of that. The caller of the panicking request sees `Dropped`.
 - **Every command is `async`.** A plain `#[tauri::command]` runs on the main
   thread and all of these wait on the render thread, so a synchronous one would
   park the event loop for the length of a frame — the very thread a resize
@@ -65,10 +76,16 @@ Consequences worth knowing before changing anything here:
   source of truth for something the window already is, and the two could
   disagree; `ui/verify.mjs` checks that none has crept back.
 - **A window is bound to its document before it exists**, so a booting window
-  *asks* what it is showing (`attach`) rather than being told. That removes the
-  race the previous shape needed a `PendingOpens` buffer for: there is no
-  longer a moment where a document has arrived and there is nobody to tell, so
-  `RunEvent::Opened` needs no buffering at all.
+  *asks* what it is showing (`attach`) rather than being told.
+  `WindowMap::reserve` takes the label and binds it in one locked step before
+  `build()` runs, and `WindowMap::claim_vacant` fills an empty window the same
+  way, so a webview fast enough to `attach` mid-build finds its document, and
+  two concurrent opens can neither double-bind one window nor give one
+  document two. So there is never a moment where a document has arrived and
+  no window to tell — which is why buffering for a *window* is unnecessary.
+  Buffering for the app itself is another matter: `RunEvent::Opened` can
+  arrive before managed state exists, and that is what `PendingOpens` is for
+  (see [below](#runeventopened-fires-before-setup)).
 - **The first window is created synchronously in `setup`, unconditionally.**
   Reading a document is not instant, and the event loop exits the moment it
   finds itself with no windows — so opening the first one from the async task
@@ -389,7 +406,39 @@ A removal is deliberately **not** worth reloading. A document whose file has
 gone is still a plot on screen that can be exported, so the viewer keeps
 showing it rather than reporting a failure nobody asked about — and a rename
 over the file, which is how an atomic save arrives, is reported as a
-modification of the destination rather than a removal.
+modification of the destination rather than a removal. `watch::changed_paths`
+drops removals and the source end of a rename; a rename FSEvents reports
+without saying which end (`RenameMode::Any`) still triggers a reload, and the
+read that then finds no file is treated as nothing to do — no retry, no
+banner. A file that comes back is a creation, and reloads.
+
+### What a reload may not undo
+
+Two rules sit between a change event and `OpenDoc::reload`, both in
+`render::reload_gate`:
+
+- **Bytes the document already holds are not a change.** A save writes into
+  the watched directory, so every save comes back ~250 ms later as an event
+  on its own file; `doc.bytes` is updated by the save to exactly what it
+  wrote, so the re-read compares equal and nothing happens. Without this,
+  every save reloaded the document it had just written — dropping the
+  picker provenance (`base_origin`, `pristine_base`) and anything edited in
+  the meantime.
+- **A dirty document is never reloaded over.** An external change to a file
+  with unsaved edits keeps the edited composition on screen, sets `stale`,
+  and banners the window through `document-reload-failed`, saying the edits
+  were kept. Saving overwrites the file and clears the banner; closing
+  without saving and reopening shows the new version.
+
+A reload — and Revert to Original, which is a reload of the held bytes —
+also ends any open in-render label session, silently, since its working text
+and its cancel-restore text both describe the document being replaced.
+
+The save itself goes through `doc::write_replacing`: a `create_new` sibling
+under a randomized hidden name (so a planted symlink or a stranger's file of
+that name is refused, not followed or truncated), the original file's
+permissions copied over, `sync_all` before the rename, and the temporary
+removed on any failure.
 
 ### Retryable versus fatal
 
@@ -647,23 +696,15 @@ so `dev.posit.hephaestus.plot` is *declared* rather than merely claimed. The
 extensions' `QLSupportedContentTypes` name the same string. Check the system
 agrees with `mdls -name kMDItemContentType some.hep`.
 
-**It conforms to `public.image`, not `public.data`**, which is what makes
-Finder group a `.hep` with pictures rather than with generic documents —
-`public.image` is itself `['public.data', 'public.content']`, so this is a
-superset of the obvious choice rather than a swap.
-
-Two things make that defensible rather than a lie. `public.svg-image` sets the
-precedent: a vector description of one picture conforms to `public.image` even
-though it is markup rather than samples, and a `.hep` is the same shape of
-thing. And the feared side effect does not happen — **no image app starts
-claiming the type.** Measured with `NSWorkspace.urlsForApplications(toOpen:)`,
-which offers only this app, because Preview enumerates 54 *specific* content
-types rather than declaring `public.image` wholesale, and Photos does the same.
-Quick Look still routes to our own extension, since it matches the exact UTI.
-
-The residual risk is a third-party app that *does* declare `public.image`
-broadly: it would offer to open a `.hep` and fail. That is mild and contained,
-and it is the whole cost of the grouping.
+**It conforms to `public.data`** (`tauri.conf.json`), so Finder files a
+`.hep` with generic documents. Conforming to `public.image` instead — itself
+`['public.data', 'public.content']`, so a superset rather than a swap — would
+group it with pictures, and has precedent in `public.svg-image`, a vector
+description of one picture that is markup rather than samples. The cost is
+any third-party app declaring `public.image` broadly: it would offer to open a
+`.hep` and fail. Preview and Photos enumerate specific content types rather
+than declaring `public.image` wholesale, so neither would; Quick Look routes
+by the exact UTI either way, so the extensions are unaffected by the choice.
 
 **Distribution is not done.** Only a Developer ID Application certificate can
 sign for it, notarization is a separate step
@@ -730,7 +771,7 @@ so a missing icon is a build failure rather than a bundling one.
   inheritance chains, fuzzy filter, and per-field editors; edits go back as
   whole-theme JSON over `set_theme` (the core crate's `serde` feature) and
   re-render live, and File ▸ Save writes them into the `.hep` with
-  `write_composition` (temp file + rename). Click-to-edit runs on a second
+  `write_composition` (`doc::write_replacing`, above). Click-to-edit runs on a second
   CPU-only `PickIndexScene<RecordingScene>` recorded during `Worker::draw` —
   not `with_picking` on the GPU scene, so the pick index is a per-document
   store rather than state in a shared renderer — and a hit becomes a theme
@@ -841,10 +882,12 @@ so a missing icon is a build failure rather than a bundling one.
   broadcasting a redraw to every other window. Per-document would mean the
   toggle stops describing what is on screen.
 - **Supplying an image or font a document only names.** Both resolve against
-  the machine, which on a desktop is the right default and is why
-  `google-fonts` is deliberately absent — but a document naming a file that is
-  not there draws those rows as nothing, with no way for the viewer to fill the
-  gap.
+  the machine, which on a desktop is the right default. `google-fonts` is
+  enabled, but for one caller only: a `_brand.yml` import primes the families
+  its `typography.fonts` declares. A document's own fonts are never fetched,
+  so a document naming a file or family that is not there draws with the
+  fallback (or, for an image, draws nothing), with no way for the viewer to
+  fill the gap.
 
 ## Cross-references
 

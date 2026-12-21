@@ -181,6 +181,10 @@ pub struct Table {
     theme_override: Option<ThemePart>,
     anatomy_chrome: bool,
     align_to: Option<crate::plot::theme::AlignTo>,
+    /// Shape markdown cells for an in-place editor — viewer state set
+    /// through [`crate::plot::PlotComposition::set_label_editing`],
+    /// never document state.
+    label_editing: bool,
 }
 
 impl Table {
@@ -216,7 +220,16 @@ impl Table {
             theme_override: None,
             anatomy_chrome: false,
             align_to: None,
+            label_editing: false,
         })
+    }
+
+    /// Shape the table's markdown cells for in-place editing, so a
+    /// trailing blank line in a cell keeps the empty paragraph the
+    /// caret lands on. Off by default; the composition sets it for
+    /// the length of an editing session.
+    pub(crate) fn set_label_editing(&mut self, on: bool) {
+        self.label_editing = on;
     }
 
     /// Build a table from already-decoded parts, running the same
@@ -2173,7 +2186,15 @@ impl Table {
                 .get(spec.col as usize)
                 .copied()
                 .unwrap_or(spec.col as usize);
-            let styled = spec.shape(theme, registry, root_pt, dpi, images, body_col);
+            let styled = spec.shape(
+                theme,
+                registry,
+                root_pt,
+                dpi,
+                images,
+                body_col,
+                self.label_editing,
+            );
             let measure = CellMeasure {
                 text: styled.text.clone(),
                 padding_px: styled.padding_px,
@@ -2683,7 +2704,9 @@ impl TableCell {
     /// way and paint one styled another.
     ///
     /// `body_col` is the cell's column ordinal among the non-stub
-    /// columns, which drives column-striping parity.
+    /// columns, which drives column-striping parity. `editable` shapes
+    /// markdown text for an in-place editor (see [`CellText::shape`]).
+    #[allow(clippy::too_many_arguments)]
     fn shape(
         &self,
         theme: &Theme,
@@ -2692,6 +2715,7 @@ impl TableCell {
         dpi: f64,
         images: &Arc<crate::image_registry::ImageRegistry>,
         body_col: usize,
+        editable: bool,
     ) -> StyledCell {
         let pt_to_px = dpi / 72.0;
         let table_theme = &theme.table;
@@ -2780,6 +2804,7 @@ impl TableCell {
                 &style,
                 dpi,
                 rich.as_ref(),
+                editable,
             ))),
             background,
             align,
@@ -2839,17 +2864,27 @@ enum CellText {
         chrome: RichChrome,
         /// Shaping dpi, part of the cache key.
         dpi: f64,
+        /// Shaped for an in-place editor: the runs bypass the chrome
+        /// cache, so the wrapped breaks this cell asked for are kept
+        /// here instead — measure and draw ask for the same widths.
+        editable: Option<std::cell::RefCell<Vec<EditableBreak>>>,
     },
 }
 
+/// One wrapped break of an editing cell's run: the wrap width's bits,
+/// the alignment, and the run broken there.
+type EditableBreak = (u32, HAlign, std::rc::Rc<crate::text::rich::RichTextRun>);
+
 impl CellText {
     /// Shape `text` at its natural width, through whichever pipeline
-    /// `rich` selects.
+    /// `rich` selects. `editable` shapes a rich cell for an in-place
+    /// editor, keeping the empty paragraphs of trailing blank lines.
     fn shape(
         text: &str,
         style: &crate::text::TextStyle,
         dpi: f64,
         rich: Option<&RichChrome>,
+        editable: bool,
     ) -> Self {
         let Some(rc) = rich else {
             let run = crate::text::TextRun::new(text, style, dpi);
@@ -2863,6 +2898,7 @@ impl CellText {
             dpi,
             crate::text::rich::RichTextWidth::Natural,
             HAlign::Start,
+            editable,
         );
         CellText::Rich {
             natural,
@@ -2870,6 +2906,7 @@ impl CellText {
             style: style.clone(),
             chrome: rc.clone(),
             dpi,
+            editable: editable.then(Default::default),
         }
     }
 
@@ -2955,15 +2992,32 @@ impl CellText {
                 style,
                 chrome,
                 dpi,
+                editable,
                 ..
-            } => CellTextRef::Rich(chrome_rich_run(
-                source,
-                style,
-                chrome,
-                *dpi,
-                crate::text::rich::RichTextWidth::Fixed(tw as f32),
-                align,
-            )),
+            } => {
+                let shape = || {
+                    chrome_rich_run(
+                        source,
+                        style,
+                        chrome,
+                        *dpi,
+                        crate::text::rich::RichTextWidth::Fixed(tw as f32),
+                        align,
+                        editable.is_some(),
+                    )
+                };
+                let Some(breaks) = editable else {
+                    return CellTextRef::Rich(shape());
+                };
+                let key = (tw as f32).to_bits();
+                let mut breaks = breaks.borrow_mut();
+                if let Some((.., run)) = breaks.iter().find(|(w, a, _)| *w == key && *a == align) {
+                    return CellTextRef::Rich(run.clone());
+                }
+                let run = shape();
+                breaks.push((key, align, run.clone()));
+                CellTextRef::Rich(run)
+            }
         }
     }
 }

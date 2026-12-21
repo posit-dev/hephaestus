@@ -26,7 +26,7 @@ use crate::geometry::Rect;
 use crate::scene::SceneBuilder;
 
 use crate::plot::chrome::text::{
-    axis_title_cell, draw_axis_title, draw_axis_title_markdown, draw_text_element_in_rect,
+    axis_title_cell, draw_axis_title, draw_axis_title_markdown, draw_label_element_in_rect,
     effective_text, text_cell_for_element, text_outline_from, text_style_from, BoxMeasure,
 };
 use crate::shape::ShapeRegistry;
@@ -244,6 +244,9 @@ pub struct Plot {
     title_placeholder: Option<String>,
     subtitle_placeholder: Option<String>,
     caption_placeholder: Option<String>,
+    /// Shape the markdown label slots for an in-place editor — viewer
+    /// state, never document state. See [`Self::set_label_editing`].
+    label_editing: bool,
 
     shapes: ShapeRegistry,
     /// Behind an `Arc` so the chrome layer can carry it into every
@@ -425,6 +428,7 @@ impl Plot {
             title_placeholder: None,
             subtitle_placeholder: None,
             caption_placeholder: None,
+            label_editing: false,
             shapes: ShapeRegistry::with_builtins(),
             images: std::sync::Arc::new(ImageRegistry::new()),
             axes: Vec::new(),
@@ -892,6 +896,23 @@ impl Plot {
     pub fn set_caption_placeholder(&mut self, text: Option<String>) {
         self.caption_placeholder = text;
         self.dirty = true;
+    }
+
+    /// Shape the plot's markdown labels — title, subtitle, caption and
+    /// axis titles — for in-place editing while `on`: a trailing blank
+    /// line keeps the empty paragraph a caret lands on, so the slot
+    /// reserves the line the typist just opened. A host turns it on for
+    /// the length of an editing session; off, the labels measure as
+    /// every other consumer sees them. Never written to a document.
+    /// Flips the plot's dirty flag.
+    pub fn set_label_editing(&mut self, on: bool) {
+        self.label_editing = on;
+        self.dirty = true;
+    }
+
+    /// True while the plot's labels are shaped for in-place editing.
+    pub fn label_editing(&self) -> bool {
+        self.label_editing
     }
 
     /// Set or clear the placeholder stand-in for the title of the
@@ -1886,7 +1907,15 @@ impl Plot {
                     r,
                     c,
                     crate::composition::Span::rc(rs, cs),
-                    text_cell_for_element(t, &el, root_pt, dpi, theme, &self.images),
+                    text_cell_for_element(
+                        t,
+                        &el,
+                        root_pt,
+                        dpi,
+                        theme,
+                        &self.images,
+                        self.label_editing,
+                    ),
                 );
             }
         }
@@ -1989,6 +2018,7 @@ impl Plot {
                                     dpi,
                                     &self.images,
                                     is_placeholder,
+                                    self.label_editing,
                                 ),
                             );
                         }
@@ -2610,7 +2640,7 @@ impl Plot {
             scene.push_pick_scope(&crate::plot::pick::part_scope(
                 crate::plot::pick::text_slot_part(slot),
             ));
-            draw_text_element_in_rect(
+            draw_label_element_in_rect(
                 scene,
                 text,
                 &el,
@@ -2622,6 +2652,7 @@ impl Plot {
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
                 &self.images,
+                self.label_editing,
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -2762,6 +2793,7 @@ impl Plot {
                                         rect,
                                         side,
                                         angle,
+                                        self.label_editing,
                                     );
                                 } else {
                                     draw_axis_title(
@@ -2915,7 +2947,7 @@ impl Plot {
                         angle: Some(Rotation::Degrees(resolved_deg)),
                         ..el.clone()
                     };
-                    draw_text_element_in_rect(
+                    draw_label_element_in_rect(
                         scene,
                         title,
                         &concrete_angle_el,
@@ -2927,6 +2959,7 @@ impl Plot {
                         crate::pick::PickId::Skip,
                         Some(&theme.rich_text),
                         &self.images,
+                        self.label_editing,
                     );
                     scene.pop_pick_scope();
                     scene.pop_pick_scope();
@@ -3044,6 +3077,7 @@ fn legends_grouped_in_panel(
 mod tests {
     use super::*;
     use crate::composition::{beside, Patch as CompPatch};
+    use crate::plot::chrome::text::draw_text_element_in_rect;
     use crate::plot::geom::PointGeom;
     use crate::plot::scale;
     use crate::plot::theme::Theme;

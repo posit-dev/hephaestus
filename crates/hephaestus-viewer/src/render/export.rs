@@ -505,11 +505,13 @@ pub fn export_all(
 }
 
 /// The file a document named `stem` is written to inside `dir`, suffixed
-/// when the plain name is already spoken for in this pass.
+/// when the plain name is already spoken for — by another document in
+/// this pass or by a file already in the folder, which is never
+/// overwritten.
 fn target_path(dir: &Path, stem: &str, extension: &str, taken: &mut HashSet<String>) -> PathBuf {
     let mut candidate = format!("{stem}.{extension}");
     let mut counter = 2;
-    while !taken.insert(candidate.clone()) {
+    while !taken.insert(candidate.clone()) || dir.join(&candidate).exists() {
         candidate = format!("{stem}-{counter}.{extension}");
         counter += 1;
     }

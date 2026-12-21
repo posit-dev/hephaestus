@@ -305,15 +305,17 @@ fn dispatch_menu<R: Runtime>(app: &AppHandle<R>, id: &str) {
         return;
     }
     if id == "quit" {
-        // The quit must go through us: tao implements no
+        // The quit must go through us, on every platform: tao implements no
         // `applicationShouldTerminate`, so a macOS terminate — the platform's
         // own Quit item, ⌘Q — emits no `ExitRequested` and nobody would ever
-        // learn a quit was asking. Ours is a plain item instead: remember
-        // the quit, then close every window. The dirty ones hold their close
-        // and put up their sheets, whose answers (`quit_if_clean`) let the
-        // quit through once no dirty document remains; with nothing dirty,
-        // the last window's destruction exits on its own. One gap stays:
-        // quitting from the Dock menu is still AppKit's own terminate.
+        // learn a quit was asking, and elsewhere the predefined Quit exits
+        // without a `CloseRequested` per window, so no dirty window would get
+        // to ask. Ours is a plain item instead: remember the quit, then close
+        // every window. The dirty ones hold their close and put up their
+        // sheets, whose answers (`quit_if_clean`) let the quit through once
+        // no dirty document remains; with nothing dirty, the last window's
+        // destruction exits on its own. One gap stays: quitting from the
+        // Dock menu is still AppKit's own terminate.
         app.state::<Quitting>().begin();
         let labels: Vec<String> = app.webview_windows().keys().cloned().collect();
         for label in labels {
@@ -384,11 +386,12 @@ fn about_metadata<R: Runtime>(app: &AppHandle<R>) -> tauri::menu::AboutMetadata<
 /// The application menu.
 ///
 /// Every item the frontend owns carries an id it recognizes; the rest are the
-/// platform's own, so Quit, Close Window and the Edit items behave the way the
-/// OS provides them rather than being reimplemented. **⌘W is the platform's
-/// Close Window** rather than an item of ours: with a window per document,
-/// closing the window *is* closing the document, and letting AppKit do it is
-/// what makes it behave correctly for a tab in a group.
+/// platform's own, so Close Window and the Edit items behave the way the OS
+/// provides them rather than being reimplemented. Quit is the exception: it is
+/// ours everywhere, because the platform's skips the unsaved-changes check.
+/// **⌘W is the platform's Close Window** rather than an item of ours: with a
+/// window per document, closing the window *is* closing the document, and
+/// letting AppKit do it is what makes it behave correctly for a tab in a group.
 fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
     let new_window = MenuItem::with_id(app, "new-window", "New Window", true, Some("CmdOrCtrl+N"))?;
     let open = MenuItem::with_id(app, "open", "Open…", true, Some("CmdOrCtrl+O"))?;
@@ -475,8 +478,11 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
             &export_all,
             &PredefinedMenuItem::separator(app)?,
             &PredefinedMenuItem::close_window(app, None)?,
+            // Ours, as on macOS: the platform's own Quit exits without a
+            // `CloseRequested` per window, which skips the unsaved-changes
+            // sheet. No accelerator — off macOS one would not fire anyway.
             #[cfg(not(target_os = "macos"))]
-            &PredefinedMenuItem::quit(app, None)?,
+            &MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?,
         ],
     )?;
 

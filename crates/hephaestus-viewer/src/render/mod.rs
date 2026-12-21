@@ -30,6 +30,8 @@ use hephaestus::png::{encode_png, PngCompression};
 use hephaestus::scene::recording::RecordingScene;
 use hephaestus::scene::SceneBuilder;
 use hephaestus::Renderer;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::channel::{Attachment, FrameSpec, OpenFailure, OpenOutcome, Request, TabId, TabInfo};
@@ -52,26 +54,100 @@ pub const EVENT_RELOAD_FAILED: &str = "document-reload-failed";
 /// and re-reads its sidebar, exactly as it answers a reload.
 pub const EVENT_THEME_APPLIED: &str = "theme-applied";
 
+/// The largest file [`read_capped`] reads as a document when opening or
+/// reloading one. A plot document is configuration plus whatever images it
+/// embeds; a file past this is not one, and reading it whole would only find
+/// that out after allocating all of it.
+pub const MAX_DOCUMENT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// The most pixels one frame may have: 64 Mpx, or 256 MiB of RGBA. Each side
+/// is already clamped to the texture limit, which on its own still admits a
+/// 1 GiB frame; this is several times an 8K display's worth.
+pub const MAX_FRAME_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// What the render thread needs from the app around it.
+///
+/// Behind a trait so the thread can run without a Tauri app at all — which is
+/// how `tests/render_thread.rs` drives real requests through it headlessly.
+pub trait Host: Send + 'static {
+    /// Send `payload` to every window as `event`.
+    fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S);
+
+    /// Show a document's title and dirty state in whichever window shows it,
+    /// and mirror the dirty state for the close-confirm (see
+    /// [`crate::windows::DirtyTabs`]). Called for documents no window shows,
+    /// too.
+    fn retitle(&self, tab: TabId, title: &str, dirty: bool);
+
+    /// Forget a document the render thread has closed on its own, so nothing
+    /// keeps asking about it: its dirty mirror goes, and its window is left
+    /// showing nothing.
+    fn forget(&self, tab: TabId);
+}
+
+impl<R: tauri::Runtime> Host for AppHandle<R> {
+    fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S) {
+        let _ = Emitter::emit(self, event, payload);
+    }
+
+    fn retitle(&self, tab: TabId, title: &str, dirty: bool) {
+        // The close-confirm reads its copy on the main thread, and needs it
+        // even while no window is showing the document — see DirtyTabs.
+        if let Some(tabs) = self.try_state::<crate::windows::DirtyTabs>() {
+            tabs.set(tab, dirty);
+        }
+        let Some(label) = crate::windows::label_showing(self, tab) else {
+            return;
+        };
+        if let Some(window) = self.get_webview_window(&label) {
+            let _ = window.set_title(&if dirty {
+                format!("{title} *")
+            } else {
+                title.to_string()
+            });
+        }
+    }
+
+    fn forget(&self, tab: TabId) {
+        if let Some(tabs) = self.try_state::<crate::windows::DirtyTabs>() {
+            tabs.forget(tab);
+        }
+        // The window stays, showing its last frame and the banner, but as an
+        // empty window: File ▸ Open from it fills it again, and a re-open of
+        // the same file is not pointed at a binding to nothing.
+        if let Some(map) = self.try_state::<crate::windows::WindowMap>() {
+            map.unbind(tab);
+        }
+    }
+}
+
 /// Start the render thread and return the handle to its inbox.
 pub fn spawn(app: AppHandle) -> mpsc::Sender<Request> {
+    spawn_with(app).0
+}
+
+/// Start the render thread against any [`Host`], returning its inbox and the
+/// thread itself, which ends after [`Request::Shutdown`] or once every sender
+/// is gone.
+pub fn spawn_with<H: Host>(host: H) -> (mpsc::Sender<Request>, std::thread::JoinHandle<()>) {
     let (sender, receiver) = mpsc::channel();
     let own_sender = sender.clone();
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("hephaestus-render".into())
         // Reading a document deserializes the theme tree, whose serde
         // recursion overflows a default 2 MiB stack in debug builds —
         // the same depth the test suite's big_stack helper allows for.
         // One thread, and the pages commit lazily.
         .stack_size(32 * 1024 * 1024)
-        .spawn(move || run(receiver, own_sender, app))
+        .spawn(move || run(receiver, own_sender, host))
         .expect("the render thread is the app; there is nothing to run without it");
-    sender
+    (sender, thread)
 }
 
 /// The thread body: take a request, take everything else already queued behind
 /// it, and work through the batch.
-fn run(receiver: mpsc::Receiver<Request>, sender: mpsc::Sender<Request>, app: AppHandle) {
-    let mut worker = Worker::new(app, sender);
+fn run<H: Host>(receiver: mpsc::Receiver<Request>, sender: mpsc::Sender<Request>, host: H) {
+    let mut worker = Worker::new(host, sender);
     while let Ok(first) = receiver.recv() {
         let mut batch = vec![first];
         batch.extend(receiver.try_iter());
@@ -82,8 +158,8 @@ fn run(receiver: mpsc::Receiver<Request>, sender: mpsc::Sender<Request>, app: Ap
 }
 
 /// Everything the render thread owns.
-struct Worker {
-    app: AppHandle,
+struct Worker<H: Host> {
+    host: H,
     /// A handle to its own inbox, for the delayed retry of a reload.
     sender: mpsc::Sender<Request>,
     /// Open documents, in tab order.
@@ -107,10 +183,10 @@ struct Worker {
     trace: bool,
 }
 
-impl Worker {
-    fn new(app: AppHandle, sender: mpsc::Sender<Request>) -> Self {
+impl<H: Host> Worker<H> {
+    fn new(host: H, sender: mpsc::Sender<Request>) -> Self {
         Self {
-            app,
+            host,
             watch: Watch::new(sender.clone()),
             sender,
             docs: Vec::new(),
@@ -132,6 +208,11 @@ impl Worker {
     /// [`FrameStatus::Superseded`] without being drawn. Everything that is not
     /// a frame runs in arrival order, which is what keeps a theme change from
     /// being overtaken by the frame that should follow it.
+    ///
+    /// Each request runs behind `catch_unwind`. A panic would otherwise end
+    /// this thread and with it every open document; caught, it costs the one
+    /// document the request was about (see [`Self::recover`]), and its reply
+    /// is dropped, which the caller sees as [`ViewerError::Dropped`].
     fn dispatch(&mut self, batch: Vec<Request>) -> bool {
         let mut newest: HashMap<TabId, usize> = HashMap::new();
         for (index, request) in batch.iter().enumerate() {
@@ -141,302 +222,368 @@ impl Worker {
         }
 
         for (index, request) in batch.into_iter().enumerate() {
-            match request {
-                Request::Frame { tab, spec, reply } => {
-                    let bytes = if newest.get(&tab) == Some(&index) {
-                        self.frame(tab, spec)
-                    } else {
-                        FrameHeader::empty(FrameStatus::Superseded, tab.0, spec.seq)
-                            .with_payload(&[])
-                    };
-                    let _ = reply.send(bytes);
-                }
-                Request::Open { paths, reply } => {
-                    let _ = reply.send(Ok(self.open(paths)));
-                }
-                Request::Close { tab } => self.close(tab),
-                Request::SetDark { dark, reply } => {
-                    self.set_dark(dark);
-                    let _ = reply.send(Ok(()));
-                }
-                Request::Export {
-                    tab,
-                    spec,
-                    path,
-                    reply,
-                } => {
-                    let _ = reply.send(self.export(tab, &spec, &path));
-                }
-                Request::ExportAll { spec, dir, reply } => {
-                    let _ = reply.send(Ok(self.export_all(&spec, &dir)));
-                }
-                Request::CopyPayloads {
-                    tab,
-                    geometry,
-                    reply,
-                } => {
-                    let _ = reply.send(self.copy_payloads(tab, geometry));
-                }
-                Request::Attach { tab, reply } => {
-                    let document = tab
-                        .and_then(|tab| self.docs.iter().find(|doc| doc.id == tab))
-                        .map(tab_info);
-                    let _ = reply.send(Ok(Attachment {
-                        document,
-                        dark: self.dark,
-                    }));
-                }
-                Request::Reload { tab, attempt } => self.reload(tab, attempt),
-                Request::GetTheme { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| doc.theme_json_for(scope.as_deref()));
-                    let _ = reply.send(result);
-                }
-                Request::SetTheme {
-                    tab,
-                    scope,
-                    theme,
-                    dirty,
-                    reply,
-                } => {
-                    let result = self.set_theme(tab, scope, theme, dirty);
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::ApplyTheme {
-                    tab,
-                    selection,
-                    scope,
-                    reply,
-                } => {
-                    let result = self.apply_theme(tab, selection, scope);
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::ApplyThemeToAll { tab, reply } => {
-                    let _ = reply.send(self.apply_theme_to_all(tab));
-                }
-                Request::RevertToOriginal { tab, reply } => {
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| {
-                            let bytes = doc.bytes.clone();
-                            doc.reload(bytes)
-                        });
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::RemoveThemePart {
-                    tab,
-                    index,
-                    scope,
-                    reply,
-                } => {
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| match &scope {
-                            None => Ok(doc.remove_theme_part(index)),
-                            Some(patch) => doc.remove_patch_part(patch, index),
-                        });
-                    if matches!(result, Ok(true)) {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::GetThemeInfo { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| doc.theme_info_json_for(scope.as_deref()));
-                    let _ = reply.send(result);
-                }
-                Request::ExportTheme {
-                    tab,
-                    mode,
-                    meta,
-                    reply,
-                } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| {
-                            doc.export_theme_yaml(mode, &meta)
-                                .map(|yaml| (yaml, doc.title()))
-                        });
-                    let _ = reply.send(result);
-                }
-                Request::GetAdjustmentsYaml { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| doc.adjustments_yaml(scope.as_deref()));
-                    let _ = reply.send(result);
-                }
-                Request::ApplyAdjustmentsYaml {
-                    tab,
-                    scope,
-                    yaml,
-                    reply,
-                } => {
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or_else(|| {
-                            crate::channel::AdjustmentsError::message(
-                                ViewerError::NoSuchTab(tab.0).to_string(),
-                            )
-                        })
-                        .and_then(|doc| doc.apply_adjustments_yaml(scope.as_deref(), &yaml));
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::GetLabels { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .and_then(|doc| doc.labels_json_for(scope.as_deref()));
-                    let _ = reply.send(result);
-                }
-                Request::SetLabels {
-                    tab,
-                    scope,
-                    labels,
-                    dirty,
-                    reply,
-                } => {
-                    let result = self.set_labels(tab, scope, labels, dirty);
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::PickTheme { tab, x, y, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| match doc.pick_at(x, y) {
-                            Some((path, patch)) => {
-                                serde_json::json!({ "path": path, "patch": patch })
-                            }
-                            None => serde_json::Value::Null,
-                        });
-                    let _ = reply.send(result);
-                }
-                Request::ListScopes { tab, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| {
-                            serde_json::to_value(doc.comp.scope_tree())
-                                .expect("ScopeEntry serializes infallibly")
-                        });
-                    let _ = reply.send(result);
-                }
-                Request::ScopeRect { tab, id, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .map(|doc| doc.scope_rect_css(&id))
-                        .ok_or(ViewerError::NoSuchTab(tab.0));
-                    let _ = reply.send(result);
-                }
-                Request::LabelSlots { tab, scope, reply } => {
-                    let result = self
-                        .docs
-                        .iter()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| {
-                            doc.label_slots_css(scope.as_deref()).map(|slots| {
-                                serde_json::to_value(slots).expect("LabelSlots serializes")
-                            })
-                        });
-                    let _ = reply.send(result);
-                }
-                Request::LabelEditBegin {
-                    tab,
-                    scope,
-                    field,
-                    reply,
-                } => {
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| doc.begin_label_session(scope, field));
-                    let _ = reply.send(result);
-                }
-                Request::LabelEditOp { tab, op, reply } => {
-                    if self.trace {
-                        eprintln!("label op tab={} {op:?}", tab);
-                    }
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| doc.session_op(op));
-                    let _ = reply.send(result);
-                }
-                Request::LabelEditEnd { tab, commit, reply } => {
-                    if self.trace {
-                        eprintln!("label session end tab={} commit={commit}", tab);
-                    }
-                    let result = self
-                        .docs
-                        .iter_mut()
-                        .find(|doc| doc.id == tab)
-                        .ok_or(ViewerError::NoSuchTab(tab.0))
-                        .map(|doc| doc.end_label_session(commit));
-                    let _ = reply.send(result);
-                }
-                Request::Save { tab, reply } => {
-                    let result = match self.docs.iter_mut().find(|doc| doc.id == tab) {
-                        Some(doc) => doc.save(),
-                        None => Err(ViewerError::NoSuchTab(tab.0)),
-                    };
-                    if result.is_ok() {
-                        self.retitle(tab);
-                    }
-                    let _ = reply.send(result);
-                }
-                Request::Shutdown => return true,
+            let superseded = matches!(
+                &request,
+                Request::Frame { tab, .. } if newest.get(tab) != Some(&index)
+            );
+            let target = target_of(&request);
+            match catch_unwind(AssertUnwindSafe(|| self.handle(request, superseded))) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(payload) => self.recover(target, &panic_message(payload.as_ref())),
             }
         }
         false
+    }
+
+    /// Answer one request. Returns whether to stop.
+    fn handle(&mut self, request: Request, superseded: bool) -> bool {
+        match request {
+            Request::Frame { tab, spec, reply } => {
+                let bytes = if superseded {
+                    FrameHeader::empty(FrameStatus::Superseded, tab.0, spec.seq).with_payload(&[])
+                } else {
+                    self.frame(tab, spec)
+                };
+                let _ = reply.send(bytes);
+            }
+            Request::Open { paths, reply } => {
+                let _ = reply.send(Ok(self.open(paths)));
+            }
+            Request::Close { tab } => self.close(tab),
+            Request::SetDark { dark, reply } => {
+                self.set_dark(dark);
+                let _ = reply.send(Ok(()));
+            }
+            Request::Export {
+                tab,
+                spec,
+                path,
+                reply,
+            } => {
+                let _ = reply.send(self.export(tab, &spec, &path));
+            }
+            Request::ExportAll { spec, dir, reply } => {
+                let _ = reply.send(Ok(self.export_all(&spec, &dir)));
+            }
+            Request::CopyPayloads {
+                tab,
+                geometry,
+                reply,
+            } => {
+                let _ = reply.send(self.copy_payloads(tab, geometry));
+            }
+            Request::Attach { tab, reply } => {
+                let document = tab
+                    .and_then(|tab| self.docs.iter().find(|doc| doc.id == tab))
+                    .map(tab_info);
+                let _ = reply.send(Ok(Attachment {
+                    document,
+                    dark: self.dark,
+                }));
+            }
+            Request::Reload { tab, attempt } => self.reload(tab, attempt),
+            Request::GetTheme { tab, scope, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| doc.theme_json_for(scope.as_deref()));
+                let _ = reply.send(result);
+            }
+            Request::SetTheme {
+                tab,
+                scope,
+                theme,
+                dirty,
+                reply,
+            } => {
+                let result = self.set_theme(tab, scope, theme, dirty);
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::ApplyTheme {
+                tab,
+                selection,
+                scope,
+                reply,
+            } => {
+                let result = self.apply_theme(tab, selection, scope);
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::ApplyThemeToAll { tab, reply } => {
+                let _ = reply.send(self.apply_theme_to_all(tab));
+            }
+            Request::RevertToOriginal { tab, reply } => {
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| {
+                        let bytes = doc.bytes.clone();
+                        doc.reload(bytes)
+                    });
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::RemoveThemePart {
+                tab,
+                index,
+                scope,
+                reply,
+            } => {
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| match &scope {
+                        None => Ok(doc.remove_theme_part(index)),
+                        Some(patch) => doc.remove_patch_part(patch, index),
+                    });
+                if matches!(result, Ok(true)) {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::GetThemeInfo { tab, scope, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| doc.theme_info_json_for(scope.as_deref()));
+                let _ = reply.send(result);
+            }
+            Request::ExportTheme {
+                tab,
+                mode,
+                meta,
+                reply,
+            } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| {
+                        doc.export_theme_yaml(mode, &meta)
+                            .map(|yaml| (yaml, doc.title()))
+                    });
+                let _ = reply.send(result);
+            }
+            Request::GetAdjustmentsYaml { tab, scope, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| doc.adjustments_yaml(scope.as_deref()));
+                let _ = reply.send(result);
+            }
+            Request::ApplyAdjustmentsYaml {
+                tab,
+                scope,
+                yaml,
+                reply,
+            } => {
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or_else(|| {
+                        crate::channel::AdjustmentsError::message(
+                            ViewerError::NoSuchTab(tab.0).to_string(),
+                        )
+                    })
+                    .and_then(|doc| doc.apply_adjustments_yaml(scope.as_deref(), &yaml));
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::GetLabels { tab, scope, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .and_then(|doc| doc.labels_json_for(scope.as_deref()));
+                let _ = reply.send(result);
+            }
+            Request::SetLabels {
+                tab,
+                scope,
+                labels,
+                dirty,
+                reply,
+            } => {
+                let result = self.set_labels(tab, scope, labels, dirty);
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::PickTheme { tab, x, y, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| match doc.pick_at(x, y) {
+                        Some((path, patch)) => {
+                            serde_json::json!({ "path": path, "patch": patch })
+                        }
+                        None => serde_json::Value::Null,
+                    });
+                let _ = reply.send(result);
+            }
+            Request::ListScopes { tab, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| {
+                        serde_json::to_value(doc.comp.scope_tree())
+                            .expect("ScopeEntry serializes infallibly")
+                    });
+                let _ = reply.send(result);
+            }
+            Request::ScopeRect { tab, id, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .map(|doc| doc.scope_rect_css(&id))
+                    .ok_or(ViewerError::NoSuchTab(tab.0));
+                let _ = reply.send(result);
+            }
+            Request::LabelSlots { tab, scope, reply } => {
+                let result = self
+                    .docs
+                    .iter()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| {
+                        doc.label_slots_css(scope.as_deref()).map(|slots| {
+                            serde_json::to_value(slots).expect("LabelSlots serializes")
+                        })
+                    });
+                let _ = reply.send(result);
+            }
+            Request::LabelEditBegin {
+                tab,
+                scope,
+                field,
+                reply,
+            } => {
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| doc.begin_label_session(scope, field));
+                let _ = reply.send(result);
+            }
+            Request::LabelEditOp { tab, op, reply } => {
+                if self.trace {
+                    eprintln!("label op tab={} {op:?}", tab);
+                }
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| {
+                        let was_dirty = doc.dirty;
+                        (doc.session_op(op), was_dirty != doc.dirty)
+                    });
+                // A keystroke writes through to the labels; the star and the
+                // close-confirm's mirror follow it here rather than waiting
+                // on the frontend. Only on a change: this runs per keystroke.
+                let result = result.map(|(answer, changed)| {
+                    if changed {
+                        self.retitle(tab);
+                    }
+                    answer
+                });
+                let _ = reply.send(result);
+            }
+            Request::LabelEditEnd { tab, commit, reply } => {
+                if self.trace {
+                    eprintln!("label session end tab={} commit={commit}", tab);
+                }
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| doc.end_label_session(commit));
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::Save { tab, reply } => {
+                let result = match self.docs.iter_mut().find(|doc| doc.id == tab) {
+                    // The file now holds what is on screen, so whatever a
+                    // reload had to say about it — a held change, a broken
+                    // write — no longer describes it.
+                    Some(doc) => doc.save().inspect(|()| doc.stale = None),
+                    None => Err(ViewerError::NoSuchTab(tab.0)),
+                };
+                if result.is_ok() {
+                    self.retitle(tab);
+                }
+                let _ = reply.send(result);
+            }
+            Request::Shutdown => return true,
+        }
+        false
+    }
+
+    /// Clean up after a request that panicked.
+    ///
+    /// The document it was about is closed rather than kept: the panic may
+    /// have left it half-mutated, and drawing or saving a composition in that
+    /// state is worse than losing it. Its window keeps its last frame —
+    /// frames for the closed tab answer [`FrameStatus::NoSuchTab`], which the
+    /// frontend ignores — and gets the banner a failed reload gets, saying
+    /// why. The renderer is dropped too, since a panic mid-frame can leave it
+    /// half-encoded; the next frame builds a fresh one.
+    fn recover(&mut self, target: Option<TabId>, message: &str) {
+        eprintln!("hephaestus-viewer: a request panicked on the render thread: {message}");
+        self.renderer = None;
+        let Some(tab) = target else {
+            return;
+        };
+        if !self.docs.iter().any(|doc| doc.id == tab) {
+            return;
+        }
+        // Closing touches only the document list and the watch, neither of
+        // which the request could have left inconsistent; a second panic here
+        // would end the thread, which is the outcome being avoided.
+        let _ = catch_unwind(AssertUnwindSafe(|| self.close(tab)));
+        self.docs.retain(|doc| doc.id != tab);
+        self.host.forget(tab);
+        self.host.emit(
+            EVENT_RELOAD_FAILED,
+            ReloadFailed {
+                id: tab,
+                message: ViewerError::Panicked(message.to_string()).to_string()
+                    + ". Reopen the file to continue.",
+            },
+        );
     }
 
     /// Read each path and open a tab for it.
@@ -459,11 +606,9 @@ impl Worker {
                 continue;
             }
 
-            let result = std::fs::read(&path)
-                .map_err(|error| ViewerError::io(&path, error))
-                .and_then(|bytes| {
-                    OpenDoc::open(TabId(self.next_id), path.clone(), bytes, self.dark)
-                });
+            let result = read_capped(&path, MAX_DOCUMENT_BYTES).and_then(|bytes| {
+                OpenDoc::open(TabId(self.next_id), path.clone(), bytes, self.dark)
+            });
 
             match result {
                 Ok(doc) => {
@@ -571,7 +716,7 @@ impl Worker {
                     "a patch inherits the composition's base theme".into(),
                 ));
             }
-            return match doc.restore_doc_theme() {
+            return match doc.try_restore_doc_theme()? {
                 true => Ok(serde_json::json!({ "kind": "base", "name": "document" })),
                 false => Err(ViewerError::Rejected(
                     "the base is already the document's own theme".into(),
@@ -603,7 +748,7 @@ impl Worker {
                     ));
                 }
                 let name = origin.label();
-                doc.install_base_theme(theme, origin);
+                doc.try_install_base_theme(theme, origin)?;
                 Ok(serde_json::json!({ "kind": "base", "name": name, "fonts": font_warnings }))
             }
             LoadedTheme::Part(part) => {
@@ -640,7 +785,7 @@ impl Worker {
         for id in &applied {
             self.retitle(*id);
             if let Some(doc) = self.docs.iter().find(|doc| doc.id == *id) {
-                let _ = self.app.emit(EVENT_THEME_APPLIED, tab_info(doc));
+                self.host.emit(EVENT_THEME_APPLIED, tab_info(doc));
             }
         }
         Ok(applied.len())
@@ -688,22 +833,7 @@ impl Worker {
         let Some(doc) = self.docs.iter().find(|doc| doc.id == tab) else {
             return;
         };
-        // The close-confirm reads its copy on the main thread, and needs it
-        // even while no window is showing the document — see DirtyTabs.
-        self.app
-            .state::<crate::windows::DirtyTabs>()
-            .set(tab, doc.dirty);
-        let Some(label) = crate::windows::label_showing(&self.app, tab) else {
-            return;
-        };
-        if let Some(window) = self.app.get_webview_window(&label) {
-            let title = doc.title();
-            let _ = window.set_title(&if doc.dirty {
-                format!("{title} *")
-            } else {
-                title
-            });
-        }
+        self.host.retitle(tab, &doc.title(), doc.dirty);
     }
 
     /// Draw one frame, reporting whatever happened inside the header.
@@ -762,6 +892,10 @@ impl Worker {
         let background = doc.background();
         let size = Size::new(f64::from(width), f64::from(height));
         renderer.scene().clear();
+        // An open label session shapes its label's run for editing;
+        // every other draw leaves the plain layout in place. Cheap on
+        // every frame: a no-op unless the mode changed.
+        session::sync_label_editing(doc.session.as_ref(), &mut doc.comp);
         doc.comp.render(renderer.scene(), size, dpi);
 
         // A second, CPU-only recording of the same composition purely to
@@ -833,8 +967,7 @@ impl Worker {
                 Ok(out)
             }
             Encoding::PngFast => {
-                self.pixels.clear();
-                self.pixels.resize(bytes, 0);
+                fit_scratch(&mut self.pixels, bytes);
                 renderer.render_to_buffer(width, height, background, &mut self.pixels)?;
                 let png = encode_png(width, height, &self.pixels, PngCompression::Fast, Some(dpi))
                     .map_err(ViewerError::Encode)?;
@@ -913,32 +1046,55 @@ impl Worker {
     /// A failure that looks like a half-written file is retried; anything else
     /// is reported and the previous composition stays on screen, so a broken
     /// save leaves a working plot rather than an empty tab.
+    ///
+    /// Whether the read bytes replace the document at all is
+    /// [`reload_gate`]'s call: bytes the document already holds — its own
+    /// save, landing in the watched directory — are not a change, and a
+    /// document with unsaved edits is never replaced behind the user's back.
     fn reload(&mut self, tab: TabId, attempt: u8) {
         let Some(index) = self.docs.iter().position(|doc| doc.id == tab) else {
             return;
         };
         let path = self.docs[index].path.clone();
 
-        let bytes = match std::fs::read(&path) {
-            // Mid-rename the path can be briefly absent, and mid-write it can
-            // be briefly empty. Both come good on their own.
+        let bytes = match read_capped(&path, MAX_DOCUMENT_BYTES) {
+            // Mid-write the file can be briefly empty, which comes good on
+            // its own.
             Ok(bytes) if bytes.is_empty() => {
                 self.retry_or_fail(tab, attempt, "the file is empty", true);
                 return;
             }
             Ok(bytes) => bytes,
+            // Gone: renamed away, moved to the trash, or deleted by a writer
+            // about to create it again. The plot on screen is still worth
+            // showing and exporting, so there is nothing to retry or report;
+            // a file that does reappear arrives as a creation and reloads
+            // then.
+            Err(error) if error.is_not_found() => return,
             Err(error) => {
-                let message = ViewerError::io(&path, error).to_string();
-                self.retry_or_fail(tab, attempt, &message, true);
+                let again = !matches!(error, ViewerError::TooLarge { .. });
+                self.retry_or_fail(tab, attempt, &error.to_string(), again);
                 return;
             }
         };
 
+        let doc = &self.docs[index];
+        match reload_gate(&doc.bytes, &bytes, doc.dirty, doc.stale.is_some()) {
+            ReloadGate::Unchanged => return,
+            ReloadGate::Hold => {
+                let message = HELD_RELOAD.to_string();
+                self.docs[index].stale = Some(message.clone());
+                self.host
+                    .emit(EVENT_RELOAD_FAILED, ReloadFailed { id: tab, message });
+                return;
+            }
+            ReloadGate::Reload => {}
+        }
+
         match self.docs[index].reload(bytes) {
             Ok(()) => {
                 let info = tab_info(&self.docs[index]);
-                let _ = self.app.emit(EVENT_RELOADED, info);
-                // A reload discards any edits in flight, so the star goes.
+                self.host.emit(EVENT_RELOADED, info);
                 self.retitle(tab);
             }
             Err(error) => {
@@ -960,7 +1116,7 @@ impl Worker {
         if let Some(doc) = self.docs.iter_mut().find(|doc| doc.id == tab) {
             doc.stale = Some(message.to_string());
         }
-        let _ = self.app.emit(
+        self.host.emit(
             EVENT_RELOAD_FAILED,
             ReloadFailed {
                 id: tab,
@@ -991,6 +1147,129 @@ impl Worker {
     }
 }
 
+/// The banner a document with unsaved edits gets when its file changes on
+/// disk. Shown after the frontend's "could not be reloaded" line.
+const HELD_RELOAD: &str = "The file changed on disk, and this window has unsaved edits — \
+     they were kept. Save to overwrite the file with them, or close without \
+     saving and reopen it to see the new version.";
+
+/// What a reload should do with the bytes it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadGate {
+    /// Replace the document with what was read.
+    Reload,
+    /// Nothing changed: the bytes are the ones the document already holds.
+    Unchanged,
+    /// The file changed, but the document has unsaved edits. Keep it on
+    /// screen and say so rather than discard them.
+    Hold,
+}
+
+/// Decide what a reload does with `disk`, read for a document holding
+/// `current` and in the given dirty and stale states.
+///
+/// Byte equality comes first, and is what keeps a save from reloading the
+/// document it just wrote: the save lands in the watched directory, so every
+/// one comes back as a change event. A stale document is the exception — its
+/// banner describes a failed read, and identical bytes on a clean document
+/// re-read cleanly and clear it.
+pub fn reload_gate(current: &[u8], disk: &[u8], dirty: bool, stale: bool) -> ReloadGate {
+    if current == disk && (dirty || !stale) {
+        ReloadGate::Unchanged
+    } else if dirty {
+        ReloadGate::Hold
+    } else {
+        ReloadGate::Reload
+    }
+}
+
+/// Read the file at `path`, refusing one larger than `limit` bytes before
+/// reading past it.
+pub fn read_capped(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, ViewerError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|error| ViewerError::io(path, error))?;
+    let expected = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let too_large = || ViewerError::TooLarge {
+        path: path.display().to_string(),
+        limit,
+    };
+    if expected > limit {
+        return Err(too_large());
+    }
+    // `take` past the limit by one, so a file that grew after the size check
+    // is still caught without being read whole.
+    let mut bytes = Vec::with_capacity(expected as usize);
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| ViewerError::io(path, error))?;
+    if bytes.len() as u64 > limit {
+        return Err(too_large());
+    }
+    Ok(bytes)
+}
+
+/// Size the reused pixel buffer for a `bytes`-long frame, giving memory back
+/// once it is far larger than what is being drawn — one huge frame must not
+/// pin its allocation for the life of the process. The slack is wide enough
+/// that a resize drag alternating draft and crisp frames, a 4× swing, never
+/// reallocates.
+fn fit_scratch(buffer: &mut Vec<u8>, bytes: usize) {
+    const SLACK: usize = 8;
+    const FLOOR: usize = 64 * 1024 * 1024;
+    buffer.clear();
+    if buffer.capacity() > FLOOR && buffer.capacity() / SLACK > bytes {
+        buffer.shrink_to(bytes);
+    }
+    buffer.resize(bytes, 0);
+}
+
+/// The document a request is about, which is the one a panic while answering
+/// it costs.
+fn target_of(request: &Request) -> Option<TabId> {
+    match request {
+        Request::Close { tab }
+        | Request::Frame { tab, .. }
+        | Request::Export { tab, .. }
+        | Request::CopyPayloads { tab, .. }
+        | Request::Reload { tab, .. }
+        | Request::GetTheme { tab, .. }
+        | Request::GetLabels { tab, .. }
+        | Request::SetLabels { tab, .. }
+        | Request::SetTheme { tab, .. }
+        | Request::ApplyTheme { tab, .. }
+        | Request::ApplyThemeToAll { tab, .. }
+        | Request::RevertToOriginal { tab, .. }
+        | Request::RemoveThemePart { tab, .. }
+        | Request::GetThemeInfo { tab, .. }
+        | Request::ExportTheme { tab, .. }
+        | Request::GetAdjustmentsYaml { tab, .. }
+        | Request::ApplyAdjustmentsYaml { tab, .. }
+        | Request::PickTheme { tab, .. }
+        | Request::ListScopes { tab, .. }
+        | Request::ScopeRect { tab, .. }
+        | Request::LabelSlots { tab, .. }
+        | Request::LabelEditBegin { tab, .. }
+        | Request::LabelEditOp { tab, .. }
+        | Request::LabelEditEnd { tab, .. }
+        | Request::Save { tab, .. } => Some(*tab),
+        Request::Attach { tab, .. } => *tab,
+        // App-scoped: a panic here costs the reply, not a document.
+        Request::Open { .. }
+        | Request::SetDark { .. }
+        | Request::ExportAll { .. }
+        | Request::Shutdown => None,
+    }
+}
+
+/// The text a panic was raised with, when it carried any.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a panic with no message".to_string())
+}
+
 /// Payload of [`EVENT_RELOAD_FAILED`].
 #[derive(Debug, Clone, serde::Serialize)]
 struct ReloadFailed {
@@ -1019,7 +1298,18 @@ fn tab_info(doc: &OpenDoc) -> TabInfo {
 /// and the only thing the layout is solved against — the same to within half a
 /// pixel. So a draft is the same picture at fewer samples rather than a
 /// different one, and it costs a quarter of the pixels to send.
-fn frame_geometry(spec: &FrameSpec) -> Result<(u32, u32, f64), ViewerError> {
+///
+/// A side of zero is refused rather than drawn as one pixel: the frontend
+/// never asks for one, so a request that does is not describing a window. A
+/// side past [`MAX_TEXTURE_DIMENSION`] is clamped to it, and a frame past
+/// [`MAX_FRAME_PIXELS`] in total is refused.
+pub fn frame_geometry(spec: &FrameSpec) -> Result<(u32, u32, f64), ViewerError> {
+    if spec.width == 0 || spec.height == 0 {
+        return Err(ViewerError::Rejected(format!(
+            "a {}×{} frame has no pixels to draw",
+            spec.width, spec.height
+        )));
+    }
     let (width, height, dpi) = if spec.draft {
         (
             spec.width.div_ceil(2),
@@ -1035,11 +1325,17 @@ fn frame_geometry(spec: &FrameSpec) -> Result<(u32, u32, f64), ViewerError> {
             spec.dpi
         )));
     }
-    Ok((
-        width.clamp(1, MAX_TEXTURE_DIMENSION),
-        height.clamp(1, MAX_TEXTURE_DIMENSION),
-        dpi,
-    ))
+    let (width, height) = (
+        width.min(MAX_TEXTURE_DIMENSION),
+        height.min(MAX_TEXTURE_DIMENSION),
+    );
+    if u64::from(width) * u64::from(height) > MAX_FRAME_PIXELS {
+        return Err(ViewerError::Rejected(format!(
+            "a {width}×{height} frame is past the {} Mpx a frame may have",
+            MAX_FRAME_PIXELS / (1024 * 1024)
+        )));
+    }
+    Ok((width, height, dpi))
 }
 
 /// The environment's theme registry: `AGALMA_THEME_PATH` plus the XDG
@@ -1147,4 +1443,310 @@ fn prime_brand_fonts(brand: &agalma::brand::Brand, path: &std::path::Path) -> Ve
         }
     }
     warnings
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    use hephaestus::document::{read_document, write_composition, ReadContext, WriteOptions};
+
+    use super::*;
+
+    const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/document.hep");
+
+    /// Everything the worker told the app.
+    #[derive(Clone, Default)]
+    struct Recorder {
+        /// Events by name, tab id and message (empty when there is none).
+        events: Arc<Mutex<Vec<(String, u32, String)>>>,
+        forgotten: Arc<Mutex<Vec<TabId>>>,
+        /// A tab whose next retitle panics, or 0 for none.
+        panic_on_retitle: Arc<AtomicU32>,
+    }
+
+    impl Host for Recorder {
+        fn emit<S: serde::Serialize + Clone>(&self, event: &str, payload: S) {
+            let payload = serde_json::to_value(payload).unwrap();
+            let id = payload["id"].as_u64().unwrap_or(0) as u32;
+            let message = payload["message"].as_str().unwrap_or("").to_string();
+            self.events
+                .lock()
+                .unwrap()
+                .push((event.to_string(), id, message));
+        }
+        fn retitle(&self, tab: TabId, _: &str, _: bool) {
+            if self.panic_on_retitle.swap(0, Ordering::SeqCst) == tab.0 && tab.0 != 0 {
+                panic!("injected panic while retitling tab {tab}");
+            }
+        }
+        fn forget(&self, tab: TabId) {
+            self.forgotten.lock().unwrap().push(tab);
+        }
+    }
+
+    impl Recorder {
+        fn count(&self, event: &str, tab: TabId) -> usize {
+            let events = self.events.lock().unwrap();
+            events
+                .iter()
+                .filter(|(name, id, _)| name == event && *id == tab.0)
+                .count()
+        }
+
+        fn last_message(&self, event: &str, tab: TabId) -> Option<String> {
+            let events = self.events.lock().unwrap();
+            events
+                .iter()
+                .rev()
+                .find(|(name, id, _)| name == event && *id == tab.0)
+                .map(|(_, _, message)| message.clone())
+        }
+    }
+
+    /// Run one request through the worker the way the thread does, and wait
+    /// for its answer.
+    fn ask<T>(
+        worker: &mut Worker<Recorder>,
+        make: impl FnOnce(crate::channel::Reply<T>) -> Request,
+    ) -> Result<T, ViewerError> {
+        let (reply, answer) = tokio::sync::oneshot::channel();
+        worker.dispatch(vec![make(reply)]);
+        answer.blocking_recv().map_err(|_| ViewerError::Dropped)?
+    }
+
+    fn doc(worker: &Worker<Recorder>, tab: TabId) -> &OpenDoc {
+        worker.docs.iter().find(|doc| doc.id == tab).unwrap()
+    }
+
+    /// Give `tab` an unsaved edit with provenance: a picker base.
+    fn edit(worker: &mut Worker<Recorder>, tab: TabId) {
+        use crate::channel::ThemeSelection;
+        ask(worker, |reply| Request::ApplyTheme {
+            tab,
+            selection: ThemeSelection::Builtin("dark"),
+            scope: None,
+            reply,
+        })
+        .unwrap();
+        assert!(doc(worker, tab).dirty);
+    }
+
+    /// Run `body` against a fresh worker and scratch folder, on a stack deep
+    /// enough to decode a document's theme tree in a debug build.
+    fn with_worker(tag: &str, body: impl FnOnce(&mut Worker<Recorder>, &Path) + Send + 'static) {
+        let dir =
+            std::env::temp_dir().join(format!("hephaestus-worker-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let scratch = dir.clone();
+        let outcome = std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                // The receiver is kept alive so a queued retry has somewhere
+                // to land, and never read, so none runs.
+                let (sender, _inbox) = mpsc::channel();
+                let mut worker = Worker::new(Recorder::default(), sender);
+                body(&mut worker, &scratch);
+            })
+            .unwrap()
+            .join();
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.unwrap();
+    }
+
+    fn open(worker: &mut Worker<Recorder>, path: PathBuf) -> TabId {
+        let outcome = worker.open(vec![path]);
+        assert!(outcome.failed.is_empty());
+        outcome.opened[0].id
+    }
+
+    fn info(worker: &Worker<Recorder>, tab: TabId) -> TabInfo {
+        tab_info(worker.docs.iter().find(|doc| doc.id == tab).unwrap())
+    }
+
+    /// The fixture written out again with a different size hint.
+    fn changed_fixture() -> Vec<u8> {
+        let read = read_document(FIXTURE, ReadContext::builtin()).unwrap();
+        write_composition(
+            &read.composition,
+            &WriteOptions::new().size_hint(1234.0, 567.0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_save_does_not_reload_the_document_it_wrote() {
+        with_worker("self-save", |worker, dir| {
+            let path = dir.join("saved.hep");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let tab = open(worker, path.clone());
+
+            edit(worker, tab);
+            ask(worker, |reply| Request::Save { tab, reply }).unwrap();
+            // The save's own write, arriving as the watcher reports it.
+            worker.reload(tab, 0);
+
+            assert_eq!(worker.host.count(EVENT_RELOADED, tab), 0);
+            let doc = doc(worker, tab);
+            assert_eq!(doc.generation, 0, "nothing was re-read");
+            assert!(!doc.dirty);
+            assert!(
+                doc.theme_info_json()["base"].is_string(),
+                "the picker provenance survives its own save"
+            );
+            assert!(
+                std::fs::read_dir(dir).unwrap().count() == 1,
+                "the save leaves no temporary behind"
+            );
+        });
+    }
+
+    #[test]
+    fn an_external_change_does_not_clobber_unsaved_edits() {
+        with_worker("dirty", |worker, dir| {
+            let path = dir.join("dirty.hep");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let tab = open(worker, path.clone());
+
+            edit(worker, tab);
+            std::fs::write(&path, changed_fixture()).unwrap();
+            worker.reload(tab, 0);
+
+            assert_eq!(worker.host.count(EVENT_RELOADED, tab), 0);
+            let held = doc(worker, tab);
+            assert_eq!(held.generation, 0, "the edited document stays on screen");
+            assert!(held.dirty && held.theme_info_json()["base"].is_string());
+            let stale = held.stale.clone().expect("the tab is marked");
+            assert!(stale.contains("unsaved edits"), "{stale}");
+            assert_eq!(
+                worker.host.last_message(EVENT_RELOAD_FAILED, tab),
+                Some(stale)
+            );
+
+            // A second event for the same change banners again rather than
+            // reloading.
+            worker.reload(tab, 0);
+            assert_eq!(doc(worker, tab).generation, 0);
+
+            // Saving writes the edits over the change, and the mark goes.
+            ask(worker, |reply| Request::Save { tab, reply }).unwrap();
+            assert_eq!(doc(worker, tab).stale, None);
+        });
+    }
+
+    #[test]
+    fn a_panic_costs_one_document_and_not_the_thread() {
+        with_worker("panic", |worker, dir| {
+            for name in ["victim.hep", "survivor.hep"] {
+                std::fs::write(dir.join(name), FIXTURE).unwrap();
+            }
+            let victim = open(worker, dir.join("victim.hep"));
+            let survivor = open(worker, dir.join("survivor.hep"));
+
+            // A theme install retitles its document; this one panics there.
+            worker
+                .host
+                .panic_on_retitle
+                .store(victim.0, Ordering::SeqCst);
+            let answer = ask(worker, |reply| Request::ApplyTheme {
+                tab: victim,
+                selection: crate::channel::ThemeSelection::Builtin("dark"),
+                scope: None,
+                reply,
+            });
+            assert!(matches!(answer, Err(ViewerError::Dropped)), "{answer:?}");
+
+            // The victim is gone, forgotten and its window told why…
+            assert!(worker.docs.iter().all(|doc| doc.id != victim));
+            assert!(worker.host.forgotten.lock().unwrap().contains(&victim));
+            let message = worker
+                .host
+                .last_message(EVENT_RELOAD_FAILED, victim)
+                .expect("the victim's window is told");
+            assert!(message.contains("injected panic"), "{message}");
+            // …and anything later asking about it finds no document.
+            let gone = ask(worker, |reply| Request::Save { tab: victim, reply });
+            assert!(matches!(gone, Err(ViewerError::NoSuchTab(_))), "{gone:?}");
+
+            // The survivor is untouched and still edits and saves.
+            edit(worker, survivor);
+            ask(worker, |reply| Request::Save {
+                tab: survivor,
+                reply,
+            })
+            .unwrap();
+
+            // The file that was open can be opened again afresh.
+            let reopened = open(worker, dir.join("victim.hep"));
+            assert_ne!(reopened, victim);
+        });
+    }
+
+    #[test]
+    fn an_external_change_to_a_clean_document_reloads() {
+        with_worker("clean", |worker, dir| {
+            let path = dir.join("clean.hep");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let tab = open(worker, path.clone());
+
+            std::fs::write(&path, changed_fixture()).unwrap();
+            worker.reload(tab, 0);
+
+            let info = info(worker, tab);
+            assert_eq!(worker.host.count(EVENT_RELOADED, tab), 1);
+            assert_eq!(info.generation, 1);
+            assert_eq!(info.hint_width, Some(1234.0));
+            assert_eq!(info.stale, None);
+        });
+    }
+
+    #[test]
+    fn a_removed_file_keeps_its_plot_without_a_banner() {
+        with_worker("removed", |worker, dir| {
+            let path = dir.join("removed.hep");
+            std::fs::write(&path, FIXTURE).unwrap();
+            let tab = open(worker, path.clone());
+
+            std::fs::remove_file(&path).unwrap();
+            worker.reload(tab, 0);
+
+            let info = info(worker, tab);
+            assert_eq!(info.generation, 0);
+            assert_eq!(info.stale, None);
+            assert_eq!(worker.host.count(EVENT_RELOAD_FAILED, tab), 0);
+
+            // A file that comes back is a change like any other.
+            std::fs::write(&path, changed_fixture()).unwrap();
+            worker.reload(tab, 0);
+            assert_eq!(worker.host.count(EVENT_RELOADED, tab), 1);
+        });
+    }
+
+    #[test]
+    fn a_frame_with_no_pixels_is_refused() {
+        let spec = |width, height, draft| FrameSpec {
+            width,
+            height,
+            dpi: 96.0,
+            draft,
+            seq: 1,
+        };
+        assert!(frame_geometry(&spec(0, 600, false)).is_err());
+        assert!(frame_geometry(&spec(800, 0, true)).is_err());
+        assert_eq!(frame_geometry(&spec(1, 1, true)).unwrap().0, 1);
+        let side = MAX_TEXTURE_DIMENSION;
+        assert_eq!(frame_geometry(&spec(side + 1, 8, false)).unwrap().0, side);
+    }
+
+    #[test]
+    fn the_scratch_buffer_gives_back_an_oversized_frame() {
+        let mut pixels = Vec::new();
+        fit_scratch(&mut pixels, 200 * 1024 * 1024);
+        fit_scratch(&mut pixels, 1024);
+        assert_eq!(pixels.len(), 1024);
+        assert!(pixels.capacity() < 64 * 1024 * 1024);
+    }
 }

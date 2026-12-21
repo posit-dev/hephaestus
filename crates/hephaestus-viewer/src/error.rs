@@ -52,6 +52,18 @@ pub enum ViewerError {
     #[error("the render thread dropped the request")]
     Dropped,
 
+    /// The file is past the size a document may be, so it was not read.
+    #[error(
+        "{path} is larger than {} MB, the most a plot document may be",
+        .limit / (1024 * 1024)
+    )]
+    TooLarge { path: String, limit: u64 },
+
+    /// A request panicked on the render thread. The document it was about
+    /// has been closed; every other one is unaffected.
+    #[error("an internal error closed this document: {0}")]
+    Panicked(String),
+
     /// The user closed a dialog without choosing.
     #[error("canceled")]
     Canceled,
@@ -75,6 +87,11 @@ impl ViewerError {
             path: path.display().to_string(),
             source,
         }
+    }
+
+    /// True when the failure is a file that is not there.
+    pub fn is_not_found(&self) -> bool {
+        matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
     }
 
     /// Wrap a decode failure against the path it happened to.

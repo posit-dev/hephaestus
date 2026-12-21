@@ -179,6 +179,11 @@ impl EditIndex {
                 let slice = source.get(run.source.clone()).unwrap_or("");
                 run.range.start + text_within(text, slice, src - run.source.start)
             }
+            // Between runs — a paragraph break or markup the parser
+            // dropped — the offset closes the run before it, so the
+            // caret stays at that block's end rather than jumping to
+            // the next block's start.
+            Some(_) if idx > 0 => self.inlines[idx - 1].range.end,
             Some(run) => run.range.start,
             None => self.inlines.last().map_or(0, |r| r.range.end),
         };

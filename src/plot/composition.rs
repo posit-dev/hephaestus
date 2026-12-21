@@ -255,6 +255,9 @@ struct RebuildCtx<'a> {
     /// Register the composition's own markdown chrome resolves image
     /// names against.
     images: &'a std::sync::Arc<crate::image_registry::ImageRegistry>,
+    /// Shape the composition's markdown labels for in-place editing,
+    /// as [`PlotComposition::set_label_editing`] describes.
+    label_editing: bool,
 }
 
 impl CompositionTemplate {
@@ -285,6 +288,7 @@ impl CompositionTemplate {
             chrome: &chrome,
             shapes: &shapes,
             images: &images,
+            label_editing: false,
         })
     }
 }
@@ -633,7 +637,15 @@ impl CompositionChrome {
                     r,
                     col,
                     Span::rc(rs, cs),
-                    text_cell_for_element(t, &el, root_pt, ctx.dpi, theme, ctx.images),
+                    text_cell_for_element(
+                        t,
+                        &el,
+                        root_pt,
+                        ctx.dpi,
+                        theme,
+                        ctx.images,
+                        ctx.label_editing,
+                    ),
                 );
             }
         }
@@ -645,7 +657,15 @@ impl CompositionChrome {
             if let Some((title, is_placeholder)) = self.axis_title_or_placeholder(side) {
                 c = c.slot(
                     cartesian_axis_title_slot(side),
-                    axis_title_cell(title, side, theme, ctx.dpi, ctx.images, is_placeholder),
+                    axis_title_cell(
+                        title,
+                        side,
+                        theme,
+                        ctx.dpi,
+                        ctx.images,
+                        is_placeholder,
+                        ctx.label_editing,
+                    ),
                 );
             }
         }
@@ -714,12 +734,13 @@ impl CompositionChrome {
         images: &std::sync::Arc<crate::image_registry::ImageRegistry>,
         dpi: f64,
         theme: &Theme,
+        label_editing: bool,
     ) {
         use super::plot::{cartesian_axis_title_slot, legends_grouped_by_side};
         use crate::brush::Brush;
         use crate::composition::Slot;
         use crate::plot::chrome::text::{
-            draw_axis_title, draw_text_element_in_rect, effective_text,
+            draw_axis_title, draw_label_element_in_rect, effective_text,
         };
         use crate::plot::theme::text_concrete_defaults;
         use crate::text::TextRun;
@@ -759,7 +780,7 @@ impl CompositionChrome {
             scene.push_pick_scope(&crate::plot::pick::part_scope(
                 crate::plot::pick::text_slot_part(slot),
             ));
-            draw_text_element_in_rect(
+            draw_label_element_in_rect(
                 scene,
                 text,
                 &el,
@@ -771,6 +792,7 @@ impl CompositionChrome {
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
                 images,
+                label_editing,
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -862,6 +884,7 @@ impl CompositionChrome {
                             rect,
                             side,
                             angle,
+                            label_editing,
                         );
                     } else {
                         let run = TextRun::new(title, &style, dpi);
@@ -1022,6 +1045,11 @@ pub struct PlotComposition {
     /// every plot, table and piece of composition chrome. Set with
     /// [`Self::mutator`].
     mutator: Option<super::plot::SharedMutator>,
+    /// Whether every label is shaped for in-place editing. Set with
+    /// [`Self::set_label_editing`]; the composition's own chrome reads
+    /// it at every rebuild, and plots and tables attached while it is
+    /// on inherit it.
+    label_editing: bool,
 }
 
 impl PlotComposition {
@@ -1057,6 +1085,7 @@ impl PlotComposition {
             last_dpi: None,
             filter: None,
             mutator: None,
+            label_editing: false,
         }
     }
 
@@ -1107,6 +1136,7 @@ impl PlotComposition {
             last_dpi: None,
             filter: None,
             mutator: None,
+            label_editing: false,
         }
     }
 
@@ -1179,6 +1209,34 @@ impl PlotComposition {
             self.chrome_order.push(id.to_string());
         }
         self.chrome.entry(id.to_string()).or_default()
+    }
+
+    /// Shape every markdown label in the figure — plot and composition
+    /// titles, subtitles, captions, axis titles, and markdown table
+    /// cells — for in-place editing while `on`: a trailing blank line
+    /// keeps the empty paragraph a caret lands on, so a slot reserves
+    /// the line the typist just opened. A host editing labels turns it
+    /// on for the length of the session and off when it ends; every
+    /// other consumer leaves it off and measures exactly as before.
+    /// A mode for the whole figure rather than a per-label flag, and
+    /// never written to a document. Flags the layout dirty.
+    pub fn set_label_editing(&mut self, on: bool) {
+        if self.label_editing == on {
+            return;
+        }
+        self.label_editing = on;
+        for plot in self.plots.values_mut().flatten() {
+            plot.set_label_editing(on);
+        }
+        for table in self.tables.values_mut() {
+            table.set_label_editing(on);
+        }
+        self.layout_dirty = true;
+    }
+
+    /// True while the figure's labels are shaped for in-place editing.
+    pub fn label_editing(&self) -> bool {
+        self.label_editing
     }
 
     /// Set the composition's title, rendered in the [`Slot::Title`]
@@ -1898,6 +1956,9 @@ impl PlotComposition {
         if !self.plots.contains_key(&id) {
             self.plot_order.push(id.clone());
         }
+        if self.label_editing {
+            plot.set_label_editing(true);
+        }
         let list = self.plots.entry(id).or_default();
         plot.set_index_in_patch(list.len() as u32);
         list.push(plot);
@@ -2046,7 +2107,10 @@ impl PlotComposition {
     /// Attach a table bound to its patch id. A patch holds at most one
     /// table — a second attach replaces the first. Flips the layout's
     /// dirty flag.
-    pub fn attach_table(&mut self, table: crate::plot::table::Table) {
+    pub fn attach_table(&mut self, mut table: crate::plot::table::Table) {
+        if self.label_editing {
+            table.set_label_editing(true);
+        }
         let id = table.patch_id().to_string();
         if !self.tables.contains_key(&id) {
             self.table_order.push(id.clone());
@@ -2134,6 +2198,7 @@ impl PlotComposition {
             chrome: &self.chrome,
             shapes: &self.shapes,
             images: &self.images,
+            label_editing: self.label_editing,
         });
         comp.natural_size(dpi)
     }
@@ -2244,6 +2309,7 @@ impl PlotComposition {
                 chrome: &self.chrome,
                 shapes: &self.shapes,
                 images: &self.images,
+                label_editing: self.label_editing,
             });
             self.last_layout = Some(comp.solve(size, dpi));
             self.last_size = Some(size);
@@ -2502,6 +2568,7 @@ impl PlotComposition {
                 &self.images,
                 dpi,
                 effective.as_ref().unwrap_or(&self.theme),
+                self.label_editing,
             );
             scene.pop_pick_scope();
         }
@@ -4586,5 +4653,113 @@ mod tests {
             root < inner,
             "the root's background paints before the nested grid's: root op {root}, inner op {inner}"
         );
+    }
+
+    /// Label-editing mode: on, a markdown label ending in a blank line
+    /// reserves the empty paragraph a caret lands on; off — every
+    /// consumer but an in-place editor — it measures as displayed text.
+    mod label_editing {
+        use super::*;
+        use crate::pick::PickIndexScene;
+        use crate::scene::recording::RecordingScene;
+
+        const SIZE: Size = Size::new(700.0, 400.0);
+        const DPI: f64 = 96.0;
+
+        fn markdown_theme() -> Theme {
+            let mut theme = Theme::default();
+            theme.text.markdown = Some(true);
+            theme
+        }
+
+        /// A composition whose plot carries `title` and a bottom axis
+        /// title `axis`, every label parsed as markdown.
+        fn view(title: &str, axis: &str) -> PlotComposition {
+            let layout = comp_two();
+            let mut plot = Plot::new(&layout, "a");
+            plot.set_title(title);
+            plot.set_axis_title(AxisSide::Bottom, Some(axis.to_string()));
+            let mut view = PlotComposition::new(&layout).theme(markdown_theme());
+            view.attach_plot(plot);
+            view
+        }
+
+        /// Solve `view` and report the height of patch `a`'s `slot`.
+        fn slot_height(view: &mut PlotComposition, slot: Slot) -> f64 {
+            view.render(&mut RecordingScene::new(), SIZE, DPI);
+            view.last_layout()
+                .and_then(|l| l.get("a", slot))
+                .map(|r| r.height())
+                .expect("the slot was solved")
+        }
+
+        #[test]
+        fn a_plot_title_reserves_its_trailing_blank_line_only_while_editing() {
+            let base = slot_height(&mut view("Title", "x"), Slot::Title);
+            let mut open = view("Title\n\n", "x");
+            // Off, the trailing blank line is measured away.
+            assert_eq!(slot_height(&mut open, Slot::Title), base);
+
+            open.set_label_editing(true);
+            let editing = slot_height(&mut open, Slot::Title);
+            assert!(
+                editing > base * 1.5,
+                "the empty paragraph reserves a line: {editing} vs {base}"
+            );
+
+            open.set_label_editing(false);
+            assert_eq!(slot_height(&mut open, Slot::Title), base);
+        }
+
+        #[test]
+        fn a_plot_attached_while_editing_inherits_the_mode() {
+            let layout = comp_two();
+            let mut view = PlotComposition::new(&layout).theme(markdown_theme());
+            view.set_label_editing(true);
+            let mut plot = Plot::new(&layout, "a");
+            plot.set_axis_title(AxisSide::Bottom, Some("x\n\n".to_string()));
+            view.attach_plot(plot);
+            assert!(view.plot("a").expect("plot").label_editing());
+            let editing = slot_height(&mut view, Slot::AxisBottomTitle);
+            let base = slot_height(&mut self::view("t", "x\n\n"), Slot::AxisBottomTitle);
+            assert!(
+                editing > base,
+                "the axis title reserves its open line: {editing} vs {base}"
+            );
+        }
+
+        #[test]
+        fn a_composition_title_reserves_its_trailing_blank_line_while_editing() {
+            let height = |on: bool| {
+                let mut view = PlotComposition::new(&comp_two()).theme(markdown_theme());
+                view.set_title("Shared\n\n");
+                view.set_label_editing(on);
+                view.render(&mut RecordingScene::new(), SIZE, DPI);
+                let root = view.root_id.clone();
+                view.last_layout()
+                    .and_then(|l| l.get(&root, Slot::Title))
+                    .map(|r| r.height())
+                    .expect("the composition title was solved")
+            };
+            assert!(height(true) > height(false) * 1.5);
+        }
+
+        #[test]
+        fn the_retained_run_holds_the_empty_paragraph_only_while_editing() {
+            let blocks = |on: bool| {
+                let mut v = view("Title\n\n", "x");
+                v.set_label_editing(on);
+                let mut scene = PickIndexScene::new(RecordingScene::new(), true);
+                v.render(&mut scene, SIZE, DPI);
+                let count = scene
+                    .rich_labels()
+                    .find(|(_, run, _)| run.edit_source() == "Title\n\n")
+                    .map(|(_, run, _)| run.edit_block_count())
+                    .expect("the title's run is retained");
+                count
+            };
+            assert_eq!(blocks(false), 1);
+            assert_eq!(blocks(true), 2);
+        }
     }
 }

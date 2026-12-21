@@ -95,8 +95,6 @@ pub struct LabelSlots {
     pub labels: Vec<LabelSlot>,
 }
 
-/// The stored text of one label field — patch scopes read their own edit
-/// layer first. `pointer` leads with `/`.
 /// The editable slot a pick path's label part names, if it is one:
 /// `(scope, field)` with the scope routing shared by
 /// [`OpenDoc::label_slots_css`] and session lookup — patch-scoped
@@ -231,6 +229,8 @@ fn slot_rank(field: &[serde_json::Value]) -> (u8, u64, u64, u64) {
     }
 }
 
+/// The stored text of one label field — patch scopes read their own edit
+/// layer first. `pointer` leads with `/`.
 fn text_of(doc: &OpenDoc, scope: Option<&str>, pointer: &str) -> Option<String> {
     let labels = doc.labels_json_for(scope).ok()?;
     labels
@@ -278,48 +278,91 @@ fn field_pointer(field: &[serde_json::Value]) -> String {
     format!("/{joined}")
 }
 
+/// Most segments a Labels-JSON path has — `["tables",0,"columns","3"]`
+/// is the deepest the document's labels go.
+const MAX_FIELD_DEPTH: usize = 8;
+
+/// Largest array index a Labels-JSON path may carry. Far past any real
+/// legend or table count; what it rules out is an index that would make
+/// [`set_json_pointer`] allocate an array of that length.
+const MAX_FIELD_INDEX: u64 = 4096;
+
+/// Check a frontend-supplied Labels-JSON path's shape: non-empty, at most
+/// [`MAX_FIELD_DEPTH`] segments, each an object key or a non-negative
+/// integer index no larger than [`MAX_FIELD_INDEX`].
+pub fn validate_label_field(field: &[serde_json::Value]) -> Result<(), ViewerError> {
+    let reject = |why: &str| ViewerError::Rejected(format!("not a usable label path: {why}"));
+    if field.is_empty() {
+        return Err(reject("it is empty"));
+    }
+    if field.len() > MAX_FIELD_DEPTH {
+        return Err(reject("it is too deep"));
+    }
+    for segment in field {
+        match segment {
+            serde_json::Value::String(_) => {}
+            serde_json::Value::Number(n) => match n.as_u64() {
+                Some(index) if index <= MAX_FIELD_INDEX => {}
+                _ => return Err(reject("an index is negative, fractional or too large")),
+            },
+            _ => return Err(reject("a segment is neither a key nor an index")),
+        }
+    }
+    Ok(())
+}
+
 /// Set the value at a Labels-JSON path — the inverse of
 /// [`field_pointer`]: strings are object keys, numbers array indices;
-/// intermediate containers are created as needed.
+/// intermediate containers are created as needed. An index may name an
+/// existing element or the one just past the end, never further, so a
+/// path cannot grow an array by more than the one slot it writes.
 fn set_json_pointer(
     root: &mut serde_json::Value,
     field: &[serde_json::Value],
     value: serde_json::Value,
-) {
+) -> Result<(), ViewerError> {
     use serde_json::Value;
-    fn set(slot: &mut Value, path: &[Value], value: Value) {
-        match path {
-            [] => *slot = value,
-            [head, rest @ ..] => match head {
-                Value::String(key) => {
-                    if !slot.is_object() {
-                        *slot = Value::Object(serde_json::Map::new());
-                    }
-                    set(
-                        slot.as_object_mut()
-                            .expect("just ensured")
-                            .entry(key.clone())
-                            .or_insert(Value::Null),
-                        rest,
-                        value,
-                    );
+    fn set(slot: &mut Value, path: &[Value], value: Value) -> Result<(), ViewerError> {
+        let Some((head, rest)) = path.split_first() else {
+            *slot = value;
+            return Ok(());
+        };
+        match head {
+            Value::String(key) => {
+                if !slot.is_object() {
+                    *slot = Value::Object(serde_json::Map::new());
                 }
-                Value::Number(n) => {
-                    let index = n.as_u64().unwrap_or(0) as usize;
-                    if !slot.is_array() {
-                        *slot = Value::Array(Vec::new());
-                    }
-                    let arr = slot.as_array_mut().expect("just ensured");
-                    if arr.len() <= index {
-                        arr.resize(index + 1, Value::Null);
-                    }
-                    set(&mut arr[index], rest, value);
+                let Value::Object(map) = slot else {
+                    unreachable!("just ensured")
+                };
+                set(map.entry(key.clone()).or_insert(Value::Null), rest, value)
+            }
+            Value::Number(n) => {
+                if !slot.is_array() {
+                    *slot = Value::Array(Vec::new());
                 }
-                _ => {}
-            },
+                let Value::Array(arr) = slot else {
+                    unreachable!("just ensured")
+                };
+                let index = n
+                    .as_u64()
+                    .and_then(|index| usize::try_from(index).ok())
+                    .filter(|&index| index <= arr.len())
+                    .ok_or_else(|| {
+                        ViewerError::Rejected(format!("label path index {n} is out of range"))
+                    })?;
+                if index == arr.len() {
+                    arr.push(Value::Null);
+                }
+                set(&mut arr[index], rest, value)
+            }
+            _ => Err(ViewerError::Rejected(
+                "a label path segment is neither a key nor an index".into(),
+            )),
         }
     }
-    set(root, field, value);
+    validate_label_field(field)?;
+    set(root, field, value)
 }
 
 /// True when `scope` names a nested composition in `comp`'s scope tree
@@ -843,9 +886,14 @@ impl OpenDoc {
     /// The composition is only swapped once the new bytes have decoded, so a
     /// failure leaves the previous one drawable. The caller records the
     /// failure in [`Self::stale`].
+    ///
+    /// An open label-editing session ends with it, silently: its working
+    /// text and the text it would restore on cancel both belong to the
+    /// document being replaced, and the labels they would write to are gone.
     pub fn reload(&mut self, bytes: Vec<u8>) -> Result<(), ViewerError> {
         let read = read_document(&bytes, ReadContext::builtin())
             .map_err(|e| ViewerError::document(&self.path, e))?;
+        self.session = None;
         self.labels = LabelEdits::read(&read.composition);
         self.bytes = bytes;
         self.base_theme = read.composition.theme_ref().clone();
@@ -933,17 +981,25 @@ impl OpenDoc {
     /// *whatever* the base is, and swapping the base underneath them
     /// is exactly what layering is for. Marks the document dirty and
     /// drops the pick index, as [`Self::set_base_theme`] does.
-    pub fn install_base_theme(&mut self, theme: Theme, origin: crate::channel::BaseOrigin) {
+    ///
+    /// Fails, with nothing changed, when the adjustments cannot be carried
+    /// across to the new base.
+    pub fn try_install_base_theme(
+        &mut self,
+        theme: Theme,
+        origin: crate::channel::BaseOrigin,
+    ) -> Result<(), ViewerError> {
+        let replayed = self.replay_adjustments(theme.clone())?;
         if self.doc_theme.is_none() {
             self.doc_theme = Some(Box::new(self.base_theme.clone()));
         }
-        let replayed = self.replay_adjustments(theme.clone());
         self.pristine_base = Some(Box::new(theme));
         self.base_origin = Some(origin);
         self.base_theme = replayed;
         self.dirty = true;
         self.pick = None;
         self.apply_theme();
+        Ok(())
     }
 
     /// Put back the theme the document came with, kept aside by the
@@ -953,17 +1009,22 @@ impl OpenDoc {
     /// they do onto any base swap (see [`Self::replay_adjustments`]);
     /// the applied parts stay layered too. The provenance goes, since
     /// a restored document theme again has nothing to `extends`.
-    pub fn restore_doc_theme(&mut self) -> bool {
-        let Some(theme) = self.doc_theme.take() else {
-            return false;
+    ///
+    /// Fails, with nothing changed, when the adjustments cannot be carried
+    /// across to the restored theme.
+    pub fn try_restore_doc_theme(&mut self) -> Result<bool, ViewerError> {
+        let Some(theme) = self.doc_theme.as_deref() else {
+            return Ok(false);
         };
-        self.base_theme = self.replay_adjustments(*theme);
+        let replayed = self.replay_adjustments(theme.clone())?;
+        self.doc_theme = None;
+        self.base_theme = replayed;
         self.base_origin = None;
         self.pristine_base = None;
         self.dirty = true;
         self.pick = None;
         self.apply_theme();
-        true
+        Ok(true)
     }
 
     /// The whole base-theme state, cloned for another document to
@@ -986,7 +1047,7 @@ impl OpenDoc {
     /// Install another open document's base-theme state as this
     /// document's own — Edit ▸ Apply Theme to All Documents.
     ///
-    /// The stack arrives finished, so unlike [`Self::install_base_theme`]
+    /// The stack arrives finished, so unlike [`Self::try_install_base_theme`]
     /// nothing replays: this document's adjustments over its previous
     /// base retire rather than doubling up. `doc_theme` is deliberately
     /// untouched — it is the way back to what *this* file came with.
@@ -1174,12 +1235,18 @@ impl OpenDoc {
     /// survives a swap is exactly what the editor shows. An empty
     /// layer merges to nothing. The applied parts' values are in the
     /// difference too, and merge again idempotently when the parts
-    /// themselves layer over the result.
-    fn replay_adjustments(&self, base: Theme) -> Theme {
+    /// themselves layer over the result. A layer the parser refuses is
+    /// reported rather than dropped, so a swap never discards an edit
+    /// silently.
+    fn replay_adjustments(&self, base: Theme) -> Result<Theme, ViewerError> {
         use hephaestus::plot::theme::{export_theme_part_diff, load_theme_part};
         let yaml = export_theme_part_diff(&self.effective_theme(), self.adjustments_anchor());
-        let part = load_theme_part(&yaml).expect("the exporter's own output parses");
-        base.merge(&part)
+        let part = load_theme_part(&yaml).map_err(|error| {
+            ViewerError::Rejected(format!(
+                "the current adjustments could not be carried over to the new base: {error}"
+            ))
+        })?;
+        Ok(base.merge(&part))
     }
 
     /// Install `labels` as the document's label edits and re-render with
@@ -1644,22 +1711,16 @@ impl OpenDoc {
         });
     }
 
-    /// The theme-tree path of whatever is under `(x, y)`, in CSS pixels
-    /// relative to the canvas — what a pointer event on the frontend's
-    /// `<canvas>` hands over.
-    ///
-    /// `None` covers every way this can fail to answer: no frame has been
-    /// drawn yet, the document has reloaded since the last one was, nothing
-    /// is under the point, or what is under it has no theme address (a
-    /// graticule, a mark — styled by data, not by chrome). All four are the
-    /// same non-answer to the sidebar, so none is reported as an error.
-    /// What is under `(x, y)`, as `(theme path, patch id)` — either half
-    /// `None` when the hits there don't carry it (a mark has no theme
-    /// address; the composition's own chrome belongs to no patch).
+    /// What is under `(x, y)` — CSS pixels relative to the canvas, as a
+    /// pointer event on the frontend's `<canvas>` hands them over — as
+    /// `(theme path, patch id)`, either half `None` when the hits there
+    /// don't carry it (a mark has no theme address; the composition's own
+    /// chrome belongs to no patch).
     ///
     /// `None` covers every way this can fail to answer: no frame has been
     /// drawn yet, the document has reloaded since the last one was, or
-    /// nothing is under the point.
+    /// nothing is under the point. All are the same non-answer to the
+    /// sidebar, so none is reported as an error.
     pub fn pick_at(&self, x_css: f64, y_css: f64) -> Option<(Option<String>, Option<String>)> {
         let pick = self.pick.as_ref()?;
         if pick.generation != self.generation {
@@ -1918,7 +1979,7 @@ impl OpenDoc {
             } else {
                 serde_json::Value::String(text.to_string())
             },
-        );
+        )?;
         let edits = LabelEdits::from_json(&json)?;
         self.set_labels_for(scope, edits)
     }
@@ -1961,12 +2022,7 @@ impl OpenDoc {
         let bytes =
             write_composition(&comp, &opts).map_err(|e| ViewerError::document(&self.path, e))?;
 
-        let tmp_path = temp_path_for(&self.path);
-        std::fs::write(&tmp_path, &bytes).map_err(|e| ViewerError::io(&tmp_path, e))?;
-        if let Err(error) = std::fs::rename(&tmp_path, &self.path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(ViewerError::io(&self.path, error));
-        }
+        write_replacing(&self.path, &bytes)?;
 
         self.bytes = bytes;
         self.dirty = false;
@@ -2140,17 +2196,224 @@ fn fold_part_stack(stack: &[(Box<ThemePart>, String)]) -> ThemePart {
     merged
 }
 
-/// A sibling path to write to before renaming over `path`, so a save that
-/// fails partway never leaves a truncated file where the document was.
-fn temp_path_for(path: &Path) -> PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".tmp");
-    path.with_file_name(name)
+/// How many randomized temporary names [`create_temp_beside`] tries before
+/// giving up. A collision needs a 64-bit random suffix to repeat, so a
+/// second attempt is already a sign of something other than chance.
+const TEMP_ATTEMPTS: usize = 8;
+
+/// Replace the file at `path` with `bytes`, atomically.
+///
+/// The bytes go to a freshly created sibling first, are flushed to disk,
+/// take the original file's permissions, and only then are renamed over
+/// `path` — so a save that fails partway, or a crash right after one,
+/// never leaves a truncated or empty file where the document was, and a
+/// read-only-to-others document stays that way after a save.
+pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), ViewerError> {
+    use std::io::Write;
+
+    let (tmp_path, mut file) = create_temp_beside(path)?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(bytes)?;
+        if let Ok(meta) = std::fs::metadata(path) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()
+    })();
+    drop(file);
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ViewerError::io(&tmp_path, error));
+    }
+    if let Err(error) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(ViewerError::io(path, error));
+    }
+    // The rename lives in the directory's own entry; flushing it is what
+    // makes the new name survive a power loss. Best-effort — not every
+    // platform can open a directory as a file.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(dir) = std::fs::File::open(dir) {
+            let _ = dir.sync_all();
+        }
+    }
+    Ok(())
+}
+
+/// Create a new, empty file beside `path` under a randomized hidden name,
+/// for [`write_replacing`] to fill.
+///
+/// `create_new` is what makes this safe in a shared directory: it refuses
+/// any name that already exists — a symlink planted there included — rather
+/// than following it or truncating someone else's file.
+fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File), ViewerError> {
+    use std::hash::{BuildHasher, Hasher};
+
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    for attempt in 0..TEMP_ATTEMPTS {
+        // `RandomState` is seeded per instance from the OS, which is all the
+        // randomness a temporary name needs.
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_usize(attempt);
+        hasher.write_u32(std::process::id());
+        let candidate = path.with_file_name(format!(".{name}.{:016x}.tmp", hasher.finish()));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((candidate, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(ViewerError::io(&candidate, error)),
+        }
+    }
+    Err(ViewerError::io(
+        path,
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "no free temporary name to save through",
+        ),
+    ))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::plain_text;
+    use super::{plain_text, set_json_pointer, validate_label_field, write_replacing};
+    use serde_json::json;
+
+    /// A fresh, empty directory for one test, removed by the caller.
+    fn scratch_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "hephaestus-viewer-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Run `body` on a thread with the render thread's stack: decoding a
+    /// document's theme tree recurses past a default test thread's in debug.
+    fn on_big_stack(body: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
+    fn a_reload_ends_an_open_label_session() {
+        on_big_stack(|| {
+            use super::super::session::LabelSession;
+            use super::OpenDoc;
+            use crate::channel::TabId;
+
+            const FIXTURE: &[u8] = include_bytes!("../../tests/fixtures/document.hep");
+            let path = std::path::PathBuf::from("/nonexistent/document.hep");
+            let mut doc = OpenDoc::open(TabId(1), path, FIXTURE.to_vec(), false).unwrap();
+            doc.session = Some(LabelSession::new(
+                None,
+                vec![json!("title")],
+                "the previous file's text".into(),
+            ));
+
+            // What Revert to Original does: re-read the bytes already held.
+            let bytes = doc.bytes.clone();
+            doc.reload(bytes).unwrap();
+
+            assert!(doc.session.is_none());
+            assert_eq!(doc.end_label_session(false), None, "nothing to cancel into");
+        });
+    }
+
+    #[test]
+    fn pointer_writes_existing_and_next_slot() {
+        let mut root = json!({ "legends": [{ "title": "a" }] });
+        set_json_pointer(
+            &mut root,
+            &[json!("legends"), json!(0), json!("title")],
+            json!("b"),
+        )
+        .unwrap();
+        set_json_pointer(
+            &mut root,
+            &[json!("legends"), json!(1), json!("title")],
+            json!("c"),
+        )
+        .unwrap();
+        assert_eq!(
+            root,
+            json!({ "legends": [{ "title": "b" }, { "title": "c" }] })
+        );
+    }
+
+    #[test]
+    fn pointer_refuses_an_index_past_the_end() {
+        let mut root = json!({ "legends": [] });
+        let field = [json!("legends"), json!(4_000_000_000u64), json!("title")];
+        assert!(set_json_pointer(&mut root, &field, json!("x")).is_err());
+        let field = [json!("legends"), json!(3), json!("title")];
+        assert!(set_json_pointer(&mut root, &field, json!("x")).is_err());
+        assert_eq!(root, json!({ "legends": [] }));
+    }
+
+    #[test]
+    fn label_fields_are_shape_checked() {
+        assert!(validate_label_field(&[json!("title")]).is_ok());
+        assert!(
+            validate_label_field(&[json!("tables"), json!(0), json!("columns"), json!("3")])
+                .is_ok()
+        );
+        assert!(validate_label_field(&[]).is_err());
+        assert!(validate_label_field(&[json!("legends"), json!(-1)]).is_err());
+        assert!(validate_label_field(&[json!("legends"), json!(1.5)]).is_err());
+        assert!(validate_label_field(&[json!("legends"), json!(1e12)]).is_err());
+        assert!(validate_label_field(&[json!(null)]).is_err());
+        assert!(validate_label_field(&vec![json!("a"); 9]).is_err());
+    }
+
+    #[test]
+    fn replacing_write_leaves_no_temp_and_skips_a_planted_name() {
+        let dir = scratch_dir("save");
+        let target = dir.join("plot.hep");
+        std::fs::write(&target, b"old").unwrap();
+        // A file at the name a fixed-suffix writer would use is never touched.
+        let planted = dir.join("plot.hep.tmp");
+        std::fs::write(&planted, b"someone else's").unwrap();
+
+        write_replacing(&target, b"new").unwrap();
+
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(std::fs::read(&planted).unwrap(), b"someone else's");
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["plot.hep", "plot.hep.tmp"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_write_keeps_the_original_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch_dir("perms");
+        let target = dir.join("plot.hep");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        write_replacing(&target, b"new").unwrap();
+
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn plain_source_passes_through() {

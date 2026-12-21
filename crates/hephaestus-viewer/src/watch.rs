@@ -60,6 +60,40 @@ impl Registry {
         let resolved = std::fs::canonicalize(path).ok()?;
         self.files.get(&resolved).copied()
     }
+
+    /// Record `path`, in `dir`, as watched for `tab`. Returns whether `dir`
+    /// is new to the registry and so needs a watch of its own.
+    fn register(&mut self, path: &Path, dir: &Path, tab: TabId) -> bool {
+        if self.files.insert(path.to_path_buf(), tab).is_some() {
+            return false;
+        }
+        let count = self.dirs.entry(dir.to_path_buf()).or_insert(0);
+        *count += 1;
+        *count == 1
+    }
+
+    /// Undo [`Self::register`] for `path`. Returns whether that was the last
+    /// document in `dir`, whose watch should now go.
+    ///
+    /// A path that is not registered changes nothing, so a document whose
+    /// registration was already unwound cannot release a directory count
+    /// another document holds.
+    fn unregister(&mut self, path: &Path, dir: &Path) -> bool {
+        if self.files.remove(path).is_none() {
+            return false;
+        }
+        match self.dirs.get_mut(dir) {
+            Some(count) if *count > 1 => {
+                *count -= 1;
+                false
+            }
+            Some(_) => {
+                self.dirs.remove(dir);
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 /// The one debouncer, and the bookkeeping that decides what it watches.
@@ -101,10 +135,7 @@ impl Watch {
                     Err(_) => return,
                 };
                 for event in &events {
-                    if !worth_reloading(&event.kind) {
-                        continue;
-                    }
-                    for path in &event.paths {
+                    for path in changed_paths(&event.kind, &event.paths) {
                         if let Some(tab) = registry.tab_for(path) {
                             tabs.insert(tab);
                         }
@@ -144,10 +175,7 @@ impl Watch {
             let Ok(mut registry) = self.registry.lock() else {
                 return;
             };
-            registry.files.insert(path.to_path_buf(), tab);
-            let count = registry.dirs.entry(dir.clone()).or_insert(0);
-            *count += 1;
-            *count == 1
+            registry.register(path, &dir, tab)
         };
 
         if !first {
@@ -160,10 +188,12 @@ impl Watch {
                      documents there will not reload on their own",
                     dir.display()
                 );
-                // Forget the count, so opening another document in the same
-                // directory tries again rather than assuming a watch exists.
+                // Forget both halves of the registration together, so opening
+                // another document in the same directory tries again rather
+                // than assuming a watch exists, and closing this one later
+                // cannot take a count — and the watch — that is not its own.
                 if let Ok(mut registry) = self.registry.lock() {
-                    registry.dirs.remove(&dir);
+                    registry.unregister(path, &dir);
                 }
             }
         }
@@ -179,19 +209,7 @@ impl Watch {
             let Ok(mut registry) = self.registry.lock() else {
                 return;
             };
-            registry.files.remove(path);
-            match registry.dirs.get_mut(&dir) {
-                Some(count) => {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        registry.dirs.remove(&dir);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                None => false,
-            }
+            registry.unregister(path, &dir)
         };
 
         if last {
@@ -222,16 +240,104 @@ pub fn schedule_reload(sender: &mpsc::Sender<Request>, tab: TabId, attempt: u8) 
     true
 }
 
-/// Whether an event says the file's contents may have changed.
+/// The paths of an event whose file contents may now differ.
 ///
-/// A removal is deliberately not one of them. A document whose file has gone
-/// is still a plot on screen that can be exported, so the viewer keeps showing
-/// it rather than reporting a failure nobody asked about — and a rename over
-/// the file, which is how an atomic save arrives, is reported as a
-/// modification of the destination rather than a removal.
-fn worth_reloading(kind: &EventKind) -> bool {
-    matches!(
-        kind,
-        EventKind::Any | EventKind::Create(_) | EventKind::Modify(_)
-    )
+/// A removal names none of them, and nor does the *source* end of a rename.
+/// A document whose file has gone is still a plot on screen that can be
+/// exported, so the viewer keeps showing it rather than reporting a failure
+/// nobody asked about — and a rename over the file, which is how an atomic
+/// save arrives, names the document as its destination, which does count.
+///
+/// A rename that does not say which end a path is (`RenameMode::Any`, which
+/// is all FSEvents reports) counts both: the reload of a file renamed away
+/// then finds nothing there, which it treats as nothing to do.
+fn changed_paths<'a>(kind: &EventKind, paths: &'a [PathBuf]) -> &'a [PathBuf] {
+    use notify_debouncer_full::notify::event::{AccessKind, AccessMode, ModifyKind, RenameMode};
+    match kind {
+        EventKind::Any
+        | EventKind::Create(_)
+        | EventKind::Access(AccessKind::Close(AccessMode::Write)) => paths,
+        EventKind::Modify(modify) => match modify {
+            ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Metadata(_) | ModifyKind::Other => {
+                paths
+            }
+            ModifyKind::Name(RenameMode::To | RenameMode::Any | RenameMode::Other) => paths,
+            // Source first, destination second.
+            ModifyKind::Name(RenameMode::Both) => paths.get(1..).unwrap_or(&[]),
+            ModifyKind::Name(RenameMode::From) => &[],
+        },
+        EventKind::Access(_) | EventKind::Remove(_) | EventKind::Other => &[],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use notify_debouncer_full::notify::event::{
+        CreateKind, DataChange, ModifyKind, RemoveKind, RenameMode,
+    };
+
+    #[test]
+    fn an_unwound_registration_cannot_release_another_documents_watch() {
+        let dir = Path::new("/docs");
+        let (a, b) = (dir.join("a.hep"), dir.join("b.hep"));
+        let mut registry = Registry::default();
+
+        // `a`'s watch failed, so both halves of its registration go.
+        assert!(registry.register(&a, dir, TabId(1)));
+        assert!(registry.unregister(&a, dir));
+        // `b` in the same directory then asks for the watch afresh…
+        assert!(registry.register(&b, dir, TabId(2)));
+        // …and closing `a` later leaves it in place.
+        assert!(!registry.unregister(&a, dir));
+        assert_eq!(registry.dirs.get(dir), Some(&1));
+        assert_eq!(registry.tab_for(&b), Some(TabId(2)));
+        assert!(registry.unregister(&b, dir));
+        assert!(registry.dirs.is_empty());
+    }
+
+    #[test]
+    fn two_documents_share_one_directory_watch() {
+        let dir = Path::new("/docs");
+        let (a, b) = (dir.join("a.hep"), dir.join("b.hep"));
+        let mut registry = Registry::default();
+        assert!(registry.register(&a, dir, TabId(1)));
+        assert!(!registry.register(&b, dir, TabId(2)));
+        assert!(!registry.unregister(&a, dir));
+        assert!(registry.unregister(&b, dir));
+    }
+
+    #[test]
+    fn removals_and_rename_sources_are_not_changes() {
+        let from = PathBuf::from("/docs/a.hep");
+        let to = PathBuf::from("/docs/b.hep");
+        let one = [from.clone()];
+        let both = [from, to.clone()];
+
+        let modify = |kind| EventKind::Modify(kind);
+        assert!(changed_paths(&EventKind::Remove(RemoveKind::File), &one).is_empty());
+        assert!(changed_paths(&modify(ModifyKind::Name(RenameMode::From)), &one).is_empty());
+        assert_eq!(
+            changed_paths(&modify(ModifyKind::Name(RenameMode::Both)), &both),
+            [to]
+        );
+
+        // What a write or an atomic save's arrival looks like.
+        assert_eq!(
+            changed_paths(&modify(ModifyKind::Data(DataChange::Content)), &one),
+            one
+        );
+        assert_eq!(
+            changed_paths(&modify(ModifyKind::Name(RenameMode::To)), &one),
+            one
+        );
+        assert_eq!(
+            changed_paths(&modify(ModifyKind::Name(RenameMode::Any)), &one),
+            one
+        );
+        assert_eq!(
+            changed_paths(&EventKind::Create(CreateKind::File), &one),
+            one
+        );
+    }
 }
