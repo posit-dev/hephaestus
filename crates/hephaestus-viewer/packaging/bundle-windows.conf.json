@@ -2,6 +2,7 @@
   "bundle": {
     "windows": {
       "nsis": {
+        "installMode": "perMachine",
         "installerHooks": "packaging/installer-hooks.nsh"
       }
     },

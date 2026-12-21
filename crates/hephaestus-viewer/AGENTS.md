@@ -652,6 +652,18 @@ So the DLL mapping and the NSIS hook live in
 `--config`. Packaging gets the resource, an ordinary build does not need it,
 and CI can check the crate for Windows at all.
 
+**The Windows installer is per-machine.** The bundle config sets
+`bundle.windows.nsis.installMode` to `perMachine`, because the shell extension
+writes HKLM (the class keys and the preview-handler list) and Explorer loads
+the DLL system-wide; a per-user install could not write them. The NSIS hook
+runs `$WINDIR\Sysnative\regsvr32.exe`, since the installer is a 32-bit process
+and a plain `regsvr32` would register in the 32-bit registry view. A failed
+registration shows a message box and aborts the install; uninstall also deletes
+the preview-handler list value, which `DllUnregisterServer` leaves behind.
+`package-windows.ps1` checks `$LASTEXITCODE` after each native command, accepts
+only `x86_64-pc-windows-msvc` as `-Target`, and passes it on to
+`cargo tauri build`.
+
 **A second launch is silent, which is confusing while developing.**
 `tauri-plugin-single-instance` is doing its job: it forwards the new process's
 arguments to the running one and exits `0` with no output. So a stray instance
@@ -705,6 +717,11 @@ any third-party app declaring `public.image` broadly: it would offer to open a
 `.hep` and fail. Preview and Photos enumerate specific content types rather
 than declaring `public.image` wholesale, so neither would; Quick Look routes
 by the exact UTI either way, so the extensions are unaffected by the choice.
+
+**Timestamps follow the identity.** Both `package-macos.sh` and
+`../hephaestus-quicklook/build-appex.sh` pass `--timestamp=none` only for the
+ad-hoc identity `-`, which cannot reach a timestamp server. A real identity is
+signed with codesign's default secure timestamp, which notarization requires.
 
 **Distribution is not done.** Only a Developer ID Application certificate can
 sign for it, notarization is a separate step

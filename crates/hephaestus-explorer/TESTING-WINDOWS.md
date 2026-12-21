@@ -19,8 +19,9 @@ One run through this has happened (#46), so a second one has a shorter job.
 Known to work: the app builds and runs, `ui/verify.mjs` passes, the DLL builds
 and exports its four entry points, `regsvr32` succeeds elevated, rendering
 works on the machine, and **thumbnails appear in Explorer**. Known to fail:
-**the preview pane** — see step 8, which now has the two experiments that
-would settle it. Still open: **step 3 in a release build**, which was not
+**the preview pane**, with no diagnostics at all. The registration named the
+32-bit (WOW64) preview surrogate, which cannot load a 64-bit DLL; it names the
+x64 one, so step 8 is the test of whether that was the whole story. Still open: **step 3 in a release build**, which was not
 possible before and is the whole reason a default is a guess.
 
 ---
@@ -261,34 +262,53 @@ repositioning and tick counts changing, not a picture being stretched. This is
 the only preview in the project that reflows, so it is worth looking at
 closely.
 
-**This is the one thing known to fail.** The first pass got "This file can't be
-previewed" and, more usefully, **no diagnostics at all** — not even the
-`DllGetClassObject` line, which runs before anything else in our code. So the
-DLL is never activated for a preview and the problem is in how the shell
-resolves the handler, not in `preview.rs`. Two experiments, either of which
-would settle it:
+**This is the acceptance test for the preview pane.** The first pass got "This
+file can't be previewed" and **no diagnostics at all** — not even the
+`DllGetClassObject` line, which runs before anything else in our code. The DLL
+was never activated, and the registration explains why: the class's `AppID`
+named `{534A1E02-D58F-44f0-B58B-36CBED287C7C}`, the WOW64 `prevhost.exe`, a
+32-bit process that cannot load a 64-bit DLL. It names
+`{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`, the x64 surrogate.
 
-**8a. Take the surrogate out of the picture.** The class asks to be hosted by
-`prevhost.exe`; if that hosting is what fails, activation ends before the DLL
-is loaded, which is exactly the silence seen. Elevated:
+**8a. Confirm the surrogate, then look.** After step 6 or 7's `regsvr32`:
+
+```powershell
+reg query "HKCR\CLSID\{7E1B4C2B-9D3F-4A61-8B52-6C0E9A47D310}" /v AppID
+```
+
+It should read `{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`. If it still shows
+`{534A1E02-…}`, the DLL registered is an old build — rebuild, re-register and
+restart Explorer before going on.
+
+Then, with DebugView capturing, select the file with the Preview Pane open.
+**Passing** is both of:
+
+- the plot in the pane, re-laying-out as the divider is dragged; and
+- in DebugView, `DllGetClassObject: creating a factory for Preview`, then
+  `preview: initialized with N bytes`, `preview: DoPreview` and a
+  `preview: rendered …` line.
+
+If DebugView now shows `[hephaestus]` lines but the pane is still wrong, the
+fault is in `preview.rs` and the last line names where — report the tail.
+
+While you are there: does a fast drag of the divider feel laggy? There is
+deliberately no debounce on re-render, and whether one is needed is an open
+question.
+
+**8b. Only if 8a is still silent.** The surrogate was not the whole story, and
+two fallbacks split what is left. First, take the surrogate out entirely and
+let the handler load in-process (a diagnostic, not a fix: a crash then takes
+the desktop with it, so re-run `regsvr32` afterwards to put the value back):
 
 ```powershell
 reg delete "HKCR\CLSID\{7E1B4C2B-9D3F-4A61-8B52-6C0E9A47D310}" /v AppID /f
 taskkill /f /im explorer.exe; Start-Process explorer.exe
 ```
 
-Then select the file again with DebugView running. **Any** `[hephaestus]` line
-is the answer we need — it moves the fault into code we can read. This is a
-diagnostic, not a fix: in-process hosting means a crash in the handler takes
-the desktop with it, so put the value back afterwards by re-running
-`regsvr32`.
-
-**8b. Install first, then look.** A thumbnail handler is found through
-`HKCR\.hep\ShellEx`, which demonstrably works. A preview handler is resolved
-through the file *association* — and in the first pass `.hep` had no ProgID
-and no registered application, because `regsvr32` had been run by hand before
-the installer ever had. So: do step 9, then come back and try the preview pane
-again. If it works after installing, that is the whole story.
+Any `[hephaestus]` line after that moves the fault into code we can read.
+Second, install first (step 9) and look again: a preview handler can be
+resolved through the file *association*, and in the first pass `.hep` had no
+ProgID because `regsvr32` had been run by hand before the installer ever had.
 
 **8c. Clipboard copy.** In the viewer, open the document and press
 **Ctrl+Shift+C** (or Edit ▸ Copy Plot), then paste into PowerPoint and into
@@ -302,18 +322,12 @@ run a clipboard inspector (or `Get-Clipboard -Format` won't help; use
 InsideClipboard / Free Clipboard Viewer) after a copy and report exactly
 which registered formats are present.
 
-Please report which of the two changed anything, even if neither did.
-
-While you are there: does a fast drag of the divider feel laggy? There is
-deliberately no debounce on re-render, and whether one is needed is an open
-question.
-
 **Diagnostics to expect if it silently does nothing:**
 
 | symptom | what it means |
 | --- | --- |
 | DebugView silent for a *thumbnail* | the shell is not loading the class — registration or CLSID problem |
-| DebugView silent for a *preview* | the known failure above; run 8a and 8b |
+| DebugView silent for a *preview* | the class is not being activated; check the `AppID` in 8a, then run 8b |
 | `initialized with N bytes` then nothing | rendering failed inside the host — almost certainly the GPU |
 | `no GPU adapter` | confirms it; see `AGENTS.md` for the `Windows.Data.Pdf` alternative |
 
@@ -352,8 +366,9 @@ Even a partial run is useful. Most valuable first:
 1. **The step 3 numbers from a release build**, and how each encoding felt.
    This is a real measurement replacing a guess, and it is the one thing the
    first pass could not get.
-2. **Which of 8a and 8b changed the preview pane**, or that neither did. One
-   `[hephaestus]` line where there were none is the whole result.
+2. **Whether the preview pane passes 8a** — the plot, and the
+   `creating a factory for Preview` line. If not, which part of 8b changed
+   anything. One `[hephaestus]` line where there were none is the whole result.
 3. **Where you stopped**, and the exact error or DebugView tail.
 4. Anything about the *app* (steps 1–2) that felt wrong, especially around
    window management, since Windows gets separate windows where macOS gets

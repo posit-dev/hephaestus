@@ -21,6 +21,7 @@
 //! thumbnail, which is what tells the factory to fall back to a generic icon
 //! rather than cache an empty file.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -29,7 +30,7 @@ use std::process::ExitCode;
 const DEFAULT_SIZE: u32 = 512;
 
 fn main() -> ExitCode {
-    let options = match Options::parse(std::env::args().skip(1)) {
+    let options = match Options::parse(std::env::args_os().skip(1)) {
         Ok(Some(options)) => options,
         // `--help` is a success, not a failure.
         Ok(None) => return ExitCode::SUCCESS,
@@ -91,7 +92,7 @@ impl Options {
     /// would be larger than the program.
     fn parse<A>(args: A) -> Result<Option<Self>, String>
     where
-        A: IntoIterator<Item = String>,
+        A: IntoIterator<Item = OsString>,
     {
         let mut size = None;
         let mut input = None;
@@ -99,17 +100,19 @@ impl Options {
 
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
+            let flag = flag.to_string_lossy().into_owned();
             let mut value = || args.next().ok_or_else(|| format!("{flag} needs a value"));
             match flag.as_str() {
                 "-h" | "--help" => return Ok(None),
                 "-s" | "--size" => {
                     let raw = value()?;
                     size = Some(
-                        raw.parse::<u32>()
-                            .map_err(|_| format!("{raw:?} is not a size in pixels"))?,
+                        raw.to_str()
+                            .and_then(|raw| raw.parse::<u32>().ok())
+                            .ok_or_else(|| format!("{raw:?} is not a size in pixels"))?,
                     );
                 }
-                "-i" | "--input" => input = Some(path_from(&value()?)),
+                "-i" | "--input" => input = Some(path_from(value()?)),
                 "-o" | "--output" => output = Some(PathBuf::from(value()?)),
                 other => return Err(format!("unexpected argument {other:?}")),
             }
@@ -127,43 +130,72 @@ impl Options {
 ///
 /// The spec offers both `%i` and `%u`, and a `.thumbnailer` may be edited to
 /// use either — so accepting both costs a few lines and removes a way for this
-/// to fail confusingly.
-fn path_from(value: &str) -> PathBuf {
-    let Some(rest) = value.strip_prefix("file://") else {
+/// to fail confusingly. A plain path is kept as the raw bytes it arrived as.
+fn path_from(value: OsString) -> PathBuf {
+    let Some(text) = value.to_str() else {
+        // Not UTF-8, so not a URI: a file manager's raw filename.
+        return PathBuf::from(value);
+    };
+    let Some(rest) = text.strip_prefix("file://") else {
         return PathBuf::from(value);
     };
     // A URI's authority is empty for local files: `file:///home/…`.
     let encoded = rest.strip_prefix("localhost").unwrap_or(rest);
-    PathBuf::from(percent_decode(encoded))
+    bytes_to_path(percent_decode(encoded))
 }
 
-/// Decode `%XX` escapes. Anything malformed is left as written, since a path
-/// that genuinely contains a stray `%` is likelier than a bad URI.
-fn percent_decode(value: &str) -> String {
+/// A path holding exactly these bytes where the platform allows it.
+fn bytes_to_path(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Decode `%XX` escapes to bytes. Anything malformed is left as written,
+/// since a path that genuinely contains a stray `%` is likelier than a bad URI.
+fn percent_decode(value: &str) -> Vec<u8> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
-            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
+        if let Some(byte) = escape_at(bytes, index) {
+            out.push(byte);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// The byte encoded by a well-formed `%XX` escape starting at `index`.
+fn escape_at(bytes: &[u8], index: usize) -> Option<u8> {
+    if bytes.get(index) != Some(&b'%') {
+        return None;
+    }
+    let high = hex_value(*bytes.get(index + 1)?)?;
+    let low = hex_value(*bytes.get(index + 2)?)?;
+    Some(high << 4 | low)
+}
+
+/// The value of one hexadecimal digit, or `None` for any other byte.
+fn hex_value(digit: u8) -> Option<u8> {
+    (digit as char).to_digit(16).map(|value| value as u8)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn args(list: &[&str]) -> Vec<String> {
-        list.iter().map(|s| s.to_string()).collect()
+    fn args(list: &[&str]) -> Vec<OsString> {
+        list.iter().map(OsString::from).collect()
     }
 
     #[test]
@@ -187,8 +219,49 @@ mod tests {
             // A literal percent that is not an escape stays put.
             ("/tmp/100%.hep", "/tmp/100%.hep"),
         ] {
-            assert_eq!(path_from(given), PathBuf::from(expected), "{given}");
+            assert_eq!(
+                path_from(OsString::from(given)),
+                PathBuf::from(expected),
+                "{given}"
+            );
         }
+    }
+
+    #[test]
+    fn percent_decoding_survives_malformed_input() {
+        for (given, expected) in [
+            ("a%20b", &b"a b"[..]),
+            ("%2Fetc%2f", b"/etc/"),
+            ("100%", b"100%"),
+            ("100%2", b"100%2"),
+            ("%zz", b"%zz"),
+            ("%+f", b"%+f"),
+            ("%%20", b"% "),
+            ("%\u{e9}", "%\u{e9}".as_bytes()),
+            ("", b""),
+        ] {
+            assert_eq!(percent_decode(given), expected, "{given}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_non_utf8_path_is_kept_byte_for_byte() {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let raw = OsString::from_vec(b"/tmp/\xff\xfe.hep".to_vec());
+        assert_eq!(
+            path_from(raw.clone()).as_os_str().as_bytes(),
+            raw.as_bytes()
+        );
+        let options = Options::parse([
+            OsString::from("-i"),
+            raw.clone(),
+            OsString::from("-o"),
+            OsString::from("/tmp/a.png"),
+        ])
+        .expect("parses")
+        .expect("not help");
+        assert_eq!(options.input, PathBuf::from(raw));
     }
 
     #[test]

@@ -24,6 +24,9 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 IDENTITY="${1:-${HEPHAESTUS_SIGN_IDENTITY:--}}"
+# Ad-hoc signatures cannot reach a timestamp server; a real identity gets the
+# default secure timestamp, which notarization requires.
+if [ "$IDENTITY" = "-" ]; then TIMESTAMP_FLAG="--timestamp=none"; else TIMESTAMP_FLAG=""; fi
 APP="target/release/bundle/macos/HEP Editor.app"
 APPEX_DIR="../hephaestus-quicklook/target"
 # Two of them: an app extension declares exactly one extension point, and the
@@ -46,7 +49,7 @@ done
 echo "==> signing the app over it (identity: ${IDENTITY})"
 # No `--deep`: it is deprecated and it would re-sign the already-sealed appex
 # with the *app's* entitlements, dropping the sandbox the extension must have.
-codesign --force --timestamp=none \
+codesign --force $TIMESTAMP_FLAG \
   --sign "$IDENTITY" \
   --entitlements macos/entitlements.plist \
   --options runtime \

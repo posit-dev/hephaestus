@@ -3,16 +3,18 @@
 use windows::core::{Result, GUID, PCWSTR};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegSetValueExW, HKEY, HKEY_CLASSES_ROOT,
-    HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyValueW, RegDeleteTreeW, RegSetValueExW, HKEY,
+    HKEY_CLASSES_ROOT, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
 };
 
 /// Where a key lives.
 ///
-/// Class registration goes under `HKEY_CLASSES_ROOT`, which is the convention
-/// `regsvr32` expects; the preview-handler *list* is only read from
-/// `HKEY_LOCAL_MACHINE`. Both need administrator rights — see `AGENTS.md` for
-/// the per-user alternative.
+/// Registration is per-machine. Class and file-type keys go under
+/// `HKEY_CLASSES_ROOT`, the convention `regsvr32` expects, which an elevated
+/// process writes through to `HKEY_LOCAL_MACHINE\Software\Classes` (unless a
+/// per-user key of the same name already shadows it); the preview-handler
+/// list goes straight to `HKEY_LOCAL_MACHINE`. Both need administrator rights,
+/// which is why the installer runs per-machine — see `AGENTS.md`.
 #[derive(Clone, Copy)]
 pub enum Hive {
     Classes,
@@ -84,6 +86,20 @@ pub fn remove(hive: Hive, subkey: &str) {
     // since unregistering something already absent is success.
     unsafe {
         let _ = RegDeleteTreeW(hive.key(), PCWSTR(subkey.as_ptr()));
+    }
+}
+
+/// Remove one value from a key, ignoring a value that is not there.
+///
+/// For keys shared with other software, where deleting the whole key would
+/// take their entries with ours.
+pub fn remove_value(hive: Hive, subkey: &str, name: &str) {
+    let subkey = wide(subkey);
+    let name = wide(name);
+    // SAFETY: NUL-terminated wide strings; failure is deliberately ignored,
+    // since unregistering something already absent is success.
+    unsafe {
+        let _ = RegDeleteKeyValueW(hive.key(), PCWSTR(subkey.as_ptr()), PCWSTR(name.as_ptr()));
     }
 }
 

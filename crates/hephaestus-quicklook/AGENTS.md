@@ -130,6 +130,10 @@ showing a generic icon.
 the *app's* entitlements, dropping the App Sandbox the extension must have.
 `package-macos.sh` signs the appex, embeds it, then signs the app.
 
+`build-appex.sh` and `package-macos.sh` pass `--timestamp=none` only for the
+ad-hoc identity `-`; a real identity gets the default secure timestamp, which
+notarization requires.
+
 **The sandbox is mandatory** for a Quick Look extension — an unsandboxed one is
 refused rather than warned about. `appex/HephaestusQuickLook.entitlements` is
 the whole of it: the sandbox, plus user-selected read-only. Nothing else is

@@ -14,7 +14,8 @@
 # be built for the same architecture as the Explorer that will load it.
 #
 #   .\package-windows.ps1
-#   .\package-windows.ps1 -Target aarch64-pc-windows-msvc
+#
+# Only x86_64-pc-windows-msvc is accepted for -Target; anything else is an error.
 #
 # UNTESTED. Nobody has run a Windows build; this is written from the config
 # schema. See ../hephaestus-explorer/AGENTS.md.
@@ -27,18 +28,30 @@ param(
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-Write-Host "==> building the shell extensions ($Target)"
-Push-Location ../hephaestus-explorer
-cargo build --release --target $Target
-Pop-Location
-
-# The config names the x86_64 path; anything else needs the mapping adjusted.
+# The NSIS hook registers the x64 DLL through the 64-bit regsvr32.
 if ($Target -ne "x86_64-pc-windows-msvc") {
-    Write-Warning "packaging/bundle-windows.conf.json points at the x86_64 DLL; update its resources mapping for $Target."
+    throw "-Target $Target is not supported: the installer registers the x86_64 shell extension DLL. Only x86_64-pc-windows-msvc is."
 }
 
-Write-Host "==> cargo tauri build --bundles $Bundles"
-cargo tauri build --bundles $Bundles --config packaging/bundle-windows.conf.json
+# `$ErrorActionPreference` does not cover native commands on PS 5.1.
+function Assert-Native([string]$What) {
+    if ($LASTEXITCODE -ne 0) {
+        throw "$What failed with exit code $LASTEXITCODE"
+    }
+}
+
+Write-Host "==> building the shell extensions ($Target)"
+Push-Location ../hephaestus-explorer
+try {
+    cargo build --release --target $Target
+    Assert-Native "cargo build (hephaestus-explorer)"
+} finally {
+    Pop-Location
+}
+
+Write-Host "==> cargo tauri build --bundles $Bundles --target $Target"
+cargo tauri build --bundles $Bundles --target $Target --config packaging/bundle-windows.conf.json
+Assert-Native "cargo tauri build"
 
 Write-Host @"
 

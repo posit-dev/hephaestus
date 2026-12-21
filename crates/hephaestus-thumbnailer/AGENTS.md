@@ -25,9 +25,21 @@ MimeType=application/x-hephaestus-plot;
 ```
 
 `%s` is the largest edge the thumbnail may have, `%i` the input, `%o` where to
-write a PNG. No COM, no registry, no sandbox, no code signing, no undocumented
+write a PNG. No COM, no registry, no code signing, no undocumented
 `Info.plist` keys — compare `../hephaestus-quicklook/AGENTS.md`, where three of
 the four things that make an extension load fail silently.
+
+**Sandboxing and the GPU.** The file manager decides how the command runs, and
+GNOME's does not run it bare: gnome-desktop launches thumbnailers under
+bubblewrap, where `/dev/dri` may not be exposed. The renderer asks wgpu for a
+Vulkan or GL adapter (`PRIMARY | GL`, honouring `WGPU_BACKEND`) with
+`force_fallback_adapter: false`, so with no device node it can still land on a
+software adapter such as llvmpipe if the host has one installed. If it finds
+none, `Renderer::new` returns `BackendError::NoAdapter`, `main` prints it to
+stderr and exits non-zero, and the factory shows the generic icon. It fails
+cleanly rather than hanging or caching an empty file, but there is no CPU
+rasterizer behind it, so such a host gets no thumbnails. Thunar via tumbler
+applies no such sandbox.
 
 It also means the whole thing is testable *anywhere*, including on macOS: the
 binary is a plain CLI, so `cargo test` covers it and the output is a PNG to

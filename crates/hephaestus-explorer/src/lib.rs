@@ -28,6 +28,7 @@ mod registry;
 mod stream;
 mod thumbnail;
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::core::{implement, IUnknown, Interface, Result, BOOL, GUID, HRESULT};
@@ -62,25 +63,101 @@ pub const CLSID_PREVIEW_HANDLER: GUID = GUID::from_u128(0x7e1b4c2b_9d3f_4a61_8b5
 const SHELLEX_THUMBNAIL_HANDLER: &str = "{e357fccd-a995-4576-b01f-234630154e96}";
 const SHELLEX_PREVIEW_HANDLER: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
 
-/// The 64-bit `prevhost.exe` surrogate.
+/// The x64 `prevhost.exe` surrogate.
 ///
 /// Setting this as the class's `AppID` is what keeps a preview handler out of
 /// Explorer's own process, so a crash costs a preview rather than the desktop.
-const PREVHOST_APPID: &str = "{534A1E02-D58F-44f0-B58B-36CBED287C7C}";
+/// It has to match the DLL's architecture: `{534A1E02-D58F-44f0-B58B-36CBED287C7C}`
+/// is the WOW64 surrogate, a 32-bit process that cannot load this 64-bit DLL,
+/// so naming it fails activation before any of our code runs.
+const PREVHOST_APPID: &str = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";
 
-/// Where the shell reads its list of preview handlers. `HKEY_LOCAL_MACHINE`
-/// only — a per-user registration is not read from here.
+/// The shell's list of preview handlers, under `HKEY_LOCAL_MACHINE`.
+///
+/// Written there because registration is per-machine: the installer runs
+/// elevated and `regsvr32` writes every key system-wide.
 const PREVIEW_HANDLER_LIST: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PreviewHandlers";
 
 /// Extension this registers against.
 const EXTENSION: &str = ".hep";
 
-/// Live objects, so [`DllCanUnloadNow`] can answer honestly.
+/// Live objects plus server locks, so [`DllCanUnloadNow`] can answer
+/// honestly.
 static OBJECTS: AtomicUsize = AtomicUsize::new(0);
 
-/// Bump the live-object count. Called by the factory.
+/// Bump the live-object count.
 fn retain() {
     OBJECTS.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Drop the live-object count, saturating at zero so an unbalanced
+/// `LockServer(FALSE)` cannot wrap it into "never unload".
+fn release() {
+    let mut count = OBJECTS.load(Ordering::Relaxed);
+    while count > 0 {
+        match OBJECTS.compare_exchange_weak(count, count - 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break,
+            Err(actual) => count = actual,
+        }
+    }
+}
+
+/// One unit of the live-object count, held by every handler for exactly its
+/// own lifetime.
+///
+/// A field rather than paired calls, so no path — a failed `QueryInterface`
+/// in the factory, a host that never calls `Unload` — can create a handler
+/// without counting it or destroy one without uncounting it.
+pub(crate) struct Live(());
+
+impl Live {
+    /// Count one more live object until this is dropped.
+    pub(crate) fn new() -> Self {
+        retain();
+        Self(())
+    }
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        release();
+    }
+}
+
+/// Run a COM method body, turning a panic into `E_UNEXPECTED`.
+///
+/// Every entry point the host can call goes through this or
+/// [`guard_hresult`]: a panic unwinding across the COM ABI would abort the
+/// host process, which for an in-process extension can be Explorer itself.
+pub(crate) fn guard<T>(body: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+        diag!(
+            "panic caught at the COM boundary: {}",
+            panic_message(&*payload)
+        );
+        Err(E_UNEXPECTED.into())
+    })
+}
+
+/// [`guard`] for the `Dll*` exports, which return a bare `HRESULT`.
+fn guard_hresult(body: impl FnOnce() -> HRESULT) -> HRESULT {
+    catch_unwind(AssertUnwindSafe(body)).unwrap_or_else(|payload| {
+        diag!(
+            "panic caught at the DLL boundary: {}",
+            panic_message(&*payload)
+        );
+        E_UNEXPECTED
+    })
+}
+
+/// The text of a panic, when it has one.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-string payload")
 }
 
 /// Which of the two extensions a factory makes.
@@ -103,32 +180,38 @@ impl IClassFactory_Impl for Factory_Impl {
         iid: *const GUID,
         object: *mut *mut core::ffi::c_void,
     ) -> Result<()> {
-        if object.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        // SAFETY: null-checked; the caller owns the slot.
-        unsafe { *object = std::ptr::null_mut() };
-        // Aggregation is a COM feature nothing here supports, and saying so is
-        // required rather than optional.
-        if outer.is_some() {
-            return Err(CLASS_E_NOAGGREGATION.into());
-        }
-        retain();
-        let instance: IUnknown = match self.class {
-            Class::Thumbnail => ThumbnailProvider::default().into(),
-            Class::Preview => PreviewHandler::default().into(),
-        };
-        // SAFETY: `iid` comes from COM and `object` is the caller's slot.
-        unsafe { instance.query(&*iid, object).ok() }
+        guard(|| {
+            if object.is_null() || iid.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            // SAFETY: null-checked; the caller owns the slot.
+            unsafe { *object = std::ptr::null_mut() };
+            // Aggregation is a COM feature nothing here supports, and saying so
+            // is required rather than optional.
+            if outer.is_some() {
+                return Err(CLASS_E_NOAGGREGATION.into());
+            }
+            // Each handler counts itself for as long as it lives, so if the
+            // query below fails, dropping `instance` uncounts it again.
+            let instance: IUnknown = match self.class {
+                Class::Thumbnail => ThumbnailProvider::new().into(),
+                Class::Preview => PreviewHandler::new().into(),
+            };
+            // SAFETY: `iid` is null-checked and comes from COM; `object` is the
+            // caller's slot.
+            unsafe { instance.query(iid, object).ok() }
+        })
     }
 
     fn LockServer(&self, lock: BOOL) -> Result<()> {
-        if lock.as_bool() {
-            OBJECTS.fetch_add(1, Ordering::Relaxed);
-        } else {
-            OBJECTS.fetch_sub(1, Ordering::Relaxed);
-        }
-        Ok(())
+        guard(|| {
+            if lock.as_bool() {
+                retain();
+            } else {
+                release();
+            }
+            Ok(())
+        })
     }
 }
 
@@ -143,34 +226,38 @@ pub unsafe extern "system" fn DllGetClassObject(
     iid: *const GUID,
     object: *mut *mut core::ffi::c_void,
 ) -> HRESULT {
-    if clsid.is_null() || iid.is_null() || object.is_null() {
-        return E_INVALIDARG;
-    }
-    *object = std::ptr::null_mut();
-    let class = if *clsid == CLSID_THUMBNAIL_PROVIDER {
-        Class::Thumbnail
-    } else if *clsid == CLSID_PREVIEW_HANDLER {
-        Class::Preview
-    } else {
-        diag!("DllGetClassObject: not our class {:?}", *clsid);
-        return CLASS_E_CLASSNOTAVAILABLE;
-    };
-    diag!("DllGetClassObject: creating a factory for {class:?}");
-    let factory: IClassFactory = Factory { class }.into();
-    match factory.query(&*iid, object) {
-        HRESULT(0) => S_OK,
-        error => error,
-    }
+    guard_hresult(|| {
+        if clsid.is_null() || iid.is_null() || object.is_null() {
+            return E_INVALIDARG;
+        }
+        // SAFETY: all three pointers are null-checked and come from COM.
+        unsafe {
+            *object = std::ptr::null_mut();
+            let class = if *clsid == CLSID_THUMBNAIL_PROVIDER {
+                Class::Thumbnail
+            } else if *clsid == CLSID_PREVIEW_HANDLER {
+                Class::Preview
+            } else {
+                diag!("DllGetClassObject: not our class {:?}", *clsid);
+                return CLASS_E_CLASSNOTAVAILABLE;
+            };
+            diag!("DllGetClassObject: creating a factory for {class:?}");
+            let factory: IClassFactory = Factory { class }.into();
+            factory.query(iid, object)
+        }
+    })
 }
 
 /// Whether COM may unload this DLL.
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if OBJECTS.load(Ordering::Relaxed) == 0 {
-        S_OK
-    } else {
-        S_FALSE
-    }
+    guard_hresult(|| {
+        if OBJECTS.load(Ordering::Relaxed) == 0 {
+            S_OK
+        } else {
+            S_FALSE
+        }
+    })
 }
 
 /// Register the thumbnail handler. Invoked by `regsvr32`.
@@ -179,10 +266,10 @@ pub extern "system" fn DllCanUnloadNow() -> HRESULT {
 /// telling the shell to use that class for this file type.
 #[no_mangle]
 pub extern "system" fn DllRegisterServer() -> HRESULT {
-    match register() {
+    guard_hresult(|| match register() {
         Ok(()) => S_OK,
         Err(error) => error.code(),
-    }
+    })
 }
 
 fn register() -> Result<()> {
@@ -201,7 +288,7 @@ fn register() -> Result<()> {
 
     // The preview handler needs two things more: an `AppID` so it is hosted
     // by `prevhost.exe` rather than by Explorer, and an entry in the shell's
-    // list of preview handlers, which is only read from HKLM.
+    // list of preview handlers, written per-machine like everything else.
     let preview = registry::braced(&CLSID_PREVIEW_HANDLER);
     register_class(&preview, &path, "Hephaestus plot preview handler")?;
     registry::set(
@@ -249,32 +336,38 @@ fn register_class(clsid: &str, path: &str, description: &str) -> Result<()> {
 /// Remove what [`DllRegisterServer`] wrote.
 #[no_mangle]
 pub extern "system" fn DllUnregisterServer() -> HRESULT {
-    for (clsid, slot) in [
-        (
-            registry::braced(&CLSID_THUMBNAIL_PROVIDER),
-            SHELLEX_THUMBNAIL_HANDLER,
-        ),
-        (
-            registry::braced(&CLSID_PREVIEW_HANDLER),
-            SHELLEX_PREVIEW_HANDLER,
-        ),
-    ] {
-        registry::remove(Hive::Classes, &format!("CLSID\\{clsid}"));
-        registry::remove(Hive::Classes, &format!("{EXTENSION}\\ShellEx\\{slot}"));
-    }
-    // The HKLM list entry is a *value*, not a key, so the tree delete above
-    // does not reach it. Left in place: removing one value from a shared key
-    // is not worth the extra registry surface, and a stale entry naming an
-    // unregistered class is ignored by the shell.
-    S_OK
+    guard_hresult(|| {
+        for (clsid, slot) in [
+            (
+                registry::braced(&CLSID_THUMBNAIL_PROVIDER),
+                SHELLEX_THUMBNAIL_HANDLER,
+            ),
+            (
+                registry::braced(&CLSID_PREVIEW_HANDLER),
+                SHELLEX_PREVIEW_HANDLER,
+            ),
+        ] {
+            registry::remove(Hive::Classes, &format!("CLSID\\{clsid}"));
+            registry::remove(Hive::Classes, &format!("{EXTENSION}\\ShellEx\\{slot}"));
+        }
+        // The list entry is a *value* in a key the shell shares with every
+        // other preview handler, so the tree deletes above cannot reach it and
+        // deleting the key would take everyone else's entries with it.
+        registry::remove_value(
+            Hive::LocalMachine,
+            PREVIEW_HANDLER_LIST,
+            &registry::braced(&CLSID_PREVIEW_HANDLER),
+        );
+        S_OK
+    })
 }
 
-/// This DLL's own path, which is what has to go in `InprocServer32`.
+/// This DLL's own module handle, rather than the host executable's.
 ///
 /// Found from the address of a function inside it rather than from a
 /// `DllMain`-captured handle: one fewer entry point, and no static to
 /// initialize.
-fn module_path() -> Result<String> {
+pub(crate) fn module() -> Result<HMODULE> {
     let mut module = HMODULE::default();
     // SAFETY: the flags make this a lookup by address with no refcount
     // change, and `DllCanUnloadNow` is certainly inside this image.
@@ -285,7 +378,12 @@ fn module_path() -> Result<String> {
             &mut module,
         )?;
     }
+    Ok(module)
+}
 
+/// This DLL's own path, which is what has to go in `InprocServer32`.
+fn module_path() -> Result<String> {
+    let module = module()?;
     let mut buffer = [0u16; 32768];
     // SAFETY: `buffer` is the length passed.
     let length = unsafe { GetModuleFileNameW(Some(module), &mut buffer) };

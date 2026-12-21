@@ -1,10 +1,28 @@
 //! RGBA8 to a Windows bitmap Explorer will accept.
 
 use windows::core::Result;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{E_INVALIDARG, HANDLE};
 use windows::Win32::Graphics::Gdi::{
-    CreateDIBSection, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+    HDC,
 };
+
+/// Check that `rgba` holds exactly a `width` × `height` RGBA8 image that a DIB
+/// can describe, and return its length in bytes.
+///
+/// A DIB's dimensions are signed 32-bit, and every consumer of a pixel buffer
+/// here reads `width * height * 4` bytes from it, so a mismatch is an
+/// out-of-bounds read or write rather than a wrong picture.
+pub fn checked_len(width: u32, height: u32, rgba: &[u8]) -> Result<usize> {
+    let fits = i32::try_from(width).is_ok() && i32::try_from(height).is_ok();
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4));
+    match expected {
+        Some(expected) if fits && expected == rgba.len() => Ok(expected),
+        _ => Err(E_INVALIDARG.into()),
+    }
+}
 
 /// A `BITMAPINFO` describing a 32-bit top-down image of this size.
 ///
@@ -56,8 +74,7 @@ pub fn to_bgra(rgba: &[u8]) -> Vec<u8> {
 /// plot is rendered onto an opaque background. That also sidesteps the
 /// question of whether `WTSAT_ARGB` wants premultiplied alpha.
 pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<HBITMAP> {
-    let expected = (width as usize) * (height as usize) * 4;
-    debug_assert_eq!(rgba.len(), expected, "buffer is not width * height * 4");
+    let expected = checked_len(width, height, rgba)?;
 
     let info = top_down_info(width, height);
 
@@ -75,10 +92,16 @@ pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<HBITMAP> {
         )?
     };
     if bits.is_null() {
-        return Err(windows::core::Error::from_win32());
+        let error = windows::core::Error::from_win32();
+        // SAFETY: a bitmap created above and not handed to anyone.
+        unsafe {
+            let _ = DeleteObject(bitmap.into());
+        }
+        return Err(error);
     }
 
-    // SAFETY: the section above is exactly `expected` bytes.
+    // SAFETY: the section above is exactly `expected` bytes, which
+    // `checked_len` has confirmed is also the length of `rgba`.
     let destination = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), expected) };
     destination.copy_from_slice(&to_bgra(rgba));
 

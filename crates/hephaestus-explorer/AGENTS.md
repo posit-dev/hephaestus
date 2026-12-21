@@ -14,7 +14,7 @@ The rendering is not here. Both call
 thumbnailer — so aspect handling, the "solve at the document's natural size"
 choice and the size clamping exist once.
 
-## Read this first: the thumbnail works, the preview pane does not
+## Read this first: the thumbnail works, the preview pane is unverified
 
 A first pass on a real Windows machine (#46) got most of the way:
 
@@ -45,7 +45,7 @@ machine.** It covers the app as well as these extensions, and it leads with the
 one thing that is a *measurement* rather than a check: the IPC transport cost,
 which the viewer's PNG-encoding default rests on.
 
-## The preview pane: what is known, and the next experiment
+## The preview pane: the likely cause, and the acceptance test
 
 The symptom is Explorer's generic "This file can't be previewed". What makes it
 diagnosable is what came out of DebugView **for the thumbnail**:
@@ -59,37 +59,23 @@ diagnosable is what came out of DebugView **for the thumbnail**:
 
 and, for the preview, **nothing at all** — not even the
 `DllGetClassObject` line, which is the first thing that runs after COM decides
-to create the class. So the DLL is never activated for a preview: the failure
-is upstream of every line of code in `preview.rs`, in how the shell resolves
-the handler. Two candidates, in the order worth testing:
+to create the class. So the DLL was never activated for a preview: the failure
+was upstream of every line of code in `preview.rs`, in how the shell hosts the
+handler.
 
-1. **The surrogate.** `HKCR\CLSID\{…4C2B…}\AppID` points at
-   `{534A1E02-…}`, which is what makes `prevhost.exe` host the handler instead
-   of Explorer loading it in-process. If that hosting fails, activation ends
-   before the DLL is touched — which is exactly the silence observed. The
-   decisive test is to remove the AppID and let it load in-process:
+**The surrogate is the likely cause.** That run registered the class's `AppID`
+as `{534A1E02-D58F-44f0-B58B-36CBED287C7C}`, which is the **WOW64** `prevhost.exe`
+— the 32-bit surrogate, for 32-bit handlers on 64-bit Windows. A 32-bit
+process cannot load a 64-bit DLL, so activation fails before the DLL is ever
+mapped: exactly the silence observed. The registration writes
+`{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`, the x64 surrogate, which matches the
+DLL this crate builds.
 
-   ```powershell
-   reg delete "HKCR\CLSID\{7E1B4C2B-9D3F-4A61-8B52-6C0E9A47D310}" /v AppID /f
-   taskkill /f /im explorer.exe; Start-Process explorer.exe
-   ```
-
-   Any diagnostic line at all after that moves the problem *into* the code and
-   makes it ordinary. Not a fix — hosting in Explorer means a crash takes the
-   desktop with it — but it splits the search space in half.
-2. **The association, not the extension key.** A thumbnail handler is found
-   through `HKCR\.hep\ShellEx`, which is proven to work since thumbnails
-   render. A preview handler is resolved through the file *association*, and
-   during that test `.hep` had no ProgID and no registered application: the
-   extensions were registered by hand with `regsvr32` before the installer had
-   ever run. So the cheap second test is to install the app first, so `.hep`
-   becomes an associated type, and only then look at the preview pane. If that
-   is the answer, the fix is to register the same ShellEx key under the ProgID
-   as well as the extension.
-
-Both are cheap, and one of them is almost certainly it. Until then the
-preview pane is the one piece of this crate that is known not to work, rather
-than merely unverified.
+The acceptance test is step 8 of `TESTING-WINDOWS.md`: the plot appearing in
+the Preview Pane, with `DllGetClassObject: creating a factory for Preview` in
+DebugView. Until that has been seen the preview pane is unverified, and if it
+still fails that step lists the two fallback experiments — loading the handler
+in-process, and installing the file association first.
 
 ```sh
 cargo check  --target x86_64-pc-windows-msvc     # works from any host
@@ -127,8 +113,11 @@ Explorer itself. A crash then costs a thumbnail or a preview rather than the
 desktop. It is also what Microsoft documents as preferred.
 
 The preview handler additionally sets `AppID` on its class to
-`{534A1E02-D58F-44f0-B58B-36CBED287C7C}`, which is the 64-bit `prevhost.exe`
-surrogate. Without it the handler is hosted in-process.
+`{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}`, which is the x64 `prevhost.exe`
+surrogate. Without it the handler is hosted in-process. The surrogate must
+match the DLL's architecture: `{534A1E02-D58F-44f0-B58B-36CBED287C7C}` is the
+WOW64 (32-bit) one, which cannot load this DLL at all, and naming it fails
+activation silently — before `DllGetClassObject` runs.
 
 ## Two conversions that fail quietly
 
@@ -156,13 +145,16 @@ sidesteps whether `WTSAT_ARGB` wants premultiplied alpha.
 | `HKCR\CLSID\{preview}` value `AppID` | hosts the preview in `prevhost.exe` |
 | `HKCR\.hep\ShellEx\{e357fccd-…}` | the thumbnail slot |
 | `HKCR\.hep\ShellEx\{8895b1c6-…}` | the preview slot |
-| `HKLM\…\CurrentVersion\PreviewHandlers` | the shell's list of preview handlers, read from HKLM only |
+| `HKLM\…\CurrentVersion\PreviewHandlers` | the shell's list of preview handlers; a value named by the class id, removed on its own by `DllUnregisterServer` since the key is shared |
 
 Registered against the **extension** key rather than a ProgID, so it does not
 depend on how Tauri's NSIS installer happens to name the file association.
 
-**This needs administrator rights** — both `HKEY_CLASSES_ROOT` (a merged view
-that writes to `HKLM\Software\Classes`) and the HKLM list. A per-user
+**Registration is per-machine, and needs administrator rights** — both
+`HKEY_CLASSES_ROOT` (a merged view that an elevated process writes through to
+`HKLM\Software\Classes`) and the HKLM list. That is why the NSIS installer
+runs per-machine (`installMode: perMachine`) and its hook calls `regsvr32`
+elevated. A per-user
 alternative exists for the class and slot keys, under
 `HKCU\Software\Classes`, but the preview-handler *list* is not read from HKCU,
 so a per-user install would get thumbnails and no preview pane. Not
