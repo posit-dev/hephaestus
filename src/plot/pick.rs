@@ -418,14 +418,14 @@ impl<'a> PlotPath<'a> {
     }
 }
 
-/// The theme-tree path a hit maps to, for the viewer's theme editor.
+/// The theme-tree path a hit maps to: the dotted address of the theme
+/// slot that styles it.
 ///
-/// The path grammar is the sidebar's addressing scheme:
-/// `axis.text.x.bottom`, `panel.grid.major.y`, `legend.axis.text`,
-/// `strip.background.y.left`, `plot.title`. Region plus part already
-/// *is* a theme address (see [`theme_channel_side`]); this just renders
-/// it as a string. Intermediate nodes (`axis.text.x`, `axis.text`,
-/// `text`) exist in the sidebar's schema, so a consumer wanting the
+/// Paths read `axis.text.x.bottom`, `panel.grid.major.y`,
+/// `legend.axis.text`, `strip.background.y.left`, `plot.title`. Region
+/// plus part already *is* a theme address (see [`theme_channel_side`]);
+/// this renders it as a string. The intermediate nodes (`axis.text.x`,
+/// `axis.text`, `text`) are theme nodes too, so a consumer wanting the
 /// inheritance chain truncates rather than remaps.
 ///
 /// Returns `None` for parts with no theme slot — graticules and geom

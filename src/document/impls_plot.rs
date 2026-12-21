@@ -269,17 +269,16 @@ impl Decode for Axis {
             let scale_name = Option::<String>::decode(r)?;
             let placement = AxisPlacement::decode(r)?;
             let title = Option::<String>::decode(r)?;
-            let axis = match (scale_name, &title) {
-                (Some(name), _) => Axis::rail(name, placement),
-                // A rail-less axis still reserves its title slot, and
-                // `title_only` is the only way to build one.
-                (None, Some(t)) => Axis::title_only(t.clone(), placement),
-                (None, None) => Axis::title_only(String::new(), placement),
+            let mut axis = match scale_name {
+                Some(name) => Axis::rail(name, placement),
+                // `title_only` is the one way to build a rail-less axis;
+                // the title is then set exactly as written, so a
+                // title-less one reads back title-less rather than with
+                // an empty title reserving its band.
+                None => Axis::title_only(String::new(), placement),
             };
-            Ok(match title {
-                Some(t) => axis.title(t),
-                None => axis,
-            })
+            axis.set_title(title);
+            Ok(axis)
         })
     }
 }
@@ -532,7 +531,14 @@ impl Encode for Plot {
             .map(|side| self.strip_at(side).map(str::to_string));
             strips.encode(w);
 
-            self.axes().to_vec().encode(w);
+            // An axis that only shows a placeholder is editing chrome,
+            // not content: written, it would read back as an empty axis.
+            self.axes()
+                .iter()
+                .filter(|axis| !self.is_placeholder_only_axis(axis))
+                .cloned()
+                .collect::<Vec<_>>()
+                .encode(w);
             self.legends().to_vec().encode(w);
             self.projection_ref().encode(w);
             self.is_clipped().encode(w);

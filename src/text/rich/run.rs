@@ -305,11 +305,11 @@ pub(crate) struct Derived {
     pub(crate) ink_bottom: f32,
 }
 
-/// How many empty paragraphs a source's trailing whitespace implies.
-/// Pulldown drops a paragraph with no content, but to an editor each
-/// trailing blank line is a real paragraph — it reserves its line and
-/// holds the caret. A single trailing newline is a soft break and
-/// opens nothing.
+/// How many empty paragraphs a source's trailing whitespace implies to
+/// an editor. Pulldown drops a paragraph with no content, but while
+/// the source is being typed each trailing blank line is a real
+/// paragraph — it reserves its line and holds the caret. A single
+/// trailing newline is a soft break and opens nothing.
 fn trailing_blank_paragraphs(source: &str) -> usize {
     let tail = &source[source.trim_end().len()..];
     let newlines = tail.bytes().filter(|b| *b == b'\n').count();
@@ -370,9 +370,8 @@ pub struct RichTextRun {
     /// Stable identity for this shaped run, so every pass over it at
     /// one position agrees on which block the glyphs belong to.
     pub(crate) group: crate::scene::TextGroup,
-    /// Source + flattened text + source-mapped runs, for the editing
-    /// facade (`edit.rs`). Empty for runs built before the facade
-    /// existed (tests constructing by hand).
+    /// The markdown source, for the editing facade (`edit.rs`). Empty
+    /// for runs shaped from already-reduced blocks.
     pub(crate) edit: super::edit::EditMap,
 }
 
@@ -425,6 +424,7 @@ impl RichTextRun {
             dpi,
             RichTextWidth::Natural,
             images,
+            false,
         )
     }
 
@@ -460,7 +460,32 @@ impl RichTextRun {
     ) -> Self {
         Self::build(
             source, base_style, base_brush, base_color, sheet, palette, backdrop, dpi, width,
-            images,
+            images, false,
+        )
+    }
+
+    /// Like [`Self::new_with_backdrop`], shaped for a run whose source
+    /// is being edited in place: every trailing blank line in `source`
+    /// becomes an empty paragraph, so the line a typist just opened is
+    /// reserved and holds the caret. A label that is only displayed
+    /// should not be built this way — the extra paragraphs change what
+    /// the run measures.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_editable(
+        source: &str,
+        base_style: &TextStyle,
+        base_brush: Color,
+        base_color: Option<agalma::palette::ThemeColor>,
+        sheet: &RichTextStyleSheet,
+        palette: &Palette,
+        backdrop: Option<Color>,
+        dpi: f64,
+        width: RichTextWidth,
+        images: &ImageRegistry,
+    ) -> Self {
+        Self::build(
+            source, base_style, base_brush, base_color, sheet, palette, backdrop, dpi, width,
+            images, true,
         )
     }
 
@@ -486,6 +511,7 @@ impl RichTextRun {
             dpi,
             width,
             ImageRegistry::shared_empty(),
+            false,
         )
     }
 
@@ -503,11 +529,13 @@ impl RichTextRun {
         images: &ImageRegistry,
     ) -> Self {
         Self::build(
-            source, base_style, base_brush, None, sheet, palette, None, dpi, width, images,
+            source, base_style, base_brush, None, sheet, palette, None, dpi, width, images, false,
         )
     }
 
     /// The whole pipeline: parse, reduce, shape, and break to `width`.
+    /// `editable` adds the empty trailing paragraphs an in-place editor
+    /// needs (see [`Self::new_editable`]).
     #[allow(clippy::too_many_arguments)]
     fn build(
         source: &str,
@@ -520,6 +548,7 @@ impl RichTextRun {
         dpi: f64,
         width: RichTextWidth,
         images: &ImageRegistry,
+        editable: bool,
     ) -> Self {
         let parsed = parse_with_spans(source);
         let base = ResolvedStyle::from_base(base_style);
@@ -529,7 +558,11 @@ impl RichTextRun {
         // the space the paragraph will occupy once typed into, and the
         // place the caret lands. Re-add one empty paragraph per
         // trailing blank line, styled like any top-level paragraph.
-        let trailing = trailing_blank_paragraphs(source);
+        let trailing = if editable {
+            trailing_blank_paragraphs(source)
+        } else {
+            0
+        };
         if trailing > 0 {
             let root = match sheet.get("base") {
                 Some(d) => base.apply(d, &base, base.size_pt),
@@ -553,20 +586,16 @@ impl RichTextRun {
                 });
             }
         }
-        let edit = super::edit::EditMap {
-            source: source.to_string(),
-            text: runs.text.clone(),
-            inlines: runs.inline.clone(),
-        };
         let mut r = shape_run(
             runs, base_style, base_brush, base_color, palette, backdrop, dpi, images,
         );
-        r.edit = edit;
+        r.edit = super::edit::EditMap::new(source);
         if let RichTextWidth::Fixed(px) = width {
             r.set_max_width(px, HAlign::Start);
         }
         r
     }
+
     /// Natural (unwrapped) width in pixels.
     pub fn natural_width(&self) -> f64 {
         self.natural_width_px as f64

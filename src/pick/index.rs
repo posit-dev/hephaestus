@@ -317,9 +317,8 @@ impl PickIndex {
     /// Every recorded entry's scope path and device-space bounds, in draw
     /// order. Unlike the query methods this neither dedups nor unions:
     /// a label drawn as several glyph runs appears once per run, and the
-    /// caller unions by identity. For hosts that inventory what a frame
-    /// shows — the viewer's label editor lists every label's rect — rather
-    /// than hit-test a point.
+    /// caller unions by identity. For inventorying everything a frame
+    /// shows — every label's rect, say — rather than hit-testing a point.
     pub fn scan(&self) -> impl Iterator<Item = (PickPath<'_>, Rect)> + '_ {
         self.entries.iter().enumerate().map(|(i, e)| {
             (
@@ -572,9 +571,7 @@ mod tests {
         }
     }
 
-    /// The index has to be movable to a worker thread for the tree build to
-    /// be offloadable at all. It is deliberately not `Sync`: the lazy tree
-    /// and the query scratch buffers live behind `RefCell`.
+    /// `scan` yields every entry once, in draw order, with its scope path.
     #[test]
     fn scan_reports_every_entry_in_draw_order() {
         let mut ix = PickIndex::new();
@@ -602,6 +599,9 @@ mod tests {
         assert!(entries[1].1.contains(Point::new(20.0, 20.0)));
     }
 
+    /// The index has to be movable to a worker thread for the tree build to
+    /// be offloadable at all. It is deliberately not `Sync`: the lazy tree
+    /// and the query scratch buffers live behind `RefCell`.
     #[test]
     fn the_index_is_send() {
         fn assert_send<T: Send>() {}

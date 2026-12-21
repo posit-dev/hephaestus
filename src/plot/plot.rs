@@ -255,6 +255,13 @@ pub struct Plot {
     /// adds one. Same opt-in model as legends.
     axes: Vec<crate::plot::chrome::axis::Axis>,
     next_axis_id: u32,
+    /// Axes the side-addressed setters ([`Self::set_axis_title`],
+    /// [`Self::set_axis_title_placeholder`]) grew to hold a title on a
+    /// side that had none. These, and only these, are removed again once
+    /// they hold neither a title nor a placeholder; an axis the caller
+    /// added keeps its [`AxisId`](crate::plot::chrome::axis::AxisId)
+    /// however empty it is.
+    grown_axes: Vec<crate::plot::chrome::axis::AxisId>,
 
     /// Legends attached to this plot. Composed explicitly by the
     /// caller via [`Self::add_legend`] / [`Self::add_legend_separate`].
@@ -422,6 +429,7 @@ impl Plot {
             images: std::sync::Arc::new(ImageRegistry::new()),
             axes: Vec::new(),
             next_axis_id: 0,
+            grown_axes: Vec::new(),
             legends: Vec::new(),
             next_legend_id: 0,
             projection: crate::plot::projection::Projection::Cartesian,
@@ -800,6 +808,24 @@ impl Plot {
         &self.images
     }
 
+    /// Set the directory relative image locations resolve against (see
+    /// [`ImageRegistry::set_base_dir`]), and make every image already
+    /// resolved through the register — in shaped markdown as much as in
+    /// an image geom — resolve again under the new base. Flips the
+    /// plot's dirty flag.
+    pub fn set_image_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        let mut images = (*self.images).clone();
+        images.set_base_dir(dir);
+        // Shaped-text caches key a run on its register's address, so the
+        // register moves to a fresh allocation — made while the old one is
+        // still alive, so the two cannot share an address.
+        self.images = std::sync::Arc::new(images);
+        for (_, geom) in &mut self.geoms {
+            geom.invalidate_caches();
+        }
+        self.dirty = true;
+    }
+
     /// Replace this plot's [`ImageRegistry`] in place, for use inside a
     /// [`PlotComposition::update_plot`](crate::plot::PlotComposition::update_plot)
     /// closure.
@@ -890,18 +916,38 @@ impl Plot {
             );
             axis.set_title(None);
             axis.set_title_placeholder(text);
-            let _ = self.try_add_axis(axis);
+            if let Ok(id) = self.try_add_axis(axis) {
+                self.grown_axes.push(id);
+            }
         }
         self.drop_empty_title_only_axes();
         self.dirty = true;
     }
 
-    /// Remove rail-less axes that carry neither a title nor a
-    /// placeholder — the husk a cleared placeholder or title leaves
-    /// behind would still occupy its slot.
+    /// Remove the grown axes (see `grown_axes`) that carry neither a
+    /// title nor a placeholder — the husk a cleared placeholder or title
+    /// leaves behind would still occupy its slot.
     fn drop_empty_title_only_axes(&mut self) {
-        self.axes
-            .retain(|axis| axis.scale_name().is_some() || axis.title_or_placeholder().is_some());
+        let grown = &self.grown_axes;
+        self.axes.retain(|axis| {
+            axis.scale_name().is_some()
+                || axis.title_or_placeholder().is_some()
+                || !axis.id().is_some_and(|id| grown.contains(&id))
+        });
+        let axes = &self.axes;
+        self.grown_axes
+            .retain(|id| axes.iter().any(|axis| axis.id() == Some(*id)));
+    }
+
+    /// True when `axis` exists only to show a placeholder: grown by
+    /// [`Self::set_axis_title_placeholder`] and holding no title or
+    /// rail. Placeholders are editing chrome rather than content, so a
+    /// saved document leaves such an axis out.
+    #[cfg(feature = "document-write")]
+    pub(crate) fn is_placeholder_only_axis(&self, axis: &crate::plot::chrome::axis::Axis) -> bool {
+        axis.scale_name().is_none()
+            && axis.title_ref().is_none()
+            && axis.id().is_some_and(|id| self.grown_axes.contains(&id))
     }
 
     /// The text a label slot renders, and whether it is the placeholder
@@ -1226,27 +1272,18 @@ pub(crate) fn paint_background_slot(
     scene.push_pick_scope(&crate::plot::pick::part_scope(
         crate::plot::pick::PlotPart::Background,
     ));
-    if let Some(fill) = &bg.fill {
-        let path: crate::path::Path = if radius_px > 0.0 {
-            crate::primitives::rounded_rect(rect, radius_px)
-        } else {
-            rect.to_path(0.0)
-        };
-        let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
-        scene.fill(
-            crate::path::FillRule::NonZero,
-            crate::geometry::Affine::IDENTITY,
-            &brush,
-            None,
-            &path,
-            crate::pick::PickId::Skip,
-        );
-    }
-    crate::plot::chrome::panel::stroke_rect_sides_with_radius(
+    let path: crate::path::Path = if radius_px > 0.0 {
+        crate::primitives::rounded_rect(rect, radius_px)
+    } else {
+        rect.to_path(0.0)
+    };
+    // Fill and border share the background's filter as one unit.
+    crate::plot::chrome::panel::paint_rect_element_with_sides(
         scene,
         &crate::plot::chrome::panel::specified_border(&bg),
         &theme.rect,
         &theme.palette,
+        &path,
         rect,
         radius_px,
         dpi,
@@ -1714,10 +1751,12 @@ impl Plot {
         }) {
             axis.set_title(text);
         } else if let Some(text) = text {
-            let _ = self.try_add_axis(crate::plot::chrome::axis::Axis::title_only(
+            if let Ok(id) = self.try_add_axis(crate::plot::chrome::axis::Axis::title_only(
                 text,
                 crate::plot::chrome::axis::AxisPlacement::Cartesian(side),
-            ));
+            )) {
+                self.grown_axes.push(id);
+            }
         }
         self.drop_empty_title_only_axes();
         self.dirty = true;
@@ -1726,6 +1765,7 @@ impl Plot {
     /// Remove all attached axes.
     pub fn clear_axes(&mut self) {
         self.axes.clear();
+        self.grown_axes.clear();
     }
 
     /// Attach a legend to this plot and return its id.

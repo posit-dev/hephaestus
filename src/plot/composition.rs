@@ -1551,8 +1551,9 @@ impl PlotComposition {
     }
 
     /// The composition's legends as `(index, domain scale, title)`
-    /// triples in attach order — the label editor's view of the legend
-    /// ring. The index addresses [`Self::set_legend_title`].
+    /// triples in attach order — enough to name each legend and its
+    /// title without reaching into the legend specs. The index addresses
+    /// [`Self::set_legend_title`].
     pub fn legend_labels(&self) -> Vec<(usize, &str, Option<&str>)> {
         self.legends()
             .iter()
@@ -1765,11 +1766,18 @@ impl PlotComposition {
     }
 
     /// Set the directory relative image locations resolve against, on
-    /// this register and every plot's. A document reader calls this with
-    /// the document's own directory, so a markdown `![](logo.png)` means
-    /// "next to the file" rather than "next to the process".
+    /// this register and every plot's — the document's own directory
+    /// makes a markdown `![](logo.png)` mean "next to the file" rather
+    /// than "next to the process". Images already resolved, shaped text
+    /// included, resolve again under the new base (see
+    /// [`Plot::set_image_base_dir`](crate::plot::Plot::set_image_base_dir)).
     pub fn set_image_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
-        self.image_registry_mut().set_base_dir(dir.clone());
+        let mut images = (*self.images).clone();
+        images.set_base_dir(dir.clone());
+        // A fresh allocation, made while the old one is alive, gives the
+        // register a new address: the identity shaped-text caches key on.
+        self.images = std::sync::Arc::new(images);
+        self.layout_dirty = true;
         let targets: Vec<(String, usize)> = self
             .plots
             .iter()
@@ -1777,7 +1785,7 @@ impl PlotComposition {
             .collect();
         for (id, index) in targets {
             self.update_plot_at(&id, index, |p| {
-                p.image_registry_mut().set_base_dir(dir.clone());
+                p.set_image_base_dir(dir.clone());
             });
         }
     }
@@ -1957,8 +1965,6 @@ impl PlotComposition {
         }
     }
 
-    /// Walk the template and list every addressable scope — patches and
-    /// nested compositions — in placement order, with nesting depth.
     /// The id the root composition's chrome is keyed under — the scope
     /// the document-level accessors (`title_ref`, `set_title`, …) read
     /// and write.
@@ -1966,8 +1972,10 @@ impl PlotComposition {
         &self.root_id
     }
 
-    /// This is the structural view the template's privacy otherwise
-    /// denies outside crates; spacers are omitted.
+    /// Every addressable scope — patches and nested compositions — in
+    /// placement order, with nesting depth; spacers are omitted. This is
+    /// the structural view the template's privacy otherwise denies
+    /// outside the crate.
     pub fn scope_tree(&self) -> Vec<ScopeEntry> {
         fn walk(
             template: &CompositionTemplate,

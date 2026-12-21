@@ -70,7 +70,7 @@ pub fn draw_rich_text(
     for paint in &paints {
         // A paint inside a filtered block draws in its group's layer;
         // only group-free paints draw here.
-        if paint_owner(&groups, paint.leaf_range).is_some() {
+        if paint_owner(&groups, paint).is_some() {
             continue;
         }
         emit_block_paint(scene, paint, offsets, final_transform, dpi, pick_id);
@@ -92,7 +92,7 @@ pub fn draw_rich_text(
         0,
         blocks.len(),
         ctx,
-        None,
+        &[],
     );
 }
 
@@ -115,9 +115,10 @@ struct BlockFilterGroup<'a> {
     range: (usize, usize),
     filter: &'a agalma::filter::Filter,
     bounds: crate::geometry::Rect,
-    /// A leaf's own group, as opposed to a container's — the tie-break
-    /// when a container and its single leaf cover the same range: the
-    /// leaf's paint and glyphs take the inner layer.
+    /// A leaf's own group, as opposed to a container's. A leaf group
+    /// wraps only that leaf's paint, markers and glyphs, so where a
+    /// container and its single leaf cover the same range the
+    /// container's layer is the outer one.
     is_leaf: bool,
 }
 
@@ -126,16 +127,26 @@ fn covers(outer: (usize, usize), inner: (usize, usize)) -> bool {
     outer.0 <= inner.0 && inner.1 <= outer.1
 }
 
-/// The group a paint draws in: the innermost one covering its leaves,
-/// the leaf group winning an exact-range tie against a container's.
+/// The group a paint draws in. A leaf's own box belongs to that leaf's
+/// group when it has one; otherwise — and always for a container's box,
+/// which sits outside any leaf — to the innermost container group
+/// covering its leaves.
 fn paint_owner<'g>(
     groups: &'g [BlockFilterGroup<'g>],
-    range: (usize, usize),
+    paint: &super::block::BlockPaint,
 ) -> Option<&'g BlockFilterGroup<'g>> {
+    if paint.is_leaf {
+        if let Some(own) = groups
+            .iter()
+            .find(|g| g.is_leaf && g.range == paint.leaf_range)
+        {
+            return Some(own);
+        }
+    }
     groups
         .iter()
-        .filter(|g| covers(g.range, range))
-        .min_by_key(|g| (g.range.1 - g.range.0, !g.is_leaf))
+        .filter(|g| !g.is_leaf && covers(g.range, paint.leaf_range))
+        .min_by_key(|g| g.range.1 - g.range.0)
 }
 
 /// The filtered blocks of a run: every container whose style carries a
@@ -209,6 +220,11 @@ fn block_filter_groups<'a>(
 /// Emit leaf blocks `lo..hi`, wrapping each filtered block's paint,
 /// markers and glyphs in one filter layer. Unfiltered paints nested
 /// inside a group draw in the group's recording, ahead of its glyphs.
+///
+/// `open` holds the groups already wrapping this call, outermost
+/// first. Only a group that is not yet open and lies inside `lo..hi`
+/// opens a new layer, so a container and a leaf sharing one range nest
+/// once instead of wrapping each other without end.
 #[allow(clippy::too_many_arguments)]
 fn emit_block_range(
     scene: &mut dyn SceneBuilder,
@@ -219,17 +235,18 @@ fn emit_block_range(
     lo: usize,
     hi: usize,
     ctx: RichDrawCtx,
-    // The group this call is emitting, so the scan skips it — only
-    // strictly nested groups open new layers.
-    enclosing: Option<usize>,
+    open: &[usize],
 ) {
     let palette = &run.palette;
     let mut i = lo;
     while i < hi {
+        // Outermost first: the widest group starting here, a container
+        // ahead of a leaf on the same range.
         let found = groups
             .iter()
             .enumerate()
-            .find(|(index, g)| Some(*index) != enclosing && g.range.0 == i);
+            .filter(|(index, g)| g.range.0 == i && g.range.1 < hi && !open.contains(index))
+            .min_by_key(|(_, g)| (std::cmp::Reverse(g.range.1 - g.range.0), g.is_leaf));
         let Some((group_index, group)) = found else {
             emit_block_contents(scene, run, &blocks[i], palette, ctx);
             i += 1;
@@ -238,12 +255,12 @@ fn emit_block_range(
         // The group's whole content — its paint, any nested unfiltered
         // paints, markers and glyphs — records once and replays inside
         // the filter's layer, so the effect takes the block as a unit.
-        let mut recording = crate::scene::recording::RecordingScene::new();
+        let mut recording = GroupRecording::default();
         for paint in paints {
             // Only the paints this group owns draw here — a nested
             // group's wait for that group's layer, and a paint no
             // group owns has already drawn unfiltered.
-            let Some(owner) = paint_owner(groups, paint.leaf_range) else {
+            let Some(owner) = paint_owner(groups, paint) else {
                 continue;
             };
             if !std::ptr::eq(owner, group) {
@@ -258,6 +275,8 @@ fn emit_block_range(
                 ctx.pick_id,
             );
         }
+        let mut nested_open = open.to_vec();
+        nested_open.push(group_index);
         emit_block_range(
             &mut recording,
             run,
@@ -267,7 +286,7 @@ fn emit_block_range(
             group.range.0,
             group.range.1 + 1,
             ctx,
-            Some(group_index),
+            &nested_open,
         );
         match crate::filter::resolve_filter(
             group.filter,
@@ -299,6 +318,125 @@ fn emit_block_range(
     }
 }
 
+/// A filtered group's recording, plus the warnings raised while it was
+/// drawn. A plain recording drops warnings, since a backend's own
+/// degradations only surface on replay; the ones the rich-text draw
+/// raises itself (an unresolvable span or block filter) would be lost,
+/// so they are held here and forwarded with the replay.
+#[derive(Default)]
+pub(super) struct GroupRecording {
+    ops: crate::scene::recording::RecordingScene,
+    warnings: Vec<crate::scene::SceneWarning>,
+}
+
+impl GroupRecording {
+    /// The warnings raised while recording, in order.
+    #[cfg(test)]
+    pub(super) fn warnings(&self) -> &[crate::scene::SceneWarning] {
+        &self.warnings
+    }
+
+    /// Replay the recorded draws into `scene`, then its warnings.
+    fn replay(&self, scene: &mut dyn SceneBuilder) {
+        self.ops.replay(scene);
+        for warning in &self.warnings {
+            scene.warn(*warning);
+        }
+    }
+}
+
+impl SceneBuilder for GroupRecording {
+    fn clear(&mut self) {
+        self.ops.clear();
+        self.warnings.clear();
+    }
+
+    fn fill(
+        &mut self,
+        rule: crate::path::FillRule,
+        transform: Affine,
+        brush: &Brush,
+        brush_transform: Option<Affine>,
+        path: &crate::path::Path,
+        pick_id: PickId,
+    ) {
+        self.ops
+            .fill(rule, transform, brush, brush_transform, path, pick_id);
+    }
+
+    fn record_rich_label(&mut self, run: &std::rc::Rc<RichTextRun>, to_device: Affine) {
+        self.ops.record_rich_label(run, to_device);
+    }
+
+    fn stroke(
+        &mut self,
+        stroke: &crate::stroke::Stroke,
+        transform: Affine,
+        brush: &Brush,
+        brush_transform: Option<Affine>,
+        path: &crate::path::Path,
+        pick_id: PickId,
+    ) {
+        self.ops
+            .stroke(stroke, transform, brush, brush_transform, path, pick_id);
+    }
+
+    fn draw_image(
+        &mut self,
+        image: &crate::brush::Image,
+        transform: Affine,
+        sampling: crate::brush::Sampling,
+        alpha: f32,
+        pick_id: PickId,
+    ) {
+        self.ops
+            .draw_image(image, transform, sampling, alpha, pick_id);
+    }
+
+    fn draw_glyphs(&mut self, run: &GlyphRun<'_>, pick_id: PickId) {
+        self.ops.draw_glyphs(run, pick_id);
+    }
+
+    fn draw_mesh(&mut self, mesh: &crate::mesh::Mesh, transform: Affine, pick_id: PickId) {
+        self.ops.draw_mesh(mesh, transform, pick_id);
+    }
+
+    fn push_layer(
+        &mut self,
+        blend: crate::blend::BlendMode,
+        alpha: f32,
+        transform: Affine,
+        clip: &crate::path::Path,
+    ) {
+        self.ops.push_layer(blend, alpha, transform, clip);
+    }
+
+    fn push_filter_layer(
+        &mut self,
+        filter: crate::filter::Filter,
+        transform: Affine,
+        clip: &crate::path::Path,
+    ) {
+        self.ops.push_filter_layer(filter, transform, clip);
+    }
+
+    fn pop_layer(&mut self) {
+        self.ops.pop_layer();
+    }
+
+    fn warn(&mut self, warning: crate::scene::SceneWarning) {
+        self.warnings.push(warning);
+    }
+
+    fn push_pick_scope(&mut self, scope: &crate::pick::PickScope) {
+        self.ops.push_pick_scope(scope);
+    }
+
+    fn pop_pick_scope(&mut self) {
+        self.ops.pop_pick_scope();
+    }
+}
+
 /// One leaf block's markers and glyph lines — the body
 /// [`draw_rich_text`] runs per block, extracted so filtered blocks can
 /// record it for replay inside their filter layer.
@@ -306,7 +444,7 @@ fn emit_block_contents(
     scene: &mut dyn SceneBuilder,
     run: &RichTextRun,
     bl: &BlockLayout,
-    palette: &crate::plot::theme::Palette,
+    palette: &Palette,
     ctx: RichDrawCtx,
 ) {
     let (offsets, final_transform, pick_id, dpi) =

@@ -89,3 +89,72 @@ fn a_rail_less_axis_title_survives_the_document() {
     let plot = read.composition.plot("only").expect("the plot");
     assert_eq!(plot.axis_title_at(AxisSide::Top), Some("annotated"));
 }
+
+#[cfg(feature = "document")]
+fn round_trip(view: &PlotComposition) -> PlotComposition {
+    let bytes =
+        hephaestus::document::write_composition(view, &hephaestus::document::WriteOptions::new())
+            .expect("writes");
+    hephaestus::document::read_document(&bytes, hephaestus::document::ReadContext::builtin())
+        .expect("reads back")
+        .composition
+}
+
+/// A placeholder is editing chrome: the axis grown only to show one is
+/// left out of the document, so the reloaded plot reserves no title band
+/// for it and lays out exactly as the plot without the placeholder.
+#[cfg(feature = "document")]
+#[test]
+fn a_placeholder_only_axis_stays_out_of_the_document() {
+    let layout = beside(Patch::new("only"), Patch::new("spare"));
+    let mut plot = Plot::new(&layout, "only");
+    plot.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)));
+    plot.set_axis_title_placeholder(AxisSide::Top, Some("Axis title".to_string()));
+    assert_eq!(plot.axes().len(), 2);
+    let mut view = PlotComposition::new(&layout);
+    view.attach_plot(plot);
+
+    let mut read = round_trip(&view);
+    let plot = read.plot("only").expect("the plot");
+    assert_eq!(plot.axes().len(), 1, "only the rail is written");
+    assert_eq!(plot.axis_title_at(AxisSide::Top), None);
+
+    let mut plain = PlotComposition::new(&layout);
+    let mut bare = Plot::new(&layout, "only");
+    bare.add_axis(Axis::rail("x", AxisPlacement::Cartesian(AxisSide::Bottom)));
+    plain.attach_plot(bare);
+    let size = Size::new(700.0, 400.0);
+    let mut reloaded = RecordingScene::new();
+    read.render(&mut reloaded, size, 96.0);
+    let mut expected = RecordingScene::new();
+    plain.render(&mut expected, size, 96.0);
+    assert_eq!(
+        reloaded.ops.len(),
+        expected.ops.len(),
+        "the reloaded plot draws what the placeholder-free plot draws"
+    );
+}
+
+/// A rail-less axis the caller built with no title round-trips
+/// title-less — not with an empty title — and survives the side-addressed
+/// setters, which only ever remove axes they grew themselves.
+#[cfg(feature = "document")]
+#[test]
+fn a_caller_built_title_less_axis_round_trips_and_is_kept() {
+    let layout = beside(Patch::new("only"), Patch::new("spare"));
+    let mut plot = Plot::new(&layout, "only");
+    let mut husk = Axis::title_only("", AxisPlacement::Cartesian(AxisSide::Left));
+    husk.set_title(None);
+    let id = plot.add_axis(husk);
+    plot.set_axis_title(AxisSide::Top, Some("annotated".to_string()));
+    plot.set_axis_title(AxisSide::Top, None);
+    assert_eq!(plot.axes().len(), 1, "the caller's axis is kept");
+    assert_eq!(plot.axes()[0].id(), Some(id));
+
+    let mut view = PlotComposition::new(&layout);
+    view.attach_plot(plot);
+    let read = round_trip(&view);
+    let plot = read.plot("only").expect("the plot");
+    assert_eq!(plot.axes().len(), 1);
+    assert_eq!(plot.axes()[0].title_ref(), None);
+}

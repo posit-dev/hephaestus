@@ -68,8 +68,8 @@ pub struct ImageRegistry {
     loaded: Mutex<HashMap<String, Option<Image>>>,
     /// Directory a relative location joins onto before it is read — what
     /// lets `![](logo.png)` mean "next to the document" rather than "next
-    /// to the process". `None` leaves names to the process's working
-    /// directory, the historical reading.
+    /// to the process". `None` reads relative names against the
+    /// process's working directory.
     base_dir: Option<std::path::PathBuf>,
 }
 
@@ -131,13 +131,18 @@ impl ImageRegistry {
         image
     }
 
-    /// The location `name` reads from: itself when it is a URL or an
-    /// absolute path, joined onto the [base directory](Self::set_base_dir)
+    /// The location `name` reads from: itself when it is a URL (`http(s)`
+    /// or `data:`) or an absolute path, the path a `file://` URL spells,
+    /// and joined onto the [base directory](Self::set_base_dir)
     /// otherwise. The registry's own bookkeeping keeps the name as given,
     /// so a document still writes the portable relative spelling.
     fn location_of(&self, name: &str) -> String {
+        if let Some(path) = file_url_path(name) {
+            return path;
+        }
         let relative = !name.starts_with("http://")
             && !name.starts_with("https://")
+            && !name.starts_with("data:")
             && std::path::Path::new(name).is_relative();
         match (&self.base_dir, relative) {
             (Some(dir), true) => dir.join(name).to_string_lossy().into_owned(),
@@ -148,6 +153,13 @@ impl ImageRegistry {
     /// Set the directory relative locations resolve against. Clears the
     /// resolved-location cache, since a name that gave nothing under the
     /// old base may give pixels under the new one.
+    ///
+    /// Text shaped through this register keeps the images it resolved
+    /// while the register stays where it is in memory; a register that has
+    /// already been drawn from changes base through
+    /// [`Plot::set_image_base_dir`](crate::plot::Plot::set_image_base_dir)
+    /// or [`PlotComposition::set_image_base_dir`](crate::plot::PlotComposition::set_image_base_dir),
+    /// which re-resolve those too.
     pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.base_dir = dir;
         self.loaded.lock().expect("image registry poisoned").clear();
@@ -199,6 +211,39 @@ impl ImageRegistry {
     pub fn is_empty(&self) -> bool {
         self.images.is_empty()
     }
+}
+
+/// The filesystem path a `file://` URL names — `file:///a/b.png` and
+/// `file://localhost/a/b.png` both give `/a/b.png`, with `%XX` escapes
+/// decoded — or `None` when `name` is not such a URL. A Windows drive
+/// path (`file:///C:/a.png`) drops the slash before its drive letter, and
+/// any other host (`file://server/a.png`) names a network share.
+fn file_url_path(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_string(),
+        [b'/', ..] => path.to_string(),
+        // A host other than `localhost` names a network share.
+        _ => format!("//{path}"),
+    };
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'%', Some(&h), Some(&l)) if hex(h).is_some() && hex(l).is_some() => {
+                out.push((hex(h)? * 16 + hex(l)?) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// An empty register behind an `Arc`, for tests that have to pass one
@@ -353,6 +398,27 @@ mod tests {
         let mut got: Vec<&str> = r.names().collect();
         got.sort_unstable();
         assert_eq!(got, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn url_names_are_never_joined_onto_the_base_directory() {
+        let mut r = ImageRegistry::new();
+        r.set_base_dir(Some(std::path::PathBuf::from("/docs")));
+        assert_eq!(
+            r.location_of("logo.png"),
+            std::path::Path::new("/docs")
+                .join("logo.png")
+                .to_string_lossy()
+        );
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(r.location_of(data), data);
+        assert_eq!(r.location_of("file:///tmp/a%20b.png"), "/tmp/a b.png");
+        assert_eq!(r.location_of("file://localhost/tmp/a.png"), "/tmp/a.png");
+        assert_eq!(r.location_of("file:///C:/img/a.png"), "C:/img/a.png");
+        assert_eq!(
+            r.location_of("file://server/share/a.png"),
+            "//server/share/a.png"
+        );
     }
 
     #[test]

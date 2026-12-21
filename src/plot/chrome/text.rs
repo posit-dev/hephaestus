@@ -653,19 +653,17 @@ impl ChromeRun {
                 crate::text::draw_text(scene, run, x, y, brush, transform, pick_id);
             }
             ChromeRun::Rich(run) => {
-                use crate::text::rich::{draw_rich_text, HAnchor, RichAnchor, VAnchor};
-                draw_rich_text(
-                    scene,
-                    run,
-                    x,
-                    y,
-                    RichAnchor {
-                        h: HAnchor::Left,
-                        v: VAnchor::Top,
-                    },
-                    transform,
-                    pick_id,
-                );
+                use crate::text::rich::{
+                    draw_rich_text, rich_text_to_device, HAnchor, RichAnchor, VAnchor,
+                };
+                let anchor = RichAnchor {
+                    h: HAnchor::Left,
+                    v: VAnchor::Top,
+                };
+                // Retain the placement so an in-place editor can find the
+                // very layout on screen.
+                scene.record_rich_label(run, rich_text_to_device(run, x, y, anchor, transform));
+                draw_rich_text(scene, run, x, y, anchor, transform, pick_id);
             }
         }
     }

@@ -685,22 +685,20 @@ pub(crate) fn draw_linear_axis_at(
         Vec::new()
     };
 
-    // Major ticks + labels.
-    for (i, tick) in majors.iter().enumerate() {
-        let (frac, label) = (tick.frac, &tick.label);
-        if !frac.is_finite() || !(0.0..=1.0).contains(&frac) {
-            continue;
-        }
-        let pos = lerp(start, end, frac);
-        let tick_end = Point::new(
-            pos.x + style.tick_length_px * tx,
-            pos.y + style.tick_length_px * ty,
-        );
-        let item = item_scope(tick.break_index as u32);
-        if let Some(tick_brush) = &style.tick_brush {
-            scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
-            scene.push_pick_scope(&item);
-            let draw = |scene: &mut dyn SceneBuilder| {
+    // Major ticks, as one group like the minors: the ticks are disjoint,
+    // so one layer reads the same as a layer per tick at a fraction of
+    // the cost.
+    let in_rail = |frac: f64| frac.is_finite() && (0.0..=1.0).contains(&frac);
+    if let Some(tick_brush) = &style.tick_brush {
+        scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
+        let draw = |scene: &mut dyn SceneBuilder| {
+            for tick in majors.iter().filter(|t| in_rail(t.frac)) {
+                let pos = lerp(start, end, tick.frac);
+                let tick_end = Point::new(
+                    pos.x + style.tick_length_px * tx,
+                    pos.y + style.tick_length_px * ty,
+                );
+                scene.push_pick_scope(&item_scope(tick.break_index as u32));
                 stroke_segment_styled(
                     scene,
                     &style.tick_stroke,
@@ -709,40 +707,83 @@ pub(crate) fn draw_linear_axis_at(
                     pos,
                     tick_end,
                 );
-            };
-            match &style.tick_filter {
-                Some(filter) => filter.wrap(
-                    scene,
-                    stroke_bounds(style.tick_length_px, style.tick_stroke.width),
-                    draw,
-                ),
-                None => draw(scene),
+                scene.pop_pick_scope();
             }
-            scene.pop_pick_scope();
-            scene.pop_pick_scope();
-        }
-
-        if style.draw_labels && label_keep.get(i).copied().unwrap_or(false) {
-            // Labels sit on the side the tick extends to, with a
-            // small gap.
-            let (anchor, direction) = label_anchor(pos, tick_direction, style);
-            scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
-            scene.push_pick_scope(&item);
-            draw_axis_label(
+        };
+        match &style.tick_filter {
+            Some(filter) if majors.iter().any(|t| in_rail(t.frac)) => filter.wrap(
                 scene,
-                label,
-                &style.text_style,
-                &style.text_brush,
-                style.text_outline.as_ref(),
-                style.rich.as_ref(),
-                AxisLabelAt { anchor, direction },
-                dpi,
-                style.text_filter.as_ref(),
-            );
-            scene.pop_pick_scope();
+                stroke_bounds(style.tick_length_px, style.tick_stroke.width),
+                draw,
+            ),
+            _ => draw(scene),
+        }
+        scene.pop_pick_scope();
+    }
+
+    // Labels, likewise one group: each is placed first so the group's
+    // layer clips to the union of their boxes.
+    if style.draw_labels {
+        let placed: Vec<(usize, PlacedAxisLabel)> = majors
+            .iter()
+            .enumerate()
+            .filter(|&(i, tick)| in_rail(tick.frac) && label_keep.get(i).copied().unwrap_or(false))
+            .map(|(_, tick)| {
+                // Labels sit on the side the tick extends to, with a
+                // small gap.
+                let pos = lerp(start, end, tick.frac);
+                let (anchor, direction) = label_anchor(pos, tick_direction, style);
+                let label = place_axis_label(
+                    &tick.label,
+                    &style.text_style,
+                    style.rich.as_ref(),
+                    AxisLabelAt { anchor, direction },
+                    dpi,
+                );
+                (tick.break_index, label)
+            })
+            .collect();
+        draw_placed_labels(
+            scene,
+            &placed,
+            &style.text_brush,
+            style.text_outline.as_ref(),
+            style.text_filter.as_ref(),
+        );
+    }
+}
+
+/// Draw a rail's placed tick labels under one
+/// [`PlotPart::AxisTickLabel`] frame, each in its break's item frame,
+/// with the tick-label element's filter applied to the group as one
+/// layer clipped to the union of the labels' boxes.
+pub(crate) fn draw_placed_labels(
+    scene: &mut dyn SceneBuilder,
+    placed: &[(usize, PlacedAxisLabel)],
+    brush: &Brush,
+    outline: Option<&crate::plot::chrome::text::TextOutline>,
+    filter: Option<&crate::plot::chrome::ElementFilterCtx>,
+) {
+    let Some(bounds) = placed
+        .iter()
+        .map(|(_, label)| label.bounds())
+        .reduce(|a, b| a.union(b))
+    else {
+        return;
+    };
+    scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
+    let draw = |scene: &mut dyn SceneBuilder| {
+        for (break_index, label) in placed {
+            scene.push_pick_scope(&item_scope(*break_index as u32));
+            label.draw(scene, brush, outline, None);
             scene.pop_pick_scope();
         }
+    };
+    match filter {
+        Some(filter) => filter.wrap(scene, bounds, draw),
+        None => draw(scene),
     }
+    scene.pop_pick_scope();
 }
 
 /// Anchor + direction for [`draw_axis_label`]. `anchor` is where the
@@ -759,10 +800,9 @@ pub(crate) struct AxisLabelAt {
 /// directions centre the label on the perpendicular axis; diagonal
 /// directions anchor at a corner.
 ///
-/// Used both by [`draw_linear_axis_at`] (after computing the per-tick
-/// anchor / direction internally) and by the polar chrome's
-/// angular-axis ticks, which need to place labels at a different
-/// direction for each break.
+/// Serves any label anchored this way — a legend key's label, for one;
+/// axis rails place their labels through [`place_axis_label`] so the
+/// whole rail can share one filter layer.
 ///
 /// `outline`, when present, is emitted as a stroke-only pass behind
 /// the fill.
@@ -779,9 +819,68 @@ pub(crate) fn draw_axis_label(
     rich: Option<&RichChrome>,
     at: AxisLabelAt,
     dpi: f64,
-    // The tick-label element's filter, honored around the draw.
+    // The filter of the text element styling this label — the tick
+    // text on an axis, the legend text in a key — honored around the
+    // draw.
     filter: Option<&crate::plot::chrome::ElementFilterCtx>,
 ) {
+    place_axis_label(text, style, rich, at, dpi).draw(scene, brush, outline, filter);
+}
+
+/// A shaped tick label with its top-left corner resolved — the first
+/// half of [`draw_axis_label`], split out so a rail can bound all its
+/// labels before drawing any.
+pub(crate) struct PlacedAxisLabel {
+    /// The shaped label.
+    run: ChromeRun,
+    /// Left edge of the label's line box, px.
+    x: f64,
+    /// Top edge of the label's line box, px.
+    y: f64,
+}
+
+impl PlacedAxisLabel {
+    /// The label's line box in scene px — the rect a filter layer
+    /// around it inflates from.
+    pub(crate) fn bounds(&self) -> Rect {
+        Rect::new(
+            self.x,
+            self.y,
+            self.x + self.run.width(),
+            self.y + self.run.line_box_height(),
+        )
+    }
+
+    /// Paint the label, honoring `filter` around this label alone.
+    pub(crate) fn draw(
+        &self,
+        scene: &mut dyn SceneBuilder,
+        brush: &Brush,
+        outline: Option<&crate::plot::chrome::text::TextOutline>,
+        filter: Option<&crate::plot::chrome::ElementFilterCtx>,
+    ) {
+        self.run.draw(
+            scene,
+            self.x,
+            self.y,
+            brush,
+            outline,
+            Affine::IDENTITY,
+            PickId::Skip,
+            filter,
+        );
+    }
+}
+
+/// Shape `text` and place it the way [`draw_axis_label`] does, without
+/// drawing it.
+pub(crate) fn place_axis_label(
+    text: &str,
+    style: &TextStyle,
+    rich: Option<&RichChrome>,
+    at: AxisLabelAt,
+    dpi: f64,
+) -> PlacedAxisLabel {
     let run = ChromeRun::shape(text, style, dpi, rich);
     // Tick labels draw on one line, so the anchoring width is the
     // natural laid-out width. `width_hint` reports the longest
@@ -812,16 +911,7 @@ pub(crate) fn draw_axis_label(
 
     let x = label_cx - label_w * 0.5;
     let y = label_cy - cap_h * 0.5 - cap_top_offset;
-    run.draw(
-        scene,
-        x,
-        y,
-        brush,
-        outline,
-        Affine::IDENTITY,
-        PickId::Skip,
-        filter,
-    );
+    PlacedAxisLabel { run, x, y }
 }
 
 fn lerp(a: Point, b: Point, t: f64) -> Point {
@@ -949,7 +1039,8 @@ mod tests {
     }
 
     /// Filters on the axis's elements wrap each part — baseline, ticks,
-    /// labels — in its own filter layer.
+    /// labels — in its own filter layer, one per part rather than one
+    /// per break.
     #[test]
     fn filtered_axis_elements_wrap_each_part_in_a_filter_layer() {
         use crate::plot::theme::{Element, LineElement, TextElement};
@@ -978,11 +1069,11 @@ mod tests {
             11.0,
             &crate::image_registry::no_images(),
         );
-        let majors = [AxisTick {
+        let majors = [0.1, 0.5, 0.9].map(|frac| AxisTick {
             break_index: 0,
-            frac: 0.5,
-            label: "5".to_string(),
-        }];
+            frac,
+            label: format!("{}", frac * 10.0),
+        });
         let mut scene = RecordingScene::default();
         draw_linear_axis_at(
             &mut scene,
@@ -1000,7 +1091,7 @@ mod tests {
             .count();
         assert_eq!(
             layers, 3,
-            "baseline, tick and label each take a filter layer"
+            "baseline, ticks and labels each take one filter layer, however many breaks"
         );
     }
 

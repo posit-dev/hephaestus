@@ -32,11 +32,16 @@ pub enum GoogleFontError {
     /// Local I/O error reading or writing the cache directory.
     #[error("google fonts io error: {0}")]
     Io(#[from] io::Error),
-    /// The Google Fonts CSS response did not contain any `url(...)`
+    /// The font service's CSS response did not contain any `url(...)`
     /// entries — typically means the family name was misspelled or
-    /// is not on Google Fonts.
-    #[error("no font URLs found in Google Fonts response for family {0:?}")]
-    NoFontUrls(String),
+    /// is not in that service's catalogue.
+    #[error("no font URLs found in {service} response for family {family:?}")]
+    NoFontUrls {
+        /// The family that was requested.
+        family: String,
+        /// The service asked: `"Google Fonts"` or `"Bunny Fonts"`.
+        service: &'static str,
+    },
     /// Every face the CSS named downloaded, but none registered — the
     /// payloads were nothing the shaper could read (e.g. a wrapped
     /// format the transcoder could not decode).
@@ -63,7 +68,12 @@ impl From<ureq::Error> for GoogleFontError {
 /// `"Inter"`, `"Open Sans"`). Names are case-sensitive against the
 /// Google Fonts catalogue. Multi-word names use literal spaces.
 pub fn fetch_google_font(family: &str) -> Result<usize, GoogleFontError> {
-    let n = fetch_web_font(&family_css_url(GOOGLE_CSS_API, family), family, "google")?;
+    let n = fetch_web_font(
+        &family_css_url(GOOGLE_CSS_API, family),
+        family,
+        "google",
+        "Google Fonts",
+    )?;
     note_fetched(family);
     Ok(n)
 }
@@ -77,13 +87,24 @@ pub fn fetch_google_font(family: &str) -> Result<usize, GoogleFontError> {
 /// which families a `@import` from Google would resolve, and Bunny's
 /// catalogue is a different one.
 pub fn fetch_bunny_font(family: &str) -> Result<usize, GoogleFontError> {
-    fetch_web_font(&family_css_url(BUNNY_CSS_API, family), family, "bunny")
+    fetch_web_font(
+        &family_css_url(BUNNY_CSS_API, family),
+        family,
+        "bunny",
+        "Bunny Fonts",
+    )
 }
 
 /// Fetch a family from a Google-style CSS API: register from the warm
 /// cache if there is one, else download every face the CSS names,
-/// cache the blobs and register them.
-fn fetch_web_font(css_url: &str, family: &str, source: &str) -> Result<usize, GoogleFontError> {
+/// cache the blobs and register them. `source` names the cache
+/// directory, `service` the provider in error messages.
+fn fetch_web_font(
+    css_url: &str,
+    family: &str,
+    source: &str,
+    service: &'static str,
+) -> Result<usize, GoogleFontError> {
     let family_dir = web_font_cache_dir()?.join(source).join(family_slug(family));
     if family_dir.is_dir() {
         let n = register_font_dir(&family_dir)?;
@@ -94,7 +115,10 @@ fn fetch_web_font(css_url: &str, family: &str, source: &str) -> Result<usize, Go
     let css = http_get_string(css_url)?;
     let urls = parse_font_urls(&css);
     if urls.is_empty() {
-        return Err(GoogleFontError::NoFontUrls(family.to_string()));
+        return Err(GoogleFontError::NoFontUrls {
+            family: family.to_string(),
+            service,
+        });
     }
     std::fs::create_dir_all(&family_dir)?;
     let mut total = 0;
@@ -210,16 +234,18 @@ fn parse_font_urls(css: &str) -> Vec<String> {
 }
 
 /// The cache filename for one downloaded face. The extension is
-/// sniffed from the bytes when they read as plain sfnt — after
-/// transcoding, the URL's extension names the wrapping the payload
-/// arrived in, not what it now holds — and taken from the URL
-/// otherwise (a payload still in its wrapper, when the transcoder
-/// could not decode it).
+/// sniffed from the bytes — plain sfnt, or a WOFF / WOFF2 payload still
+/// in its wrapper when the transcoder could not decode it — since after
+/// transcoding the URL's extension names the wrapping the payload
+/// arrived in, not what it now holds. The URL's extension serves only
+/// for bytes that read as neither.
 fn face_filename(i: usize, url: &str, bytes: &[u8]) -> String {
     let sniffed = match bytes.get(..4) {
         Some(b"OTTO") => Some("otf"),
         Some(b"ttcf") => Some("ttc"),
         Some([0, 1, 0, 0]) | Some(b"true") => Some("ttf"),
+        Some(b"wOF2") => Some("woff2"),
+        Some(b"wOFF") => Some("woff"),
         _ => None,
     };
     if let Some(ext) = sniffed {
@@ -238,7 +264,7 @@ fn face_filename_from_url(i: usize, url: &str) -> String {
     let ext_clean: String = ext
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
-        .take(4)
+        .take(5)
         .collect();
     let ext_final = if ext_clean.is_empty() {
         "ttf".to_string()
@@ -341,16 +367,21 @@ mod tests {
             face_filename(0, "https://x/y/a.woff2", b"OTTO\x00"),
             "face-000.otf"
         );
-        // Anything unrecognised — including a still-wrapped payload —
-        // falls back to the URL's own extension.
+        // A still-wrapped payload is named for its wrapper, whatever
+        // the URL says.
         assert_eq!(
             face_filename(1, "https://x/y/b.otf?v=2", b"wOF2"),
-            "face-001.otf"
+            "face-001.woff2"
         );
         assert_eq!(
-            face_filename(1, "https://x/y/b.woff2", b"wOF2"),
-            // (the URL fallback keeps four extension characters)
+            face_filename(1, "https://x/y/b.ttf", b"wOFF"),
             "face-001.woff"
+        );
+        // Anything unrecognised falls back to the URL's own extension,
+        // in full.
+        assert_eq!(
+            face_filename(1, "https://x/y/b.woff2", b"????"),
+            "face-001.woff2"
         );
         assert_eq!(face_filename(2, "https://x/y/nothing", b""), "face-002.ttf");
     }

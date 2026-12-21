@@ -279,6 +279,16 @@ struct TransformAdapter<'a> {
 impl SceneBuilder for TransformAdapter<'_> {
     fn clear(&mut self) {}
 
+    fn record_rich_label(
+        &mut self,
+        run: &std::rc::Rc<crate::text::rich::RichTextRun>,
+        to_device: Affine,
+    ) {
+        // The retained placement follows the same premultiplied
+        // transform as the geometry the label was drawn with.
+        self.inner.record_rich_label(run, self.pre * to_device);
+    }
+
     fn fill(
         &mut self,
         rule: FillRule,
