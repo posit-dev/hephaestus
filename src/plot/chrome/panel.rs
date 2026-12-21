@@ -65,7 +65,18 @@ pub(crate) fn draw_panel_chrome(
     if panel.x1 <= panel.x0 || panel.y1 <= panel.y0 {
         return;
     }
-    let corner_radius_px = panel_corner_radius_px(theme, dpi);
+    let bg = theme
+        .plot
+        .panel_background
+        .as_set()
+        .map(|bg| bg.cascade(&theme.rect));
+    let corner_radius_px = bg.as_ref().map_or(0.0, |bg| {
+        rect_element_corner_radius_px(
+            bg,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        )
+    });
     let outline_path = panel_outline_path(
         projection,
         panel,
@@ -87,8 +98,7 @@ pub(crate) fn draw_panel_chrome(
         Projection::Custom(_) => FillRule::EvenOdd,
         _ => FillRule::NonZero,
     };
-    if let Some(bg) = theme.plot.panel_background.as_set() {
-        let bg = &bg.cascade(&theme.rect);
+    if let Some(bg) = &bg {
         scene.push_pick_scope(&part_scope(PlotPart::PanelBackground));
         fill_rect_element(
             scene,

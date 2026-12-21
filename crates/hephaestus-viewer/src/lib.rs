@@ -165,6 +165,7 @@ pub fn run() {
             app.state::<Quitting>().begin();
         }
         tauri::RunEvent::Exit => {
+            drag::cleanup();
             if let Some(render) = app.try_state::<Render>() {
                 let _ = render.send(Request::Shutdown);
             }

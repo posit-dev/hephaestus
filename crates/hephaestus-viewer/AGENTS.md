@@ -388,6 +388,14 @@ a shared-mime-info file with a `<magic>` rule on the container's ASCII
 the desktop has a handler for a type it cannot recognize. **The exact packaging
 hook is unverified** — nobody has run `cargo tauri build` on Linux here.
 
+The same `files` maps install the thumbnailer: the `.thumbnailer` data file and
+`/usr/bin/hephaestus-thumbnailer`, which the bundler copies from
+`../hephaestus-thumbnailer/target/release/`. **That binary must be built before
+`cargo tauri build`**, or the bundle fails on a missing source path.
+`./package-linux.sh` does exactly that (`cargo build --release` in the sibling
+crate, then the bundler); a bare `cargo tauri build` on Linux does not.
+`tauri.conf.json` is plain JSON and cannot carry the note itself.
+
 ## Watching, and why the watch is on the directory
 
 **The watch goes on the parent directory, non-recursively — never on the

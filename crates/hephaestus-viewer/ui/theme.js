@@ -7052,6 +7052,16 @@ function angleDial(degrees, commit) {
     if (pending != null) commit(pending);
     pending = null;
   });
+  // An interrupted drag (touch cancelled, capture lost) ends like a release
+  // would, so the dial never stays stuck mid-gesture.
+  const release = () => {
+    if (!dragging) return;
+    dragging = false;
+    if (pending != null) commit(pending);
+    pending = null;
+  };
+  svg.addEventListener('pointercancel', release);
+  svg.addEventListener('lostpointercapture', release);
   const wrap = el('span', 'angle');
   wrap.appendChild(svg);
   wrap.appendChild(readout);

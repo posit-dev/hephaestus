@@ -9,12 +9,12 @@
 //!   and told when that window resizes.
 //!
 //! The macOS counterparts are in `../hephaestus-quicklook` and the Linux one
-//! in `../hephaestus-thumbnailer`, whose *library* does the rendering for all
-//! of them.
+//! in `../hephaestus-thumbnailer`, whose *library* does the rendering here and
+//! on Linux.
 //!
-//! **None of this has been built or run on Windows.** It type-checks against
-//! `x86_64-pc-windows-msvc`, which catches a great deal and proves nothing
-//! about whether Explorer loads it. See `AGENTS.md` for what to check first.
+//! The thumbnail handler is verified in Explorer. The preview handler's
+//! registration names the 64-bit preview surrogate and awaits a verification
+//! pass. See `TESTING-WINDOWS.md` for what to check.
 //!
 //! Registration is `regsvr32 hephaestus_explorer.dll`, which calls
 //! [`DllRegisterServer`] below.

@@ -93,7 +93,7 @@ pub fn materialize(
     payloads: &ClipboardPayloads,
     format: DragFormat,
 ) -> Result<PathBuf, ViewerError> {
-    let root = std::env::temp_dir().join(format!("hephaestus-drag-{}", std::process::id()));
+    let root = scratch_root();
     reclaim(&root);
     let dir = root.join(NEXT_DRAG.fetch_add(1, Ordering::Relaxed).to_string());
     std::fs::create_dir_all(&dir)
@@ -114,6 +114,17 @@ pub fn materialize(
     let path = dir.join(format!("{}.{}", sanitize(title), format.extension()));
     std::fs::write(&path, bytes).map_err(|e| ViewerError::io(&path, e))?;
     Ok(path)
+}
+
+/// The per-process directory holding every drag's numbered scratch directory.
+fn scratch_root() -> PathBuf {
+    std::env::temp_dir().join(format!("hephaestus-drag-{}", std::process::id()))
+}
+
+/// Remove this process's whole scratch tree, best-effort; run when the app
+/// exits, since nothing after that can still be dragging the files.
+pub fn cleanup() {
+    let _ = std::fs::remove_dir_all(scratch_root());
 }
 
 /// Remove scratch directories older than [`RETENTION`], best-effort: a

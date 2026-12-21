@@ -13,6 +13,17 @@ use hephaestus_viewer::render::doc::OpenDoc;
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/document.hep");
 
+/// A fixture path no other test in this process shares: the name, the pid
+/// and a per-call sequence number keep concurrent tests from colliding.
+fn unique_path(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "hephaestus-test-{name}-{}-{n}.hep",
+        std::process::id()
+    ))
+}
+
 fn fixture_doc(path: PathBuf) -> OpenDoc {
     OpenDoc::open(TabId(1), path, FIXTURE.to_vec(), false).expect("the fixture reads")
 }
@@ -209,7 +220,7 @@ fn two_patch_doc() -> (OpenDoc, PathBuf) {
         hephaestus::document::write_composition(&comp, &hephaestus::document::WriteOptions::new())
             .expect("the composition writes");
 
-    let path = std::env::temp_dir().join(format!("hephaestus-test-{}.hep", std::process::id()));
+    let path = unique_path("two-patch");
     let doc = OpenDoc::open(TabId(2), path.clone(), bytes, false).expect("the document reads");
     (doc, path)
 }
@@ -667,7 +678,7 @@ fn single_plot_doc() -> (OpenDoc, PathBuf) {
         hephaestus::document::write_composition(&comp, &hephaestus::document::WriteOptions::new())
             .expect("the composition writes");
 
-    let path = std::env::temp_dir().join(format!("hephaestus-test-{}.hep", std::process::id()));
+    let path = unique_path("single-plot");
     let doc = OpenDoc::open(TabId(3), path.clone(), bytes, false).expect("the document reads");
     (doc, path)
 }
@@ -1084,7 +1095,7 @@ fn nested_doc() -> (OpenDoc, PathBuf) {
         hephaestus::document::write_composition(&comp, &hephaestus::document::WriteOptions::new())
             .expect("the composition writes");
 
-    let path = std::env::temp_dir().join(format!("hephaestus-test-{}.hep", std::process::id()));
+    let path = unique_path("nested");
     let doc = OpenDoc::open(TabId(3), path.clone(), bytes, false).expect("the document reads");
     (doc, path)
 }

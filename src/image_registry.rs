@@ -132,7 +132,7 @@ impl ImageRegistry {
     }
 
     /// The location `name` reads from: itself when it is a URL (`http(s)`
-    /// or `data:`) or an absolute path, the path a `file://` URL spells,
+    /// or `data:`, the latter unreadable) or an absolute path, the path a `file://` URL spells,
     /// and joined onto the [base directory](Self::set_base_dir)
     /// otherwise. The registry's own bookkeeping keeps the name as given,
     /// so a document still writes the portable relative spelling.
@@ -283,6 +283,11 @@ mod load {
     /// otherwise a filesystem path.
     #[cfg(any(feature = "png", feature = "jpeg", feature = "tiff", feature = "webp"))]
     fn read(name: &str) -> Option<Image> {
+        // An inline `data:` URI is not a location this build reads; it
+        // resolves to nothing rather than to a failed filesystem lookup.
+        if name.starts_with("data:") {
+            return None;
+        }
         if is_url(name) {
             return fetch(name).and_then(|bytes| crate::image::decode_image(&bytes).ok());
         }

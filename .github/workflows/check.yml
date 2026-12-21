@@ -529,6 +529,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             crates/hephaestus-viewer/target
+            crates/hephaestus-quicklook/target
+            crates/hephaestus-thumbnailer/target
+            crates/hephaestus-explorer/target
           key: ${{ runner.os }}-cargo-viewer-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
             ${{ runner.os }}-cargo-viewer-
@@ -585,6 +588,12 @@ jobs:
         working-directory: crates/hephaestus-quicklook
         run: cargo test --release
 
+      - name: cargo fmt --check, the shell integrations
+        run: |
+          for crate in hephaestus-quicklook hephaestus-thumbnailer hephaestus-explorer; do
+            (cd "crates/$crate" && cargo fmt --all -- --check)
+          done
+
       - name: cargo clippy, the Quick Look engine
         working-directory: crates/hephaestus-quicklook
         run: cargo clippy --all-targets -- -D warnings
@@ -608,7 +617,11 @@ jobs:
         run: |
           cargo run --release -- -s 256 \
             -i ../hephaestus-viewer/tests/fixtures/document.hep -o /tmp/t.png
-          file /tmp/t.png | tee /dev/stderr | grep -q 'PNG image data, 256 x'
+          # The size is a bounding box, so the longer side is 256 whatever the
+          # document's orientation.
+          dims=$(file /tmp/t.png | tee /dev/stderr | sed -n 's/.*PNG image data, \([0-9]*\) x \([0-9]*\),.*/\1 \2/p')
+          set -- $dims
+          [ "$(( $1 > $2 ? $1 : $2 ))" -eq 256 ]
 
       # The Windows shell extensions, type-checked from Linux. They cannot be
       # built (no MSVC libs) or run here, but the target's std is downloadable
@@ -635,7 +648,7 @@ jobs:
       - name: Install a resource compiler
         run: |
           sudo apt-get install -y llvm
-          sudo ln -sf "$(ls /usr/lib/llvm-*/bin/llvm-rc | tail -1)" /usr/local/bin/llvm-rc
+          sudo ln -sf "$(ls /usr/lib/llvm-*/bin/llvm-rc | sort -V | tail -1)" /usr/local/bin/llvm-rc
           llvm-rc /? > /dev/null 2>&1 || llvm-rc --help > /dev/null
 
       - name: cargo check, the viewer for Windows

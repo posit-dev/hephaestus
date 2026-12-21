@@ -106,14 +106,16 @@ cargo tauri build                # the bundle; also the only way to test double-
 ```
 
 Neither `cargo build` nor the tests need the Tauri CLI — the frontend is plain
-ES modules with no build step — and none of it needs the parent workspace.
+ES modules with no build step — and none of it joins the parent workspace — though the viewer's `Cargo.toml` path-depends on the parent crate (`hephaestus = { path = "../.." }`), so a build needs the parent checkout.
 
 ### The three OS shell integrations
 
 A `.hep` gets a preview and an icon in each platform's file browser, and the
-three cost wildly different amounts. They share one renderer —
-`hephaestus-thumbnailer`'s library — and differ entirely in how the OS is told
-about it:
+three cost wildly different amounts. Linux and Windows share one renderer —
+`hephaestus-thumbnailer`'s library, which the explorer crate path-depends on —
+while macOS renders through its own renderer-free build
+(`hephaestus-quicklook`: `document-read` + `pdf`, no GPU). They differ
+entirely in how the OS is told about it:
 
 | | preview | thumbnail | verified |
 | --- | --- | --- | --- |
@@ -203,7 +205,8 @@ Style rules (apply everywhere, including comments in `tests/` and `examples/`):
 - **`vello-hybrid`** (off by default) — the sparse-strips GPU backend (wgpu + vello_hybrid + vello_common + glifo + the same support crates). Independent of `vello`: either, both, or neither. Two things it can do that the compute-shader backend cannot — rasterize with binary coverage, which is what an id buffer needs, and size GPU buffers to actual scene content instead of fixed caps, so there is no draw-count ceiling. Measured less than half the wasm bundle size of `vello`. Implies `png` and `skrifa`: a bitmap color glyph (Apple Color Emoji and most Android emoji ship PNG strikes) is read and decoded by this crate rather than by the rasterizer, because the rasterizer's own strike path takes no rotation and paints the strike's colors into the id buffer. See `src/backend/hybrid/AGENTS.md`.
 - **`png`** (default) — PNG reader and writer (`png` crate).
 - **`jpeg`**, **`tiff`**, **`webp`** (off by default) — the other raster codecs (`jpeg-encoder` + `jpeg-decoder`, `tiff`, `image-webp`). All four live in `src/image/`. Writing consumes the same RGBA8 buffer a `Renderer` produces, so a format costs only its codec — unlike `svg` / `pdf`, which need an alternative render path. Reading normalizes whatever the file holds to that same buffer and hands back a `brush::Image`, which is what `SceneBuilder::draw_image` and `plot::ImageGeom` consume. JPEG is the one format needing two crates, since `jpeg-encoder` cannot decode. All pure Rust and wasm-clean.
-- **`google-fonts`** (off by default) — auto-fetch named Google Fonts families on demand. Synchronous network call on cache miss; cache hits are offline.
+- **`google-fonts`** (off by default) — auto-fetch named Google Fonts families on demand. Synchronous network call on cache miss; cache hits are offline. Also pulls in `wuff`, which transcodes a WOFF/WOFF2 font from a source that serves one into the sfnt the rest of the pipeline expects.
+- **`serde`** (off by default) — serde derives for the plot theme system, so themes round-trip through JSON or any other serde format. Forwards to `peniko`, `zygos` and `agalma`'s own `serde` features, which covers `Color`, `Cap` and `Join` without derives here.
 - **`image-url`** (off by default) — resolve an image named by an `http(s)` URL rather than a filesystem path, wherever a name is looked up: an `ImageGeom` channel, or a markdown `![](…)` tag. Fetches once per process and memoizes, like `google-fonts`; unlike it there is no on-disk cache, so it adds nothing beyond the HTTP client (`ureq`, already optional). Without it a URL is a location this build cannot read, which renders the broken-image placeholder in markdown and nothing at all for a geom row.
 - **`window`** (off by default) — live window presentation: an OS window, a wgpu surface, and an event loop with resize and pointer events (`winit`). Requires a rasterizing backend — either one — and `WindowConfig::backend` chooses which. See `src/window/AGENTS.md`.
 - **`webgl`** (off by default) — the same sparse-strip rasterizer against a canvas's WebGL2 context instead of wgpu, using `vello_hybrid`'s precompiled GLSL renderer. Pulls **no wgpu at all**, and needs no WebGPU: it runs on browsers that have none, which is the point. Independent of `vello-hybrid`, which is the wgpu flavour of the same rasterizer, and implies `png` and `skrifa` for the same reason it does. Only `wasm32` compiles it — a `WebGl2RenderingContext` exists nowhere else. Brings its own presentation host, `window::WebGlHost`, since there is no surface or swap chain to manage: the canvas is the render target. See `src/backend/hybrid/AGENTS.md`.

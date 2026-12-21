@@ -827,7 +827,7 @@ pub(crate) fn draw_axis_label(
     place_axis_label(text, style, rich, at, dpi).draw(scene, brush, outline, filter);
 }
 
-/// A shaped tick label with its top-left corner resolved — the first
+/// A shaped axis or key label with its top-left corner resolved — the first
 /// half of [`draw_axis_label`], split out so a rail can bound all its
 /// labels before drawing any.
 pub(crate) struct PlacedAxisLabel {

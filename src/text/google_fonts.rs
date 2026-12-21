@@ -35,7 +35,7 @@ pub enum GoogleFontError {
     /// The font service's CSS response did not contain any `url(...)`
     /// entries — typically means the family name was misspelled or
     /// is not in that service's catalogue.
-    #[error("no font URLs found in {service} response for family {family:?}")]
+    #[error("{service} has no family named {family:?}; check the spelling and capitalisation against its catalogue")]
     NoFontUrls {
         /// The family that was requested.
         family: String,
