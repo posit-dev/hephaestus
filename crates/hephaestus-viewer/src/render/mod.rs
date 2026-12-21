@@ -58,6 +58,11 @@ pub fn spawn(app: AppHandle) -> mpsc::Sender<Request> {
     let own_sender = sender.clone();
     std::thread::Builder::new()
         .name("hephaestus-render".into())
+        // Reading a document deserializes the theme tree, whose serde
+        // recursion overflows a default 2 MiB stack in debug builds —
+        // the same depth the test suite's big_stack helper allows for.
+        // One thread, and the pages commit lazily.
+        .stack_size(32 * 1024 * 1024)
         .spawn(move || run(receiver, own_sender, app))
         .expect("the render thread is the app; there is nothing to run without it");
     sender

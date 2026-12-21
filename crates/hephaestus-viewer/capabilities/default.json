@@ -1,11 +1,13 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Every document window talks to its own commands and listens for the events the render thread emits. Windows are created at runtime, one per document, so the pattern matches their generated labels rather than a fixed one. Nothing else: the file dialogs are opened from Rust, so no plugin permission is needed for them.",
+  "description": "Every document window talks to its own commands and listens for the events the render thread emits. Windows are created at runtime, one per document, so the pattern matches their generated labels rather than a fixed one. The two window permissions are the close sheet's and ⌘W'​s: `close` and `destroy` are outside the window plugin's default set, and a denied invoke fails silently in the webview. Nothing else: the file dialogs are opened from Rust, so no plugin permission is needed for them.",
   "windows": [
     "doc-*"
   ],
   "permissions": [
-    "core:default"
+    "core:default",
+    "core:window:allow-close",
+    "core:window:allow-destroy"
   ]
 }
