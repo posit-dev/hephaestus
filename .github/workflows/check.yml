@@ -567,7 +567,7 @@ jobs:
       # fails silently at runtime and nowhere else.
       - name: verify the frontend
         working-directory: crates/hephaestus-viewer
-        run: node ui/verify.mjs
+        run: node tests/frontend/verify.mjs
 
       # The exact `hephaestus` configuration the viewer asks for, checked from
       # the parent crate so a feature combination that only this consumer uses

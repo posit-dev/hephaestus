@@ -122,6 +122,11 @@ const themePanel = new ThemePanel({
       return;
     }
     view.refresh();
+    // With the YAML editor showing, the tree's only way to apply is an undo
+    // or redo — and the editor still holds the text from before it, which
+    // the next keystroke would apply straight back. Re-derive it from the
+    // theme just installed. The editor's own applies never come through here.
+    if (themePanel.yamlMode && !themePanel.yamlApplying) await themePanel.seedYaml();
   },
 });
 
@@ -190,6 +195,10 @@ async function setDark(next) {
  *  when it did. */
 async function saveTheme() {
   try {
+    // Settle any pending sidebar or YAML apply first, so the file on
+    // disk holds the edit the user just made — not the state from
+    // 200 ms ago.
+    await themePanel.flush();
     await invoke('save_document');
     themePanel.markSaved();
     toast('Saved.');
@@ -374,6 +383,14 @@ function syncExportFields() {
   // format, so the submit button says where it is going.
   dom.go.textContent = dom.all.checked ? 'Choose a folder…' : 'Export…';
 
+  // An empty window reaches this dialog only through Export All, and has
+  // nothing of its own to export once the box is cleared.
+  dom.go.disabled = current === null && !dom.all.checked;
+  if (dom.go.disabled) {
+    dom.note.textContent = 'This window has no document — check “Every open document” to export the others.';
+    return;
+  }
+
   const dpi = Number(dom.dpi.value) || 96;
   const width = Number(dom.width.value);
   const height = Number(dom.height.value);
@@ -507,6 +524,9 @@ dom.bannerClose.addEventListener('click', hideBanner);
 dom.cancel.addEventListener('click', () => dom.dialog.close());
 dom.form.addEventListener('submit', (event) => {
   event.preventDefault();
+  // Return in a field submits implicitly; a disabled button means there is
+  // nothing to export, so the dialog stays up saying why.
+  if (dom.go.disabled) return;
   dom.dialog.close();
   runExport();
 });
@@ -519,6 +539,43 @@ dom.resizeForm.addEventListener('submit', (event) => {
 for (const element of [dom.format, dom.unit, dom.width, dom.height, dom.dpi, dom.all]) {
   element.addEventListener('input', syncExportFields);
   element.addEventListener('change', syncExportFields);
+}
+
+/** Input types whose text the field edits — and so undoes — itself. */
+const TEXT_INPUT_TYPES = new Set(['text', 'search', 'url', 'email', 'tel', 'password', 'number']);
+
+/**
+ * Whether `element` keeps an undo history of its own, which ⌘Z must reach
+ * rather than the theme's.
+ *
+ * The label session's hidden input is the exception: Rust holds that text,
+ * the input itself is always empty, and every keystroke in it is already a
+ * step in the theme panel's history.
+ */
+function ownsUndo(element) {
+  if (!element || element.id === 'label-input') return false;
+  if (element.isContentEditable || element.closest?.('.cm-editor')) return true;
+  if (element.disabled || element.readOnly) return false;
+  if (element.tagName === 'TEXTAREA') return true;
+  return element.tagName === 'INPUT' && TEXT_INPUT_TYPES.has(element.type);
+}
+
+/**
+ * Undo (or redo) whatever has focus: a text field's own edit when one is
+ * being typed in, the theme panel's otherwise.
+ *
+ * Reached from a menu item of ours — the general Undo where the platform has
+ * no native one, or Undo Theme Edit where it does. Only the first can find a
+ * field focused and hand the step to it; Undo Theme Edit names the tree, so
+ * it acts on the tree whatever has focus.
+ */
+function undoOrHandOff(redo) {
+  if (!APPLE && ownsUndo(document.activeElement)) {
+    document.execCommand(redo ? 'redo' : 'undo');
+    return;
+  }
+  if (redo) themePanel.redo();
+  else themePanel.undo();
 }
 
 /** Menu items and their keyboard equivalents reach the same actions. */
@@ -558,10 +615,10 @@ function act(id) {
       themePanel.toggleMode('labels');
       break;
     case 'undo':
-      themePanel.undo();
+      undoOrHandOff(false);
       break;
     case 'redo':
-      themePanel.redo();
+      undoOrHandOff(true);
       break;
     default:
       break;
@@ -589,13 +646,22 @@ listen('document-bound', (event) => show(event.payload));
 listen('confirm-close', () => {
   if (current === null || dom.closeDialog.open) return;
   dom.closeHeading.textContent = `Do you want to save the changes to "${current.title}"?`;
+  // Empty until an answer names itself, so every other way the sheet goes
+  // away — Cancel, Escape, ⌘. — reads as a cancel when it closes.
+  dom.closeDialog.returnValue = '';
   dom.closeDialog.showModal();
 });
 
-dom.closeCancel.addEventListener('click', () => {
-  dom.closeDialog.close();
-  // If the held close was a quit asking, Cancel stands it down.
-  invoke('cancel_quit');
+dom.closeCancel.addEventListener('click', () => dom.closeDialog.close());
+
+// However the sheet was dismissed without an answer, a held close that was a
+// quit asking is stood down — or Rust would still be quitting, and the next
+// Don't Save in any window would take the whole app with it. Don't Save and
+// Save close with their own return value and leave the quit to
+// `quit_if_clean`.
+dom.closeDialog.addEventListener('close', () => {
+  if (dom.closeDialog.returnValue !== '') return;
+  invoke('cancel_quit').catch((error) => warn(String(error)));
 });
 
 // Don't Save and a successful Save report *before* going away — after
@@ -608,16 +674,18 @@ const resolveClose = async () => {
 };
 
 dom.closeDiscard.addEventListener('click', () => {
-  dom.closeDialog.close();
+  dom.closeDialog.close('discard');
   resolveClose();
 });
 
 dom.closeForm.addEventListener('submit', (event) => {
   event.preventDefault();
   saveTheme().then((saved) => {
-    // A failed save keeps the window; the banner says why.
-    if (!saved) return;
-    dom.closeDialog.close();
+    // A failed save keeps the window; the banner says why. So does a sheet
+    // dismissed while the save was writing: that was a cancel, already
+    // reported as one.
+    if (!saved || !dom.closeDialog.open) return;
+    dom.closeDialog.close('save');
     resolveClose();
   });
 });
@@ -708,11 +776,8 @@ if (!APPLE) {
     if (!event.ctrlKey || event.altKey || event.metaKey) return;
     const key = event.key.toLowerCase();
 
-    if (key === 'z') {
-      event.preventDefault();
-      act(event.shiftKey ? 'redo' : 'undo');
-      return;
-    }
+    // Undo and redo are bound below, on every platform.
+    if (key === 'z' || key === 'y') return;
     if (event.shiftKey) {
       if (key === 'i') {
         event.preventDefault();
@@ -746,6 +811,31 @@ if (!APPLE) {
     }
   });
 }
+
+// Undo and redo, on every platform, and the one shortcut decided by focus
+// rather than by key. The Edit menu's Undo and Redo are the platform's own
+// wherever it has them: on macOS they are sent to the first responder, which
+// is how a text field — or the YAML editor — undoes its own typing, and they
+// are also what carries ⌘V and ⌘X to a field at all. Off macOS a keystroke
+// reaches the page first anyway, and a native Undo on Windows arrives as one.
+// So a keystroke in a field is left alone, for the field's own history; and
+// anywhere else it is the theme panel's, claimed here so the native item —
+// with nothing of the webview's to undo — never sees it. CodeMirror binds
+// ⌘Z itself, and an event it has claimed is not looked at twice.
+window.addEventListener('keydown', (event) => {
+  if (event.defaultPrevented || event.altKey) return;
+  const mod = APPLE ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+  if (!mod) return;
+  const key = event.key.toLowerCase();
+  // Ctrl+Y is Windows' redo, and harmless elsewhere off macOS.
+  const redo = (key === 'z' && event.shiftKey) || (!APPLE && key === 'y' && !event.shiftKey);
+  if (key !== 'z' && !redo) return;
+  if (ownsUndo(event.target)) return;
+  // A sheet is up: the edit history underneath it is not what is in front.
+  if (document.querySelector('dialog[open]')) return;
+  event.preventDefault();
+  act(redo ? 'redo' : 'undo');
+});
 
 // ─── Boot ───────────────────────────────────────────────────────────────────
 

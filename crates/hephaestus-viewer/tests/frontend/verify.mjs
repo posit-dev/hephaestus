@@ -10,17 +10,37 @@
 // `crates/hephaestus-wasm/verify-dist.mjs` is the precedent, and the bargain
 // is the same: a crude static check against finding out from a user.
 //
-// Run with `node ui/verify.mjs` from the crate root.
+// Run with `node tests/frontend/verify.mjs` from the crate root. It lives
+// outside `ui/` because everything in `ui/` is embedded in the app binary.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const here = fileURLToPath(new URL('.', import.meta.url));
-const root = join(here, '..');
+const root = join(here, '..', '..');
 const read = (path) => readFileSync(join(root, path), 'utf8');
+
+/**
+ * A file from the `agalma` crate the viewer is built against: the registry
+ * copy of the version `Cargo.lock` pins, so a clean clone with a populated
+ * cargo cache needs no sibling checkout. Null when no copy is available, which
+ * makes the check using it a no-op rather than a false alarm.
+ */
+function agalmaFile(relative) {
+  const lock = read('Cargo.lock').match(/name = "agalma"\nversion = "([^"]+)"/);
+  if (!lock) return null;
+  const cargoHome = process.env.CARGO_HOME ?? join(homedir(), '.cargo');
+  const registry = join(cargoHome, 'registry', 'src');
+  if (!existsSync(registry)) return null;
+  for (const index of readdirSync(registry)) {
+    const path = join(registry, index, `agalma-${lock[1]}`, relative);
+    if (existsSync(path)) return readFileSync(path, 'utf8');
+  }
+  return null;
+}
 
 /** Every Rust source in the crate, so a constant cannot hide in a new file. */
 function rustSources(dir = 'src') {
@@ -104,15 +124,23 @@ check('every element the code looks up exists in index.html', () => {
   const html = read('ui/index.html');
   const ids = new Set([...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]));
 
+  let lookups = 0;
   for (const module of MODULES) {
     const source = read(module);
-    for (const match of source.matchAll(/getElementById\('([^']+)'\)/g)) {
-      assert(
-        ids.has(match[1]),
-        `${module} looks up #${match[1]}, which index.html does not define`,
-      );
+    const found = [
+      ...[...source.matchAll(/getElementById\((['"`])([^'"`$]+)\1\)/g)].map((m) => m[2]),
+      // Every `#id` in a selector string handed to querySelector(All), either
+      // quote style — `#a > .b #c` names two.
+      ...[...source.matchAll(/querySelector(?:All)?\((['"`])([^'"`]+)\1\)/g)].flatMap((m) =>
+        [...m[2].matchAll(/#([A-Za-z_][\w-]*)/g)].map((id) => id[1]),
+      ),
+    ];
+    for (const id of found) {
+      lookups += 1;
+      assert(ids.has(id), `${module} looks up #${id}, which index.html does not define`);
     }
   }
+  assert(lookups > 0, 'no id lookups found — the check lost its anchor');
 });
 
 check('index.html loads the entry module and the stylesheet', () => {
@@ -149,15 +177,166 @@ check('every invoked command is registered in Rust', () => {
   }
 });
 
+/** The text between the bracket at `open` and its match, strings skipped. */
+function balanced(source, open, rust = false) {
+  const pairs = { '{': '}', '(': ')', '[': ']' };
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < source.length && source[i] !== '\n') i += 1;
+    } else if (ch === '/' && source[i + 1] === '*') {
+      i = source.indexOf('*/', i + 2) + 1;
+    } else if (!rust && (ch === "'" || ch === '"' || ch === '`')) {
+      for (i += 1; i < source.length && source[i] !== ch; i += 1) if (source[i] === '\\') i += 1;
+    } else if (pairs[ch]) depth += 1;
+    else if (ch === '}' || ch === ')' || ch === ']') {
+      depth -= 1;
+      if (depth === 0) return source.slice(open + 1, i);
+    }
+  }
+  throw new Error(`unbalanced brackets near: ${source.slice(open, open + 60)}`);
+}
+
+/** Split on commas that sit at bracket depth zero (`<>` too when asked). */
+function topLevel(text, angles = false) {
+  // `angles` marks Rust, where `'_` is a lifetime rather than a string.
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (!angles && (ch === "'" || ch === '"' || ch === '`')) {
+      for (i += 1; i < text.length && text[i] !== ch; i += 1) if (text[i] === '\\') i += 1;
+    } else if ('{[('.includes(ch) || (angles && ch === '<')) depth += 1;
+    else if ('}])'.includes(ch) || (angles && ch === '>' && text[i - 1] !== '-')) depth -= 1;
+    else if (ch === ',' && depth === 0) {
+      parts.push(text.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start));
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+const camel = (name) => name.replace(/_(\w)/g, (_, ch) => ch.toUpperCase());
+
+check('the argument keys each invoke passes are the Rust parameters, camelCased', () => {
+  // Tauri converts a command's snake_case parameters to camelCase on the
+  // wire. A key that matches no parameter is dropped, and a required
+  // parameter nobody supplies fails the call — both only at runtime.
+  const INJECTED = /^(?:tauri::)?(?:AppHandle|WebviewWindow|Window|State|Webview)\b/;
+  const commands = new Map();
+  const rust = read('src/commands.rs');
+  for (const match of rust.matchAll(/#\[tauri::command\]\s*pub async fn (\w+)\s*\(/g)) {
+    const params = topLevel(balanced(rust, match.index + match[0].length - 1, true), true)
+      .map((param) => {
+        const colon = param.indexOf(':');
+        return { name: param.slice(0, colon).trim(), type: param.slice(colon + 1).trim() };
+      })
+      .filter((param) => !INJECTED.test(param.type));
+    commands.set(match[1], params);
+  }
+  assert(commands.size > 10, 'src/commands.rs yielded almost no #[tauri::command] functions');
+
+  let calls = 0;
+  for (const module of MODULES) {
+    const source = read(module);
+    for (const match of source.matchAll(/invoke\('(\w+)'\s*(?:,\s*)?/g)) {
+      const name = match[1];
+      const params = commands.get(name);
+      if (!params) continue; // the registration check reports unknown names
+      calls += 1;
+      const after = match.index + match[0].length;
+      let body = null;
+      if (source[after] === '{') body = balanced(source, after);
+      else if (/^[A-Za-z_]\w*\s*\)/.test(source.slice(after, after + 40))) {
+        // `invoke('x', args)`: the nearest literal the variable was bound to.
+        const variable = source.slice(after).match(/^(\w+)/)[1];
+        const decl = [...source.slice(0, match.index).matchAll(
+          new RegExp(`(?:const|let)\\s+${variable}\\s*=\\s*\\{`, 'g'),
+        )].pop();
+        if (decl) body = balanced(source, decl.index + decl[0].length - 1);
+      }
+      const entries = body === null ? [] : topLevel(body);
+      const spreads = entries.some((entry) => entry.startsWith('...'));
+      const keys = entries
+        .filter((entry) => !entry.startsWith('...'))
+        .map((entry) => entry.match(/^(?:\[[^\]]*\]|['"]?[\w$]+['"]?)/)?.[0].replace(/['"]/g, ''));
+      const wanted = new Map(params.map((param) => [camel(param.name), param]));
+      for (const key of keys) {
+        assert(
+          wanted.has(key),
+          `${module}: invoke('${name}') passes "${key}", but Rust takes ${[...wanted.keys()].join(', ') || 'no arguments'}`,
+        );
+      }
+      if (body === null && source[after] !== ')' && !spreads && params.length) {
+        // an argument shape this parser cannot read — do not guess
+        continue;
+      }
+      if (!spreads) {
+        for (const [key, param] of wanted) {
+          assert(
+            keys.includes(key) || /^Option\s*</.test(param.type),
+            `${module}: invoke('${name}') never passes required "${key}"`,
+          );
+        }
+      }
+    }
+  }
+  assert(calls > 10, 'found almost no invoke calls — the check lost its anchor');
+});
+
+check('every window method the frontend calls has its capability permission', () => {
+  // `close` and `destroy` are outside the window plugin's default set, and a
+  // denied invoke fails silently in the webview.
+  const REQUIRED = {
+    close: 'core:window:allow-close',
+    destroy: 'core:window:allow-destroy',
+    setTitle: 'core:window:allow-set-title',
+    setSize: 'core:window:allow-set-size',
+    setPosition: 'core:window:allow-set-position',
+    minimize: 'core:window:allow-minimize',
+    maximize: 'core:window:allow-maximize',
+    toggleMaximize: 'core:window:allow-toggle-maximize',
+    setFocus: 'core:window:allow-set-focus',
+    hide: 'core:window:allow-hide',
+    show: 'core:window:allow-show',
+    setFullscreen: 'core:window:allow-set-fullscreen',
+    startDragging: 'core:window:allow-start-dragging',
+  };
+  const capability = JSON.parse(read('capabilities/default.json'));
+  const granted = new Set(capability.permissions);
+  let used = 0;
+  for (const module of MODULES) {
+    const source = read(module);
+    const handles = new Set(['getCurrentWindow()']);
+    for (const m of source.matchAll(/(?:const|let)\s+(\w+)\s*=\s*getCurrentWindow\(\)/g)) {
+      handles.add(m[1]);
+    }
+    for (const handle of handles) {
+      const escaped = handle.replace(/[()]/g, '\\$&');
+      for (const call of source.matchAll(new RegExp(`${escaped}\\s*\\.\\s*(\\w+)\\(`, 'g'))) {
+        used += 1;
+        const permission = REQUIRED[call[1]];
+        assert(permission, `${module} calls window.${call[1]}(), which this check has no permission mapped for`);
+        assert(
+          granted.has(permission),
+          `${module} calls window.${call[1]}(), but capabilities/default.json lacks ${permission}`,
+        );
+      }
+    }
+  }
+  assert(used > 0, 'no window calls found — the check lost its anchor');
+});
+
 check('the theme picker’s built-ins are agalma’s own list', () => {
   // The picker's built-in group is hand-copied from agalma's variant
   // table — the names are what `extends` resolves, so a drift offers a
   // theme the loader would reject.
-  const wordsPath = join(root, '..', '..', '..', 'agalma', 'src', 'yaml', 'words.rs');
-  assert(existsSync(wordsPath), 'the agalma sibling checkout is missing');
-  const agalma = [
-    ...readFileSync(wordsPath, 'utf8').matchAll(/\("(\w+)", Theme::\w+\),?/g),
-  ].map((match) => match[1]);
+  const words = agalmaFile('src/yaml/words.rs');
+  if (words === null) return;
+  const agalma = [...words.matchAll(/\("(\w+)", Theme::\w+\),?/g)].map((match) => match[1]);
   const commands = read('src/commands.rs');
   const table = commands.match(/const BUILTIN_THEMES: &\[\(&str, &str\)\] = &\[([\s\S]*?)\];/);
   assert(table, 'src/commands.rs has no BUILTIN_THEMES table');
@@ -256,7 +435,7 @@ check('the open path cannot panic before the render thread exists', () => {
 // ─── The frame parser, against bytes laid out by hand ───────────────────────
 
 await check_async('the frame parser reads a header laid out to the Rust layout', async () => {
-  const frame = await import('./frame.js');
+  const frame = await import(pathToFileURL(join(root, 'ui/frame.js')).href);
 
   const width = 640;
   const height = 480;
@@ -551,11 +730,8 @@ check('the label colour names match the markdown parser’s set', () => {
   // parser rejects would be a swatch that applies nothing, and a name
   // it adds would never be offered. Keep the two in lockstep.
   const source = read('ui/theme.js');
-  // The table lives in the agalma sibling checkout, which CI does not
-  // have — the check is a no-op there rather than a false alarm.
-  const cssPath = join(root, '../../../agalma/src/css.rs');
-  if (!existsSync(cssPath)) return;
-  const css = readFileSync(cssPath, 'utf8');
+  const css = agalmaFile('src/css.rs');
+  if (css === null) return;
   const arms = css.slice(css.indexOf('match n.as_str()'), css.indexOf('_ => None'));
   const rust = new Set([...arms.matchAll(/"([a-z]+)"/g)].map((m) => m[1]));
   const jsSection = source.slice(
@@ -616,11 +792,8 @@ check('the class menu’s reserved selectors match agalma’s sheet', () => {
   // but absent here would hide a genuinely custom class. Keep the two
   // in lockstep.
   const source = read('ui/theme.js');
-  // The reserved set lives in the agalma sibling checkout, which CI
-  // does not have — the check is a no-op there rather than a false alarm.
-  const sheetPath = join(root, '../../../agalma/src/rich/sheet.rs');
-  if (!existsSync(sheetPath)) return;
-  const sheet = readFileSync(sheetPath, 'utf8');
+  const sheet = agalmaFile('src/rich/sheet.rs');
+  if (sheet === null) return;
   const rust = new Set(
     [...sheet.matchAll(/^\s*"([a-z_0-9]+)",$/gm)].map((m) => m[1]),
   );

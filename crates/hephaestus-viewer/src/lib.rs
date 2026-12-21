@@ -462,8 +462,23 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         true,
         Some("CmdOrCtrl+Shift+D"),
     )?;
-    let undo = MenuItem::with_id(app, "undo", "Undo", true, Some("CmdOrCtrl+Z"))?;
-    let redo = MenuItem::with_id(app, "redo", "Redo", true, Some("CmdOrCtrl+Shift+Z"))?;
+    // Undo and Redo are the platform's own wherever it has them. On macOS
+    // they go to the first responder, which is how a focused text field or
+    // the YAML editor undoes its own typing; ⌘Z anywhere else is claimed by
+    // `ui/app.js` before the menu sees it and becomes the theme panel's. On
+    // Windows the native items synthesize the keystroke into the webview,
+    // where the same routing applies. GTK has no native undo, so there the
+    // items are ours and the frontend decides between field and tree.
+    #[cfg(not(target_os = "linux"))]
+    let (undo, redo) = (
+        PredefinedMenuItem::undo(app, None)?,
+        PredefinedMenuItem::redo(app, None)?,
+    );
+    #[cfg(target_os = "linux")]
+    let (undo, redo) = (
+        MenuItem::with_id(app, "undo", "Undo", true, Some("CmdOrCtrl+Z"))?,
+        MenuItem::with_id(app, "redo", "Redo", true, Some("CmdOrCtrl+Shift+Z"))?,
+    );
 
     let file = Submenu::with_items(
         app,
@@ -506,8 +521,21 @@ fn build_menu<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<Menu<R>> {
         &[
             &undo,
             &redo,
+            // The theme tree's history by name, for the mouse: on macOS a
+            // native Undo with no field focused has nothing of the
+            // webview's to undo, and only the keyboard reaches the tree.
+            // No accelerator — ⌘Z is the native item's.
+            #[cfg(target_os = "macos")]
+            &MenuItem::with_id(app, "undo", "Undo Theme Edit", true, None::<&str>)?,
+            #[cfg(target_os = "macos")]
+            &MenuItem::with_id(app, "redo", "Redo Theme Edit", true, None::<&str>)?,
             &PredefinedMenuItem::separator(app)?,
+            // Cut, Copy and Paste are the only route a ⌘X / ⌘V has into a
+            // text field on macOS, where WebKit edits through the menu's
+            // actions rather than the keystroke.
+            &PredefinedMenuItem::cut(app, None)?,
             &PredefinedMenuItem::copy(app, None)?,
+            &PredefinedMenuItem::paste(app, None)?,
             &copy_plot,
             &PredefinedMenuItem::select_all(app, None)?,
             &PredefinedMenuItem::separator(app)?,

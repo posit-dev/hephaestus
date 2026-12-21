@@ -54,6 +54,11 @@ export class PlotView {
     });
 
     this.seq = 0;
+    // Which version of the document a frame was asked for under. A change
+    // underneath the view (`invalidate`) bumps it, so a frame requested
+    // before the change — still in flight, or mid-decode — can neither
+    // stand in for a new request nor mark the canvas current.
+    this.generation = 0;
     // The size and resolution of, respectively: the frame being drawn right
     // now, and the frame currently on the canvas. Both are `null` when there
     // is none. Together they are what makes a redundant request cheap to
@@ -104,8 +109,12 @@ export class PlotView {
    * The document changed underneath a frame that is still correct in size, so
    * the size-based dedupe below would otherwise skip the redraw. An off-screen
    * view is invalidated rather than redrawn, and draws when it is next shown.
+   * A frame already in flight was asked for against the old document, so it
+   * stops counting too: it still paints when it lands, but a request made
+   * after this queues behind it rather than being answered by it.
    */
   invalidate() {
+    this.generation += 1;
     this.shown = null;
   }
 
@@ -176,8 +185,11 @@ export class PlotView {
     if (covers(this.shown, this.want, draft)) return;
 
     if (this.sent) {
-      // Already being drawn, at this exact size and no less crisply.
-      if (covers(this.sent, this.want, draft)) return;
+      // Already being drawn, at this exact size and no less crisply — and of
+      // the document as it is now, not as it was when the frame was asked for.
+      if (this.sent.generation === this.generation && covers(this.sent, this.want, draft)) {
+        return;
+      }
       // One outstanding frame per view, latest wins. A pending crisp request
       // is never downgraded to a draft by a later one, or letting go of the
       // mouse could leave a blurry picture on screen.
@@ -192,19 +204,24 @@ export class PlotView {
       draft,
       seq: ++this.seq,
     };
-    this.sent = spec;
+    // What the frame answers, kept off the wire: `generation` is this view's
+    // business, not the render thread's.
+    const asked = { ...spec, generation: this.generation };
+    this.sent = asked;
     invoke('render_frame', { spec })
-      .then((value) => this.#receive(value))
+      .then((value) => this.#receive(value, asked))
       .catch((error) => this.onError?.(String(error)))
       .finally(() => {
         this.sent = null;
         const queued = this.queued;
         this.queued = null;
-        if (queued) this.#request(queued.draft);
+        // A view put away while its frame was drawing asks for nothing more;
+        // `activate` re-observes the size and draws from there.
+        if (queued && this.active) this.#request(queued.draft);
       });
   }
 
-  async #receive(value) {
+  async #receive(value, asked) {
     const bytes = asBytes(value);
     const header = parseHeader(bytes);
     // A reply for a request this view has already moved past. Cannot happen
@@ -225,12 +242,17 @@ export class PlotView {
     // A new frame is new geometry — anything positioned from the layout
     // (the theme sidebar's scope highlight) re-queries against it.
     this.onFrame?.();
-    // Recorded from the header rather than from what was asked for, since a
-    // draft comes back at half the size the request named.
+    // Painted, but of a document that changed while it was being drawn or
+    // decoded: the canvas holds a picture, not the current one, so the redraw
+    // the change asked for must not find it covered.
+    if (asked.generation !== this.generation) return;
+    // Recorded against what was asked for — a draft comes back at half the
+    // size the request named, and it is the request a later one is compared
+    // with — with the draft flag from the header.
     this.shown = {
-      width: this.sent?.width ?? header.width,
-      height: this.sent?.height ?? header.height,
-      dpi: this.sent?.dpi ?? header.dpi,
+      width: asked.width,
+      height: asked.height,
+      dpi: asked.dpi,
       draft: header.draft,
     };
   }

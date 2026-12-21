@@ -100,7 +100,7 @@ cd crates/hephaestus-viewer
 cargo clippy --all-targets -- -D warnings
 cargo test                       # header, reload classifier, SVG/PDF export — no GPU
 cargo test --test render_smoke   # frames and raster export — needs a wgpu adapter
-node ui/verify.mjs               # the frontend, and its seam with Rust
+node tests/frontend/verify.mjs    # the frontend, and its seam with Rust
 cargo run -- ../../examples/document.hep   # a document straight from the command line
 cargo tauri build                # the bundle; also the only way to test double-click
 ```
@@ -163,7 +163,7 @@ the shell resolves the handler rather than in the handler. The two experiments
 that would settle it are in that file's step 8. The transport measurement is
 still open: a release build had no console for the trace to print to, which is
 fixed.
-`ui/verify.mjs` is the counterpart to the wasm clients' `verify-dist.mjs`: Node
+`tests/frontend/verify.mjs` is the counterpart to the wasm clients' `verify-dist.mjs`: Node
 has no DOM, so what it checks is the seam that otherwise fails silently — the
 element ids the code looks up, the commands it invokes, the events it listens
 for.

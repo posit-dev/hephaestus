@@ -74,7 +74,7 @@ Consequences worth knowing before changing anything here:
 - **No command takes a document id.** Rust reads it off the window the request
   came from (`WindowMap::tab_for`). A `tab` on the wire would be a second
   source of truth for something the window already is, and the two could
-  disagree; `ui/verify.mjs` checks that none has crept back.
+  disagree; `tests/frontend/verify.mjs` checks that none has crept back.
 - **A window is bound to its document before it exists**, so a booting window
   *asks* what it is showing (`attach`) rather than being told.
   `WindowMap::reserve` takes the label and binds it in one locked step before
@@ -157,7 +157,7 @@ same rasterizer: no draw-count ceiling, so a 100k-mark scatter renders at all.
 
 A frame crosses to the webview as **one opaque buffer**: a 32-byte header, then
 either raw RGBA8 or a PNG. `src/render/frame.rs` writes it and `ui/frame.js`
-reads it; `tests/frame_header.rs` and `ui/verify.mjs` are what keep the two in
+reads it; `tests/frame_header.rs` and `tests/frontend/verify.mjs` are what keep the two in
 step, since nothing else would fail if they drifted.
 
 Two decisions in it are worth knowing:
@@ -357,7 +357,7 @@ Note that `open` on a file whose handler is already running is the *second*
 double-click, which always worked — `pkill -f "HEP Editor.app"` between
 runs or the interesting case is skipped entirely.
 
-`ui/verify.mjs` checks that `deliver` still uses `try_state`, still buffers,
+`tests/frontend/verify.mjs` checks that `deliver` still uses `try_state`, still buffers,
 and that something still drains — each of which alone would silently
 reintroduce the bug.
 
@@ -622,7 +622,7 @@ that is the only way to test the macOS double-click path.
 cargo fmt && cargo clippy --all-targets -- -D warnings
 cargo test                      # header, reload classifier, SVG/PDF export — no GPU
 cargo test --test render_smoke   # frames and raster export — needs a wgpu adapter
-node ui/verify.mjs               # the frontend, and its seam with Rust
+node tests/frontend/verify.mjs    # the frontend, and its seam with Rust
 cargo run -- ../../examples/document.hep   # unbundled, argv path
 cargo tauri build                # then test double-click and drag-drop on the bundle
 
@@ -716,16 +716,20 @@ including the two `Info.plist` keys that are required and undocumented, the
 coordinate-space trap in a thumbnail reply, and why `qlmanage` verifies
 neither on macOS 26.
 
-### `ui/verify.mjs` is not optional
+### `tests/frontend/verify.mjs` is not optional
 
 Node has no DOM, so nothing can exercise a canvas here — which is precisely why
 the checks are shaped the way they are. The failures worth catching are the
 *silent* ones, and none of them is a compile error on either side:
 
-- a `getElementById` whose id was renamed in the HTML — returns `null`, then a
+- a `getElementById` / `querySelector('#…')` whose id was renamed in the HTML — returns `null`, then a
   `TypeError` at boot and a window that does nothing;
 - an `invoke` naming a command Rust no longer registers, or a command nothing
   calls (dead surface a `pub fn` in a lib target draws no warning for);
+- an `invoke` whose camelCase argument keys no longer match the command's
+  snake_case Rust parameters (Tauri drops the unknown key, or fails the call on a
+  missing required one), or a window method (`close`, `destroy`, …) whose
+  `core:window:allow-*` permission is absent from `capabilities/default.json`;
 - a `listen` on an event Rust never emits, or an emitted event nobody hears;
 - a command that has grown a document id back, when the window is the document;
 - the window capability's label pattern drifting from the labels
@@ -736,6 +740,12 @@ the checks are shaped the way they are. The failures worth catching are the
 - the export dialog offering a format `ExportFormat` has no variant for;
 - the dialog's pixel ceiling drifting from the crate's own
   `MAX_TEXTURE_DIMENSION`.
+
+The script, and the two smoke scripts beside it, live in `tests/frontend/`
+rather than `ui/` because `frontendDist` embeds everything under `ui/` in the
+app binary; the same goes for `docs/label-editing-mockup.html`. Its checks
+against `agalma` read the registry copy `Cargo.lock` pins, so no sibling
+checkout is needed (they are skipped when the cargo cache lacks it).
 
 Same bargain as `crates/hephaestus-wasm/verify-dist.mjs`: a crude static check
 against finding out from a user. It was verified to *fail* on each of those,
@@ -820,7 +830,7 @@ so a missing icon is a build failure rather than a bundling one.
   in debug builds.
 - ~~Adjustments as YAML~~ **Built.** The toggle beside the Adjustments
   heading swaps the tree for a CodeMirror 6 editor (vendored as a
-  pre-bundled ES module in `ui/vendor/`, regenerated per its README —
+  pre-bundled ES module in `ui/vendor/`, regenerated per `ui/vendor/README.md` —
   the frontend stays no-build-step) holding the scope's adjustments as
   a theme-part document: at document scope the diff of the effective
   theme against the *anchor* base — `pristine_base` while a picker
@@ -849,7 +859,7 @@ so a missing icon is a build failure rather than a bundling one.
   directly on the draft-07 schema — no language server. `bestErrors`
   keeps only the most actionable failure at each path (unknown key >
   enum/pattern > const > type) and a `theme_edit` test fails if the schema generator
-  ever emits a keyword the walker doesn't handle. `ui/vendor/smoke.mjs`
+  ever emits a keyword the walker doesn't handle. `tests/frontend/smoke.mjs`
   exercises the module against a toy schema, off the vendored bundle
   alone.
 - **Hover tooltips and zoom/pan.** Tooltips want `with_picking` on the render

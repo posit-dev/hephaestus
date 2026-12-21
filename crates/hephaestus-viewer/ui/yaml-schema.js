@@ -29,9 +29,15 @@ let parseYaml = null;
 let isMap = null;
 let isSeq = null;
 
-/** Fetch and parse the theme schema, memoized. */
+/** Fetch and parse the theme schema, memoized once it succeeds — a
+ *  failure is forgotten, so the next editor asks again. */
 function loadSchema() {
-  schemaPromise ??= invoke('theme_yaml_schema').then((text) => JSON.parse(text));
+  schemaPromise ??= invoke('theme_yaml_schema')
+    .then((text) => JSON.parse(text))
+    .catch((error) => {
+      schemaPromise = null;
+      throw error;
+    });
   return schemaPromise;
 }
 
@@ -295,6 +301,24 @@ function bestErrors(errors, description) {
   return out;
 }
 
+// Compiled schema patterns by source; null for one JS cannot compile.
+const patternCache = new Map();
+
+/** The schema pattern compiled once, or null when it is not a valid JS
+ *  regular expression. */
+function compiledPattern(source) {
+  if (!patternCache.has(source)) {
+    let pattern = null;
+    try {
+      pattern = new RegExp(source);
+    } catch {
+      // Left null: the check is skipped, the rest of the pass stands.
+    }
+    patternCache.set(source, pattern);
+  }
+  return patternCache.get(source);
+}
+
 /** Validate `data` against the schema, answering `{path, keyword,
  *  message, description?}` entries. Duck-typed: `properties`,
  *  `items`, `pattern` and friends apply whenever the value is of the
@@ -352,16 +376,18 @@ function validateValue(root, schema, data, path = [], out = []) {
 
   if (isPlainObject(data)) {
     const properties = s.properties ?? {};
+    // Own keys only, on both sides: `in` would see Object.prototype, so
+    // a key like `constructor` would pass as a declared property.
     for (const [key, sub] of Object.entries(properties)) {
-      if (key in data) validateValue(root, sub, data[key], [...path, key], out);
+      if (Object.hasOwn(data, key)) validateValue(root, sub, data[key], [...path, key], out);
     }
     for (const key of s.required ?? []) {
-      if (!(key in data)) {
+      if (!Object.hasOwn(data, key)) {
         out.push({ path, keyword: 'required', message: `missing required key \`${key}\`` });
       }
     }
     for (const key of Object.keys(data)) {
-      if (key in properties) continue;
+      if (Object.hasOwn(properties, key)) continue;
       if (s.additionalProperties === false) {
         out.push({
           path,
@@ -397,7 +423,10 @@ function validateValue(root, schema, data, path = [], out = []) {
     }
   }
   if (typeof data === 'string' && s.pattern !== undefined) {
-    if (!new RegExp(s.pattern).test(data)) {
+    // A pattern JS cannot compile checks nothing rather than throwing,
+    // which would discard every other diagnostic of the pass.
+    const pattern = compiledPattern(s.pattern);
+    if (pattern && !pattern.test(data)) {
       out.push({
         path,
         keyword: 'pattern',

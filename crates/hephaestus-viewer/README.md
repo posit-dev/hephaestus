@@ -62,7 +62,7 @@ cargo run                                  # opens an empty window
 cargo run -- path/to/plot.hep              # …with a document
 cargo test                                 # no GPU needed
 cargo test --test render_smoke             # needs a working wgpu adapter
-node ui/verify.mjs                         # the frontend, and its seam with Rust
+node tests/frontend/verify.mjs                         # the frontend, and its seam with Rust
 
 HEPHAESTUS_VIEWER_TRACE=1 cargo run --release -- plot.hep   # what each frame costs
 ```
@@ -89,7 +89,10 @@ cargo tauri build
 | `src/windows.rs` | one window per document, and what makes them tab natively |
 | `src/channel.rs` | the only seam between Tauri's threads and that one |
 | `src/commands.rs` | what a window can ask for |
-| `ui/` | the frontend: three ES modules, no bundler |
+| `ui/` | the frontend: ES modules, no bundler — only what ships in the app |
+| `tests/frontend/` | `verify.mjs` (the frontend and its seam with Rust) and the YAML smoke scripts |
+| `vendor-build/` | the recipe that regenerates `ui/vendor/codemirror-yaml.js` |
+| `docs/` | design notes, e.g. the label-editing CSS mockup |
 | `AGENTS.md` | why it is shaped this way — start there before changing anything |
 
 The short version of the shape: a `PlotComposition` is deliberately neither

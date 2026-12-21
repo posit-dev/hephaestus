@@ -37,6 +37,12 @@ const MAX_PANEL_SHARE = 0.6;
 const COALESCE_MS = 1000;
 /** How many undo steps the sidebar keeps. */
 const HISTORY_LIMIT = 100;
+/** The tree filter re-renders once typing pauses this long. */
+const FILTER_MS = 120;
+/** The URL schemes a label link may use: the destination lands in an
+ *  exported SVG's `<a href>`, where anything else can run script or
+ *  reach the local machine. */
+const LINK_SCHEMES = ['http', 'https', 'mailto'];
 
 // ─── Schema ───────────────────────────────────────────────────────────────
 
@@ -1567,6 +1573,20 @@ export class ThemePanel {
     this.labels = null;
     this.applyTimer = null;
     this.lastApply = 0;
+    // The last apply handed to Rust, still in flight or settled — what a
+    // flush waits on.
+    this.applyFlight = null;
+    // The state (stateJson) Rust holds for the loaded scope: the last
+    // load's answer or the last apply sent. A save writes this, not the
+    // in-memory state, which can be ahead of it by a throttled edit.
+    this.appliedJson = null;
+    // Load bookkeeping: each load takes the next id, and only the newest
+    // may install its answer; `loadedScope` names the scope whose data
+    // `theme` / `labels` / the undo stacks hold.
+    this.loadId = 0;
+    this.loadedScope = null;
+    // The scope a setScope still flushing towards, if any.
+    this.requestedScope = null;
     // Expanded paths survive re-renders (filtering, an edit) so the tree
     // doesn't collapse under the user's cursor.
     this.open = new Set();
@@ -1648,6 +1668,8 @@ export class ThemePanel {
     this.yamlTimer = null;
     this.yamlApplying = false;
     this.yamlPending = false;
+    // The applyYaml in flight, so a flush can wait for it.
+    this.yamlFlight = null;
     // The resolved CodeMirror module (yamlModule caches the import
     // promise) and whether showYamlError left a mark in the text.
     this.kit = null;
@@ -1822,6 +1844,14 @@ export class ThemePanel {
     });
     const insertLink = () => {
       const dest = this.linkUrl.value.trim();
+      const refused = linkRefusal(dest);
+      if (refused) {
+        // The menu stays open on the rejected text, so it can be fixed.
+        this.notify.warn(refused);
+        this.linkUrl.focus();
+        this.linkUrl.select();
+        return;
+      }
       if (dest) this.sessionOp({ kind: 'insert_link', dest });
       this.closeBarMenu();
       this.labelInput.focus();
@@ -1886,7 +1916,16 @@ export class ThemePanel {
       event.stopPropagation();
     });
 
-    this.filter.addEventListener('input', () => this.render());
+    // Debounced: a render rebuilds every editor in the tree, which per
+    // keystroke makes typing a query lag behind the fingers.
+    this.filterTimer = null;
+    this.filter.addEventListener('input', () => {
+      clearTimeout(this.filterTimer);
+      this.filterTimer = setTimeout(() => {
+        this.filterTimer = null;
+        this.render();
+      }, FILTER_MS);
+    });
 
     // A render deferred while an editor had focus (see render()) lands once
     // focus leaves the tree. The timeout lets focus settle on its next
@@ -1898,6 +1937,18 @@ export class ThemePanel {
         if (this.renderPending && !this.tree.contains(document.activeElement)) {
           this.renderPending = false;
           this.render();
+        }
+      });
+    });
+    // The picker's counterpart: an edit made while a text field inside
+    // the picker had focus left its rebuild owed (see refreshPickerAfterEdit).
+    this.pickerPending = false;
+    this.root.addEventListener('focusout', () => {
+      if (!this.pickerPending) return;
+      setTimeout(() => {
+        if (this.pickerPending && !this.pickerEl?.contains(document.activeElement)) {
+          this.pickerPending = false;
+          this.refreshPicker();
         }
       });
     });
@@ -1960,22 +2011,48 @@ export class ThemePanel {
 
   /** Fetch the current scope's theme layer and labels. Called on
    *  show/reload and by `setScope`. `fresh` marks a different document
-   *  entirely: scope and every stashed history belong to the old one. */
+   *  entirely: scope and every stashed history belong to the old one.
+   *  Answers whether this load's result was installed — false when the
+   *  scope changed or a newer load started while it was in flight, in
+   *  which case it touched nothing. */
   async load({ fresh = false } = {}) {
     // The picker's chip belongs to the pre-load tree.
     this.closePicker();
+    // A pending apply or YAML apply holds edits to the state being
+    // replaced; firing after the load it would write them over whatever
+    // the load installs, or into another scope. Callers that must not
+    // lose one flush first. The exception is the load that follows our
+    // own YAML apply, under which a fresh keystroke's timer is live.
+    if (!this.yamlApplying) this.cancelPendingApplies();
     if (fresh) {
       this.scope = 'document';
+      this.requestedScope = null;
       this.histories.clear();
       this.blanked.clear();
     }
+    const id = ++this.loadId;
+    const entryScope = this.scope;
+    // The baseline survives a reload of the scope already shown: the
+    // file did not change, so neither did what the state compares to.
+    const keepBaseline =
+      !fresh && this.theme !== null && this.loadedScope === entryScope && this.savedJson !== null;
     const scope = this.scopeParam();
+    let payload = null;
     try {
       const [scopes, themePayload, labels] = await Promise.all([
         invoke('list_scopes'),
         invoke('get_theme', { scope }),
         invoke('get_labels', { scope }),
       ]);
+      payload = { scopes, themePayload, labels };
+    } catch {
+      // No document — the panel stays empty.
+    }
+    // Superseded: a newer load (or a scope switch, or clear()) owns the
+    // panel now, and this answer may describe another scope.
+    if (id !== this.loadId || this.scope !== entryScope) return false;
+    if (payload) {
+      const { scopes, themePayload, labels } = payload;
       this.scopes = scopes;
       this.documentTheme = themePayload.document;
       // Patch scope edits the override layer; an absent override is an
@@ -1985,17 +2062,19 @@ export class ThemePanel {
           ? themePayload.document
           : this.fromPart(themePayload.override ?? {});
       this.labels = labels;
-    } catch {
-      // No document — the panel stays empty.
+    } else {
       this.theme = null;
       this.documentTheme = null;
       this.labels = null;
     }
-    // A fresh load is a fresh history: nothing here can be undone, and the
-    // dirty star compares against this state.
+    this.loadedScope = this.theme === null ? null : this.scope;
+    // A load is a fresh history: nothing here can be undone. The dirty
+    // star compares against the on-disk state — this one, unless the
+    // scope was already loaded and its baseline is still the file's.
     this.undoStack = [];
     this.redoStack = [];
-    this.savedJson = this.theme === null ? null : JSON.stringify(this.snapshot());
+    this.appliedJson = this.theme === null ? null : this.stateJson();
+    if (!keepBaseline || this.theme === null) this.savedJson = this.appliedJson;
     this.renderScopeSwitcher();
     this.render();
     this.updateHighlight();
@@ -2004,15 +2083,18 @@ export class ThemePanel {
     // isn't the follow-up to our own apply re-derives it. Our own
     // apply's load must not — that would move the user's cursor.
     if (this.yamlMode && !this.yamlApplying) await this.seedYaml();
+    return true;
   }
 
   clear() {
     this.closePicker();
     this.closeThemesMenu();
-    if (this.yamlTimer) {
-      clearTimeout(this.yamlTimer);
-      this.yamlTimer = null;
-    }
+    this.cancelPendingApplies();
+    // An in-flight load must not repopulate the emptied panel.
+    this.loadId++;
+    this.loadedScope = null;
+    this.requestedScope = null;
+    this.appliedJson = null;
     if (this.yamlCm) {
       this.yamlCm.destroy();
       this.yamlCm = null;
@@ -2059,6 +2141,9 @@ export class ThemePanel {
     if (on) {
       if (this.theme === null) await this.load();
       if (this.theme === null) return;
+      // The editor seeds from Rust: a tree edit still in the throttle
+      // would be missing from it, and the first YAML apply would undo it.
+      await this.flush();
       this.yamlMode = true;
       this.filter.hidden = true;
       this.tree.hidden = true;
@@ -2068,11 +2153,9 @@ export class ThemePanel {
     } else {
       this.yamlMode = false;
       this.yamlToggle.setAttribute('aria-pressed', 'false');
-      if (this.yamlTimer) {
-        clearTimeout(this.yamlTimer);
-        this.yamlTimer = null;
-        await this.applyYaml();
-      }
+      // A debounced or in-flight apply lands before the reload below,
+      // which would otherwise cancel it.
+      await this.flush();
       this.yamlView.hidden = true;
       this.filter.hidden = false;
       this.tree.hidden = false;
@@ -2141,22 +2224,35 @@ export class ThemePanel {
    *  One flight at a time: an edit that lands mid-apply reschedules
    *  itself rather than racing. A successful apply reloads the tree's
    *  model — the fold retires any applied parts — and invalidates the
-   *  saved baseline, as afterRegistryChange does. */
-  async applyYaml() {
-    if (!this.yamlCm) return;
+   *  saved baseline, as afterRegistryChange does. Answers the flight,
+   *  which a flush awaits. */
+  applyYaml() {
+    if (!this.yamlCm) return Promise.resolve();
     if (this.yamlApplying) {
       this.yamlPending = true;
-      return;
+      return this.yamlFlight ?? Promise.resolve();
     }
     this.yamlApplying = true;
+    this.yamlFlight = this.runYamlApply().finally(() => {
+      this.yamlFlight = null;
+    });
+    return this.yamlFlight;
+  }
+
+  /** The body of one applyYaml flight. */
+  async runYamlApply() {
+    const scope = this.scope;
     try {
       await invoke('apply_adjustments_yaml', {
         scope: this.scopeParam(),
         yaml: this.yamlCm.state.doc.toString(),
       });
       this.showYamlError(null);
-      this.savedJson = '';
-      await this.load();
+      // The panel moved on to another scope or document mid-flight; its
+      // own load describes what is showing.
+      if (this.scope !== scope) return;
+      // Invalidated after the load, which keeps the baseline it found.
+      if (await this.load()) this.savedJson = '';
       this.refreshThemesBar();
       this.refreshView();
     } catch (error) {
@@ -2208,20 +2304,37 @@ export class ThemePanel {
   /** Switch which layer the tree edits, preserving each scope's undo
    *  history across the switch. */
   async setScope(scope) {
+    if (this.theme === null || scope === (this.requestedScope ?? this.scope)) return;
+    // Recorded before the flush below yields, so a second switch made
+    // meanwhile supersedes this one rather than being dropped as a no-op.
+    this.requestedScope = scope;
+    // Pending edits belong to the scope they were made in: land them
+    // there before scopeParam() names another.
+    await this.flush();
+    if (this.requestedScope !== scope) return;
+    this.requestedScope = null;
     if (scope === this.scope || this.theme === null) return;
-    this.histories.set(this.scope, {
-      undo: this.undoStack,
-      redo: this.redoStack,
-      savedJson: this.savedJson,
-      lastJson: JSON.stringify(this.snapshot()),
-    });
+    // Stashed under the scope the stacks describe, which is not
+    // this.scope while an earlier switch's load is still in flight.
+    if (this.loadedScope !== null) {
+      this.histories.set(this.loadedScope, {
+        undo: this.undoStack,
+        redo: this.redoStack,
+        savedJson: this.savedJson,
+        lastJson: this.stateJson(),
+      });
+    }
     this.scope = scope;
-    await this.load();
+    // Superseded by a later switch: that one restores its own history.
+    if (!(await this.load())) return;
     const stashed = this.histories.get(scope);
     if (stashed) {
       this.undoStack = stashed.undo;
       this.redoStack = stashed.redo;
       this.savedJson = stashed.savedJson;
+      // The live fields carry this scope now; a stale copy left behind
+      // would keep answering isDirty with the state as it was left.
+      this.histories.delete(scope);
     }
     this.render();
     // The list's empty slots belong to the scope.
@@ -2580,16 +2693,21 @@ export class ThemePanel {
       this.editingSlot = null;
       return;
     }
-    this.session = { slot };
+    const session = { slot };
+    this.session = session;
     this.setBarEnabled(true);
     this.setEditingLabel(slot);
     // Rebuild the overlay once so the editing slot takes the bare
     // `editing` look; frame refreshes skip the rebuild while the session
     // is open (see refreshLabelSlots).
     const slots = await invoke('label_slots', { scope: this.scopeParam() }).catch(() => null);
-    if (this.session && slots) this.renderLabelSlots(slots);
+    // The session ended (or another replaced it) during the query: its
+    // close already ran, and a blink started now would outlive it.
+    if (this.session !== session) return;
+    if (slots) this.renderLabelSlots(slots);
     // The caret blink lives on the frames: Rust reports the visible
     // phase per frame, so a steady refresh makes it pulse.
+    clearInterval(this.blinkTimer);
     this.blinkTimer = setInterval(() => this.refreshView(), 560);
     this.labelInput.value = '';
     this.labelInput.focus();
@@ -2600,9 +2718,13 @@ export class ThemePanel {
 
   /** Send one op to the session and reflect the answer: sidebar model,
    *  undo history, format-bar toggles, input placement, and a repaint
-   *  (the frame is the editor's rendering). */
+   *  (the frame is the editor's rendering). Only an op that changed the
+   *  text is an edit — a caret move, a selection or an empty preedit
+   *  leaves history, tree and dirty state alone. */
   async sessionOp(op) {
-    if (!this.session) return null;
+    const session = this.session;
+    if (!session) return null;
+    const loadId = this.loadId;
     let state;
     try {
       state = await invoke('label_edit_op', { op });
@@ -2610,12 +2732,21 @@ export class ThemePanel {
       state = null;
     }
     if (state === null) {
-      // The session is gone (reload, failed write) — drop the UI too.
-      this.endLabelSessionUI();
+      // The session is gone (reload, failed write) — drop the UI too,
+      // unless a newer session already replaced it.
+      if (this.session === session) this.endLabelSessionUI();
       return null;
     }
-    const slot = this.session.slot;
-    this.editLabel(slot.field, state.text === '' ? null : state.text);
+    // Rust applied the op to the document, so its text is mirrored even
+    // when the session closed meanwhile — skipping it would let the next
+    // apply write the older text back. Not across a load, though: the
+    // labels then describe whatever the load installed.
+    const field = session.slot.field;
+    const next = state.text === '' ? null : state.text;
+    if (loadId === this.loadId && (getAt(this.labels, field) ?? null) !== next) {
+      this.editLabel(field, next);
+    }
+    if (this.session !== session) return null;
     this.syncFormatBar(state);
     this.placeInput(state.cursor);
     this.refreshView();
@@ -3091,6 +3222,9 @@ export class ThemePanel {
    *  Whether it lands as base or layer is the theme's own kind — the
    *  answer says which happened. */
   async applyTheme(selection) {
+    // A pending edit lands first: arriving after, it would overwrite the
+    // swap with the theme it replaced.
+    await this.flush();
     let applied;
     try {
       applied = await invoke('apply_theme', { ...selection, scope: this.scopeParam() });
@@ -3109,6 +3243,7 @@ export class ThemePanel {
   /** Import a theme file or `_brand.yml` into the current scope; a
    *  cancelled dialog answers null and changes nothing. */
   async importTheme() {
+    await this.flush();
     let applied;
     try {
       applied = await invoke('import_theme', { scope: this.scopeParam() });
@@ -3125,6 +3260,7 @@ export class ThemePanel {
 
   /** Remove the theme part at `index` from the scope's layers. */
   async removeThemePart(index) {
+    await this.flush();
     try {
       await invoke('remove_theme_part', { index, scope: this.scopeParam() });
     } catch (error) {
@@ -3144,8 +3280,7 @@ export class ThemePanel {
     // The registry action replaces the theme wholesale; the YAML view
     // would otherwise hold a document diffed against the old base.
     if (this.yamlMode) await this.setYamlMode(false);
-    await this.load();
-    this.savedJson = '';
+    if (await this.load()) this.savedJson = '';
     await this.refreshThemesBar();
     this.refreshView();
   }
@@ -3661,7 +3796,10 @@ export class ThemePanel {
       // un-blanking restores it — visibility toggling is expected to be
       // lossless. The stash is session-side, keyed by scope and slot.
       const key = `${this.scope}:${node.json.join('.')}`;
-      if (blank) {
+      // Read at click time, not render time: an eye outside the tree (a
+      // picker frame) can outlive the state it was drawn for, and a stale
+      // "visible" would stash 'Blank' itself as the body to restore.
+      if (elementState(getAt(this.theme, node.json)) === 'Blank') {
         const restore = this.blanked.get(key);
         this.blanked.delete(key);
         // A stashed "Inherit" (or nothing) deletes the key in patch scope —
@@ -4375,10 +4513,23 @@ export class ThemePanel {
    * in patch scope, to whatever the document layer holds).
    */
   fillSequence(body, node) {
-    let value = getAt(this.theme, node.json);
-    if (value === undefined && this.scope !== 'document') {
-      value = getAt(this.documentTheme, node.json);
-    }
+    // The sequence as it stands now. Commits re-read it rather than copy
+    // `value`: render() is deferred while focus stays in the tree, so
+    // tabbing from one entry's editor to the next commits against rows
+    // drawn before the first commit — a captured array would write the
+    // earlier entry's old value back.
+    const current = () => {
+      let seq = getAt(this.theme, node.json);
+      if (seq === undefined && this.scope !== 'document') {
+        seq = getAt(this.documentTheme, node.json);
+      }
+      return seq;
+    };
+    const live = () => {
+      const seq = current();
+      return Array.isArray(seq) ? seq : [];
+    };
+    const value = current();
 
     if (value == null) {
       body.appendChild(
@@ -4401,7 +4552,7 @@ export class ThemePanel {
           node.entry,
           entry,
           (next) => {
-            const updated = [...value];
+            const updated = [...live()];
             updated[i] = next;
             this.edit(node.json, updated);
           },
@@ -4417,7 +4568,7 @@ export class ThemePanel {
       remove.addEventListener('click', () =>
         this.edit(
           node.json,
-          value.filter((_, j) => j !== i),
+          live().filter((_, j) => j !== i),
         ),
       );
       row.appendChild(remove);
@@ -4427,7 +4578,7 @@ export class ThemePanel {
     const addRow = el('div', 'tsel-add');
     const add = el('button', '', 'Add entry');
     add.type = 'button';
-    add.addEventListener('click', () => this.edit(node.json, [...value, node.seed]));
+    add.addEventListener('click', () => this.edit(node.json, [...live(), node.seed]));
     addRow.appendChild(add);
     const clear = el('button', 'tsel-remove', 'Clear');
     clear.type = 'button';
@@ -4642,10 +4793,20 @@ export class ThemePanel {
    */
   openPicker(chip) {
     if (!chip._ctl || !chip.dataset.colorKey) return;
+    // A chip drawn inside the picker's own frame — a legend variant's
+    // fields — opens nested: the frame it came from is kept as `parent`,
+    // both to find the chip again (filling the picker removes it from
+    // the DOM; see pickerChip) and to step back to.
+    const parent = this.picker && this.pickerEl?.contains(chip) ? this.picker : null;
     // `view` is the frame shown when it isn't dictated by the value —
     // 'base' shows the palette grid under a mix so the blend can be
     // replaced without collapsing it first; 'auto' follows the value.
     this.picker = { key: chip.dataset.colorKey, trail: [], view: 'auto' };
+    if (parent) {
+      this.picker.parent = parent;
+      // Same side as the frame it replaces, so the popover stays put.
+      this.picker.side = parent.side;
+    }
     if (!this.pickerEl) {
       this.pickerEl = el('div', 'tpick');
       this.root.appendChild(this.pickerEl);
@@ -4663,7 +4824,7 @@ export class ThemePanel {
    */
   positionPicker() {
     if (!this.picker || !this.pickerEl) return;
-    const chip = this.pickerChip();
+    const chip = this.pickerAnchor();
     if (!chip) return;
     const rect = chip.getBoundingClientRect();
     const host = this.root.getBoundingClientRect();
@@ -4703,7 +4864,30 @@ export class ThemePanel {
    *  "A" in the format bar. */
   pickerChip() {
     if (!this.picker) return null;
-    return this.root.querySelector(`[data-color-key="${CSS.escape(this.picker.key)}"]`);
+    const selector = `[data-color-key="${CSS.escape(this.picker.key)}"]`;
+    const chip = this.root.querySelector(selector);
+    if (chip || !this.picker.parent) return chip;
+    // A nested picker's chip lived in the frame this one replaced. That
+    // frame is rebuilt off-screen from its own (tree) chip, so the
+    // returned chip carries a value and commit built on current theme
+    // JSON, as a tree chip after a re-render does.
+    const host = this.root.querySelector(
+      `[data-color-key="${CSS.escape(this.picker.parent.key)}"]`,
+    );
+    if (host?._ctl?.kind !== 'lvariant') return null;
+    const scratch = el('div');
+    this.lvariantPickerBody(scratch, host._ctl);
+    return scratch.querySelector(selector);
+  }
+
+  /** The on-screen element the picker is placed against: its chip, or
+   *  for a nested picker the tree chip of the outermost frame, since the
+   *  nested chip is not on screen. */
+  pickerAnchor() {
+    let picker = this.picker;
+    while (picker?.parent) picker = picker.parent;
+    if (picker === this.picker) return this.pickerChip();
+    return this.root.querySelector(`[data-color-key="${CSS.escape(picker.key)}"]`);
   }
 
   /**
@@ -4721,6 +4905,25 @@ export class ThemePanel {
       return;
     }
     this.buildPicker();
+  }
+
+  /** refreshPicker for an edit, deferred while a text field inside the
+   *  picker holds focus — the rebuild would replace the field being
+   *  typed into, as a tree rebuild would (see render()). The picker's
+   *  focusout listener pays the debt once focus leaves. */
+  refreshPickerAfterEdit() {
+    if (!this.picker) return;
+    const active = document.activeElement;
+    if (
+      active &&
+      this.pickerEl?.contains(active) &&
+      active.matches('input:not([type=checkbox]), textarea')
+    ) {
+      this.pickerPending = true;
+      return;
+    }
+    this.pickerPending = false;
+    this.refreshPicker();
   }
 
   /**
@@ -4788,13 +4991,19 @@ export class ThemePanel {
     box.textContent = '';
 
     const head = el('div', 'tpick-head');
-    if (this.picker.trail.length > 0) {
+    if (this.picker.trail.length > 0 || this.picker.parent) {
       const back = el('button', 'tpick-back', '‹');
       back.type = 'button';
-      back.title = 'Back to the enclosing color';
+      back.title =
+        this.picker.trail.length > 0 ? 'Back to the enclosing color' : 'Back to the variant';
       back.addEventListener('click', () => {
-        this.picker.trail.pop();
-        this.picker.view = 'auto';
+        if (this.picker.trail.length > 0) {
+          this.picker.trail.pop();
+          this.picker.view = 'auto';
+        } else {
+          // The nested picker's first frame: step out to the one it opened from.
+          this.picker = this.picker.parent;
+        }
         this.buildPicker();
         if (this.pickerEl) this.pickerEl.scrollTop = 0;
       });
@@ -6028,6 +6237,9 @@ export class ThemePanel {
       setAt(this.theme, loc, value);
     }
     this.render();
+    // Editors also live in the picker (a legend variant's fields), which
+    // the tree rebuild does not touch.
+    this.refreshPickerAfterEdit();
     this.scheduleApply();
   }
 
@@ -6173,8 +6385,56 @@ export class ThemePanel {
     this.render();
     clearTimeout(this.applyTimer);
     this.applyTimer = null;
+    this.sendApply();
+  }
+
+  /** Hand the scope's state to Rust, recording it as what Rust holds.
+   *  Answers the apply's promise. */
+  sendApply() {
     this.lastApply = Date.now();
-    this.onApply?.(this.wireTheme(), this.labels);
+    this.appliedJson = this.theme === null ? null : this.stateJson();
+    this.applyFlight = Promise.resolve(this.onApply?.(this.wireTheme(), this.labels));
+    return this.applyFlight;
+  }
+
+  /** Drop any throttled apply and debounced YAML apply unsent. For
+   *  state about to be replaced wholesale; anything that must keep its
+   *  edits calls flush instead. */
+  cancelPendingApplies() {
+    clearTimeout(this.applyTimer);
+    this.applyTimer = null;
+    clearTimeout(this.yamlTimer);
+    this.yamlTimer = null;
+  }
+
+  /** Land every pending edit in Rust now — the throttled apply, the
+   *  debounced YAML apply, and whatever is already in flight — so a
+   *  save, a scope switch or a theme swap that follows sees them.
+   *  Resolves once Rust has answered all of them. */
+  async flush() {
+    // A YAML apply can owe another (an edit typed mid-flight), so loop
+    // until nothing is pending rather than draining once.
+    for (;;) {
+      if (this.applyTimer) {
+        clearTimeout(this.applyTimer);
+        this.applyTimer = null;
+        await this.sendApply();
+      } else if (this.yamlTimer) {
+        clearTimeout(this.yamlTimer);
+        this.yamlTimer = null;
+        await this.applyYaml();
+      } else if (this.yamlFlight) {
+        await this.yamlFlight;
+      } else {
+        break;
+      }
+    }
+    await this.applyFlight;
+  }
+
+  /** The scope's state (theme and labels) as comparable JSON. */
+  stateJson() {
+    return stableJson(this.snapshot());
   }
 
   /** Apply edits as a throttle, not a debounce: the first edit of a burst
@@ -6187,36 +6447,62 @@ export class ThemePanel {
     if (this.applyTimer) return;
     const wait = APPLY_MS - (Date.now() - this.lastApply);
     if (wait <= 0) {
-      this.lastApply = Date.now();
-      this.onApply?.(this.wireTheme(), this.labels);
+      this.sendApply();
       return;
     }
     this.applyTimer = setTimeout(() => {
       this.applyTimer = null;
-      this.lastApply = Date.now();
-      this.onApply?.(this.wireTheme(), this.labels);
+      this.sendApply();
     }, wait);
   }
 
-  /** Whether the document differs from what was last loaded or saved — in
-   *  any scope, since a save writes all of them. */
+  /** Whether the document differs from what is on disk — in any scope,
+   *  since a save writes all of them. */
   get isDirty() {
-    if (this.theme !== null && JSON.stringify(this.snapshot()) !== this.savedJson) return true;
-    for (const stashed of this.histories.values()) {
+    if (this.theme !== null && this.stateJson() !== this.savedJson) return true;
+    for (const [scope, stashed] of this.histories) {
+      // The loaded scope's live fields supersede its stash.
+      if (scope === this.loadedScope) continue;
       if (stashed.lastJson !== stashed.savedJson) return true;
     }
     return false;
   }
 
-  /** The on-disk document now matches the edited one (after a save) — for
-   *  every scope, since a save replays them all. */
+  /** A save completed: the file now holds what Rust held — for every
+   *  scope, since a save replays them all. For the loaded scope that is
+   *  the last state applied, not the in-memory one: an edit still in
+   *  the throttle missed the save, and keeps the star on until it is
+   *  saved too. Stashed scopes were flushed on the way out. */
   markSaved() {
-    if (this.theme !== null) this.savedJson = JSON.stringify(this.snapshot());
+    if (this.theme !== null) this.savedJson = this.appliedJson ?? this.stateJson();
     for (const stashed of this.histories.values()) stashed.savedJson = stashed.lastJson;
   }
 }
 
 // ─── Editor controls ──────────────────────────────────────────────────────
+
+/** Why a link destination is refused, or null when it may be inserted.
+ *  A destination naming a scheme must name one of LINK_SCHEMES; one
+ *  naming none (`#anchor`, `page.html`) is relative and harmless. The
+ *  check runs on the text with whitespace and control characters
+ *  removed, since a browser ignores them inside a scheme (`java\tscript:`). */
+function linkRefusal(dest) {
+  const compact = dest.replace(/[\u0000-\u0020\u007f]/g, '');
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(compact)?.[1]?.toLowerCase();
+  if (scheme === undefined || LINK_SCHEMES.includes(scheme)) return null;
+  return `Links must be http:, https: or mailto: — “${scheme}:” links are not allowed.`;
+}
+
+/** JSON with every object's keys sorted, so two states that differ only
+ *  in key order — an in-memory edit's appended key against Rust's
+ *  serialization of the same theme — compare equal. */
+function stableJson(value) {
+  return JSON.stringify(value, (_, v) =>
+    v && typeof v === 'object' && !Array.isArray(v)
+      ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]))
+      : v,
+  );
+}
 
 function el(tag, className, text) {
   const node = document.createElement(tag);

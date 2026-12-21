@@ -1,8 +1,8 @@
-// Headless smoke test of ../yaml-schema.js against a toy schema, run
+// Headless smoke test of ../../ui/yaml-schema.js against a toy schema, run
 // entirely off the vendored bundle — no node_modules needed, and a
 // missing bundle export fails here rather than in the app.
 //
-// Run with `node ui/vendor/smoke.mjs` from the crate root.
+// Run with `node tests/frontend/smoke.mjs` from the crate root.
 
 globalThis.document = {
   documentElement: { style: {} },
@@ -44,8 +44,8 @@ globalThis.window = {
   } } },
 };
 
-const bundle = await import('./codemirror-yaml.js');
-const { schemaExtensions } = await import(new URL('../yaml-schema.js', import.meta.url));
+const bundle = await import('../../ui/vendor/codemirror-yaml.js');
+const { schemaExtensions } = await import(new URL('../../ui/yaml-schema.js', import.meta.url));
 
 const captured = {};
 const kit = {
