@@ -209,11 +209,11 @@ thiserror = "2"
 # algorithms, and colorspace-aware interpolation. Re-exported as
 # `hephaestus::scales` and `hephaestus::color`; the `geom-*` and datetime
 # feature gates above forward to it.
-zygos = "0.5.1"
+zygos = "0.5.2"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2.1"
+agalma = "0.2.2"
 # Feature-gated JSON (de)serialization support for the plot theme
 # system. `rc` lets `Arc<T>` fields (e.g. `Theme::rich_text`,
 # `LineElement::linetype`) round-trip without a custom shim.
@@ -284,7 +284,7 @@ skrifa = { version = "0.44", optional = true, default-features = false, features
 ] }
 # Marquee-flavoured markdown for rich text: parse and style-cascade
 # (`text::rich::parser` / `text::rich::reduce` re-export it).
-graphe = "0.2.1"
+graphe = "0.3.0"
 clipper2-rust = "1.1"
 
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.
@@ -834,17 +834,3 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
-
-# Local development: the sibling checkouts carry additive changes (serde
-# support, markdown source spans) not yet published to crates.io. Drop this
-# section once zygos / agalma / graphe releases catch up.
-[patch.crates-io]
-zygos = { path = "../zygos" }
-agalma = { path = "../agalma" }
-graphe = { path = "../graphe" }
-
-# agalma depends on zygos by git rev, and a `[patch.crates-io]` entry does
-# not rewrite a git source — without this the build links two zygos
-# instances and the same nominal type stops unifying across the two.
-[patch."https://github.com/posit-dev/zygos"]
-zygos = { path = "../zygos" }

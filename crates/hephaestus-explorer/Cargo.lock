@@ -9,6 +9,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
+name = "agalma"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e74f33497797e629bf0c4ee014f2189746803d11a567b9b5d77efdd9356899"
+dependencies = [
+ "kurbo",
+ "zygos",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -572,6 +582,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "graphe"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c034519a0283b30261f234dd5747f25a4f7b81281a8c2fb7dc72ffb8cb9b1be8"
+dependencies = [
+ "agalma",
+ "pulldown-cmark",
+ "zygos",
+]
+
+[[package]]
 name = "guillotiere"
 version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -636,23 +657,25 @@ dependencies = [
 
 [[package]]
 name = "hephaestus"
-version = "0.4.1"
+version = "0.6.1"
 dependencies = [
+ "agalma",
  "bytemuck",
  "clipper2-rust",
  "futures-intrusive",
  "glifo",
+ "graphe",
  "kurbo",
  "parley",
  "peniko",
  "png",
  "pollster",
- "pulldown-cmark",
  "skrifa 0.44.0",
  "thiserror",
  "vello_common",
  "vello_hybrid",
  "wgpu",
+ "zygos",
 ]
 
 [[package]]
@@ -2554,3 +2577,12 @@ name = "zlib-rs"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34b31d188d9d685a4f9c7b46d6e36631b07058d2cfe190267adce54dc230bf12"
+
+[[package]]
+name = "zygos"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "06a5eb36336722f8a112b87a63cee3eaf77e7efcf3a85b06238f4362ecc27e5f"
+dependencies = [
+ "peniko",
+]

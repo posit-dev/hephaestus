@@ -55,7 +55,7 @@ hephaestus = { path = "../..", default-features = false, features = [
 # sidebar's theme picker is built on. `yaml` is forwarded by hephaestus's
 # `theme-yaml` feature as well; declared here because this crate calls
 # `ThemeRegistry` / `ThemeLoader` / `Brand` directly.
-agalma = { path = "../../../agalma", features = ["yaml", "brand"] }
+agalma = { version = "0.2.2", features = ["yaml", "brand"] }
 
 # image-png: decode the embedded @2x master icon for the About panel.
 tauri = { version = "2", features = ["image-png"] }
@@ -122,16 +122,3 @@ tauri-build = { version = "2", features = [] }
 opt-level = 3
 lto = "thin"
 
-# Local development: hephaestus's `serde` feature needs the sibling
-# checkouts' unreleased serde support. Mirrors the root Cargo.toml's
-# patch section; drop both once the crates.io releases catch up.
-[patch.crates-io]
-zygos = { path = "../../../zygos" }
-agalma = { path = "../../../agalma" }
-graphe = { path = "../../../graphe" }
-
-# Same git-source gap as the root workspace: agalma's zygos dependency is a
-# git rev, which `[patch.crates-io]` leaves alone, so it would link a second
-# zygos instance beside the sibling checkout.
-[patch."https://github.com/posit-dev/zygos"]
-zygos = { path = "../../../zygos" }
