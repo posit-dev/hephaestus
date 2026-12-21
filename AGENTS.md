@@ -232,24 +232,33 @@ The `plot/` module is in-scope: it is the high-level layer inside this crate tha
 
 ## Releasing
 
-A `v*` tag publishes to both registries from `release.yml`, a workflow that
-does nothing else. Its `crate` job sends this crate to crates.io and its
-`npm` job sends the wasm client to npm as `hephaestus-wasm`. Both
-authenticate by OIDC — no stored tokens — and both refuse to run unless the
-tag matches the version they are about to publish.
+A `v*` tag triggers two workflows. `release.yml` publishes to both registries:
+its `crate` job sends this crate to crates.io and its `npm` job sends the wasm
+client to npm as `hephaestus-wasm`. Both authenticate by OIDC — no stored
+tokens — and both refuse to run unless the tag matches the version they are
+about to publish. `release-viewer.yml` builds the desktop viewer's installers
+for macOS, Linux and Windows and attaches them, with a `SHA256SUMS`, to a
+GitHub Release on the tag. Every job in both files checks the tag against the
+version it is about to ship before doing anything expensive.
 
 ### Cutting a release
 
-1. **Bump the version in all three manifests**, to the same number:
-   `Cargo.toml`, `crates/hephaestus-wasm/Cargo.toml` and
-   `crates/hephaestus-svg-wasm/Cargo.toml`.
-2. **Regenerate `Cargo.lock`.** It is tracked and records this crate's own
-   version, so a bump leaves it stale. Any resolving command rewrites it —
-   `cargo metadata --no-deps` does not, since it skips resolution.
+1. **Bump the version in all four manifests**, to the same number:
+   `Cargo.toml`, `crates/hephaestus-wasm/Cargo.toml`,
+   `crates/hephaestus-svg-wasm/Cargo.toml` and
+   `crates/hephaestus-viewer/Cargo.toml`. The viewer's `tauri.conf.json`
+   declares no version, so the bundler uses its crate version — which is also
+   what `release-viewer.yml` checks the tag against.
+2. **Regenerate the lockfiles.** `Cargo.lock` is tracked and records this
+   crate's own version, so a bump leaves it stale; the viewer's
+   `crates/hephaestus-viewer/Cargo.lock` is likewise. Any resolving command
+   rewrites them — `cargo metadata --no-deps` does not, since it skips
+   resolution.
 3. **Promote `## Unreleased` in `CHANGELOG.md`** to the version number.
 4. **Commit, push to `main`, and let `check.yml` finish green.** A tag
-   triggers `release.yml` alone, and that runs the test suite but not clippy,
-   the feature-isolation passes, or either MSRV job. Those run only on the way
+   triggers the release workflows alone, and `release.yml` runs the test
+   suite but not clippy, the feature-isolation passes, or either MSRV job —
+   and `release-viewer.yml` runs no tests at all. Those run only on the way
    to main, so tagging an unchecked commit skips them entirely.
 5. **Tag, and push the tag:**
 
@@ -258,32 +267,51 @@ tag matches the version they are about to publish.
    git push origin v0.2.0
    ```
 
-   A GitHub Release is not required — `push: tags` is the trigger. Creating
-   one works too, since it pushes a tag.
+   Creating the GitHub Release by hand is not required and not useful here:
+   `release-viewer.yml`'s last job creates it to hold the installers. A `-dev`
+   or `-rc` tag marks it (and the npm packages) as a prerelease.
 
-**`crates/hephaestus-viewer` is not part of a release.** It is an application
-rather than a view onto this crate, `release.yml` does not know about it, and
-it carries its own version — so it is deliberately absent from the lockstep
-below. Bumping it is a separate decision.
+### One version, four manifests
 
-### One version, three manifests
+The crate's version, the two npm packages' and the viewer's live in separate
+files, and every guard checks against the tag: `v0.2.0` needs all four
+manifests to read `0.2.0` or the mismatched job fails. They are in lockstep
+deliberately, since the wasm clients and the viewer are views onto this crate
+rather than things with their own release cycles.
 
-The crate's version and the two npm packages' live in separate files, and every
-guard checks against the tag: `v0.2.0` needs all three manifests to read
-`0.2.0` or the mismatched job fails. They are in lockstep deliberately, since
-both wasm clients are views onto this crate rather than things with their own
-release cycles.
-
-The three publishes are otherwise independent — each client depends on this
-crate by path, not by version — so ordering does not matter. It does mean a
+The publishes are otherwise independent — each consumer depends on this crate
+by path, not by version — so ordering does not matter. It does mean a
 *fraction* of a release is a reachable state, and not one a retry fixes:
 crates.io refuses a version it already has, and an npm version cannot be
-reused. Recovering means publishing the failed part by hand, or bumping all
-three and cutting again.
+reused. (The viewer side is forgiving: its artifacts are files on a GitHub
+Release, which can be deleted and re-cut against the same tag.) Recovering
+means publishing the failed part by hand, or bumping all four and cutting
+again.
 
 Each npm package needs its own one-time trusted-publisher registration naming
 `release.yml`, and its own GitHub environment — `npm` and `npm-svg`. A missing
 registration fails only that job, with the rest of the release already through.
+
+### The viewer release, and why it is a second workflow
+
+`release-viewer.yml` runs the three `package-*` scripts in
+`crates/hephaestus-viewer` on their native runners — macOS (Apple Silicon),
+Ubuntu, Windows — verifies the outputs, and assembles the GitHub Release. It
+is a separate file rather than more jobs in `release.yml` for the same reason
+`release.yml` is separate from `check.yml`, one level down: the macOS job
+handles signing certificates, and certificates are stored secrets — the one
+place in either file the OIDC-only trust model does not reach. Keeping them
+out of the file the npm and crates.io trusted-publisher registrations name
+keeps that file's surface at OIDC only. The secrets live behind a
+`viewer-release` GitHub environment, which should have required reviewers, so
+a pushed tag alone cannot sign.
+
+Without the Apple secrets the macOS job signs ad hoc and skips notarization,
+and the Windows installer ships unsigned — both deliberate, since the Linux
+and Windows packaging scripts have never run on their target platforms and
+the first tags are how that gets found out. The secrets the signed
+configuration needs are listed in a comment at the top of
+`release-viewer.yml`.
 
 ### Why releasing is its own workflow
 

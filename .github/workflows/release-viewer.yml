@@ -1,0 +1,235 @@
+name: Release the viewer
+
+# The same `v*` tag as `release.yml`: the viewer's version is in lockstep with
+# the crate's, so one tag publishes the crate, both npm packages, and the
+# installers. A separate file rather than more jobs in `release.yml` because
+# this one touches signing secrets and `release.yml` is the file the npm and
+# crates.io trusted-publisher registrations name — keeping the certificate
+# material out of it keeps that file's trust surface at OIDC only.
+#
+# One-time setup, all behind the `viewer-release` GitHub environment (which
+# should have required reviewers, so a pushed tag alone cannot sign):
+#
+#   APPLE_CERTIFICATE          base64 of the Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD its password
+#   APPLE_SIGNING_IDENTITY     e.g. "Developer ID Application: … (TEAMID)"
+#   APPLE_API_ISSUER / APPLE_API_KEY / APPLE_API_KEY_PATH
+#                              App Store Connect API key, for notarytool
+#
+# Until those exist the macOS job signs ad hoc and skips notarization, and
+# every run publishes a prerelease — the Linux and Windows packaging scripts
+# have never run on their platforms, and the first green runs are the test.
+on:
+  push:
+    tags: ['v*']
+
+# As in `release.yml`: a release should not fail on a new dependency warning.
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-tag:
+    name: Check the tag matches the viewer version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # The viewer's `tauri.conf.json` declares no version, so Tauri uses the
+      # crate's — this Cargo.toml is the manifest the tag has to agree with.
+      - name: Check the tag
+        run: |
+          version=$(grep -m1 '^version = ' crates/hephaestus-viewer/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "tag $GITHUB_REF_NAME does not match viewer version $version" >&2
+            exit 1
+          fi
+
+  macos:
+    name: macOS bundle (Apple Silicon)
+    needs: check-tag
+    runs-on: macos-14
+    environment: viewer-release
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # The packaging scripts invoke `cargo tauri` themselves.
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --locked
+
+      # Signing is conditional: with no certificate secrets the build signs
+      # ad hoc, which is enough to verify the pipeline end to end, and the
+      # notarization step below skips with it.
+      - name: Import the signing certificate
+        if: env.APPLE_CERTIFICATE != ''
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          echo "$APPLE_CERTIFICATE" | base64 -d > certificate.p12
+          security create-keychain -p "" build.keychain
+          security default-keychain -s build.keychain
+          security unlock-keychain -p "" build.keychain
+          security import certificate.p12 -k build.keychain \
+            -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -k "" build.keychain
+          rm certificate.p12
+
+      # The script drives `cargo tauri build`, builds the two Quick Look
+      # appexes, embeds them, and re-signs inside-out. "-" is its ad-hoc
+      # spelling, and also its default when the identity is unset.
+      - name: Build and sign the app with its Quick Look extensions
+        env:
+          HEPHAESTUS_SIGN_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        working-directory: crates/hephaestus-viewer
+        run: ./package-macos.sh "${HEPHAESTUS_SIGN_IDENTITY:--}"
+
+      # Nothing to notarize when the app is ad-hoc signed: notarization
+      # requires a Developer ID signature.
+      - name: Notarize and staple
+        if: env.APPLE_SIGNING_IDENTITY != ''
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_PRIVATE_KEY: ${{ secrets.APPLE_API_PRIVATE_KEY }}
+        working-directory: crates/hephaestus-viewer
+        run: |
+          APP="target/release/bundle/macos/HEP Editor.app"
+          echo "$APPLE_API_PRIVATE_KEY" > AuthKey.p8
+          ditto -c -k --keepParent "$APP" HEP-Editor.zip
+          xcrun notarytool submit HEP-Editor.zip --wait \
+            --key AuthKey.p8 --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER"
+          xcrun stapler staple "$APP"
+          rm AuthKey.p8
+          # Re-zip so the uploaded archive is the stapled app.
+          ditto -c -k --keepParent "$APP" \
+            "target/release/bundle/macos/HEP-Editor.zip"
+
+      # An ad-hoc build reaches this step un-stapled; zip it as-is.
+      - name: Zip an ad-hoc build
+        if: env.APPLE_SIGNING_IDENTITY == ''
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        working-directory: crates/hephaestus-viewer
+        run: |
+          cd target/release/bundle/macos
+          ditto -c -k --keepParent "HEP Editor.app" HEP-Editor.zip
+
+      - name: Verify the signature
+        working-directory: crates/hephaestus-viewer
+        run: codesign --verify --strict --deep "target/release/bundle/macos/HEP Editor.app"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: crates/hephaestus-viewer/target/release/bundle/macos/HEP-Editor.zip
+
+  linux:
+    name: Linux packages (deb, rpm)
+    needs: check-tag
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --locked
+
+      # WebKitGTK and the appindicator library are Tauri's runtime
+      # requirements on Linux; Mesa and fontconfig are for the same reason
+      # `check.yml` installs them — building and any GPU touch request an
+      # adapter and the runners have none.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            mesa-vulkan-drivers libvulkan1 libfontconfig1-dev rpm
+
+      - name: Build the packages
+        working-directory: crates/hephaestus-viewer
+        run: ./package-linux.sh
+
+      # The seam that fails silently is the *contents* of the packages: the
+      # thumbnailer binary, the .thumbnailer data file, and the MIME
+      # declaration have to be in the file lists or the install succeeds and
+      # no file manager ever shows a preview.
+      - name: Verify the package contents
+        working-directory: crates/hephaestus-viewer/target/release/bundle
+        run: |
+          for f in deb/*.deb; do
+            dpkg-deb --contents "$f" | grep -q hephaestus-thumbnailer
+            dpkg-deb --contents "$f" | grep -q 'thumbnailers/.*\.thumbnailer'
+          done
+          for f in rpm/*.rpm; do
+            rpm -qpl "$f" | grep -q hephaestus-thumbnailer
+            rpm -qpl "$f" | grep -q 'thumbnailers/.*\.thumbnailer'
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            crates/hephaestus-viewer/target/release/bundle/deb/*.deb
+            crates/hephaestus-viewer/target/release/bundle/rpm/*.rpm
+
+  windows:
+    name: Windows installer (NSIS)
+    needs: check-tag
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install the Tauri CLI
+        run: cargo install tauri-cli --locked
+
+      # Builds the Explorer shell-extension DLL first, then the NSIS
+      # installer whose hook registers it. Code signing is a follow-up: it
+      # needs a certificate service that works headless (Azure Trusted
+      # Signing or similar), and until that is wired the installer ships
+      # unsigned, which SmartScreen warns about but does not block.
+      - name: Build the installer
+        working-directory: crates/hephaestus-viewer
+        run: ./package-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: crates/hephaestus-viewer/target/release/bundle/nsis/*-setup.exe
+
+  release:
+    name: Publish the GitHub Release
+    needs: [macos, linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      # Checksums are the integrity story for the platforms with no signing:
+      # the Linux packages, and the Windows installer until it is signed.
+      - name: Checksums
+        run: (cd dist && sha256sum * | tee SHA256SUMS)
+
+      # A prerelease tag lands as a prerelease, matching the npm dist-tag
+      # convention in `release.yml`.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          args=(--title "HEP Editor $GITHUB_REF_NAME" --notes-file /dev/null)
+          if [[ "$GITHUB_REF_NAME" == *"-dev"* || "$GITHUB_REF_NAME" == *"-rc"* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* "${args[@]}"
