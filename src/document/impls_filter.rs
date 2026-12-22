@@ -117,8 +117,8 @@ fn decode_transfer(r: &mut Reader<'_>) -> Result<TransferFunction, DocumentError
     let out = match tag {
         0 => TransferFunction::Identity,
         1 => {
-            let n = r.varint()?;
-            let mut values = Vec::with_capacity(n as usize);
+            let n = r.count()?;
+            let mut values = Vec::with_capacity(n);
             for _ in 0..n {
                 values.push(r.f32()?);
             }
@@ -581,8 +581,8 @@ pub(super) fn decode_primitive(r: &mut Reader<'_>) -> Result<FilterPrimitive, Do
             }
             6 => {
                 let order = (r.varint()? as u32, r.varint()? as u32);
-                let n = r.varint()?;
-                let mut kernel = Vec::with_capacity(n as usize);
+                let n = r.count()?;
+                let mut kernel = Vec::with_capacity(n);
                 for _ in 0..n {
                     kernel.push(r.f32()?);
                 }

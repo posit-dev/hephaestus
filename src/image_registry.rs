@@ -14,6 +14,9 @@
 //! [`ImageRegistry::resolve`] falls back to reading the name as a location —
 //! a filesystem path, or an `http(s)` URL with the `image-url` feature — and
 //! caches what it finds, so `![](logo.png)` needs no registration at all.
+//! A relative path joins onto the registry's [base
+//! directory](ImageRegistry::set_base_dir) when one is set, which is how a
+//! document reader makes locations mean "next to the document".
 //! Which files that can read follows from the codecs compiled in: a name this
 //! build cannot decode resolves to nothing.
 //!
@@ -63,6 +66,11 @@ pub struct ImageRegistry {
     /// only thing [`ImageRegistry::get`] and [`ImageRegistry::len`] report,
     /// and behind a lock so resolution works through a shared borrow.
     loaded: Mutex<HashMap<String, Option<Image>>>,
+    /// Directory a relative location joins onto before it is read — what
+    /// lets `![](logo.png)` mean "next to the document" rather than "next
+    /// to the process". `None` reads relative names against the
+    /// process's working directory.
+    base_dir: Option<std::path::PathBuf>,
 }
 
 impl Clone for ImageRegistry {
@@ -70,6 +78,7 @@ impl Clone for ImageRegistry {
         Self {
             images: self.images.clone(),
             loaded: Mutex::new(self.loaded.lock().map(|m| m.clone()).unwrap_or_default()),
+            base_dir: self.base_dir.clone(),
         }
     }
 }
@@ -117,9 +126,48 @@ impl ImageRegistry {
         if let Some(hit) = loaded.get(name) {
             return hit.clone();
         }
-        let image = load::load(name);
+        let image = load::load(&self.location_of(name));
         loaded.insert(name.to_string(), image.clone());
         image
+    }
+
+    /// The location `name` reads from: itself when it is a URL (`http(s)`
+    /// or `data:`, the latter unreadable) or an absolute path, the path a `file://` URL spells,
+    /// and joined onto the [base directory](Self::set_base_dir)
+    /// otherwise. The registry's own bookkeeping keeps the name as given,
+    /// so a document still writes the portable relative spelling.
+    fn location_of(&self, name: &str) -> String {
+        if let Some(path) = file_url_path(name) {
+            return path;
+        }
+        let relative = !name.starts_with("http://")
+            && !name.starts_with("https://")
+            && !name.starts_with("data:")
+            && std::path::Path::new(name).is_relative();
+        match (&self.base_dir, relative) {
+            (Some(dir), true) => dir.join(name).to_string_lossy().into_owned(),
+            _ => name.to_string(),
+        }
+    }
+
+    /// Set the directory relative locations resolve against. Clears the
+    /// resolved-location cache, since a name that gave nothing under the
+    /// old base may give pixels under the new one.
+    ///
+    /// Text shaped through this register keeps the images it resolved
+    /// while the register stays where it is in memory; a register that has
+    /// already been drawn from changes base through
+    /// [`Plot::set_image_base_dir`](crate::plot::Plot::set_image_base_dir)
+    /// or [`PlotComposition::set_image_base_dir`](crate::plot::PlotComposition::set_image_base_dir),
+    /// which re-resolve those too.
+    pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        self.base_dir = dir;
+        self.loaded.lock().expect("image registry poisoned").clear();
+    }
+
+    /// The directory relative locations resolve against, if one is set.
+    pub fn base_dir(&self) -> Option<&std::path::Path> {
+        self.base_dir.as_deref()
     }
 
     /// Whether an image with the given name is registered. Locations are not
@@ -165,6 +213,39 @@ impl ImageRegistry {
     }
 }
 
+/// The filesystem path a `file://` URL names — `file:///a/b.png` and
+/// `file://localhost/a/b.png` both give `/a/b.png`, with `%XX` escapes
+/// decoded — or `None` when `name` is not such a URL. A Windows drive
+/// path (`file:///C:/a.png`) drops the slash before its drive letter, and
+/// any other host (`file://server/a.png`) names a network share.
+fn file_url_path(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("file://")?;
+    let path = rest.strip_prefix("localhost").unwrap_or(rest);
+    let path = match path.as_bytes() {
+        [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => path[1..].to_string(),
+        [b'/', ..] => path.to_string(),
+        // A host other than `localhost` names a network share.
+        _ => format!("//{path}"),
+    };
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[i], bytes.get(i + 1), bytes.get(i + 2)) {
+            (b'%', Some(&h), Some(&l)) if hex(h).is_some() && hex(l).is_some() => {
+                out.push((hex(h)? * 16 + hex(l)?) as u8);
+                i += 3;
+            }
+            (b, _, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// An empty register behind an `Arc`, for tests that have to pass one
 /// but name no images.
 #[cfg(test)]
@@ -202,6 +283,11 @@ mod load {
     /// otherwise a filesystem path.
     #[cfg(any(feature = "png", feature = "jpeg", feature = "tiff", feature = "webp"))]
     fn read(name: &str) -> Option<Image> {
+        // An inline `data:` URI is not a location this build reads; it
+        // resolves to nothing rather than to a failed filesystem lookup.
+        if name.starts_with("data:") {
+            return None;
+        }
         if is_url(name) {
             return fetch(name).and_then(|bytes| crate::image::decode_image(&bytes).ok());
         }
@@ -320,11 +406,64 @@ mod tests {
     }
 
     #[test]
+    fn url_names_are_never_joined_onto_the_base_directory() {
+        let mut r = ImageRegistry::new();
+        r.set_base_dir(Some(std::path::PathBuf::from("/docs")));
+        assert_eq!(
+            r.location_of("logo.png"),
+            std::path::Path::new("/docs")
+                .join("logo.png")
+                .to_string_lossy()
+        );
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        assert_eq!(r.location_of(data), data);
+        assert_eq!(r.location_of("file:///tmp/a%20b.png"), "/tmp/a b.png");
+        assert_eq!(r.location_of("file://localhost/tmp/a.png"), "/tmp/a.png");
+        assert_eq!(r.location_of("file:///C:/img/a.png"), "C:/img/a.png");
+        assert_eq!(
+            r.location_of("file://server/share/a.png"),
+            "//server/share/a.png"
+        );
+    }
+
+    #[test]
     fn the_shared_empty_registry_is_one_allocation() {
         let a = ImageRegistry::shared_empty();
         let b = ImageRegistry::shared_empty();
         assert!(std::ptr::eq(a, b));
         assert!(a.is_empty());
+    }
+
+    #[test]
+    #[cfg(feature = "png")]
+    fn a_relative_location_resolves_against_the_base_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("hephaestus-registry-{}-base", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(
+            dir.join("pixel.png"),
+            crate::image::encode_png(
+                1,
+                1,
+                &[7, 8, 9, 255],
+                crate::image::PngCompression::Balanced,
+                None,
+            )
+            .expect("encodes"),
+        )
+        .expect("written");
+
+        let mut r = ImageRegistry::new();
+        r.set_base_dir(Some(dir.clone()));
+        let image = r
+            .resolve("pixel.png")
+            .expect("resolved through the base dir");
+        assert_eq!(image.data.as_ref()[..3], [7, 8, 9]);
+        // The carried name stays the relative spelling a document ships.
+        assert_eq!(r.loaded_names(), vec!["pixel.png".to_string()]);
+        assert_eq!(r.base_dir(), Some(dir.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

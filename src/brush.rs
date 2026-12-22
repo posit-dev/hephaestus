@@ -47,6 +47,7 @@ pub fn bind_pattern(pattern: &FillPattern, foreground: &Brush, background: &Brus
 /// and Blend2D both implement exactly these two modes natively
 /// (peniko itself exposes Low/Medium/High).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Sampling {
     /// Nearest-neighbour sampling — crisp pixels, no filtering.
     Nearest,

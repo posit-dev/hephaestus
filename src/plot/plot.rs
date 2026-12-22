@@ -26,7 +26,7 @@ use crate::geometry::Rect;
 use crate::scene::SceneBuilder;
 
 use crate::plot::chrome::text::{
-    axis_title_cell, draw_axis_title, draw_axis_title_markdown, draw_text_element_in_rect,
+    axis_title_cell, draw_axis_title, draw_axis_title_markdown, draw_label_element_in_rect,
     effective_text, text_cell_for_element, text_outline_from, text_style_from, BoxMeasure,
 };
 use crate::shape::ShapeRegistry;
@@ -244,6 +244,9 @@ pub struct Plot {
     title_placeholder: Option<String>,
     subtitle_placeholder: Option<String>,
     caption_placeholder: Option<String>,
+    /// Shape the markdown label slots for an in-place editor — viewer
+    /// state, never document state. See [`Self::set_label_editing`].
+    label_editing: bool,
 
     shapes: ShapeRegistry,
     /// Behind an `Arc` so the chrome layer can carry it into every
@@ -255,6 +258,13 @@ pub struct Plot {
     /// adds one. Same opt-in model as legends.
     axes: Vec<crate::plot::chrome::axis::Axis>,
     next_axis_id: u32,
+    /// Axes the side-addressed setters ([`Self::set_axis_title`],
+    /// [`Self::set_axis_title_placeholder`]) grew to hold a title on a
+    /// side that had none. These, and only these, are removed again once
+    /// they hold neither a title nor a placeholder; an axis the caller
+    /// added keeps its [`AxisId`](crate::plot::chrome::axis::AxisId)
+    /// however empty it is.
+    grown_axes: Vec<crate::plot::chrome::axis::AxisId>,
 
     /// Legends attached to this plot. Composed explicitly by the
     /// caller via [`Self::add_legend`] / [`Self::add_legend_separate`].
@@ -418,10 +428,12 @@ impl Plot {
             title_placeholder: None,
             subtitle_placeholder: None,
             caption_placeholder: None,
+            label_editing: false,
             shapes: ShapeRegistry::with_builtins(),
             images: std::sync::Arc::new(ImageRegistry::new()),
             axes: Vec::new(),
             next_axis_id: 0,
+            grown_axes: Vec::new(),
             legends: Vec::new(),
             next_legend_id: 0,
             projection: crate::plot::projection::Projection::Cartesian,
@@ -800,6 +812,24 @@ impl Plot {
         &self.images
     }
 
+    /// Set the directory relative image locations resolve against (see
+    /// [`ImageRegistry::set_base_dir`]), and make every image already
+    /// resolved through the register — in shaped markdown as much as in
+    /// an image geom — resolve again under the new base. Flips the
+    /// plot's dirty flag.
+    pub fn set_image_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
+        let mut images = (*self.images).clone();
+        images.set_base_dir(dir);
+        // Shaped-text caches key a run on its register's address, so the
+        // register moves to a fresh allocation — made while the old one is
+        // still alive, so the two cannot share an address.
+        self.images = std::sync::Arc::new(images);
+        for (_, geom) in &mut self.geoms {
+            geom.invalidate_caches();
+        }
+        self.dirty = true;
+    }
+
     /// Replace this plot's [`ImageRegistry`] in place, for use inside a
     /// [`PlotComposition::update_plot`](crate::plot::PlotComposition::update_plot)
     /// closure.
@@ -868,10 +898,25 @@ impl Plot {
         self.dirty = true;
     }
 
+    /// Shape the plot's markdown labels — title, subtitle, caption and
+    /// axis titles — for in-place editing while `on`: a trailing blank
+    /// line keeps the empty paragraph a caret lands on, so the slot
+    /// reserves the line the typist just opened. A host turns it on for
+    /// the length of an editing session; off, the labels measure as
+    /// every other consumer sees them. Never written to a document.
+    /// Flips the plot's dirty flag.
+    pub fn set_label_editing(&mut self, on: bool) {
+        self.label_editing = on;
+        self.dirty = true;
+    }
+
+    /// True while the plot's labels are shaped for in-place editing.
+    pub fn label_editing(&self) -> bool {
+        self.label_editing
+    }
+
     /// Set or clear the placeholder stand-in for the title of the
-    /// cartesian axis on `side` — the ghost of what
-    /// [`Axis::set_title`](crate::plot::chrome::axis::Axis::set_title)
-    /// paints.
+    /// cartesian axis on `side` — [`Self::set_axis_title`]'s ghost.
     /// Flips the dirty flag when such an axis exists.
     pub fn set_axis_title_placeholder(&mut self, side: AxisSide, text: Option<String>) {
         if let Some(axis) = self.axes.iter_mut().find(|axis| {
@@ -881,8 +926,49 @@ impl Plot {
             )
         }) {
             axis.set_title_placeholder(text);
-            self.dirty = true;
+        } else if text.is_some() {
+            // No axis on the side: a title-only axis holds the stand-in,
+            // the same annotation path a title typed into it would take.
+            // A projection mismatch (cartesian side on a polar plot)
+            // simply draws nothing.
+            let mut axis = crate::plot::chrome::axis::Axis::title_only(
+                "",
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(side),
+            );
+            axis.set_title(None);
+            axis.set_title_placeholder(text);
+            if let Ok(id) = self.try_add_axis(axis) {
+                self.grown_axes.push(id);
+            }
         }
+        self.drop_empty_title_only_axes();
+        self.dirty = true;
+    }
+
+    /// Remove the grown axes (see `grown_axes`) that carry neither a
+    /// title nor a placeholder — the husk a cleared placeholder or title
+    /// leaves behind would still occupy its slot.
+    fn drop_empty_title_only_axes(&mut self) {
+        let grown = &self.grown_axes;
+        self.axes.retain(|axis| {
+            axis.scale_name().is_some()
+                || axis.title_or_placeholder().is_some()
+                || !axis.id().is_some_and(|id| grown.contains(&id))
+        });
+        let axes = &self.axes;
+        self.grown_axes
+            .retain(|id| axes.iter().any(|axis| axis.id() == Some(*id)));
+    }
+
+    /// True when `axis` exists only to show a placeholder: grown by
+    /// [`Self::set_axis_title_placeholder`] and holding no title or
+    /// rail. Placeholders are editing chrome rather than content, so a
+    /// saved document leaves such an axis out.
+    #[cfg(feature = "document-write")]
+    pub(crate) fn is_placeholder_only_axis(&self, axis: &crate::plot::chrome::axis::Axis) -> bool {
+        axis.scale_name().is_none()
+            && axis.title_ref().is_none()
+            && axis.id().is_some_and(|id| self.grown_axes.contains(&id))
     }
 
     /// The text a label slot renders, and whether it is the placeholder
@@ -1207,27 +1293,18 @@ pub(crate) fn paint_background_slot(
     scene.push_pick_scope(&crate::plot::pick::part_scope(
         crate::plot::pick::PlotPart::Background,
     ));
-    if let Some(fill) = &bg.fill {
-        let path: crate::path::Path = if radius_px > 0.0 {
-            crate::primitives::rounded_rect(rect, radius_px)
-        } else {
-            rect.to_path(0.0)
-        };
-        let brush = crate::brush::Brush::Solid(fill.resolve(&theme.palette));
-        scene.fill(
-            crate::path::FillRule::NonZero,
-            crate::geometry::Affine::IDENTITY,
-            &brush,
-            None,
-            &path,
-            crate::pick::PickId::Skip,
-        );
-    }
-    crate::plot::chrome::panel::stroke_rect_sides_with_radius(
+    let path: crate::path::Path = if radius_px > 0.0 {
+        crate::primitives::rounded_rect(rect, radius_px)
+    } else {
+        rect.to_path(0.0)
+    };
+    // Fill and border share the background's filter as one unit.
+    crate::plot::chrome::panel::paint_rect_element_with_sides(
         scene,
         &crate::plot::chrome::panel::specified_border(&bg),
         &theme.rect,
         &theme.palette,
+        &path,
         rect,
         radius_px,
         dpi,
@@ -1665,9 +1742,51 @@ impl Plot {
         &self.axes
     }
 
+    /// The title of the cartesian axis placed on `side`, if the plot has
+    /// one.
+    pub fn axis_title_at(&self, side: AxisSide) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|axis| {
+                matches!(
+                    axis.placement(),
+                    crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+                )
+            })
+            .and_then(|axis| axis.title_ref())
+    }
+
+    /// Set or clear the title of the cartesian axis placed on `side`. A
+    /// side with no axis grows a rail-less axis to hold the title — the
+    /// bare title band [`Axis::title_only`] draws, usable for
+    /// annotations. Clearing such a title removes the axis again. Flips
+    /// the plot's dirty flag.
+    ///
+    /// [`Axis::title_only`]: crate::plot::chrome::axis::Axis::title_only
+    pub fn set_axis_title(&mut self, side: AxisSide, text: Option<String>) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| {
+            matches!(
+                axis.placement(),
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(s) if s == side
+            )
+        }) {
+            axis.set_title(text);
+        } else if let Some(text) = text {
+            if let Ok(id) = self.try_add_axis(crate::plot::chrome::axis::Axis::title_only(
+                text,
+                crate::plot::chrome::axis::AxisPlacement::Cartesian(side),
+            )) {
+                self.grown_axes.push(id);
+            }
+        }
+        self.drop_empty_title_only_axes();
+        self.dirty = true;
+    }
+
     /// Remove all attached axes.
     pub fn clear_axes(&mut self) {
         self.axes.clear();
+        self.grown_axes.clear();
     }
 
     /// Attach a legend to this plot and return its id.
@@ -1788,7 +1907,15 @@ impl Plot {
                     r,
                     c,
                     crate::composition::Span::rc(rs, cs),
-                    text_cell_for_element(t, &el, root_pt, dpi, theme, &self.images),
+                    text_cell_for_element(
+                        t,
+                        &el,
+                        root_pt,
+                        dpi,
+                        theme,
+                        &self.images,
+                        self.label_editing,
+                    ),
                 );
             }
         }
@@ -1891,6 +2018,7 @@ impl Plot {
                                     dpi,
                                     &self.images,
                                     is_placeholder,
+                                    self.label_editing,
                                 ),
                             );
                         }
@@ -2512,7 +2640,7 @@ impl Plot {
             scene.push_pick_scope(&crate::plot::pick::part_scope(
                 crate::plot::pick::text_slot_part(slot),
             ));
-            draw_text_element_in_rect(
+            draw_label_element_in_rect(
                 scene,
                 text,
                 &el,
@@ -2524,6 +2652,7 @@ impl Plot {
                 crate::pick::PickId::Skip,
                 Some(&theme.rich_text),
                 &self.images,
+                self.label_editing,
             );
             scene.pop_pick_scope();
             scene.pop_pick_scope();
@@ -2664,6 +2793,7 @@ impl Plot {
                                         rect,
                                         side,
                                         angle,
+                                        self.label_editing,
                                     );
                                 } else {
                                     draw_axis_title(
@@ -2817,7 +2947,7 @@ impl Plot {
                         angle: Some(Rotation::Degrees(resolved_deg)),
                         ..el.clone()
                     };
-                    draw_text_element_in_rect(
+                    draw_label_element_in_rect(
                         scene,
                         title,
                         &concrete_angle_el,
@@ -2829,6 +2959,7 @@ impl Plot {
                         crate::pick::PickId::Skip,
                         Some(&theme.rich_text),
                         &self.images,
+                        self.label_editing,
                     );
                     scene.pop_pick_scope();
                     scene.pop_pick_scope();
@@ -2946,6 +3077,7 @@ fn legends_grouped_in_panel(
 mod tests {
     use super::*;
     use crate::composition::{beside, Patch as CompPatch};
+    use crate::plot::chrome::text::draw_text_element_in_rect;
     use crate::plot::geom::PointGeom;
     use crate::plot::scale;
     use crate::plot::theme::Theme;

@@ -2218,3 +2218,160 @@ fn an_unsupported_block_filter_draws_unfiltered_with_a_warning() {
         "the block still draws"
     );
 }
+
+/// A sheet giving the `glow` div a background and a blur, and every
+/// paragraph a drop shadow, so a div wrapping a single paragraph and
+/// that paragraph share one leaf range.
+fn filtered_div_sheet() -> RichTextStyleSheet {
+    let mut sheet = RichTextStyleSheet::new();
+    sheet.set(
+        "glow",
+        StyleDelta {
+            background: Some(agalma::palette::ThemeColor::named("panel")),
+            filter: Some(agalma::filter::Filter::blur(agalma::pt(1.5))),
+            ..StyleDelta::empty()
+        },
+    );
+    sheet.set(
+        "paragraph",
+        StyleDelta {
+            filter: Some(agalma::filter::Filter::drop_shadow(
+                agalma::pt(1.0),
+                agalma::pt(1.0),
+                agalma::pt(1.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..StyleDelta::empty()
+        },
+    );
+    sheet
+}
+
+/// The filter layers a scene opens, in order, checked to balance.
+fn filter_pushes(scene: &RecordingScene) -> Vec<crate::filter::Filter> {
+    let mut depth = 0i32;
+    let mut pushes = Vec::new();
+    for op in &scene.ops {
+        match op {
+            Op::PushFilterLayer { filter, .. } => {
+                depth += 1;
+                pushes.push(*filter);
+            }
+            Op::PushLayer { .. } => depth += 1,
+            Op::PopLayer => depth -= 1,
+            _ => {}
+        }
+        assert!(depth >= 0, "a pop without a push: {:?}", scene.ops);
+    }
+    assert_eq!(depth, 0, "layers balance: {:?}", scene.ops);
+    pushes
+}
+
+#[test]
+fn a_filtered_div_around_one_filtered_paragraph_nests_once() {
+    let run = RichTextRun::new(
+        ":::glow\ninside\n:::",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &filtered_div_sheet(),
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+    let pushes = filter_pushes(&scene);
+    assert_eq!(
+        pushes.len(),
+        2,
+        "div layer, then paragraph layer: {pushes:?}"
+    );
+    assert!(
+        matches!(pushes[0], crate::filter::Filter::Blur { .. }),
+        "the container's layer is the outer one: {pushes:?}"
+    );
+}
+
+#[test]
+fn nested_filtered_divs_sharing_a_first_leaf_terminate() {
+    let run = RichTextRun::new(
+        ":::glow\n:::glow\ninside\n:::\n\nmore\n:::",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &filtered_div_sheet(),
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+    // Outer div, inner div, and each paragraph's own layer.
+    assert_eq!(filter_pushes(&scene).len(), 4, "{:?}", scene.ops);
+}
+
+#[test]
+fn a_containers_box_draws_outside_its_single_leafs_layer() {
+    // The div's background is the div's: it takes the div's blur, not
+    // the drop shadow of the one paragraph inside it.
+    let run = RichTextRun::new(
+        ":::glow\ninside\n:::",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &filtered_div_sheet(),
+        &palette(),
+        96.0,
+    );
+    let scene = draw(&run);
+    let pushes: Vec<usize> = scene
+        .ops
+        .iter()
+        .enumerate()
+        .filter(|(_, op)| matches!(op, Op::PushFilterLayer { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    let (outer, inner) = (pushes[0], pushes[1]);
+    assert!(
+        scene.ops[outer..inner]
+            .iter()
+            .any(|op| matches!(op, Op::Fill { .. })),
+        "the div's background draws in the div's layer: {:?}",
+        scene.ops
+    );
+}
+
+#[test]
+fn warnings_raised_inside_a_filtered_block_reach_the_scene() {
+    // A span filter the draw cannot resolve warns while its block's
+    // layer is being recorded; the warning must survive the replay.
+    let mut sheet = filtered_div_sheet();
+    sheet.set(
+        "chisel",
+        StyleDelta {
+            color: Some(agalma::palette::ThemeColor::Accent),
+            filter: Some(agalma::filter::Filter::inner_glow(
+                agalma::pt(1.0),
+                agalma::pt(1.0),
+                agalma::palette::ThemeColor::Ink,
+            )),
+            ..StyleDelta::empty()
+        },
+    );
+    let run = RichTextRun::new(
+        ":::glow\na {.chisel b} c\n:::",
+        &base_style(),
+        Color::from_rgba8(0, 0, 0, 255),
+        &sheet,
+        &palette(),
+        96.0,
+    );
+    let mut scene = GroupRecording::default();
+    draw_rich_text(
+        &mut scene,
+        &run,
+        0.0,
+        0.0,
+        RichAnchor::top_left(),
+        Affine::IDENTITY,
+        PickId::Skip,
+    );
+    assert_eq!(
+        scene.warnings(),
+        &[crate::scene::SceneWarning::UnsupportedFilter { name: "inner-glow" }]
+    );
+}

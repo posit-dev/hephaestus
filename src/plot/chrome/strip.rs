@@ -561,6 +561,59 @@ fn paint_strip_background(
     theme: &Theme,
     dpi: f64,
 ) {
+    // Fill and border share one filter layer, as the panel
+    // background's do — the strip is one element, so the effect
+    // applies to the pair. An inner glow stays on the fill's own
+    // path, where the silhouette is.
+    let shared_fill = match (&bg.fill, &bg.filter) {
+        (Some(fill), Some(filter))
+            if !matches!(
+                filter,
+                agalma::filter::Filter::Single(agalma::filter::FilterPrimitive::InnerGlow { .. })
+            ) =>
+        {
+            Some(fill.clone())
+        }
+        _ => None,
+    };
+    if let Some(fill) = shared_fill {
+        let mut border = crate::plot::chrome::panel::specified_border(bg);
+        border.filter = None;
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
+        let max_w =
+            crate::plot::chrome::panel::side_widths_px(&border.cascade(&theme.rect), dpi, anchors)
+                .into_iter()
+                .fold(0.0_f64, f64::max);
+        let brush = Brush::Solid(fill.resolve(&theme.palette));
+        crate::plot::chrome::with_element_filter(
+            scene,
+            bg.filter.as_ref(),
+            area.inflate(max_w / 2.0, max_w / 2.0),
+            &theme.palette,
+            anchors,
+            dpi,
+            |scene| {
+                scene.fill(
+                    FillRule::NonZero,
+                    Affine::IDENTITY,
+                    &brush,
+                    None,
+                    path,
+                    PickId::Skip,
+                );
+                crate::plot::chrome::panel::stroke_rect_element_sides(
+                    scene,
+                    &border,
+                    &theme.rect,
+                    &theme.palette,
+                    area,
+                    dpi,
+                    anchors,
+                );
+            },
+        );
+        return;
+    }
     if let Some(fill) = bg.fill.clone() {
         let brush = Brush::Solid(fill.resolve(&theme.palette));
         crate::plot::chrome::fill_with_filter(

@@ -1,0 +1,124 @@
+[package]
+name = "hephaestus-viewer"
+version = "0.1.0"
+edition = "2021"
+description = "Desktop viewer for hephaestus plot documents."
+license = "MIT"
+repository = "https://github.com/posit-dev/hephaestus"
+publish = false
+# Anything pulling `vello_hybrid` or `parley` in declares 1.88, and this build
+# pulls both.
+rust-version = "1.88"
+
+# Its own workspace, not a member of the one above it — same reason the two
+# wasm clients are, arrived at from the opposite direction. Profiles are only
+# honoured at a workspace root, and this one is an application: it wants the
+# throughput settings below, which are exactly what the wasm bundles must not
+# inherit. See the note in `../../Cargo.toml`.
+[workspace]
+
+[dependencies]
+# What a viewer needs: read documents, rasterize them, write every format it
+# can export to, and — now the theme sidebar can edit a document's theme and
+# save it back — write a `.hep` too. `vello-hybrid` rather than `vello`
+# because it puts no ceiling on draw count, which is the whole reason a
+# 100k-mark plot renders at all; it implies `png`, which the raster export and
+# the PNG frame encoding both want anyway. `svg` and `pdf` add no crate that is
+# not already in the tree (`skrifa` via parley, `flate2` via png), and `jpeg` /
+# `tiff` / `webp` cost only their codecs, so export covers every format the
+# crate writes. `serde` derives `Serialize`/`Deserialize` for the theme types
+# the sidebar reads and writes as JSON, and `theme-yaml` brings the theme
+# registry, loader and exporters the sidebar's themes bar is built on.
+#
+# Deliberately absent: `vello` (a second rasterizer, with a draw cap),
+# `window` / `canvas` / `webgl` (Tauri owns the window). `google-fonts`
+# is present for one caller: a `_brand.yml` import primes the families
+# its `typography.fonts` declares (Google and Bunny sources fetched,
+# file sources read off disk) — the documents themselves still resolve
+# against the machine.
+hephaestus = { path = "../..", default-features = false, features = [
+    "document-read",
+    "document-write",
+    "vello-hybrid",
+    "png",
+    "jpeg",
+    "tiff",
+    "webp",
+    "svg",
+    "pdf",
+    "serde",
+    "theme-yaml",
+    "google-fonts",
+] }
+
+# The theme registry, YAML loader / exporter, and `_brand.yml` import the
+# sidebar's theme picker is built on. `yaml` is forwarded by hephaestus's
+# `theme-yaml` feature as well; declared here because this crate calls
+# `ThemeRegistry` / `ThemeLoader` / `Brand` directly.
+agalma = { version = "0.2.2", features = ["yaml", "brand"] }
+
+# image-png: decode the embedded @2x master icon for the About panel.
+tauri = { version = "2", features = ["image-png"] }
+# System font enumeration for the theme sidebar's family picker. The same
+# version parley uses, so it adds nothing to the tree.
+fontique = "0.9"
+# Reading a family's variation axes and layout features for the sidebar's
+# font pickers. The same version hephaestus uses, so it adds nothing either.
+skrifa = { version = "0.44", default-features = false, features = ["std"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+# The `sync` half alone: the commands await a oneshot from the render thread,
+# and Tauri already brings a runtime.
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+# Watch-and-reload. The debouncer is the useful layer: an editor's save is
+# several events, and `FileIdMap` follows a file across the rename an atomic
+# save performs.
+notify-debouncer-full = "0.7"
+
+# Dragging the plot out of the window as a file (`drag_plot`). Platform glue
+# only — macOS `NSPasteboard` drag, Windows `IDropSource` — over a raw window
+# handle, so it adds no second copy of anything Tauri already links. Pinned
+# exact: 2.2.0 moved to gtk 0.19, and two crates linking `gtk-3` is a hard
+# resolution conflict against this Tauri's 0.18 — unpin when Tauri does.
+drag = "=2.1.1"
+
+# One call apiece, and only to undo something a release build does to itself:
+# `windows_subsystem = "windows"` keeps a console from appearing behind the
+# app, which also silences the trace output. `DataExchange` + `Memory` are the
+# multi-flavor clipboard write in `clipboard.rs`. Already in the tree via
+# Tauri.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
+
+# The multi-flavor pasteboard write in `clipboard.rs`: Tauri's clipboard
+# plugin offers a single flavor, and a copy worth pasting into Keynote and
+# PowerPoint alike is several. The same versions Tauri itself pulls, so this
+# adds no crate to the tree.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSData", "NSString"] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSPasteboard",
+    "NSApplication",
+    "NSOpenPanel",
+    "NSSavePanel",
+] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+

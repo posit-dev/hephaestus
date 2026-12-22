@@ -36,6 +36,16 @@ impl CompositionLayout {
         })
     }
 
+    /// The union of every region rect belonging to `id` — panel, chrome,
+    /// the lot. `None` when the id has no resolved regions (an unknown
+    /// id, or a patch that drew nothing).
+    pub fn bounds_of(&self, id: &str) -> Option<Rect> {
+        self.iter()
+            .filter(|(patch_id, _, _)| *patch_id == id)
+            .map(|(_, _, rect)| rect)
+            .reduce(|acc, rect| acc.union(rect))
+    }
+
     /// Access the underlying [`Layout`] (rare — most callers want
     /// [`get`](Self::get)).
     pub fn layout(&self) -> &Layout {

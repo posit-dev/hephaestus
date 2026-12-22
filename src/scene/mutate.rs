@@ -288,4 +288,14 @@ impl SceneBuilder for MutatedScene<'_> {
         // caller's warning channel exactly as if no mutator sat between.
         self.sink.warn(warning);
     }
+
+    fn record_rich_label(
+        &mut self,
+        run: &std::rc::Rc<crate::text::rich::RichTextRun>,
+        to_device: Affine,
+    ) {
+        // Bookkeeping rather than a draw: the label's placement is the
+        // layout's, whatever the mutator does to the marks it paints.
+        self.sink.record_rich_label(run, to_device);
+    }
 }

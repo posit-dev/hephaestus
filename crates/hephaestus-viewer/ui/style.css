@@ -1,0 +1,1986 @@
+/* Chrome only. Everything inside the canvas is the plot's own theme, which
+   follows the document rather than the desktop — so the two are toggled
+   independently and inverting the theme is about the plot, not about this.
+
+   The aim here is to stop looking like a web page. Four things do most of
+   that work, and none of them is a colour choice: `color-scheme` so the
+   platform draws its own scrollbars and controls, the `AccentColor` system
+   keyword so accents are the one the user actually chose, the system font
+   stack with the platform's own smoothing, and a window with no tab strip in
+   it — on macOS AppKit draws the tab bar above this, since every window
+   carries the same tabbing identifier. */
+
+:root {
+  /* Lets the platform draw form controls, scrollbars and focus rings for the
+     active appearance, rather than us approximating them. */
+  color-scheme: light dark;
+
+  --ink: #1d1d1f;
+  --ink-dim: #6e6e73;
+  --stage: #ececec;
+  --panel: #ffffff;
+  --field-edge: #c4c4c6;
+  --control: #ffffff;
+  --warn-bg: #fdf3e3;
+  --warn-ink: #7a4a05;
+  --warn-edge: #e3c07a;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ink: #f5f5f7;
+    --ink-dim: #98989d;
+    --stage: #1e1e1e;
+    --panel: #2d2d2d;
+    --field-edge: #4a4a4c;
+    --control: #3a3a3c;
+    --warn-bg: #3a2e18;
+    --warn-ink: #f0d9a8;
+    --warn-edge: #6b5528;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  /* `-apple-system` first so macOS gets SF with its optical sizes; the rest
+     cover Windows and Linux. */
+  font:
+    13px/1.4 -apple-system,
+    BlinkMacSystemFont,
+    system-ui,
+    'Segoe UI',
+    Cantarell,
+    sans-serif;
+  color: var(--ink);
+  background: var(--stage);
+  /* Native text rendering weight. Without it WebKit renders chrome text
+     noticeably heavier than every other app on the screen. */
+  -webkit-font-smoothing: antialiased;
+  /* Nothing here is a document to select, and a stray text selection in a
+     toolbar is a browser tell. */
+  -webkit-user-select: none;
+  user-select: none;
+  /* No rubber-band past the edges: an app window does not bounce. */
+  overscroll-behavior: none;
+}
+
+body {
+  display: flex;
+}
+
+#stage {
+  flex: 1 1 auto;
+  min-width: 0;
+  /* Column flow so the canvas simply fills the stage: it flexes smaller
+     when the sidebar opens and its ResizeObserver asks for a frame at the
+     new size. */
+  display: flex;
+  flex-direction: column;
+}
+
+/* Buttons are left to the platform: a border, background or padding here
+   would flip WebKit from the system's Aqua rendering to a plain styled box,
+   so only paint-neutral properties are allowed. Elements that want a custom
+   look set their own border and background and opt out of native on purpose. */
+button {
+  font: inherit;
+  cursor: default;
+}
+
+/* Focus rings are the platform's too: a hand-set outline is a rectangle
+   around a pill-shaped native button, so no rule here at all. */
+
+/* ─── The stage ────────────────────────────────────────────────────────── */
+
+#stage {
+  position: relative;
+  overflow: hidden;
+}
+
+/* The canvas is sized entirely in CSS. Its backing store is assigned only
+   when pixels for that size have arrived — see `frame.js` — so a resize
+   stretches the previous frame instead of clearing to white. */
+/* The scope highlight: everything outside the patch the theme sidebar is
+   editing is dimmed, so nothing draws on top of the plot's own borders.
+   Four panes leave a hole where the scoped patch sits. Over the canvas but
+   never interactive. */
+#scope-highlight {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#scope-highlight .dim {
+  position: absolute;
+  /* Fade toward the window's canvas color: transparent white in a light
+     window, transparent black in a dark one. */
+  background: color-mix(in srgb, Canvas 55%, transparent);
+}
+
+#plot {
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  display: block;
+}
+
+/* Label-edit mode: slot overlays and the in-place editor, over the canvas
+   and the scope highlight. The layer itself is click-through; only the
+   slot boxes and the editor catch clicks. */
+#label-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+}
+
+.label-slot {
+  position: absolute;
+  pointer-events: auto;
+  cursor: text;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  box-sizing: border-box;
+}
+
+.label-slot:hover {
+  border-color: #0a64d2;
+  border-color: AccentColor;
+  background: color-mix(in srgb, AccentColor 12%, transparent);
+}
+
+#plot[hidden] {
+  display: none;
+}
+
+/* ─── In-render label editing ─────────────────────────────────────────── */
+
+/* The format bar: the Labels tab's formatting controls, reflecting the
+   style at the in-render session's caret. Sections stack vertically;
+   related buttons sit in segmented groups that borrow the
+   Theme/Labels tabbar look. */
+#format-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  align-items: stretch;
+}
+
+#format-bar .bar-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+#format-bar .bar-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+/* Segmented control, mirroring #panel-tabs. */
+#format-bar .btn-group {
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#format-bar button {
+  min-width: 26px;
+  padding: 1px 5px;
+  border: none;
+  border-radius: 5px;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+#format-bar .btn-group button {
+  border-radius: 0;
+  background: var(--control);
+  /* Fixed height keeps the groups level: without it the sub/sup
+     glyphs inflate their buttons' line boxes. */
+  height: 23px;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+/* The buttons are inline-flex, where vertical-align does not apply —
+   the script shift is a translate, or sub and superscript read as the
+   same glyph. */
+#format-bar .btn-group sub,
+#format-bar .btn-group sup {
+  line-height: 0;
+  font-size: 0.72em;
+}
+
+#format-bar .btn-group sub {
+  transform: translateY(0.22em);
+}
+
+#format-bar .btn-group sup {
+  transform: translateY(-0.28em);
+}
+
+#format-bar .btn-group button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+#format-bar button:hover {
+  background: color-mix(in srgb, CanvasText 10%, transparent);
+}
+
+#format-bar button[aria-pressed="true"] {
+  background: color-mix(in srgb, AccentColor 25%, transparent);
+}
+
+/* The value readout beside a control ("pt") is a muted size. */
+#format-bar .bar-value {
+  font-size: 11px;
+  color: color-mix(in srgb, CanvasText 60%, transparent);
+  font-variant-numeric: tabular-nums;
+}
+
+/* The colour "A" sits in the typography group tinted with the
+   selection's colour (inline style when one is set); the UI accent
+   stands in for "auto", matching the pressed-state highlight. */
+#format-bar #color-toggle {
+  color: AccentColor;
+}
+
+/* Only the size field is styled among the bar's inputs: it sits in
+   the typography row dressed as one of the button groups. The wrapper
+   carries the chrome (25 px outer, matching a bordered button group)
+   so the "pt" suffix is chrome too rather than editable text. */
+#format-bar .size-field {
+  display: inline-flex;
+  align-items: center;
+  height: 25px;
+  box-sizing: border-box;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  background: var(--control);
+  padding-right: 6px;
+}
+
+/* Focus shows on the wrapper alone: the borderless input's own ring
+   would draw a second, inset highlight. */
+#format-bar .size-field:focus-within {
+  border-color: AccentColor;
+  outline: 3px solid color-mix(in srgb, AccentColor 35%, transparent);
+}
+
+#format-bar #size-input {
+  width: 3.4em;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  text-align: right;
+  padding: 1px 3px 1px 5px;
+}
+
+#format-bar .size-field .bar-value {
+  user-select: none;
+}
+
+/* Wide enough for "H6" at rest, so the group doesn't shift when a
+   level lands on the button. */
+#format-bar #block-heading-btn {
+  width: 2.6em;
+  padding: 1px 2px;
+}
+
+/* The heading button's dropdown: fixed-positioned under it (the
+   button group's overflow would clip an in-flow menu), each level
+   drawn at something like its own weight. */
+#format-bar .bar-menu {
+  position: fixed;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  min-width: 108px;
+  padding: 3px;
+  border: 1px solid var(--field-edge);
+  border-radius: 7px;
+  background: var(--control);
+  box-shadow: 0 4px 14px color-mix(in srgb, CanvasText 25%, transparent);
+}
+
+#format-bar .bar-menu[hidden] {
+  display: none;
+}
+
+#format-bar .bar-menu button {
+  width: 100%;
+  text-align: left;
+  padding: 2px 8px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+/* The link menu is a row — a URL field beside its insert button. */
+#format-bar #link-menu {
+  flex-direction: row;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+}
+
+#format-bar #link-menu input {
+  width: 210px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: CanvasText;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+#format-bar #link-menu button {
+  width: auto;
+  white-space: nowrap;
+}
+
+#format-bar .bar-menu [data-level="1"] { font-size: 15px; }
+#format-bar .bar-menu [data-level="2"] { font-size: 14px; }
+#format-bar .bar-menu [data-level="3"] { font-size: 13px; }
+
+/* The Custom styles section: a collapsible list of the sheet's
+   classes, each row carrying a span and a block toggle — a caret can
+   wear a class both ways at once. The header reuses the theme tree's
+   tnode classes; the bar's generic button rules must not leak onto
+   the twist. */
+#format-bar .tnode-twist {
+  min-width: 0;
+  /* The bar's button padding would eat the twist's content box (10px
+     basis − 2×5px padding), shrinking the chevron flex item to 0. */
+  padding: 0;
+}
+
+#format-bar .tnode-twist:hover {
+  background: none;
+}
+
+#format-bar .tnode-head {
+  cursor: pointer;
+}
+
+/* The tree indents section heads under the sidebar's own rhythm;
+   the same horizontal padding here keeps the hover highlight off
+   the edges. */
+#format-bar #class-section > .tnode-head {
+  padding: 2px 8px 2px 0;
+}
+
+#format-bar .class-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  padding: 1px 2px;
+  font-size: 12px;
+}
+
+#format-bar .class-sum {
+  flex: 1;
+  overflow: hidden;
+  font-size: 10px;
+  color: color-mix(in srgb, CanvasText 55%, transparent);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The scope control is one segmented group — the bar's button-group
+   shape in miniature — with each side toggling independently. */
+#format-bar .class-toggle {
+  display: inline-flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 5px;
+  overflow: hidden;
+}
+
+#format-bar .class-chip {
+  min-width: 0;
+  padding: 0 5px;
+  border: 0;
+  border-radius: 0;
+  background: var(--control);
+  font-size: 10px;
+  line-height: 1.6;
+  color: color-mix(in srgb, CanvasText 65%, transparent);
+}
+
+#format-bar .class-chip + .class-chip {
+  border-left: 1px solid var(--field-edge);
+}
+
+#format-bar .class-chip[aria-pressed="true"] {
+  color: CanvasText;
+}
+
+/* No session open: the bar freezes in its last state, visibly
+   inert, rather than accepting clicks that would no-op. */
+#format-bar.off {
+  opacity: 0.55;
+}
+
+/* Which label the bar's edits land on. */
+#labels-editing {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* The slot list: every label on canvas as a two-line row — its name
+   over the current text — so the tab is usable without reaching for
+   the canvas. */
+#labels-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-top: 1px solid var(--field-edge);
+  padding-top: 8px;
+}
+
+#labels-list .label-item {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  padding: 4px 6px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  text-align: left;
+  cursor: default;
+}
+
+#labels-list .label-item:hover {
+  background: color-mix(in srgb, CanvasText 8%, transparent);
+}
+
+#labels-list .label-item.editing {
+  border-color: AccentColor;
+  background: color-mix(in srgb, AccentColor 10%, transparent);
+}
+
+#labels-list .label-item-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+#labels-list .label-item-text {
+  font-size: 11px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#labels-list .label-item-text.placeholder {
+  font-style: italic;
+}
+
+/* The slot being edited in render: its overlay box steps back so the
+   painted caret and selection are unobstructed. */
+.label-slot.editing {
+  border-color: transparent;
+  background: none;
+}
+
+/* The hidden input that captures text and IME for the in-render editor.
+   Invisible but focusable; positioned on the caret so the IME candidate
+   window lands where the user is typing. */
+#label-input {
+  position: absolute;
+  z-index: 4;
+  width: 2px;
+  height: 1em;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: transparent;
+  opacity: 0.01;
+  resize: none;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#empty {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 4px;
+  color: var(--ink-dim);
+  text-align: center;
+}
+
+#empty[hidden] {
+  display: none;
+}
+
+#empty .headline {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#empty p {
+  margin: 0;
+}
+
+#empty button {
+  margin-top: 10px;
+}
+
+#banner {
+  position: absolute;
+  top: 10px;
+  left: 10px;
+  right: 10px;
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 8px 10px;
+  border: 1px solid var(--warn-edge);
+  border-radius: 8px;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-size: 12px;
+  white-space: pre-wrap;
+  box-shadow: 0 1px 4px rgb(0 0 0 / 12%);
+}
+
+#banner[hidden] {
+  display: none;
+}
+
+#banner-text {
+  flex: 1 1 auto;
+}
+
+#banner-close {
+  flex: 0 0 auto;
+  padding: 0 4px;
+  border: 0;
+  background: none;
+  color: inherit;
+  font-size: 14px;
+  line-height: 1;
+}
+
+#drop {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-content: center;
+  background: rgb(10 100 210 / 10%);
+  outline: 3px dashed #0a64d2;
+  outline: 3px dashed AccentColor;
+  outline-offset: -8px;
+  font-size: 15px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+#drop[hidden] {
+  display: none;
+}
+
+#toast {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: 70vw;
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgb(30 30 30 / 92%);
+  color: #f5f5f7;
+  font-size: 12px;
+  white-space: pre-wrap;
+  box-shadow: 0 2px 10px rgb(0 0 0 / 25%);
+}
+
+#toast[hidden] {
+  display: none;
+}
+
+/* ─── The export sheet ─────────────────────────────────────────────────── */
+
+/* A macOS modal is a sheet: it drops from the top edge of its window rather
+   than appearing centred, and its corners are square where it meets the
+   titlebar. */
+#export-dialog,
+#resize-dialog,
+#theme-meta-dialog,
+#close-dialog {
+  margin: 0 auto;
+  border: 0;
+  border-radius: 0 0 10px 10px;
+  padding: 0;
+  background: var(--panel);
+  color: var(--ink);
+  min-width: 340px;
+  box-shadow: 0 8px 28px rgb(0 0 0 / 30%);
+  animation: sheet-drop 0.2s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes sheet-drop {
+  from {
+    transform: translateY(-100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #export-dialog,
+  #resize-dialog,
+  #theme-meta-dialog,
+  #close-dialog {
+    animation: none;
+  }
+}
+
+#export-dialog::backdrop,
+#resize-dialog::backdrop,
+#theme-meta-dialog::backdrop,
+#close-dialog::backdrop {
+  background: rgb(0 0 0 / 22%);
+}
+
+#export-form,
+#resize-form,
+#theme-meta-form,
+#close-form {
+  display: grid;
+  gap: 12px;
+  padding: 16px;
+}
+
+#export-form h2,
+#theme-meta-form h2,
+#close-form h2 {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+#close-message,
+#theme-meta-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form label,
+#theme-meta-form label {
+  display: grid;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form label.check {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+/* One column per visible field: the resolution box hides for vector
+   formats and physical pixel sizes, and the row should not keep its seat.
+   Implicit columns, not auto-fit — the dialog is shrink-to-fit, and under
+   that indefinite width auto-fit's track counting is exactly the degenerate
+   case (it minted sliver tracks that stacked the fields on each other). */
+#export-form .row {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(4.5rem, 1fr);
+  gap: 8px;
+}
+
+/* Inputs and selects are left to the platform for the same reason as
+   buttons — see the global button rule. Nothing to set: the field's own
+   control font and the active appearance's painting beat ours. */
+#export-form fieldset {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+}
+
+#export-form fieldset[hidden],
+#export-form label[hidden] {
+  display: none;
+}
+
+#export-form legend {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-note {
+  margin: 0;
+  min-height: 1.4em;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#export-form menu,
+#theme-meta-form menu,
+#close-form menu {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+}
+
+/* The destructive choice sits on the left, away from Cancel and Save. */
+#close-discard {
+  margin-right: auto;
+}
+
+/* No accent fill on the default button: painting one would flip every
+   button out of the platform's rendering, and WebKit draws no default-button
+   emphasis of its own. The Return key still activates the submit button. */
+
+/* ─── The theme editor ─────────────────────────────────────────────────── */
+
+/* A sidebar in the window's own flex row: opening it narrows the stage, and
+   the canvas's ResizeObserver asks for a new frame at the new size. */
+#theme-panel {
+  /* The color picker positions itself against the panel. */
+  position: relative;
+  flex: 0 0 300px;
+  /* An explicit floor, replacing the automatic minimum a flex item gets
+     from its content — wide tree rows otherwise push the panel wider and
+     the width breathes with every expand/collapse. Growth past the floor is
+     the panel's own ratchet (fitWidth in theme.js). */
+  min-width: 300px;
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--field-edge);
+  background: var(--panel);
+  color: var(--ink);
+  min-height: 0;
+}
+
+#theme-panel[hidden] {
+  display: none;
+}
+
+#theme-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px;
+  border-bottom: 1px solid var(--field-edge);
+}
+
+/* The two editors share one panel; the tabs switch between them. */
+#panel-tabs {
+  flex: none;
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+#panel-tabs button {
+  padding: 2px 10px;
+  border: 0;
+  background: var(--control);
+  color: var(--ink);
+  font: inherit;
+}
+
+#panel-tabs button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+#panel-tabs button[aria-selected='true'] {
+  background: color-mix(in srgb, #0a64d2 18%, var(--control));
+  background: color-mix(in srgb, AccentColor 18%, var(--control));
+}
+
+#theme-scope {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Section headings within the Styling pane: "Theme" over the registry
+   section, "Adjustments" over the manual editing below the divider.
+   Deliberately not the tree's small-caps group-title treatment — these
+   label pane sections, not collapsible groups. */
+.pane-heading {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+#theme-heading {
+  padding: 8px 8px 0;
+}
+
+#adjustments-heading {
+  margin-bottom: 6px;
+}
+
+/* The Adjustments heading row: the section title and the YAML toggle,
+   which is a quiet text button, lit while the YAML view is showing. */
+#adjustments-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+#adjustments-head .pane-heading {
+  margin-bottom: 0;
+}
+
+#yaml-toggle {
+  border: 0;
+  background: none;
+  padding: 0 2px;
+  font: inherit;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+#yaml-toggle:hover {
+  color: var(--ink);
+}
+
+#yaml-toggle[aria-pressed='true'] {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+/* The YAML editor takes over the tree's flex slot; the parse error
+   banner sits below it, so it appearing never shifts the text. */
+#yaml-view {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+#yaml-view[hidden] {
+  display: none;
+}
+
+#yaml-error {
+  margin: 0;
+  padding: 6px 8px;
+  border-top: 1px solid var(--warn-edge);
+  background: var(--warn-bg);
+  color: var(--warn-ink);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+#yaml-editor {
+  flex: 1 1 auto;
+  min-height: 0;
+  margin-top: 6px;
+  border-top: 1px solid var(--field-edge);
+}
+
+#yaml-editor .cm-editor {
+  height: 100%;
+  font-size: 12px;
+}
+
+#yaml-editor .cm-scroller {
+  overflow: auto;
+  font-family: ui-monospace, SF Mono, Menlo, monospace;
+}
+
+/* The hover tooltip carrying a schema description. */
+.cm-yaml-hover {
+  max-width: 340px;
+  padding: 4px 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* The divider above the filter separates the manual editing below
+   from the file-based registry section above. Carried by a wrapper:
+   any border paint on the search field itself flips WebKit to a
+   generic text box. */
+#filter-strip {
+  margin-top: 8px;
+  padding: 8px 8px 0;
+  border-top: 1px solid var(--field-edge);
+}
+
+#theme-filter {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  font: inherit;
+}
+
+/* `display: block` above would win over the attribute's own rule. */
+#theme-filter[hidden] {
+  display: none;
+}
+
+/* The registry bar: base picker and the borderless export icon. The
+   theme pane's own top section, below the head's divider. */
+#themes-bar {
+  display: flex;
+  /* Top-aligned: the export icon keeps its place as the stack grows. */
+  align-items: flex-start;
+  gap: 6px;
+  padding: 8px 8px 0;
+}
+
+/* The base button and its parts stack: one connected column. The
+   container sets the width so the layers below are flush with the
+   button they extend from; the shared edges collapse into one border
+   and only the column's outer corners stay rounded. */
+#theme-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  /* Fixed, so a longer theme or part name never moves the column. */
+  width: 232px;
+  min-width: 0;
+}
+
+#themes-picker {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px 6px 0 0;
+  background: var(--control);
+  color: var(--ink);
+  font: inherit;
+}
+
+/* The stack hidden (the Labels tab): the picker stands alone. */
+#theme-stack:has(#parts-stack[hidden]) #themes-picker {
+  border-radius: 6px;
+}
+
+#themes-base {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The parts stack: the layers over the base, hanging straight down
+   from the base button in application order — the first applied sits
+   nearest the button, the latest at the bottom. Flush edges and a
+   collapsed shared border make the column read as one control
+   extending from the picker. */
+#parts-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  padding-bottom: 4px;
+}
+
+.part-layer {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: -1px;
+  padding: 2px 4px 2px 8px;
+  border: 1px solid var(--field-edge);
+  background: var(--control);
+  font-size: 0.92em;
+}
+
+.part-layer .part-name {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.part-layer button {
+  border: 0;
+  background: none;
+  color: inherit;
+  opacity: 0.6;
+  padding: 0 3px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.part-layer button:hover {
+  opacity: 1;
+}
+
+/* The bottom layer of the stack: the dashed card adding a part,
+   carrying the column's rounded bottom corners. */
+#parts-add {
+  margin-top: -1px;
+  padding: 2px 8px;
+  border: 1px dashed var(--field-edge);
+  border-radius: 0 0 6px 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.92em;
+  text-align: left;
+  opacity: 0.7;
+}
+
+#parts-add:hover {
+  opacity: 1;
+}
+
+/* `display: flex` above would win over the attribute's own rule. */
+#themes-bar[hidden],
+#parts-stack[hidden] {
+  display: none;
+}
+
+#themes-bar .themes-spacer {
+  flex: 1 1 auto;
+}
+
+/* Borderless icon button: the glyph only, dimmed until hovered. */
+#themes-export {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  opacity: 0.6;
+}
+
+#themes-export:hover {
+  opacity: 1;
+  background: var(--control);
+}
+
+#themes-export:disabled {
+  opacity: 0.25;
+  background: none;
+}
+
+/* The picker / export menus, opened from the bar's buttons. Fixed
+   positioning, as the format bar's menus — the panel would clip them. */
+.themes-menu {
+  position: fixed;
+  z-index: 30;
+  min-width: 220px;
+  max-width: 340px;
+  max-height: 70vh;
+  overflow-y: auto;
+  padding: 4px;
+  border: 1px solid var(--field-edge);
+  border-radius: 8px;
+  background: var(--control);
+  box-shadow: 0 6px 24px rgb(0 0 0 / 0.25);
+}
+
+.themes-menu[hidden] {
+  display: none;
+}
+
+.themes-menu .tmenu-head {
+  padding: 4px 8px 2px;
+  font-size: 0.82em;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  opacity: 0.55;
+}
+
+.themes-menu button.tmenu-row {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 1px;
+  width: 100%;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.themes-menu button.tmenu-row:hover:not(:disabled) {
+  background: color-mix(in srgb, AccentColor 18%, var(--control));
+}
+
+.themes-menu button.tmenu-row:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.themes-menu .tmenu-desc {
+  font-size: 0.85em;
+  opacity: 0.6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.themes-menu .tmenu-note {
+  padding: 4px 8px;
+  font-size: 0.85em;
+  opacity: 0.55;
+}
+
+.themes-menu .tmenu-rule {
+  margin: 4px 6px;
+  border: 0;
+  border-top: 1px solid var(--field-edge);
+}
+
+#theme-tree {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  /* Rows wider than the panel scroll rather than forcing it wider; the
+     stable gutter keeps the scrollbar from re-laying the rows out. */
+  overflow-x: auto;
+  scrollbar-gutter: stable;
+  padding: 4px 0 12px;
+}
+
+/* The Labels tab: a hint, the formatting controls for the label the
+   in-render session is editing, and the list of every slot on canvas.
+   The labels themselves live on the canvas. */
+#labels-view {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+#labels-view[hidden] {
+  display: none;
+}
+
+#labels-hint {
+  margin: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+/* A tree node. Sections and element parents indent their children; the
+   disclosure triangle only renders where there is something to show. */
+.tnode {
+  --depth: 0;
+}
+
+/* Top-level sections are collapsible panels rather than tree rows: a title
+   bar with its chevron at the right edge — pointing right when collapsed,
+   down when open — instead of the tree's left disclosure triangle. */
+.tnode-top {
+  margin-top: 12px;
+}
+
+.tnode-top:first-child {
+  margin-top: 0;
+}
+
+/* The same title treatment at every depth: indentation alone carries the
+   hierarchy, so a group title is small-caps and dim however deep it sits. */
+.tnode-top > .tnode-head,
+.tnode-section > .tnode-head {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  padding-top: 4px;
+  padding-bottom: 4px;
+}
+
+.tnode-top > .tnode-head .tnode-twist,
+.tnode-section > .tnode-head .tnode-twist {
+  order: 3;
+  flex-basis: 10px;
+}
+
+/* The trailing chevron points down when the section is collapsed and up
+   when it is open — the expander convention; a trailing *right* chevron
+   reads as navigation, not expansion. Specificity must beat the tree's own
+   open/closed twist rules below, or the collapsed state's border-width
+   zeroes the chevron out. */
+.tnode.tnode-top > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-top[closed] > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section[closed] > .tnode-head .tnode-twist.expandable::before {
+  border: none;
+  width: 5px;
+  height: 5px;
+  border-right: 1.5px solid var(--ink-dim);
+  border-bottom: 1.5px solid var(--ink-dim);
+  transform: rotate(225deg);
+  transition: transform 120ms ease;
+}
+
+.tnode.tnode-top[closed] > .tnode-head .tnode-twist.expandable::before,
+.tnode.tnode-section[closed] > .tnode-head .tnode-twist.expandable::before {
+  transform: rotate(45deg);
+}
+
+.tnode-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px 2px calc(8px + var(--depth) * 14px);
+  cursor: default;
+  position: relative;
+}
+
+.tnode-head:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.tnode.lit > .tnode-head {
+  background: color-mix(in srgb, #0a64d2 14%, transparent);
+  background: color-mix(in srgb, AccentColor 14%, transparent);
+}
+
+/* The disclosure triangle is drawn in CSS rather than a text glyph, so its
+   size doesn't depend on the font's ▸/▾ design. Direction comes from the
+   node's `closed` attribute. */
+.tnode-twist {
+  flex: 0 0 16px;
+  height: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+}
+
+.tnode-twist.expandable::before {
+  content: '';
+  border-style: solid;
+  border-width: 6px 5px 0 5px;
+  border-color: var(--ink-dim) transparent transparent transparent;
+}
+
+.tnode[closed] > .tnode-head .tnode-twist.expandable::before {
+  border-width: 5px 0 5px 7px;
+  border-color: transparent transparent transparent var(--ink-dim);
+}
+
+.tnode-label {
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tnode-label mark {
+  background: color-mix(in srgb, #0a64d2 30%, transparent);
+  background: color-mix(in srgb, AccentColor 30%, transparent);
+  color: inherit;
+  border-radius: 2px;
+}
+
+.tnode-badge {
+  flex: 0 0 auto;
+  font-size: 10px;
+  color: var(--ink-dim);
+  border: 1px solid var(--field-edge);
+  border-radius: 4px;
+  padding: 0 4px;
+}
+
+.tnode-badge.set {
+  color: var(--ink);
+  border-color: var(--ink-dim);
+}
+
+/* The eye toggles the element's Blank state; Set versus Inherit is implicit
+   in the fields. Dimmed and crossed out when the slot is hidden. */
+.tnode-eye {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: none;
+  padding: 1px 2px;
+  border-radius: 3px;
+  color: var(--ink-dim);
+  cursor: pointer;
+}
+
+.tnode-eye:hover {
+  color: var(--ink);
+}
+
+.tnode-eye.off {
+  opacity: 0.5;
+}
+
+.tnode-body {
+  padding: 4px 8px 8px calc(8px + (var(--depth) + 1) * 14px);
+  display: grid;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.tnode[closed] > .tnode-body,
+.tnode[closed] > .tnode-kids {
+  display: none;
+}
+
+.tnode-inherits {
+  font-size: 11px;
+  color: var(--ink-dim);
+}
+
+/* One editor row: label, control, and the override toggle for fields that
+   can inherit. */
+.field {
+  display: grid;
+  grid-template-columns: 84px 1fr auto;
+  align-items: center;
+  gap: 6px;
+}
+
+.field > label {
+  color: var(--ink-dim);
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Layout and type size only — border, background or padding would flip
+   WebKit off the platform's control rendering into a generic box. */
+.field input[type='number'],
+.field input[type='text'],
+.field select {
+  width: 100%;
+  min-width: 0;
+  font-size: 12px;
+}
+
+/* The platform's color well: painting a swatch here (border, radius,
+   background) flipped WebKit to a generic box that read as off. Only keep
+   the combo from stretching it. */
+.field input[type='color'] {
+  flex: 0 0 auto;
+}
+
+/* Checkboxes carry no styling at all: any paint flips them off the
+   platform's rendering. */.field .combo {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.field .combo > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.field .combo > select.unit {
+  flex: 0 0 44px;
+}
+
+/* The rotation editor's mode select stays compact — content width and a
+   smaller face — so the dial's readout keeps its room. */
+.field .combo > select.rot {
+  flex: 0 0 auto;
+  width: auto;
+  font-size: 11px;
+}
+
+/* Slider + number combo: the slider takes the slack, the number stays
+   fixed-width for exact or out-of-range values. */
+.field .combo > input[type='number'] {
+  flex: 0 0 60px;
+}
+
+/* ─── Color chips and the picker ───────────────────────────────────────── */
+
+/* A color field's inline presence: swatch plus summary, opening the
+   picker. Quiet until hovered, like the inherited-value buttons. */
+/* Sized to its content, not the cell: a full-width chip's hover band would
+   run to the row's end and read as underlining the override toggle beside
+   it. Clicks still land on the whole chip, just not on empty row space. */
+.color-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 4px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.color-chip:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+/* Text-only chips (lengths, features, variations) carry no swatch, so no
+   left padding — their text shares the left edge of the inherited-value
+   rows beside them. An empty one reads exactly like those rows' "—". */
+.len-chip {
+  padding-left: 0;
+}
+
+.color-sum.empty {
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.color-sum {
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The color well: a checkerboard reads transparency through the fill. */
+.color-sw {
+  position: relative;
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  border: 1px solid var(--field-edge);
+  border-radius: 4px;
+  overflow: hidden;
+  background: conic-gradient(#0003 25%, #0000 0 50%, #0003 0 75%, #0000 0) 0 0 / 8px 8px;
+}
+
+.color-sw-fill {
+  position: absolute;
+  inset: 0;
+}
+
+/* "None" and "unresolvable" states of the well. */
+.color-sw.none .color-sw-fill {
+  background: linear-gradient(
+    to top right,
+    transparent 44%,
+    var(--ink-dim) 46%,
+    var(--ink-dim) 54%,
+    transparent 56%
+  );
+}
+
+.color-sw.unknown .color-sw-fill::after {
+  content: '?';
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: var(--ink-dim);
+  font-size: 10px;
+}
+
+/* The picker: one floating panel under the chip that opened it, outside
+   the tree so an edit's re-render never destroys it mid-gesture. */
+/* Capped so a long list (a font's full feature set) scrolls inside the
+   panel rather than running off the window. */
+.tpick {
+  position: absolute;
+  right: 8px;
+  z-index: 30;
+  width: 252px;
+  max-height: min(320px, calc(100% - 16px));
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  border: 1px solid var(--field-edge);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 0.25);
+}
+
+.tpick-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* The mode strip: Color / Blend / Contrast. Same language as the panel
+   tabs up top. */
+.tpick-tabs {
+  display: flex;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.tpick-tabs button {
+  flex: 1 1 auto;
+  padding: 2px 0;
+  border: 0;
+  background: var(--control);
+  color: var(--ink);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tpick-tabs button + button {
+  border-left: 1px solid var(--field-edge);
+}
+
+.tpick-tabs button[aria-selected='true'] {
+  background: color-mix(in srgb, #0a64d2 18%, var(--control));
+  background: color-mix(in srgb, AccentColor 18%, var(--control));
+}
+
+.tpick-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink-dim);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.tpick-back,
+.tpick-close {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.tpick-back:hover,
+.tpick-close:hover {
+  color: var(--ink);
+}
+
+/* The palette grid: anchors, then the named colors. */
+.tpick-swatches {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(22px, 1fr));
+  gap: 4px;
+}
+
+/* The label colour popover's CSS-keyword section: the theme tree's
+   tnode accordion (closed hides the body, the twist turns), then a
+   scrollable band of swatches. The head's rules mirror the format
+   bar's in-bar tweaks. */
+.tpick-css {
+  margin-top: 8px;
+}
+
+.tpick-css > .tnode-head {
+  cursor: pointer;
+  padding: 2px 8px 2px 0;
+}
+
+.tpick-css .tnode-twist {
+  min-width: 0;
+  /* A button padding would eat the twist's content box, shrinking the
+     chevron to 0 (the format bar's twist needed the same). */
+  padding: 0;
+}
+
+.tpick-css .tnode-twist:hover {
+  background: none;
+}
+
+.tpick-css-grid.tnode-body {
+  max-height: 7.5em;
+  overflow-y: auto;
+  padding: 4px 0 0;
+}
+
+.tpick-swatch {
+  display: grid;
+  place-items: stretch;
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+}
+
+.tpick-swatch .color-sw {
+  width: 100%;
+  height: 20px;
+}
+
+.tpick-swatch.chosen .color-sw {
+  outline: 2px solid color-mix(in srgb, #0a64d2 70%, transparent);
+  outline: 2px solid color-mix(in srgb, AccentColor 70%, transparent);
+  outline-offset: 1px;
+}
+
+.tpick-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* Fixed-width label column: stacked rows' controls share one left edge
+   regardless of how long each label is. */
+/* The label colour frame's name dropdown takes the row's width between
+   its label and the preview swatch. */
+.tpick-row select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tpick-row > label {
+  flex: 0 0 52px;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* Sliders take the whole row less their readout — the point of the
+   picker's width. */
+.tpick-slider input[type='range'] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tpick-value,
+.tpick-hex {
+  flex: 0 0 auto;
+  min-width: 34px;
+  text-align: right;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.tpick-note {
+  margin: 0;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* A StyleDelta field row in the rich-text picker: longer labels than the
+   color frames, the editor sharing the row with the set/unset toggle. */
+.tpick-field > label {
+  flex-basis: 84px;
+}
+
+.tpick-field .tpick-chip {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+
+.tpick-field > .inherited {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* The set/unset toggle pins to the row's end even when the field's editor
+   (a bare checkbox, say) doesn't grow to fill the space before it. */
+.tpick-field > input.override {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* Margin and padding edit as four sub-rows; give the grid the row's
+   remaining width. */
+.tpick-field > div {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* A drill-in row for a nested color: same anatomy as a tree chip, boxed. */
+.tpick-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  padding: 3px 4px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tpick-chip:hover {
+  background: color-mix(in srgb, var(--ink) 6%, transparent);
+}
+
+.tpick-chip > label {
+  flex: 0 0 auto;
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+.tpick-chip .color-sum {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.tpick-chevron {
+  flex: 0 0 auto;
+  color: var(--ink-dim);
+}
+
+.tpick-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.tpick-actions > button {
+  flex: 1 1 auto;
+}
+
+/* ─── Linetype chips and presets ───────────────────────────────────────── */
+
+/* The drawn dash sample, on a chip or in the picker's preset grid. */
+.dash-preview {
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  color: var(--ink);
+}
+
+/* Presets sit two to a row, boxed like drill-in chips. */
+.tpick-dashes {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.tpick-dashes .tpick-swatch {
+  padding: 5px 4px;
+  border: 1px solid var(--field-edge);
+  border-radius: 6px;
+}
+
+.tpick-dashes .tpick-swatch.chosen {
+  outline: 2px solid color-mix(in srgb, #0a64d2 70%, transparent);
+  outline: 2px solid color-mix(in srgb, AccentColor 70%, transparent);
+  outline-offset: 1px;
+}
+
+.tpick-dashes .dash-preview {
+  width: 100%;
+  justify-content: center;
+}
+
+/* A custom pattern's draw/gap unit: the kind select stays narrow and
+   the value fields — dash length, marker name or glyph, gap — share the
+   row's remaining width. */
+.tpick-row input[type='number'],
+.tpick-row input[type='text'] {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 12px;
+}
+
+.tpick-row select.unit {
+  flex: 0 0 auto;
+}
+
+/* A plain select in a row (an anchor, a blend space) fills like an input;
+   only the compact .unit selects in the linetype rows keep content width. */
+.tpick-row > select:not(.unit) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* Feature and variation-axis rows in the font pickers: checkbox, name,
+   then the control sharing the row's remaining width. */
+.tpick-feature,
+.tpick-axis {
+  gap: 8px;
+}
+
+.tpick-tag {
+  font-family: ui-monospace, monospace;
+  font-size: 11px;
+  flex: 0 0 auto;
+}
+
+.tpick-feature-name {
+  flex: 1 1 0;
+  min-width: 0;
+  font-size: 11px;
+  color: var(--ink-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpick-feature input[type='number'] {
+  flex: 0 0 52px;
+}
+
+.tpick-axis-name {
+  flex: 0 0 76px;
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tpick-axis input[type='range'] {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.tpick-axis input[type='number'] {
+  flex: 0 0 60px;
+}
+
+.field .inherited {
+  color: var(--ink-dim);
+  font-size: 11px;
+}
+
+/* The rotation editor's circular angle selector. */
+.angle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.angle-dial {
+  display: block;
+  cursor: pointer;
+  touch-action: none;
+  flex: 0 0 auto;
+}
+
+.angle-ring {
+  fill: none;
+  stroke: var(--ink-dim);
+  stroke-width: 1;
+  opacity: 0.6;
+}
+
+.angle-arm {
+  stroke: AccentColor;
+  stroke-width: 1.5;
+}
+
+.angle-handle {
+  fill: AccentColor;
+}
+
+/* Room for three digits and the degree sign without shifting the dial. */
+.angle-value {
+  font-size: 11px;
+  color: var(--ink-dim);
+  min-width: 30px;
+}
+
+/* The inherited value doubles as an override affordance (it's a <button>). */
+button.inherited {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+}
+
+button.inherited:hover {
+  color: var(--ink);
+  text-decoration: underline;
+}
+
+/* A field still inheriting shows no value control — but never hide the
+   override box, or the row becomes read-only. */
+.field.inheriting input:not(.override),
+.field.inheriting select {
+  display: none;
+}
+
+.tsel-remove {
+  flex: 0 0 auto;
+  font-size: 10px;
+  padding: 0 6px;
+}
+
+/* A sequence entry's index is a digit or two, not a field name — the
+   row's width belongs to the entry's editor. */
+.field.tseq {
+  grid-template-columns: 18px 1fr auto;
+}
+
+/* A named color's removal: a quiet ×, so the chip gets the row's width. */
+.tnamed-remove {
+  flex: 0 0 auto;
+  border: 0;
+  background: none;
+  color: var(--ink-dim);
+  font: inherit;
+  font-size: 13px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.tnamed-remove:hover {
+  color: var(--ink);
+}
+
+/* The add-selector row: a growing name input next to the button. */
+.tsel-add {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+
+/* Layout only, as on .field: paint would flip the input off the platform's
+   rendering. */
+.tsel-add input {
+  flex: 1 1 auto;
+  min-width: 0;
+  font: inherit;
+  font-size: 12px;
+}

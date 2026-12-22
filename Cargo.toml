@@ -1,11 +1,21 @@
-# Both wasm clients are deliberately their own workspaces rather than members
-# of this one. Cargo only honours `[profile]` at a workspace root, so a member
-# could not carry its own size-tuned release profile — the size settings a
-# wasm bundle wants (`opt-level = "z"`, `panic = "abort"`) would have to live
-# here and would then apply to this crate's native release builds, where
-# throughput is the whole point.
+# Every crate under `crates/` is deliberately its own workspace rather than a
+# member of this one. Cargo only honours `[profile]` at a workspace root, so a
+# member could not carry its own tuned release profile — and they want opposite
+# ones. The size settings a wasm bundle wants (`opt-level = "z"`, `panic =
+# "abort"`) would have to live here and would then apply to this crate's native
+# release builds, where throughput is the whole point; the viewer is an
+# application and wants that throughput profile plus a lock file of its own;
+# and the Quick Look extension must keep `panic = "unwind"`, because every one
+# of its FFI entry points catches.
 [workspace]
-exclude = ["crates/hephaestus-wasm", "crates/hephaestus-svg-wasm"]
+exclude = [
+    "crates/hephaestus-wasm",
+    "crates/hephaestus-svg-wasm",
+    "crates/hephaestus-viewer",
+    "crates/hephaestus-quicklook",
+    "crates/hephaestus-thumbnailer",
+    "crates/hephaestus-explorer",
+]
 
 [package]
 name = "hephaestus"
@@ -104,7 +114,13 @@ webp = ["dep:image-webp"]
 # CSS2 API, caches downloaded font files in the platform cache dir, and
 # registers them with the running font context. Synchronous network call
 # on cache miss; cache hits are offline.
-google-fonts = ["dep:ureq", "dep:directories"]
+google-fonts = ["dep:ureq", "dep:directories", "dep:wuff"]
+# JSON (and any other serde-based format) round-tripping for the plot
+# theme system. `peniko/serde` transitively enables `kurbo/serde` and
+# `color/serde`, which covers `Color` (= `peniko::Color`) and the
+# `Cap` / `Join` re-exports from `kurbo` in `src/stroke.rs` — no
+# derives needed for those.
+serde = ["dep:serde", "peniko/serde", "zygos/serde", "agalma/serde"]
 # Read images named by an `http(s)` URL rather than a filesystem path. The
 # fetch is synchronous on first use and memoized for the process, like the
 # `google-fonts` lookup it mirrors; unlike that one there is no on-disk cache,
@@ -193,11 +209,15 @@ thiserror = "2"
 # algorithms, and colorspace-aware interpolation. Re-exported as
 # `hephaestus::scales` and `hephaestus::color`; the `geom-*` and datetime
 # feature gates above forward to it.
-zygos = "0.5.1"
+zygos = "0.5.2"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2.1"
+agalma = "0.2.2"
+# Feature-gated JSON (de)serialization support for the plot theme
+# system. `rc` lets `Arc<T>` fields (e.g. `Theme::rich_text`,
+# `LineElement::linetype`) round-trip without a custom shim.
+serde = { version = "1", optional = true, features = ["derive", "rc"] }
 
 # vello + wgpu are pulled in with default-features disabled so each platform
 # only compiles the one GPU backend it actually uses. The shared baseline is
@@ -264,12 +284,16 @@ skrifa = { version = "0.44", optional = true, default-features = false, features
 ] }
 # Marquee-flavoured markdown for rich text: parse and style-cascade
 # (`text::rich::parser` / `text::rich::reduce` re-export it).
-graphe = "0.1.0"
+graphe = "0.3.0"
 clipper2-rust = "1.1"
 
 # Google Fonts auto-lookup — feature-gated; pulled in by `google-fonts`.
 ureq = { version = "2", optional = true, default-features = false, features = ["tls"] }
 directories = { version = "5", optional = true }
+# WOFF/WOFF2 → sfnt transcoding for web-font sources that don't serve
+# bare TTF (fonts.bunny.net always serves WOFF2). The same decoder the
+# wasm clients carry, on the same trimmed feature set.
+wuff = { version = "0.2", optional = true, default-features = false, features = ["brotli", "z"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 wgpu = { version = "29", optional = true, default-features = false, features = ["metal"] }
@@ -726,6 +750,9 @@ required-features = ["vello", "document-read", "png"]
 [[example]]
 name = "document_svg"
 required-features = ["document-read", "svg"]
+
+[dev-dependencies]
+serde_json = "1"
 
 [[test]]
 name = "smoke"

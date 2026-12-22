@@ -17,6 +17,8 @@ use hephaestus::plot::theme::Theme;
 use hephaestus::plot::{scale, LineGeom, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scales::value::Value;
+use hephaestus::text::rich::{rem, RichMargin, RichTextStyleSheet, StyleDelta};
+use hephaestus::ThemeColor;
 
 fn main() {
     let comp = || beside(Patch::new("scatter"), Patch::new("trend"));
@@ -77,8 +79,43 @@ fn main() {
     );
     trend.add_axis(Axis::rail("t", AxisPlacement::Cartesian(AxisSide::Bottom)).title("hours"));
 
+    // A few custom style-sheet classes alongside the defaults, so a
+    // consumer editing labels has both inline treatments and a block
+    // callout to apply: `shiny` and `intro` are glyph-level, `warning`
+    // is a padded, rounded chip.
+    let mut sheet = RichTextStyleSheet::new();
+    sheet
+        .set(
+            "shiny",
+            StyleDelta {
+                weight: Some(700),
+                color: Some(ThemeColor::Fixed(rgb8(180, 120, 20))),
+                ..StyleDelta::empty()
+            },
+        )
+        .set(
+            "intro",
+            StyleDelta {
+                italic: Some(true),
+                color: Some(ThemeColor::Fixed(rgb8(70, 90, 160))),
+                ..StyleDelta::empty()
+            },
+        )
+        .set(
+            "warning",
+            StyleDelta {
+                weight: Some(700),
+                background: Some(ThemeColor::Fixed(rgb8(250, 236, 210))),
+                padding: Some(RichMargin::all(rem(0.35))),
+                border_radius: Some(rem(0.15)),
+                ..StyleDelta::empty()
+            },
+        );
+    let mut theme = Theme::minimal();
+    theme.rich_text = std::sync::Arc::new(sheet);
+
     let view = PlotComposition::new(&comp())
-        .theme(Theme::minimal())
+        .theme(theme)
         .with_plot(scatter)
         .with_plot(trend)
         .add_scale("t", scale::continuous(0.0..=32.0))

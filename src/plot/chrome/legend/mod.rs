@@ -689,6 +689,55 @@ pub(super) fn paint_rect_frame(
     let frame = &frame.cascade(root);
     let defaults = rect_concrete_defaults();
     let path = path_for_rect_element(rect, frame, &defaults, dpi, anchors);
+    // A frame painted in one pass is one element: fill and border
+    // share a single filter layer rather than the fill carrying the
+    // effect alone. An inner glow stays on the fill's own path, where
+    // the silhouette is; a frame painted in two passes (fill beneath
+    // the content, border over it) cannot share a layer, so the fill
+    // carries the effect there.
+    let shared_fill = match (&frame.fill, &frame.filter) {
+        (Some(fill), Some(filter))
+            if paint_fill
+                && paint_stroke
+                && !matches!(
+                    filter,
+                    agalma::filter::Filter::Single(
+                        agalma::filter::FilterPrimitive::InnerGlow { .. }
+                    )
+                ) =>
+        {
+            Some(fill.clone())
+        }
+        _ => None,
+    };
+    if let Some(fill) = shared_fill {
+        let brush = Brush::Solid(fill.resolve(palette));
+        let max_w = crate::plot::chrome::panel::side_widths_px(frame, dpi, anchors)
+            .into_iter()
+            .fold(0.0_f64, f64::max);
+        crate::plot::chrome::with_element_filter(
+            scene,
+            frame.filter.as_ref(),
+            rect.inflate(max_w / 2.0, max_w / 2.0),
+            palette,
+            anchors,
+            dpi,
+            |scene| {
+                scene.fill(
+                    crate::path::FillRule::NonZero,
+                    Affine::IDENTITY,
+                    &brush,
+                    None,
+                    &path,
+                    PickId::Skip,
+                );
+                crate::plot::chrome::panel::stroke_rect_element_sides(
+                    scene, frame, root, palette, rect, dpi, anchors,
+                );
+            },
+        );
+        return;
+    }
     if paint_fill {
         if let Some(fill) = frame.fill.clone() {
             let brush = Brush::Solid(fill.resolve(palette));

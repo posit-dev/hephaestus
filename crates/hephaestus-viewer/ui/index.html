@@ -1,0 +1,407 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>HEP Editor</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <!--
+      One window, one document. There is no tab strip here on purpose: on
+      macOS every window carries the same tabbing identifier, so AppKit draws
+      a real tab bar above this and the window title is the tab's label. There
+      is no toolbar either — every action lives in the native menu, because a
+      row of HTML buttons is the loudest tell that the window is a browser.
+    -->
+    <main id="stage">
+      <!-- Label-editing chrome: the hidden input that captures keystrokes
+           and IME for the in-render editor. The text, caret and selection
+           the user sees are painted by Rust into the frame itself; the
+           formatting controls live in the sidebar's Labels tab. -->
+      <canvas id="plot" title="Alt+drag to drag the plot out as a file (Shift for PNG)"></canvas>
+      <div id="label-layer" hidden></div>
+      <!-- Focusable-but-invisible: it exists so keystrokes, dead keys,
+           IME composition, and paste have somewhere to go. Positioned on
+           the caret so the IME candidate window lands correctly. -->
+      <textarea id="label-input" tabindex="-1" autocapitalize="off" autocomplete="off"
+        autocorrect="off" spellcheck="false" aria-label="Label text"></textarea>
+      <!-- Frames the patch the theme sidebar is scoped to. Positioned from
+           Rust's layout answer; hidden whenever the document scope is up. -->
+      <div id="scope-highlight" hidden>
+        <div class="dim top"></div>
+        <div class="dim bottom"></div>
+        <div class="dim left"></div>
+        <div class="dim right"></div>
+      </div>
+
+      <div id="empty">
+        <p class="headline">No document open</p>
+        <p>Drop a <code>.hep</code> file here, or open one.</p>
+        <button id="open-empty" type="button">Open…</button>
+      </div>
+
+      <div id="banner" role="status" hidden>
+        <span id="banner-text"></span>
+        <button id="banner-close" type="button" aria-label="Dismiss">×</button>
+      </div>
+
+      <div id="drop" hidden><span>Drop to open</span></div>
+    </main>
+
+    <!-- The editing sidebar. Lives beside the stage rather than over it, so
+         the canvas's ResizeObserver drives the shrink and the plot simply
+         re-renders narrower. Two editors share the one panel, switched by
+         the tabs up top: the theme tree, and label editing — the labels
+         themselves are edited in place on the canvas; the tab carries the
+         formatting controls for the label being edited. -->
+    <aside id="theme-panel" hidden>
+      <div id="theme-head">
+        <div id="panel-tabs" role="tablist">
+          <button id="tab-theme" type="button" role="tab" aria-selected="true">Styling</button>
+          <button id="tab-labels" type="button" role="tab" aria-selected="false">Labels</button>
+        </div>
+        <!-- Which layer the tree edits: the document theme, or one patch's
+             override. Hidden for single-patch documents. -->
+        <select id="theme-scope" hidden title="Editing scope"></select>
+      </div>
+      <!-- The theme pane's own top section: the theme registry. A base
+           picked from the complete themes — the built-ins and the
+           theme-kind registry entries — plus file import / YAML export
+           (the borderless icon at the right). The applied theme parts
+           extend straight down from the base button as a connected
+           stack, one layer per part in application order, each
+           removable; the dashed bottom layer adds another. Only the
+           Styling tab shows it; the Labels tab hides it. -->
+      <h2 id="theme-heading" class="pane-heading">Theme</h2>
+      <div id="themes-bar">
+        <div id="theme-stack">
+          <button id="themes-picker" type="button" title="Choose a theme">
+            <span id="themes-base">Document theme</span>
+          </button>
+          <div id="parts-stack">
+            <button id="parts-add" type="button" title="Layer a theme part over the base">Add part…</button>
+          </div>
+        </div>
+        <span class="themes-spacer"></span>
+        <button id="themes-export" type="button" title="Export the theme as YAML"
+                aria-label="Export the theme as YAML">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor"
+               stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M8 1.5v8.5" />
+            <path d="M4.75 4.5 8 1.5l3.25 3" />
+            <path d="M2.5 9.5v3.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1V9.5" />
+          </svg>
+        </button>
+      </div>
+      <!-- Below the registry section, with the tree it filters; the
+           divider marks where manual editing begins. The Labels tab
+           hides the strip. -->
+      <div id="filter-strip">
+        <div id="adjustments-head">
+          <h2 id="adjustments-heading" class="pane-heading">Adjustments</h2>
+          <button id="yaml-toggle" type="button" aria-pressed="false"
+                  title="Edit the adjustments as a theme-part YAML document">YAML</button>
+        </div>
+        <input id="theme-filter" type="search" placeholder="Filter elements" />
+      </div>
+      <div id="theme-tree" role="tree"></div>
+      <!-- The adjustments layer as a theme-part YAML document, edited
+           directly. The tree and this view never hold state at once:
+           entering re-derives the document from the theme, leaving
+           reloads the tree from what was applied. -->
+      <div id="yaml-view" hidden>
+        <div id="yaml-editor"></div>
+        <!-- Below the editor, so the banner appearing and disappearing
+             never shifts the text under the cursor. -->
+        <p id="yaml-error" role="alert" hidden></p>
+      </div>
+      <div id="labels-view" hidden>
+        <p id="labels-hint">
+          Click a label below or on the canvas to edit it in place. Empty
+          slots appear in the list only.
+        </p>
+        <p id="labels-editing">No label selected.</p>
+        <div id="format-bar" role="toolbar" aria-label="Label formatting">
+          <section class="bar-section">
+            <div class="bar-row">
+              <!-- A Word-style combo: a point size typed free or picked
+                   from the standard list, "auto" clearing back to the
+                   inherited size. A text field, not type=number — the
+                   stepper steals focus without becoming the active
+                   element, and a picked size applies on commit. -->
+              <!-- The "pt" is a static suffix inside a field-shaped
+                   wrapper, not part of the value — the box holds the
+                   bare number. -->
+              <span class="size-field">
+                <input type="text" id="size-input" data-style="size" list="size-options" placeholder="auto" autocomplete="off" title="Font size" />
+                <span class="bar-value" aria-hidden="true">pt</span>
+              </span>
+              <datalist id="size-options">
+                <option value="—"></option>
+                <option value="6"></option>
+                <option value="8"></option>
+                <option value="9"></option>
+                <option value="10"></option>
+                <option value="11"></option>
+                <option value="12"></option>
+                <option value="14"></option>
+                <option value="16"></option>
+                <option value="18"></option>
+                <option value="20"></option>
+                <option value="24"></option>
+                <option value="28"></option>
+                <option value="36"></option>
+                <option value="48"></option>
+                <option value="72"></option>
+              </datalist>
+              <div class="btn-group" role="group" aria-label="Emphasis">
+                <button type="button" data-format="bold" title="Bold (⌘B)" aria-pressed="false"><b>B</b></button>
+                <button type="button" data-format="italic" title="Italic (⌘I)" aria-pressed="false"><i>I</i></button>
+                <button type="button" data-format="underline" title="Underline (⌘U)" aria-pressed="false"><u>U</u></button>
+                <button type="button" data-format="strikethrough" title="Strikethrough (⌘⇧X)" aria-pressed="false"><s>S</s></button>
+              </div>
+              <div class="btn-group" role="group" aria-label="Script and code">
+                <button type="button" data-format="subscript" title="Subscript" aria-pressed="false">x<sub>2</sub></button>
+                <button type="button" data-format="superscript" title="Superscript" aria-pressed="false">x<sup>2</sup></button>
+                <button type="button" data-format="code" title="Code" aria-pressed="false"><code>&lt;/&gt;</code></button>
+                <!-- Text colour: the A wears the current colour (the UI
+                     accent for "auto"). Pressing it opens a colour
+                     popover when no colour is set — WKWebView summons
+                     no native picker for input[type=color] — and clears
+                     the colour when one is. -->
+                <button type="button" id="color-toggle" title="Text colour" aria-pressed="false"><b>A</b></button>
+              </div>
+            </div>
+          </section>
+          <section class="bar-section">
+            <div class="bar-row">
+              <div class="btn-group" role="group" aria-label="Lists and other blocks">
+                <!-- Heading as a dropdown button: it wears the caret's
+                     level, and picking the worn level toggles it off —
+                     the colour A's pattern. The menu is fixed-position
+                     (the group's overflow would clip it). -->
+                <button type="button" id="block-heading-btn" title="Heading" aria-pressed="false"><b>H</b></button>
+                <button type="button" data-block='"bullet_list"' title="Bullet list" aria-pressed="false">•&hairsp;—</button>
+                <button type="button" data-block='"ordered_list"' title="Numbered list" aria-pressed="false">1.</button>
+                <button type="button" data-block='"quote"' title="Block quote" aria-pressed="false">&gt;</button>
+                <button type="button" data-block='"code_block"' title="Code block" aria-pressed="false">```</button>
+                <button type="button" data-block='"horizontal_rule"' title="Horizontal rule">―</button>
+              </div>
+              <div class="btn-group" role="group" aria-label="Insert">
+                <!-- The link button opens a menu asking for the URL —
+                     the one bar control that takes real focus, safe
+                     because the session's blur handler spares focus
+                     landing inside the bar. -->
+                <button type="button" id="insert-link-btn" title="Insert link"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M6.5 9.5a3 3 0 0 0 4.2.3l2-2a3 3 0 1 0-4.2-4.3L7.4 4.6"/><path d="M9.5 6.5a3 3 0 0 0-4.2-.3l-2 2a3 3 0 1 0 4.2 4.3l1.1-1.1"/></svg></button>
+                <button type="button" id="insert-image-btn" title="Insert image"><svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="11" rx="1.5"/><circle cx="5.5" cy="6.5" r="1.4"/><path d="M2 12l3.5-3.5 2.5 2.5 3-3L14.5 12" stroke-linejoin="round"/></svg></button>
+              </div>
+              <div id="heading-menu" class="bar-menu" hidden>
+                <button type="button" data-level="1">Heading 1</button>
+                <button type="button" data-level="2">Heading 2</button>
+                <button type="button" data-level="3">Heading 3</button>
+                <button type="button" data-level="4">Heading 4</button>
+                <button type="button" data-level="5">Heading 5</button>
+                <button type="button" data-level="6">Heading 6</button>
+              </div>
+              <div id="link-menu" class="bar-menu" hidden>
+                <input type="text" id="link-url" placeholder="https://…" autocomplete="off" aria-label="Link URL" />
+                <button type="button" id="link-insert">Insert link</button>
+              </div>
+            </div>
+          </section>
+          <!-- Every custom class the style sheet defines, with an
+               independent span and block toggle — the sheet records
+               no scope, and a caret can wear a class both ways at
+               once. Hidden when the sheet has no custom classes;
+               expands itself when the caret wears one. The header is
+               the theme tree's own section header, classes and all. -->
+          <section class="bar-section tnode tnode-section" id="class-section" style="--depth: 0" closed hidden>
+            <div class="tnode-head" id="class-section-toggle">
+              <button type="button" class="tnode-twist expandable" tabindex="-1" aria-label="Toggle custom styles"></button>
+              <span class="tnode-label">Custom styles</span>
+            </div>
+            <div id="class-list" hidden></div>
+          </section>
+        </div>
+        <div id="labels-list" role="list" aria-label="Labels"></div>
+      </div>
+    </aside>
+
+    <dialog id="export-dialog">
+      <form id="export-form" method="dialog">
+        <h2>Export</h2>
+
+        <label>
+          Format
+          <select id="format">
+            <option value="png">PNG image</option>
+            <option value="jpeg">JPEG image</option>
+            <option value="tiff">TIFF image</option>
+            <option value="webp">WebP image</option>
+            <option value="svg">SVG drawing</option>
+            <option value="pdf">PDF document</option>
+          </select>
+        </label>
+
+        <!-- Size and resolution together: for a raster, pixels =
+             size × dpi; for px units the dpi *sets* the size. -->
+        <div class="row">
+          <label>
+            Width
+            <input id="width" type="number" min="0.01" step="0.01" value="7" />
+          </label>
+          <label>
+            Height
+            <input id="height" type="number" min="0.01" step="0.01" value="5" />
+          </label>
+          <label>
+            Unit
+            <select id="unit">
+              <option value="in">inches</option>
+              <option value="mm">mm</option>
+              <option value="pt">points</option>
+              <option value="px">pixels</option>
+            </select>
+          </label>
+          <label id="dpi-field">
+            Resolution (dpi)
+            <input id="dpi" type="number" min="1" max="2400" step="1" value="300" />
+          </label>
+        </div>
+
+        <!-- Per-format codec settings: at most one of these shows, and
+             which one follows the format. -->
+        <div class="row">
+          <label id="compression-field" hidden>
+            Compression
+            <select id="compression"></select>
+          </label>
+          <label id="quality-field" hidden>
+            JPEG quality
+            <input id="quality" type="number" min="1" max="100" step="1" value="90" />
+          </label>
+        </div>
+
+        <fieldset id="svg-fields" hidden>
+          <legend>SVG text</legend>
+          <label class="check">
+            <input id="outline-text" type="checkbox" />
+            Convert text to outlines
+          </label>
+          <label class="check">
+            <input id="embed-fonts" type="checkbox" />
+            Embed fonts
+          </label>
+        </fieldset>
+
+        <label class="check">
+          <input id="export-all" type="checkbox" />
+          Every open document
+        </label>
+
+        <p id="export-note"></p>
+
+        <menu>
+          <button id="export-cancel" type="button">Cancel</button>
+          <button id="export-go" type="submit" value="export">Export…</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- Set the canvas to an exact size by resizing the window around it.
+         The unit is physical — there is no px here on purpose: a CSS pixel
+         is the canvas's own unit, and a device pixel depends on the
+         monitor. Copy and drag render at the view's size, so this is what
+         makes them deterministic. -->
+    <dialog id="resize-dialog">
+      <form id="resize-form" method="dialog">
+        <h2>Set Window Size</h2>
+
+        <div class="row">
+          <label>
+            Width
+            <input id="resize-width" type="number" min="0.01" step="0.01" value="7" />
+          </label>
+          <label>
+            Height
+            <input id="resize-height" type="number" min="0.01" step="0.01" value="5" />
+          </label>
+          <label>
+            Unit
+            <select id="resize-unit">
+              <option value="in">inches</option>
+              <option value="mm">mm</option>
+              <option value="pt">points</option>
+            </select>
+          </label>
+        </div>
+
+        <p id="resize-note"></p>
+
+        <menu>
+          <button id="resize-cancel" type="button">Cancel</button>
+          <button id="resize-go" type="submit" value="resize">Resize</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- The theme export's metadata: optional, written into the YAML as
+         the inert name / description / version keys. A registry indexes
+         a theme by its name, which is the one field that matters there. -->
+    <dialog id="theme-meta-dialog">
+      <form id="theme-meta-form" method="dialog">
+        <h2>Export theme</h2>
+
+        <label>
+          Name
+          <input id="theme-meta-name" type="text" placeholder="my-theme" />
+        </label>
+        <label>
+          Description
+          <input id="theme-meta-desc" type="text" />
+        </label>
+        <label>
+          Version
+          <input id="theme-meta-version" type="text" placeholder="1.0" />
+        </label>
+
+        <p id="theme-meta-note">
+          Optional — recorded in the file as metadata. A theme registry
+          indexes a theme by its name.
+        </p>
+
+        <menu>
+          <button id="theme-meta-cancel" type="button">Cancel</button>
+          <button id="theme-meta-go" type="submit" value="export">Export…</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <!-- Shown when a close lands on a dirty document: Save keeps the edits
+         and closes, Don't Save closes without them, Cancel keeps the window.
+         The platform's keys hold — Return saves, Escape or ⌘. cancels, ⌘D
+         discards. -->
+    <dialog id="close-dialog">
+      <form id="close-form" method="dialog">
+        <h2 id="close-heading">Do you want to save the changes to this document?</h2>
+        <p id="close-message">Your changes will be lost if you don't save them.</p>
+        <menu>
+          <button id="close-discard" type="button">Don't Save</button>
+          <button id="close-cancel" type="button">Cancel</button>
+          <!-- autofocus, not a script focus(): a programmatically focused
+               button never matches :focus-visible again (WebKit bug 236782),
+               which is what left Don't Save ringless when the dialog's
+               focusing steps picked it as the first focusable element. The
+               declarative attribute keeps the default action holding the
+               ring, as the platform's sheet does. -->
+          <button id="close-save" type="submit" value="save" autofocus>Save</button>
+        </menu>
+      </form>
+    </dialog>
+
+    <div id="toast" role="status" hidden></div>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

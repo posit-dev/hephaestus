@@ -46,6 +46,10 @@ pub struct BlockPaint {
     /// box covers: one for a leaf's own paint, the contained run of
     /// leaves for a container's.
     pub leaf_range: (usize, usize),
+    /// True for a leaf block's own box, false for a container's. A
+    /// container wrapping a single leaf shares that leaf's
+    /// `leaf_range`, so the range alone cannot tell the two apart.
+    pub is_leaf: bool,
 }
 
 /// Border descriptor on a [`BlockPaint`]. Per-side widths let a
@@ -164,6 +168,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             corner_radius,
             filter: container.style.filter.clone(),
             leaf_range,
+            is_leaf: false,
         });
     }
 
@@ -197,6 +202,7 @@ pub(crate) fn compute_block_paints(run: &RichTextRun) -> Vec<BlockPaint> {
             corner_radius,
             filter: d.filter.clone(),
             leaf_range: (leaf_index, leaf_index),
+            is_leaf: true,
         });
     }
 

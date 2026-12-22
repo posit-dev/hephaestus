@@ -14,8 +14,8 @@ use crate::geometry::{Affine, Point, Rect, Vec2};
 use crate::layout::{Measure, WidthHint};
 use crate::pick::PickId;
 use crate::plot::chrome::linear_axis::{
-    axis_minor_ticks, axis_ticks, draw_axis_label, draw_linear_axis_at, AxisChromeStyle,
-    AxisLabelAt,
+    axis_minor_ticks, axis_ticks, draw_linear_axis_at, draw_placed_labels, place_axis_label,
+    AxisChromeStyle, AxisLabelAt,
 };
 use crate::plot::chrome::text::ChromeRun;
 use crate::plot::pick::{item_scope, part_scope, PlotPart};
@@ -185,136 +185,137 @@ pub fn draw_angular_axis(
     let label_gap_px = chrome_style.gap_px;
     let style = chrome_style.text_style.clone();
 
-    // Minor ticks first so majors paint on top if they coincide.
-    // `enumerate` before the guards, so the ordinal addresses the scale's own
-    // break list — see the note in `chrome::axis::draw`.
-    for (break_index, v) in scale
-        .minor_breaks_for_extent(axis_len_pt)
-        .into_iter()
-        .enumerate()
-    {
-        if matches!(v, Value::Null) {
-            continue;
-        }
-        let theta_frac = match scale.map_break(&v).as_number() {
-            Some(f) if f.is_finite() => f,
-            _ => continue,
+    // Where each break meets the ring, as (break index, ring point,
+    // outward unit vector). `enumerate` before the guards, so the
+    // ordinal addresses the scale's own break list — see the note in
+    // `chrome::axis::draw`.
+    let ring_points = |breaks: &[Value]| -> Vec<(usize, Point, (f64, f64))> {
+        breaks
+            .iter()
+            .enumerate()
+            .filter_map(|(break_index, v)| {
+                if matches!(v, Value::Null) {
+                    return None;
+                }
+                let theta_frac = scale.map_break(v).as_number().filter(|f| f.is_finite())?;
+                if !(0.0..=1.0).contains(&theta_frac)
+                    || (is_full_circle && theta_frac >= 1.0 - 1e-9)
+                {
+                    return None;
+                }
+                let theta = polar.theta_for_frac(theta_frac);
+                let on_ring = PolarProjection::polar_point(Point::new(g.cx, g.cy), ring_r, theta);
+                Some((
+                    break_index,
+                    on_ring,
+                    (tick_sign * theta.cos(), -tick_sign * theta.sin()),
+                ))
+            })
+            .collect()
+    };
+    let tick_end = |on_ring: Point, (rx, ry): (f64, f64), len: f64| {
+        Point::new(on_ring.x + len * rx, on_ring.y + len * ry)
+    };
+    // One group of ticks under one part frame, each tick in its break's
+    // item frame; a filter wraps the group as one layer clipped to the
+    // union of the ticks' bounds, the way the linear rail draws them.
+    let draw_ticks = |scene: &mut dyn SceneBuilder,
+                      part: PlotPart,
+                      points: &[(usize, Point, (f64, f64))],
+                      len: f64,
+                      stroke: &crate::stroke::Stroke,
+                      line_style: crate::plot::theme::LineStyle,
+                      brush: &crate::brush::Brush,
+                      filter: Option<&crate::plot::chrome::ElementFilterCtx>| {
+        let Some(bounds) = points
+            .iter()
+            .map(|&(_, on_ring, dir)| Rect::from_points(on_ring, tick_end(on_ring, dir, len)))
+            .reduce(|a, b| a.union(b))
+        else {
+            return;
         };
-        if !(0.0..=1.0).contains(&theta_frac) {
-            continue;
-        }
-        if is_full_circle && theta_frac >= 1.0 - 1e-9 {
-            continue;
-        }
-        let theta = polar.theta_for_frac(theta_frac);
-        let on_ring = PolarProjection::polar_point(Point::new(g.cx, g.cy), ring_r, theta);
-        let (rx, ry) = (tick_sign * theta.cos(), -tick_sign * theta.sin());
-        let tick_end = Point::new(
-            on_ring.x + minor_tick_px * rx,
-            on_ring.y + minor_tick_px * ry,
-        );
-        if let Some(minor_brush) = chrome_style.minor_brush.as_ref() {
-            scene.push_pick_scope(&part_scope(PlotPart::AxisMinorTick));
-            scene.push_pick_scope(&item_scope(break_index as u32));
-            let draw = |scene: &mut dyn SceneBuilder| {
+        scene.push_pick_scope(&part_scope(part));
+        let draw = |scene: &mut dyn SceneBuilder| {
+            for &(break_index, on_ring, dir) in points {
+                scene.push_pick_scope(&item_scope(break_index as u32));
                 crate::plot::chrome::panel::stroke_segment_styled(
                     scene,
-                    &chrome_style.minor_stroke,
-                    chrome_style.minor_style,
-                    minor_brush,
+                    stroke,
+                    line_style,
+                    brush,
                     on_ring,
-                    tick_end,
+                    tick_end(on_ring, dir, len),
                 );
-            };
-            match &chrome_style.minor_tick_filter {
-                Some(filter) => filter.wrap(
-                    scene,
-                    Rect::from_points(on_ring, tick_end).inflate(
-                        chrome_style.minor_stroke.width / 2.0,
-                        chrome_style.minor_stroke.width / 2.0,
-                    ),
-                    draw,
-                ),
-                None => draw(scene),
+                scene.pop_pick_scope();
             }
-            scene.pop_pick_scope();
-            scene.pop_pick_scope();
+        };
+        match filter {
+            Some(filter) => filter.wrap(
+                scene,
+                bounds.inflate(stroke.width / 2.0, stroke.width / 2.0),
+                draw,
+            ),
+            None => draw(scene),
         }
+        scene.pop_pick_scope();
+    };
+
+    // Minor ticks first so majors paint on top if they coincide.
+    if let Some(minor_brush) = chrome_style.minor_brush.as_ref() {
+        draw_ticks(
+            scene,
+            PlotPart::AxisMinorTick,
+            &ring_points(&scale.minor_breaks_for_extent(axis_len_pt)),
+            minor_tick_px,
+            &chrome_style.minor_stroke,
+            chrome_style.minor_style,
+            minor_brush,
+            chrome_style.minor_tick_filter.as_ref(),
+        );
     }
 
-    for (break_index, v) in scale.breaks_for_extent(axis_len_pt).iter().enumerate() {
-        if matches!(v, Value::Null) {
-            continue;
-        }
-        let theta_frac = match scale.map_break(v).as_number() {
-            Some(f) if f.is_finite() => f,
-            _ => continue,
-        };
-        if !(0.0..=1.0).contains(&theta_frac) {
-            continue;
-        }
-        if is_full_circle && theta_frac >= 1.0 - 1e-9 {
-            continue;
-        }
-        let theta = polar.theta_for_frac(theta_frac);
-        let on_ring = PolarProjection::polar_point(Point::new(g.cx, g.cy), ring_r, theta);
-        let (rx, ry) = (tick_sign * theta.cos(), -tick_sign * theta.sin());
-        let tick_end = Point::new(on_ring.x + tick_px * rx, on_ring.y + tick_px * ry);
-        let item = item_scope(break_index as u32);
-        if let (Some(tick_brush), tick_stroke) =
-            (chrome_style.tick_brush.as_ref(), &chrome_style.tick_stroke)
-        {
-            scene.push_pick_scope(&part_scope(PlotPart::AxisTick));
-            scene.push_pick_scope(&item);
-            let draw = |scene: &mut dyn SceneBuilder| {
-                crate::plot::chrome::panel::stroke_segment_styled(
-                    scene,
-                    tick_stroke,
-                    chrome_style.tick_style,
-                    tick_brush,
-                    on_ring,
-                    tick_end,
+    let major_breaks = scale.breaks_for_extent(axis_len_pt);
+    let majors = ring_points(&major_breaks);
+    if let Some(tick_brush) = chrome_style.tick_brush.as_ref() {
+        draw_ticks(
+            scene,
+            PlotPart::AxisTick,
+            &majors,
+            tick_px,
+            &chrome_style.tick_stroke,
+            chrome_style.tick_style,
+            tick_brush,
+            chrome_style.tick_filter.as_ref(),
+        );
+    }
+    // Blank tick text draws no labels — and the fallback ink the
+    // style carries for that case must never reach the scene.
+    if chrome_style.draw_labels {
+        let placed: Vec<_> = majors
+            .iter()
+            .map(|&(break_index, on_ring, (rx, ry))| {
+                let end = tick_end(on_ring, (rx, ry), tick_px);
+                let anchor = Point::new(end.x + label_gap_px * rx, end.y + label_gap_px * ry);
+                let label = place_axis_label(
+                    &scale.format(&major_breaks[break_index]),
+                    &style,
+                    chrome_style.rich.as_ref(),
+                    AxisLabelAt {
+                        anchor,
+                        direction: (rx, ry),
+                    },
+                    dpi,
                 );
-            };
-            match &chrome_style.tick_filter {
-                Some(filter) => filter.wrap(
-                    scene,
-                    Rect::from_points(on_ring, tick_end)
-                        .inflate(tick_stroke.width / 2.0, tick_stroke.width / 2.0),
-                    draw,
-                ),
-                None => draw(scene),
-            }
-            scene.pop_pick_scope();
-            scene.pop_pick_scope();
-        }
-        // Blank tick text draws no labels — and the fallback ink the
-        // style carries for that case must never reach the scene.
-        if chrome_style.draw_labels {
-            let anchor = Point::new(
-                tick_end.x + label_gap_px * rx,
-                tick_end.y + label_gap_px * ry,
-            );
-            let text = scale.format(v);
-            scene.push_pick_scope(&part_scope(PlotPart::AxisTickLabel));
-            scene.push_pick_scope(&item);
-            draw_axis_label(
-                scene,
-                &text,
-                &style,
-                &chrome_style.text_brush,
-                chrome_style.text_outline.as_ref(),
-                chrome_style.rich.as_ref(),
-                AxisLabelAt {
-                    anchor,
-                    direction: (rx, ry),
-                },
-                dpi,
-                chrome_style.text_filter.as_ref(),
-            );
-            scene.pop_pick_scope();
-            scene.pop_pick_scope();
-        }
+                (break_index, label)
+            })
+            .collect();
+        draw_placed_labels(
+            scene,
+            &placed,
+            &chrome_style.text_brush,
+            chrome_style.text_outline.as_ref(),
+            chrome_style.text_filter.as_ref(),
+        );
     }
 
     if let Some(title_text) = title {

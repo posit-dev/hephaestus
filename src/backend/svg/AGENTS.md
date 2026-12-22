@@ -92,7 +92,7 @@ The `@import` URL names `wdth` alongside `ital` and `wght`, so a condensed cut o
 
 **Embedding declares the *resolved* family, not the requested one**, read back off the face's own `name` table with skrifa — a chain ending in a generic named nothing, and a named family that was missing resolved to something else. That name is also prepended to the element's chain, because an `@font-face` nothing references does nothing at all.
 
-There is no WOFF2 anywhere in the pipeline: `google_fonts.rs` deliberately sends no User-Agent so Google serves TTF, and adding a compressor is out of scope. `sfnt_format` sniffs the four-byte version tag to pick between `truetype` and `opentype`.
+There is no WOFF2 anywhere in the *embedding* pipeline: `google_fonts.rs` deliberately sends no User-Agent so Google serves TTF, a source that serves WOFF2 anyway (fonts.bunny.net) is transcoded to sfnt at download via `wuff`, and adding a compressor is out of scope. `sfnt_format` sniffs the four-byte version tag to pick between `truetype` and `opentype`.
 
 ## The `png` coupling
 

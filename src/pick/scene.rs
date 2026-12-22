@@ -7,6 +7,11 @@
 //! backend, or a build with no renderer at all, hit-test the same way a GPU
 //! one does.
 
+use std::cell::Cell;
+use std::marker::PhantomData;
+use std::mem::ManuallyDrop;
+use std::rc::Rc;
+
 use crate::geometry::Affine;
 
 use crate::blend::BlendMode;
@@ -17,6 +22,7 @@ use crate::path::{FillRule, Path};
 use crate::pick::{Hit, PickId, PickIndex, PickScope};
 use crate::scene::{GlyphRun, SceneBuilder};
 use crate::stroke::Stroke;
+use crate::text::rich::RichTextRun;
 
 /// A scene that records a hit index alongside whatever it draws.
 ///
@@ -28,6 +34,110 @@ pub struct PickIndexScene<S> {
     inner: S,
     index: PickIndex,
     enabled: bool,
+    /// Rich-text labels drawn this frame, retained for in-place
+    /// editing. A run is shared behind an `Rc` with the cache that
+    /// shaped it, so the list is pinned to the thread that recorded it
+    /// and the scene stays `Send`.
+    rich_labels: ThreadBound<Vec<RichLabel>>,
+}
+
+/// A drawn rich-text label whose layout is retained for in-place
+/// editing.
+struct RichLabel {
+    /// Scope node the label was drawn inside — the same identity a
+    /// [`Hit`](crate::pick::Hit) carries.
+    scope: crate::pick::scope::ScopeNode,
+    /// The shaped run, retained.
+    run: Rc<RichTextRun>,
+    /// Run-local → device-px transform (anchor and caller transform
+    /// folded in).
+    to_device: Affine,
+}
+
+// `Debug` by hand: `RichTextRun` has none.
+impl std::fmt::Debug for RichLabel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RichLabel")
+            .field("scope", &self.scope)
+            .field("to_device", &self.to_device)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A value only ever touched on the thread that created it, so the
+/// value may hold thread-confined handles (`Rc`, `RefCell`) without
+/// making its owner `!Send`.
+///
+/// Moving it to another thread is allowed; using it there is not. Off
+/// the owning thread it reads as absent, the first mutable access
+/// abandons the stale value and starts a fresh one bound to the new
+/// thread, and dropping it leaks rather than drops. The stale value is
+/// therefore never cloned, dereferenced or dropped anywhere but its own
+/// thread. It is never `Sync`, so a shared borrow cannot cross threads
+/// either.
+struct ThreadBound<T> {
+    owner: std::thread::ThreadId,
+    value: ManuallyDrop<T>,
+    _not_sync: PhantomData<Cell<()>>,
+}
+
+// SAFETY: every access to `value` — read, write or drop — first checks
+// that the current thread is `owner`, and a value found on any other
+// thread is leaked, never touched. `ThreadId`s are never reused, so a
+// match means the value is on the thread that created it. The type is
+// `!Sync`, so no `&ThreadBound` exists on a thread it was not moved to.
+unsafe impl<T> Send for ThreadBound<T> {}
+
+impl<T: Default> ThreadBound<T> {
+    /// A default value bound to the current thread.
+    fn new() -> Self {
+        Self {
+            owner: std::thread::current().id(),
+            value: ManuallyDrop::new(T::default()),
+            _not_sync: PhantomData,
+        }
+    }
+
+    /// True when the current thread owns the value.
+    fn on_owner(&self) -> bool {
+        self.owner == std::thread::current().id()
+    }
+
+    /// The value, or `None` off its owning thread.
+    fn get(&self) -> Option<&T> {
+        self.on_owner().then_some(&*self.value)
+    }
+
+    /// The value, rebinding to a fresh default on the current thread
+    /// when another thread owns it — the stale value is leaked, since it
+    /// may only be dropped where it was made.
+    fn get_mut(&mut self) -> &mut T {
+        if !self.on_owner() {
+            self.owner = std::thread::current().id();
+            // Overwriting a `ManuallyDrop` does not drop the old value.
+            self.value = ManuallyDrop::new(T::default());
+        }
+        &mut self.value
+    }
+}
+
+impl<T> Drop for ThreadBound<T> {
+    fn drop(&mut self) {
+        if self.owner == std::thread::current().id() {
+            // SAFETY: `value` is dropped once, here, and never read again.
+            unsafe { ManuallyDrop::drop(&mut self.value) }
+        }
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for ThreadBound<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.owner == std::thread::current().id() {
+            self.value.fmt(f)
+        } else {
+            f.write_str("<owned by another thread>")
+        }
+    }
 }
 
 impl<S: SceneBuilder> PickIndexScene<S> {
@@ -39,7 +149,22 @@ impl<S: SceneBuilder> PickIndexScene<S> {
             inner,
             index: PickIndex::new(),
             enabled,
+            rich_labels: ThreadBound::new(),
         }
+    }
+
+    /// The rich-text labels drawn this frame, in draw order: scope
+    /// path, retained layout, and run-local → device-px transform.
+    /// Empty on scenes created with `enabled: false`, and on a thread
+    /// other than the one that drew the frame.
+    pub fn rich_labels(
+        &self,
+    ) -> impl Iterator<Item = (crate::pick::PickPath<'_>, &Rc<RichTextRun>, Affine)> + '_ {
+        self.rich_labels
+            .get()
+            .into_iter()
+            .flatten()
+            .map(|l| (self.index.scope_path(l.scope), &l.run, l.to_device))
     }
 
     /// The index built by the most recent drawing.
@@ -97,6 +222,7 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
     fn clear(&mut self) {
         self.inner.clear();
         self.index.clear();
+        self.rich_labels.get_mut().clear();
     }
 
     fn fill(
@@ -200,5 +326,52 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
             self.index.pop_scope();
         }
         self.inner.pop_pick_scope();
+    }
+
+    fn record_rich_label(&mut self, run: &Rc<RichTextRun>, to_device: Affine) {
+        if self.enabled {
+            self.rich_labels.get_mut().push(RichLabel {
+                scope: self.index.current_scope(),
+                run: run.clone(),
+                to_device,
+            });
+        }
+    }
+}
+
+/// Every renderer's scene is a `PickIndexScene`, so a renderer is `Send`
+/// only while this holds — retained rich labels included. The helper is
+/// nested in the constant: a module-level `fn` called only from a `const _`
+/// trips the dead-code lint on older rustc.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<PickIndexScene<crate::scene::recording::RecordingScene>>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pinned value reads as absent on a thread that did not make it,
+    /// and a mutable access there starts afresh rather than touching it.
+    #[test]
+    fn a_thread_bound_value_is_invisible_off_its_thread() {
+        let mut bound: ThreadBound<Vec<Rc<u32>>> = ThreadBound::new();
+        let shared = Rc::new(7);
+        bound.get_mut().push(Rc::clone(&shared));
+        assert_eq!(bound.get().map(Vec::len), Some(1));
+
+        let mut bound = std::thread::spawn(move || {
+            assert!(bound.get().is_none());
+            assert!(bound.get_mut().is_empty());
+            bound
+        })
+        .join()
+        .unwrap();
+
+        // The clone was leaked on the other thread, never dropped there.
+        assert_eq!(Rc::strong_count(&shared), 2);
+        assert!(bound.get().is_none());
+        assert!(bound.get_mut().is_empty());
     }
 }

@@ -8,6 +8,8 @@ Repo-level orientation for working in `hephaestus`. Architecture, module map, an
 
 The crate ships two API levels in the same source tree: a low-level scene API (`SceneBuilder` + primitives + layout) and a high-level plot API (`plot::*` — geoms, scales, and the `PlotComposition` orchestrator) built on top of it. See `src/AGENTS.md` for the split and the rules that govern it.
 
+Six consumers live under `crates/`, each its own workspace: two wasm clients that render a `.hep` document in a browser (`hephaestus-wasm` rasterizes, `hephaestus-svg-wasm` emits markup), `hephaestus-viewer`, a Tauri desktop app for opening documents from a file manager, and three sets of OS shell integrations that give a `.hep` a preview and an icon in the system's file browser — `hephaestus-quicklook` (macOS), `hephaestus-thumbnailer` (Linux, and the shared renderer) and `hephaestus-explorer` (Windows).
+
 ## Commands
 
 ```sh
@@ -90,6 +92,84 @@ shape, emit — because this client needs neither a DOM nor an adapter to draw.
 Populate the fixture with `cargo run --example document_save --features
 document-write` and copy it into `www/`.
 
+The desktop viewer is a fourth workspace, and the only one that is an
+application rather than a library or a bundle:
+
+```sh
+cd crates/hephaestus-viewer
+cargo clippy --all-targets -- -D warnings
+cargo test                       # header, reload classifier, SVG/PDF export — no GPU
+cargo test --test render_smoke   # frames and raster export — needs a wgpu adapter
+node tests/frontend/verify.mjs    # the frontend, and its seam with Rust
+cargo run -- ../../examples/document.hep   # a document straight from the command line
+cargo tauri build                # the bundle; also the only way to test double-click
+```
+
+Neither `cargo build` nor the tests need the Tauri CLI — the frontend is plain
+ES modules with no build step — and none of it joins the parent workspace — though the viewer's `Cargo.toml` path-depends on the parent crate (`hephaestus = { path = "../.." }`), so a build needs the parent checkout.
+
+### The three OS shell integrations
+
+A `.hep` gets a preview and an icon in each platform's file browser, and the
+three cost wildly different amounts. Linux and Windows share one renderer —
+`hephaestus-thumbnailer`'s library, which the explorer crate path-depends on —
+while macOS renders through its own renderer-free build
+(`hephaestus-quicklook`: `document-read` + `pdf`, no GPU). They differ
+entirely in how the OS is told about it:
+
+| | preview | thumbnail | verified |
+| --- | --- | --- | --- |
+| macOS | `QLPreviewProvider` | `QLThumbnailProvider` | yes, in Finder |
+| Linux | nothing pluggable exists | a `.thumbnailer` data file | renders; not seen in a file manager |
+| Windows | `IPreviewHandler` — **reflows** | `IThumbnailProvider` | thumbnail yes, in Explorer; preview pane does not appear |
+
+Two asymmetries worth knowing. **Linux is trivial**: a file naming a command
+line, no plugin ABI, no signing — which is also why it is the only one whose
+output can be checked from anywhere. **Windows is the only one that can
+reflow**, because a preview handler gets a window and resize callbacks where
+Quick Look's data reply is a fixed-size document handed over once.
+
+Packaging the app *with* its macOS Quick Look extension is a fifth workspace's
+worth of work and one script:
+
+```sh
+cd crates/hephaestus-quicklook && cargo test --release && ./build-appex.sh
+cd ../hephaestus-viewer && ./package-macos.sh "Apple Development: …"
+```
+
+`package-macos.sh` drives `cargo tauri build`, then does the parts the bundler
+cannot: build the two `.appex` bundles — a space-bar preview and a Finder
+thumbnail — embed them, and re-sign **inside-out**. `qlmanage` verifies neither
+on macOS 26 (it crashes on Apple's own data-based extensions), so the preview
+is checked by pressing space in Finder and the thumbnail by
+`crates/hephaestus-quicklook/verify-thumbnail.swift`, which writes a PNG. Both
+are written up in `crates/hephaestus-quicklook/AGENTS.md`.
+
+The other two platforms have their own scripts, neither of which anybody has
+run: `crates/hephaestus-viewer/package-linux.sh` (builds the thumbnailer, then
+the deb and rpm with it and the MIME declaration installed) and
+`package-windows.ps1` (builds the shell-extension DLL, then the NSIS installer
+whose hook `regsvr32`s it).
+
+**`crates/hephaestus-explorer/TESTING-WINDOWS.md` is the script to hand to
+somebody with a Windows machine.** It is ordered so each step rules out the
+ones below it, and it leads with the one open *measurement* in the project
+rather than with the untested code: the IPC transport cost that the viewer's
+per-platform frame-encoding default rests on, taken from an upstream benchmark
+nobody here has reproduced.
+
+One pass through it has happened. Everything on Windows works except **the
+preview pane**, which reports that the file cannot be previewed and produces
+no diagnostics at all — so the DLL is never activated and the fault is in how
+the shell resolves the handler rather than in the handler. The two experiments
+that would settle it are in that file's step 8. The transport measurement is
+still open: a release build had no console for the trace to print to, which is
+fixed.
+`tests/frontend/verify.mjs` is the counterpart to the wasm clients' `verify-dist.mjs`: Node
+has no DOM, so what it checks is the seam that otherwise fails silently — the
+element ids the code looks up, the commands it invokes, the events it listens
+for.
+
 `crates/hephaestus-wasm/bench/README.md` covers the startup measurements, what
 they mean and how to reproduce them. The headline: with a natively-rendered
 picture in the served HTML the plot is on screen at ~57 ms instead of ~185 ms,
@@ -125,7 +205,8 @@ Style rules (apply everywhere, including comments in `tests/` and `examples/`):
 - **`vello-hybrid`** (off by default) — the sparse-strips GPU backend (wgpu + vello_hybrid + vello_common + glifo + the same support crates). Independent of `vello`: either, both, or neither. Two things it can do that the compute-shader backend cannot — rasterize with binary coverage, which is what an id buffer needs, and size GPU buffers to actual scene content instead of fixed caps, so there is no draw-count ceiling. Measured less than half the wasm bundle size of `vello`. Implies `png` and `skrifa`: a bitmap color glyph (Apple Color Emoji and most Android emoji ship PNG strikes) is read and decoded by this crate rather than by the rasterizer, because the rasterizer's own strike path takes no rotation and paints the strike's colors into the id buffer. See `src/backend/hybrid/AGENTS.md`.
 - **`png`** (default) — PNG reader and writer (`png` crate).
 - **`jpeg`**, **`tiff`**, **`webp`** (off by default) — the other raster codecs (`jpeg-encoder` + `jpeg-decoder`, `tiff`, `image-webp`). All four live in `src/image/`. Writing consumes the same RGBA8 buffer a `Renderer` produces, so a format costs only its codec — unlike `svg` / `pdf`, which need an alternative render path. Reading normalizes whatever the file holds to that same buffer and hands back a `brush::Image`, which is what `SceneBuilder::draw_image` and `plot::ImageGeom` consume. JPEG is the one format needing two crates, since `jpeg-encoder` cannot decode. All pure Rust and wasm-clean.
-- **`google-fonts`** (off by default) — auto-fetch named Google Fonts families on demand. Synchronous network call on cache miss; cache hits are offline.
+- **`google-fonts`** (off by default) — auto-fetch named Google Fonts families on demand. Synchronous network call on cache miss; cache hits are offline. Also pulls in `wuff`, which transcodes a WOFF/WOFF2 font from a source that serves one into the sfnt the rest of the pipeline expects.
+- **`serde`** (off by default) — serde derives for the plot theme system, so themes round-trip through JSON or any other serde format. Forwards to `peniko`, `zygos` and `agalma`'s own `serde` features, which covers `Color`, `Cap` and `Join` without derives here.
 - **`image-url`** (off by default) — resolve an image named by an `http(s)` URL rather than a filesystem path, wherever a name is looked up: an `ImageGeom` channel, or a markdown `![](…)` tag. Fetches once per process and memoizes, like `google-fonts`; unlike it there is no on-disk cache, so it adds nothing beyond the HTTP client (`ureq`, already optional). Without it a URL is a location this build cannot read, which renders the broken-image placeholder in markdown and nothing at all for a geom row.
 - **`window`** (off by default) — live window presentation: an OS window, a wgpu surface, and an event loop with resize and pointer events (`winit`). Requires a rasterizing backend — either one — and `WindowConfig::backend` chooses which. See `src/window/AGENTS.md`.
 - **`webgl`** (off by default) — the same sparse-strip rasterizer against a canvas's WebGL2 context instead of wgpu, using `vello_hybrid`'s precompiled GLSL renderer. Pulls **no wgpu at all**, and needs no WebGPU: it runs on browsers that have none, which is the point. Independent of `vello-hybrid`, which is the wgpu flavour of the same rasterizer, and implies `png` and `skrifa` for the same reason it does. Only `wasm32` compiles it — a `WebGl2RenderingContext` exists nowhere else. Brings its own presentation host, `window::WebGlHost`, since there is no surface or swap chain to manage: the canvas is the render target. See `src/backend/hybrid/AGENTS.md`.
@@ -151,24 +232,33 @@ The `plot/` module is in-scope: it is the high-level layer inside this crate tha
 
 ## Releasing
 
-A `v*` tag publishes to both registries from `release.yml`, a workflow that
-does nothing else. Its `crate` job sends this crate to crates.io and its
-`npm` job sends the wasm client to npm as `hephaestus-wasm`. Both
-authenticate by OIDC — no stored tokens — and both refuse to run unless the
-tag matches the version they are about to publish.
+A `v*` tag triggers two workflows. `release.yml` publishes to both registries:
+its `crate` job sends this crate to crates.io and its `npm` job sends the wasm
+client to npm as `hephaestus-wasm`. Both authenticate by OIDC — no stored
+tokens — and both refuse to run unless the tag matches the version they are
+about to publish. `release-viewer.yml` builds the desktop viewer's installers
+for macOS, Linux and Windows and attaches them, with a `SHA256SUMS`, to a
+GitHub Release on the tag. Every job in both files checks the tag against the
+version it is about to ship before doing anything expensive.
 
 ### Cutting a release
 
-1. **Bump the version in all three manifests**, to the same number:
-   `Cargo.toml`, `crates/hephaestus-wasm/Cargo.toml` and
-   `crates/hephaestus-svg-wasm/Cargo.toml`.
-2. **Regenerate `Cargo.lock`.** It is tracked and records this crate's own
-   version, so a bump leaves it stale. Any resolving command rewrites it —
-   `cargo metadata --no-deps` does not, since it skips resolution.
+1. **Bump the version in all four manifests**, to the same number:
+   `Cargo.toml`, `crates/hephaestus-wasm/Cargo.toml`,
+   `crates/hephaestus-svg-wasm/Cargo.toml` and
+   `crates/hephaestus-viewer/Cargo.toml`. The viewer's `tauri.conf.json`
+   declares no version, so the bundler uses its crate version — which is also
+   what `release-viewer.yml` checks the tag against.
+2. **Regenerate the lockfiles.** `Cargo.lock` is tracked and records this
+   crate's own version, so a bump leaves it stale; the viewer's
+   `crates/hephaestus-viewer/Cargo.lock` is likewise. Any resolving command
+   rewrites them — `cargo metadata --no-deps` does not, since it skips
+   resolution.
 3. **Promote `## Unreleased` in `CHANGELOG.md`** to the version number.
 4. **Commit, push to `main`, and let `check.yml` finish green.** A tag
-   triggers `release.yml` alone, and that runs the test suite but not clippy,
-   the feature-isolation passes, or either MSRV job. Those run only on the way
+   triggers the release workflows alone, and `release.yml` runs the test
+   suite but not clippy, the feature-isolation passes, or either MSRV job —
+   and `release-viewer.yml` runs no tests at all. Those run only on the way
    to main, so tagging an unchecked commit skips them entirely.
 5. **Tag, and push the tag:**
 
@@ -177,27 +267,51 @@ tag matches the version they are about to publish.
    git push origin v0.2.0
    ```
 
-   A GitHub Release is not required — `push: tags` is the trigger. Creating
-   one works too, since it pushes a tag.
+   Creating the GitHub Release by hand is not required and not useful here:
+   `release-viewer.yml`'s last job creates it to hold the installers. A `-dev`
+   or `-rc` tag marks it (and the npm packages) as a prerelease.
 
-### One version, three manifests
+### One version, four manifests
 
-The crate's version and the two npm packages' live in separate files, and every
-guard checks against the tag: `v0.2.0` needs all three manifests to read
-`0.2.0` or the mismatched job fails. They are in lockstep deliberately, since
-both wasm clients are views onto this crate rather than things with their own
-release cycles.
+The crate's version, the two npm packages' and the viewer's live in separate
+files, and every guard checks against the tag: `v0.2.0` needs all four
+manifests to read `0.2.0` or the mismatched job fails. They are in lockstep
+deliberately, since the wasm clients and the viewer are views onto this crate
+rather than things with their own release cycles.
 
-The three publishes are otherwise independent — each client depends on this
-crate by path, not by version — so ordering does not matter. It does mean a
+The publishes are otherwise independent — each consumer depends on this crate
+by path, not by version — so ordering does not matter. It does mean a
 *fraction* of a release is a reachable state, and not one a retry fixes:
 crates.io refuses a version it already has, and an npm version cannot be
-reused. Recovering means publishing the failed part by hand, or bumping all
-three and cutting again.
+reused. (The viewer side is forgiving: its artifacts are files on a GitHub
+Release, which can be deleted and re-cut against the same tag.) Recovering
+means publishing the failed part by hand, or bumping all four and cutting
+again.
 
 Each npm package needs its own one-time trusted-publisher registration naming
 `release.yml`, and its own GitHub environment — `npm` and `npm-svg`. A missing
 registration fails only that job, with the rest of the release already through.
+
+### The viewer release, and why it is a second workflow
+
+`release-viewer.yml` runs the three `package-*` scripts in
+`crates/hephaestus-viewer` on their native runners — macOS (Apple Silicon),
+Ubuntu, Windows — verifies the outputs, and assembles the GitHub Release. It
+is a separate file rather than more jobs in `release.yml` for the same reason
+`release.yml` is separate from `check.yml`, one level down: the macOS job
+handles signing certificates, and certificates are stored secrets — the one
+place in either file the OIDC-only trust model does not reach. Keeping them
+out of the file the npm and crates.io trusted-publisher registrations name
+keeps that file's surface at OIDC only. The secrets live behind a
+`viewer-release` GitHub environment, which should have required reviewers, so
+a pushed tag alone cannot sign.
+
+Without the Apple secrets the macOS job signs ad hoc and skips notarization,
+and the Windows installer ships unsigned — both deliberate, since the Linux
+and Windows packaging scripts have never run on their target platforms and
+the first tags are how that gets found out. The secrets the signed
+configuration needs are listed in a comment at the top of
+`release-viewer.yml`.
 
 ### Why releasing is its own workflow
 
@@ -220,9 +334,13 @@ See `crates/hephaestus-wasm/AGENTS.md` for the npm side in detail.
 - **Per-module `AGENTS.md` files** under `src/scene/`, `src/backend/`, `src/backend/vello/`, `src/backend/hybrid/`, `src/layout/`, `src/composition/`, `src/document/`, `src/primitives/`, `src/plot/`, `src/plot/geom/`, `src/image/`, `src/text/`, `src/text/rich/`, `src/window/`.
 - **`../zygos/AGENTS.md`** — the scales crate (the `zygos` crates.io dependency, re-exported here as `crate::scales` and `crate::color`; the sibling checkout is for developing the two together): scale primitives, break algorithms, and the color types.
 - **`../graphe/`** — the markdown crate (crates.io dependency, re-exported as `text::rich::parser` / `text::rich::reduce`; the sibling checkout is for developing the two together): marquee-flavoured markdown → rich event stream (`graphe::parser`) and the style cascade (`graphe::reduce`), re-exported as `text::rich::parser` / `text::rich::reduce`. Renderer-free by construction so consumers like ggsql's HTML table writer can parse markdown without a scene renderer.
-- **`../agalma/AGENTS.md`** — the theme crate (sibling checkout, path dependency): the whole theme tree (`Theme` / `ThemePart`, elements, cascades, table and plot sub-themes, built-in variants), the styling vocabulary, the rich-text style sheets, and the YAML theme loader / exporter (`yaml` feature), re-exported here through `crate::plot::theme` and `crate::text::rich`.
+- **`../agalma/AGENTS.md`** — the theme crate (sibling checkout): the whole theme tree (`Theme` / `ThemePart`, elements, cascades, table and plot sub-themes, built-in variants), the styling vocabulary, the rich-text style sheets, and the YAML theme loader / exporter (`yaml` feature), re-exported here through `crate::plot::theme` and `crate::text::rich`.
 - **`crates/hephaestus-wasm/AGENTS.md`** — the wasm render client: the Rust/JS split, why WebGPU is required, and why fonts are the thing that surprises people.
 - **`crates/hephaestus-svg-wasm/AGENTS.md`** — the wasm SVG client: the same documents with no rasteriser, what dropping it deletes, why picking is the DOM, and the one font trap that is this client's alone.
+- **`crates/hephaestus-viewer/AGENTS.md`** — the desktop viewer: why one thread owns every document and one window shows one document, the frame wire format and the transport risk behind it, and the four ways a file gets opened.
+- **`crates/hephaestus-quicklook/AGENTS.md`** — the macOS Quick Look extensions: how one renderer-free PDF build becomes both a Finder preview and a thumbnail, the `Info.plist` keys that are required and undocumented, and why `qlmanage` verifies neither.
+- **`crates/hephaestus-thumbnailer/AGENTS.md`** — the Linux thumbnailer, which is a data file naming a command line and therefore the cheapest shell integration by a wide margin; also the renderer the Windows extensions share.
+- **`crates/hephaestus-explorer/AGENTS.md`** — the Windows Explorer extensions: a thumbnail handler and the one preview in the repo that can *reflow*, plus the two DIB conversions that fail silently. Type-checked, never run.
 
 ## Help / feedback
 

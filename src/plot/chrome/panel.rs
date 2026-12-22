@@ -65,7 +65,18 @@ pub(crate) fn draw_panel_chrome(
     if panel.x1 <= panel.x0 || panel.y1 <= panel.y0 {
         return;
     }
-    let corner_radius_px = panel_corner_radius_px(theme, dpi);
+    let bg = theme
+        .plot
+        .panel_background
+        .as_set()
+        .map(|bg| bg.cascade(&theme.rect));
+    let corner_radius_px = bg.as_ref().map_or(0.0, |bg| {
+        rect_element_corner_radius_px(
+            bg,
+            dpi,
+            crate::plot::theme::LengthAnchors::from_theme(theme),
+        )
+    });
     let outline_path = panel_outline_path(
         projection,
         panel,
@@ -87,8 +98,7 @@ pub(crate) fn draw_panel_chrome(
         Projection::Custom(_) => FillRule::EvenOdd,
         _ => FillRule::NonZero,
     };
-    if let Some(bg) = theme.plot.panel_background.as_set() {
-        let bg = &bg.cascade(&theme.rect);
+    if let Some(bg) = &bg {
         scene.push_pick_scope(&part_scope(PlotPart::PanelBackground));
         fill_rect_element(
             scene,
@@ -507,6 +517,12 @@ pub(crate) fn rect_element_corner_radius_px(
 /// per-side styles group into contiguous same-style polyline chains
 /// (T → R → B → L) with sharp corners, the markdown block border's
 /// approach. A side whose width resolves to 0 is not drawn.
+///
+/// This is the border half of a frame whose fill the caller paints
+/// through [`fill_with_filter`](super::fill_with_filter): when the
+/// cascaded rect has a fill, that fill carries the rect's filter and
+/// the border draws plain, so the effect lands once rather than once
+/// per primitive. A rect with no fill filters its border.
 pub(crate) fn stroke_rect_element_sides(
     scene: &mut dyn SceneBuilder,
     rect: &RectElement,
@@ -518,13 +534,19 @@ pub(crate) fn stroke_rect_element_sides(
 ) {
     let rect = &rect.cascade(root);
     let radius_px = rect_element_corner_radius_px(rect, dpi, anchors);
-    stroke_rect_sides_with_radius(scene, rect, root, palette, area, radius_px, dpi, anchors);
+    if rect.fill.is_some() {
+        stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
+    } else {
+        stroke_rect_sides_with_radius(scene, rect, root, palette, area, radius_px, dpi, anchors);
+    }
 }
 
 /// [`stroke_rect_element_sides`] with the corner radius supplied by
 /// the caller rather than read from `rect` — for a border whose shape
 /// another element owns, as the panel border's is owned by the panel
-/// background.
+/// background. The border is the whole element here, so it always
+/// carries the rect's filter; a border with no visible width pushes
+/// no filter layer.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_rect_sides_with_radius(
     scene: &mut dyn SceneBuilder,
@@ -536,39 +558,125 @@ pub(crate) fn stroke_rect_sides_with_radius(
     dpi: f64,
     anchors: crate::plot::theme::LengthAnchors,
 ) {
-    use crate::plot::theme::rect_concrete_defaults;
     let rect = &rect.cascade(root);
-    let draw = |scene: &mut dyn SceneBuilder| {
-        stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
-    };
-    // A filter on the rect wraps its border; the layer clip is the
-    // element's area plus the widest border's outer half.
-    match crate::plot::chrome::ElementFilterCtx::from_parts(
+    let max_w = side_widths_px(rect, dpi, anchors)
+        .into_iter()
+        .fold(0.0_f64, f64::max);
+    if max_w <= 0.0 {
+        return;
+    }
+    // The layer clip is the element's area plus the widest border's
+    // outer half.
+    super::with_element_filter(
+        scene,
         rect.filter.as_ref(),
+        area.inflate(max_w / 2.0, max_w / 2.0),
         palette,
         anchors,
         dpi,
-    ) {
-        Some(filter) => {
-            let pt_to_px = dpi / 72.0;
-            let defaults = rect_concrete_defaults();
-            let max_w = rect
-                .side_widths_pt()
-                .map(|w| {
-                    w.or(defaults.linewidth_pt)
-                        .map(|l| l.resolve(anchors.line_width_pt, anchors) * pt_to_px)
-                        .unwrap_or(0.0)
-                })
-                .into_iter()
-                .fold(0.0_f64, f64::max);
-            filter.wrap(scene, area.inflate(max_w / 2.0, max_w / 2.0), draw);
-        }
-        None => draw(scene),
-    }
+        |scene| {
+            stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
+        },
+    );
 }
 
-/// [`stroke_rect_sides_with_radius`] with no filter handling — the
-/// body it wraps in a filter layer when the rect carries one.
+/// Paint a [`RectElement`] as one unit — the fill along `fill_path`,
+/// then the per-side border over `area` (see
+/// [`stroke_rect_element_sides`]) — with the rect's filter applied
+/// once to the pair rather than to each primitive. An inner glow is a
+/// fill effect, so it glows the fill and the border draws over it
+/// plain.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_rect_element_with_sides(
+    scene: &mut dyn SceneBuilder,
+    rect: &RectElement,
+    root: &RectElement,
+    palette: &crate::plot::theme::Palette,
+    fill_path: &Path,
+    area: Rect,
+    radius_px: f64,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) {
+    let rect = &rect.cascade(root);
+    let brush = rect.fill.as_ref().map(|f| Brush::Solid(f.resolve(palette)));
+    let max_w = side_widths_px(rect, dpi, anchors)
+        .into_iter()
+        .fold(0.0_f64, f64::max);
+    let inner_glow = matches!(
+        rect.filter,
+        Some(agalma::filter::Filter::Single(
+            agalma::filter::FilterPrimitive::InnerGlow { .. }
+        ))
+    );
+    if inner_glow || rect.filter.is_none() {
+        let Some(brush) = &brush else {
+            // No fill means no silhouette to glow inside: the border
+            // path draws it and reports the dropped effect.
+            stroke_rect_sides_with_radius(
+                scene, rect, root, palette, area, radius_px, dpi, anchors,
+            );
+            return;
+        };
+        super::fill_with_filter(
+            scene,
+            rect.filter.as_ref(),
+            FillRule::NonZero,
+            brush,
+            fill_path,
+            area,
+            palette,
+            anchors,
+            dpi,
+        );
+        stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
+        return;
+    }
+    if brush.is_none() && max_w <= 0.0 {
+        return;
+    }
+    super::with_element_filter(
+        scene,
+        rect.filter.as_ref(),
+        area.inflate(max_w / 2.0, max_w / 2.0),
+        palette,
+        anchors,
+        dpi,
+        |scene| {
+            if let Some(brush) = &brush {
+                scene.fill(
+                    FillRule::NonZero,
+                    Affine::IDENTITY,
+                    brush,
+                    None,
+                    fill_path,
+                    PickId::Skip,
+                );
+            }
+            stroke_rect_sides_unfiltered(scene, rect, root, palette, area, radius_px, dpi, anchors);
+        },
+    );
+}
+
+/// A cascaded rect's four border widths in px (T, R, B, L), with the
+/// concrete default covering a rect that sets none. A relative width
+/// reads against the root line's width, like every other linewidth.
+pub(crate) fn side_widths_px(
+    rect: &RectElement,
+    dpi: f64,
+    anchors: crate::plot::theme::LengthAnchors,
+) -> [f64; 4] {
+    let defaults = crate::plot::theme::rect_concrete_defaults();
+    let pt_to_px = dpi / 72.0;
+    rect.side_widths_pt().map(|w| {
+        w.or(defaults.linewidth_pt)
+            .map(|l| l.resolve(anchors.line_width_pt, anchors) * pt_to_px)
+            .unwrap_or(0.0)
+    })
+}
+
+/// The per-side border stroke with no filter handling — the body the
+/// filtered entry points wrap.
 #[allow(clippy::too_many_arguments)]
 fn stroke_rect_sides_unfiltered(
     scene: &mut dyn SceneBuilder,
@@ -583,16 +691,8 @@ fn stroke_rect_sides_unfiltered(
     use crate::plot::theme::rect_concrete_defaults;
     let rect = &rect.cascade(root);
     let defaults = rect_concrete_defaults();
-    let pt_to_px = dpi / 72.0;
-    // `side_widths_pt` already falls back to `linewidth_pt`; the
-    // concrete default covers a rect that sets neither. A relative
-    // width reads against the root line's width, like every other
-    // linewidth.
-    let widths_px = rect.side_widths_pt().map(|w| {
-        w.or(defaults.linewidth_pt)
-            .map(|l| l.resolve(anchors.line_width_pt, anchors) * pt_to_px)
-            .unwrap_or(0.0)
-    });
+    // `side_widths_pt` already falls back to `linewidth_pt`.
+    let widths_px = side_widths_px(rect, dpi, anchors);
     if widths_px.iter().all(|&w| w <= 0.0) {
         return;
     }
@@ -719,17 +819,15 @@ fn stroke_rect_sides_unfiltered(
     }
 }
 
-/// Iterate the scale's minor and major breaks, stroking each
-/// returned path with the appropriate brush. Minors first so a
-/// major painted at the same frac wins on top. `major` / `minor`
-/// are optional theme elements — `None` (Blank or unresolved)
-/// suppresses that level entirely.
-#[allow(clippy::too_many_arguments)]
-/// Stroke one channel's grid lines.
+/// Stroke one channel's grid lines: the scale's minor breaks, then its
+/// major breaks, so a major painted at the same frac wins on top.
+/// `major` / `minor` are optional theme elements — `None` (Blank or
+/// unresolved) suppresses that level entirely.
 ///
 /// `channel` is the `PerChannel` coordinate the theme files these elements
 /// under, and is what the part frame reports, so a hit on a gridline names
 /// the theme slot that styled it.
+#[allow(clippy::too_many_arguments)]
 fn draw_grid_lines<F>(
     scene: &mut dyn SceneBuilder,
     scale: &Scale,
@@ -787,68 +885,72 @@ fn draw_grid_lines<F>(
         )
     });
 
-    // A grid line's filter wraps its own stroke: the lines never
-    // overlap, so per-line layers read the same as one group layer.
-    let draw_line = |scene: &mut dyn SceneBuilder,
-                     stroke: &Stroke,
-                     style: crate::plot::theme::LineStyle,
-                     brush: &Brush,
-                     filter: Option<&crate::plot::chrome::ElementFilterCtx>,
-                     path: &Path| {
+    // The breaks a level draws, as (break index, path). `enumerate`
+    // before the guards, so the ordinal addresses the scale's own break
+    // list — see the note in `chrome::axis::draw`.
+    let mut level_paths = |breaks: Vec<Value>| -> Vec<(usize, Path)> {
+        breaks
+            .into_iter()
+            .enumerate()
+            .filter_map(|(break_index, v)| {
+                if matches!(v, Value::Null) {
+                    return None;
+                }
+                let frac = scale
+                    .map_break(&v)
+                    .as_number()
+                    .filter(|f| f.is_finite() && (0.0..=1.0).contains(f))?;
+                Some((break_index, path_at(frac)?))
+            })
+            .collect()
+    };
+
+    // A level's filter wraps all its lines as one group layer, the way
+    // the element styles them. Where lines cross — polar spokes meet
+    // at the centre — the group reads as one element rather than as
+    // lines stacking their effects over each other.
+    let draw_level = |scene: &mut dyn SceneBuilder,
+                      part: PlotPart,
+                      paths: &[(usize, Path)],
+                      (stroke, brush, style, filter): &(
+        Stroke,
+        Brush,
+        crate::plot::theme::LineStyle,
+        Option<crate::plot::chrome::ElementFilterCtx>,
+    )| {
+        let Some(bounds) = paths
+            .iter()
+            .map(|(_, path)| crate::path::bounding_box(path))
+            .reduce(|a, b| a.union(b))
+        else {
+            return;
+        };
+        scene.push_pick_scope(&part_scope_for_channel(part, channel));
         let draw = |scene: &mut dyn SceneBuilder| {
-            stroke_path_styled(scene, stroke, style, brush, path);
+            for (break_index, path) in paths {
+                scene.push_pick_scope(&item_scope(*break_index as u32));
+                stroke_path_styled(scene, stroke, *style, brush, path);
+                scene.pop_pick_scope();
+            }
         };
         match filter {
             Some(filter) => filter.wrap(
                 scene,
-                crate::path::bounding_box(path).inflate(stroke.width / 2.0, stroke.width / 2.0),
+                bounds.inflate(stroke.width / 2.0, stroke.width / 2.0),
                 draw,
             ),
             None => draw(scene),
         }
+        scene.pop_pick_scope();
     };
 
-    if let Some((stroke, brush, style, filter)) = &minor_resolved {
-        scene.push_pick_scope(&part_scope_for_channel(PlotPart::GridMinor, channel));
-        // `enumerate` before the guards, so the ordinal addresses the
-        // scale's own break list — see the note in `chrome::axis::draw`.
-        for (break_index, v) in scale
-            .minor_breaks_for_extent(axis_len_pt)
-            .into_iter()
-            .enumerate()
-        {
-            if matches!(v, Value::Null) {
-                continue;
-            }
-            let frac = match scale.map_break(&v).as_number() {
-                Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => f,
-                _ => continue,
-            };
-            if let Some(path) = path_at(frac) {
-                scene.push_pick_scope(&item_scope(break_index as u32));
-                draw_line(scene, stroke, *style, brush, filter.as_ref(), &path);
-                scene.pop_pick_scope();
-            }
-        }
-        scene.pop_pick_scope();
+    if let Some(resolved) = &minor_resolved {
+        let paths = level_paths(scale.minor_breaks_for_extent(axis_len_pt));
+        draw_level(scene, PlotPart::GridMinor, &paths, resolved);
     }
-    if let Some((stroke, brush, style, filter)) = &major_resolved {
-        scene.push_pick_scope(&part_scope_for_channel(PlotPart::GridMajor, channel));
-        for (break_index, v) in scale.breaks_for_extent(axis_len_pt).into_iter().enumerate() {
-            if matches!(v, Value::Null) {
-                continue;
-            }
-            let frac = match scale.map_break(&v).as_number() {
-                Some(f) if f.is_finite() && (0.0..=1.0).contains(&f) => f,
-                _ => continue,
-            };
-            if let Some(path) = path_at(frac) {
-                scene.push_pick_scope(&item_scope(break_index as u32));
-                draw_line(scene, stroke, *style, brush, filter.as_ref(), &path);
-                scene.pop_pick_scope();
-            }
-        }
-        scene.pop_pick_scope();
+    if let Some(resolved) = &major_resolved {
+        let paths = level_paths(scale.breaks_for_extent(axis_len_pt));
+        draw_level(scene, PlotPart::GridMajor, &paths, resolved);
     }
 }
 
@@ -1375,5 +1477,90 @@ mod tests {
         for (_, bb) in &got {
             assert_eq!(bb.center(), Point::new(50.0, 50.0));
         }
+    }
+
+    /// A framed rect: filled, bordered, and carrying a blur filter.
+    fn filtered_frame(border_pt: f64) -> RectElement {
+        use crate::plot::theme::{Length, ThemeColor};
+        RectElement {
+            fill: Some(ThemeColor::Paper),
+            color: Some(ThemeColor::Ink),
+            linewidth_pt: Some(Length::Abs(border_pt)),
+            filter: Some(agalma::filter::Filter::blur(Length::Abs(2.0))),
+            ..Default::default()
+        }
+    }
+
+    fn filter_layers(scene: &RecordingScene) -> usize {
+        scene
+            .draw_ops()
+            .filter(|op| matches!(op, Op::PushFilterLayer { .. }))
+            .count()
+    }
+
+    /// Fill and border of one element share one filter layer, so the
+    /// effect lands on each pixel once.
+    #[test]
+    fn a_framed_rect_filters_fill_and_border_as_one_layer() {
+        let theme = Theme::default();
+        let area = Rect::new(10.0, 10.0, 110.0, 60.0);
+        let mut scene = RecordingScene::new();
+        paint_rect_element_with_sides(
+            &mut scene,
+            &filtered_frame(2.0),
+            &theme.rect,
+            &theme.palette,
+            &area.to_path(0.0),
+            area,
+            0.0,
+            96.0,
+            crate::plot::theme::LengthAnchors::from_theme(&theme),
+        );
+        assert_eq!(filter_layers(&scene), 1);
+        let fill_then_stroke: Vec<_> = scene
+            .draw_ops()
+            .filter_map(|op| match op {
+                Op::PushFilterLayer { .. } => Some("push"),
+                Op::Fill { .. } => Some("fill"),
+                Op::Stroke { .. } => Some("stroke"),
+                Op::PopLayer => Some("pop"),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(fill_then_stroke, ["push", "fill", "stroke", "pop"]);
+    }
+
+    /// The border half of a frame whose filtered fill the caller painted
+    /// draws plain, and a border of no width opens no layer at all.
+    #[test]
+    fn a_border_beside_a_filtered_fill_or_of_no_width_opens_no_layer() {
+        let theme = Theme::default();
+        let area = Rect::new(10.0, 10.0, 110.0, 60.0);
+        let anchors = crate::plot::theme::LengthAnchors::from_theme(&theme);
+        let mut scene = RecordingScene::new();
+        stroke_rect_element_sides(
+            &mut scene,
+            &filtered_frame(2.0),
+            &theme.rect,
+            &theme.palette,
+            area,
+            96.0,
+            anchors,
+        );
+        assert_eq!(filter_layers(&scene), 0, "the fill carries the filter");
+        assert_eq!(strokes(&scene).len(), 1);
+
+        let mut scene = RecordingScene::new();
+        stroke_rect_sides_with_radius(
+            &mut scene,
+            &filtered_frame(0.0),
+            &theme.rect,
+            &theme.palette,
+            area,
+            0.0,
+            96.0,
+            anchors,
+        );
+        assert!(scene.draw_ops().next().is_none(), "nothing to filter");
     }
 }
