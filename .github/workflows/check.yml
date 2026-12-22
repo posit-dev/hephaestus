@@ -639,22 +639,37 @@ jobs:
         working-directory: crates/hephaestus-explorer
         run: cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
 
-      # The viewer itself, for the same target and the same reason. This is
-      # not redundant with the checks above: the app has platform-gated code
-      # of its own, and a `RunEvent` variant that exists on macOS alone
-      # reached a tester's machine as a compile error because nothing here
-      # ever compiled this crate for Windows. `tauri-winres` needs a resource
-      # compiler for the app's icon and manifest, and the LLVM one will do.
-      - name: Install a resource compiler
-        run: |
-          sudo apt-get install -y llvm
-          sudo ln -sf "$(ls /usr/lib/llvm-*/bin/llvm-rc | sort -V | tail -1)" /usr/local/bin/llvm-rc
-          llvm-rc /? > /dev/null 2>&1 || llvm-rc --help > /dev/null
+  # The viewer, checked natively for Windows. The app has platform-gated
+  # code of its own, and a `RunEvent` variant that exists on macOS alone once
+  # reached a tester's machine as a compile error because nothing here ever
+  # compiled this crate for Windows. Cross-checking from Linux — the way the
+  # Explorer extensions are checked above — is not an option for the viewer:
+  # its `google-fonts` feature pulls in `ureq`'s TLS stack, and `ring`'s C
+  # sources need the MSVC toolchain no Linux runner has.
+  viewer-windows:
+    name: desktop viewer (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
 
-      - name: cargo check, the viewer for Windows
-        working-directory: crates/hephaestus-viewer
-        run: cargo check --target x86_64-pc-windows-msvc
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: cargo clippy, the viewer for Windows
+      - name: Cache cargo registry, git, and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            crates/hephaestus-viewer/target
+          key: ${{ runner.os }}-cargo-viewer-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-viewer-
+
+      - name: cargo check
         working-directory: crates/hephaestus-viewer
-        run: cargo clippy --target x86_64-pc-windows-msvc -- -D warnings
+        run: cargo check
+
+      - name: cargo clippy
+        working-directory: crates/hephaestus-viewer
+        run: cargo clippy --all-targets -- -D warnings
