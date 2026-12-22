@@ -340,9 +340,13 @@ impl<S: SceneBuilder> SceneBuilder for PickIndexScene<S> {
 }
 
 /// Every renderer's scene is a `PickIndexScene`, so a renderer is `Send`
-/// only while this holds — retained rich labels included.
-const fn assert_send<T: Send>() {}
-const _: () = assert_send::<PickIndexScene<crate::scene::recording::RecordingScene>>();
+/// only while this holds — retained rich labels included. The helper is
+/// nested in the constant: a module-level `fn` called only from a `const _`
+/// trips the dead-code lint on older rustc.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<PickIndexScene<crate::scene::recording::RecordingScene>>();
+};
 
 #[cfg(test)]
 mod tests {

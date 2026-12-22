@@ -365,6 +365,7 @@ fn resolve(path: PathBuf, cwd: Option<&Path>) -> PathBuf {
 /// the copyright line. The fields macOS's panel has no slot for —
 /// authors, comments, website — are left unset rather than written for
 /// the other platforms' panels alone.
+#[cfg(target_os = "macos")]
 fn about_metadata<R: Runtime>(app: &AppHandle<R>) -> tauri::menu::AboutMetadata<'_> {
     let name = app
         .config()
