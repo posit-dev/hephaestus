@@ -66,16 +66,16 @@ use crate::path::FillRule;
 use crate::pick::PickId;
 use crate::plot::chrome::root_text_pt;
 use crate::plot::chrome::text::{
-    chrome_rich_run, rich_chrome_for, rich_chrome_for_against, text_outline_from,
-    text_outline_from_against, text_style_from, RichChrome,
+    chrome_rich_run, rich_chrome_for, rich_chrome_for_against, rotated_wrap_width,
+    text_outline_from, text_outline_from_against, text_style_from, RichChrome,
 };
 use crate::plot::pick::{item_scope, part_scope, table_scope, PlotPart};
 use crate::plot::plot::PlotError;
 use crate::plot::theme::{
     rect_concrete_defaults, text_concrete_defaults, Element, FontFamilyEntry, FontStyle,
     FontWeight, FontWidth, FrameSide, GenericFamilyKind, HAlign, InteriorOrientation, Length,
-    RectElement, ResolvedTableCells, RulePosition, RuleRegion, TableCellTheme, TableTheme,
-    TextElement, Theme, ThemeColor, ThemePart, VAlign,
+    RectElement, ResolvedTableCells, Rotation, RulePosition, RuleRegion, TableCellTheme,
+    TableTheme, TextElement, Theme, ThemeColor, ThemePart, VAlign,
 };
 use crate::scales::Value;
 use crate::scene::SceneBuilder;
@@ -1017,15 +1017,52 @@ impl Table {
                 continue;
             };
             let rect = translate(cell.rect, cell.kind);
+            let rotated = cell.angle.abs() > 1e-9;
             let (_, pr, _, pl) = cell.padding_px;
+            // A rotated cell draws its natural-width run rotated about
+            // the centre of its rotated bounding box and never wraps:
+            // the wrap box is a screen-space width and does not
+            // survive the rotation. Alignment anchors the rotated
+            // bounding box in screen space, so an aligned block stays
+            // inside the rect — and inside the row height — the
+            // measure reserved for it.
+            let rotated_placement = rotated.then(|| {
+                let (pt, _, pb, _) = cell.padding_px;
+                let content = Rect::new(
+                    rect.x0 + pl,
+                    rect.y0 + pt,
+                    (rect.x1 - pr).max(rect.x0 + pl),
+                    (rect.y1 - pb).max(rect.y0 + pt),
+                );
+                let block_w = text.natural_width();
+                let block_h = text.natural_height();
+                let bbox_w = rotated_wrap_width(block_w, block_h, cell.angle);
+                let bbox_h = rotated_wrap_width(block_h, block_w, cell.angle);
+                let hf = match cell.align {
+                    HAlign::Start | HAlign::Justify => 0.0,
+                    HAlign::Center => 0.5,
+                    HAlign::End => 1.0,
+                };
+                let vf = match cell.valign {
+                    VAlign::Top | VAlign::Baseline => 0.0,
+                    VAlign::Middle => 0.5,
+                    VAlign::Bottom => 1.0,
+                };
+                let centre = crate::geometry::Vec2::new(
+                    content.x0 + (content.width() - bbox_w).max(0.0) * hf + bbox_w * 0.5,
+                    content.y0 + (content.height() - bbox_h).max(0.0) * vf + bbox_h * 0.5,
+                );
+                Affine::translate(centre)
+                    * Affine::rotate(cell.angle)
+                    * Affine::translate(crate::geometry::Vec2::new(-block_w * 0.5, -block_h * 0.5))
+            });
             let content_w = (rect.width() - pl - pr).max(text.min_width());
             // A cell whose solved width is narrower than its text
             // wraps onto multiple lines: the run re-breaks at the
             // content width and per-line alignment comes from the wrap
             // box, so `Justify` justifies. A wider cell anchors its
             // natural single line by `align`.
-            let wrapped = text
-                .wraps_at(content_w)
+            let wrapped = (!rotated && text.wraps_at(content_w))
                 .then(|| text.wrapped_run(content_w, cell.align));
             let descender = match &wrapped {
                 Some(run) => run.last_line_descender(),
@@ -1056,6 +1093,12 @@ impl Table {
                 VAlign::Top | VAlign::Baseline => content.y0,
                 VAlign::Middle => content.y0 + (content.height() - line_h).max(0.0) / 2.0,
                 VAlign::Bottom => (content.y1 - line_h).max(content.y0),
+            };
+            // A rotated cell draws from the origin of its rotated
+            // frame; a flat one from its anchored point.
+            let (x, y, transform) = match rotated_placement {
+                Some(transform) => (0.0, 0.0, transform),
+                None => (x, y, Affine::IDENTITY),
             };
             if self.anatomy_chrome {
                 scene.push_pick_scope(&crate::plot::pick::region_scope(region_slot(cell.kind)));
@@ -1089,7 +1132,7 @@ impl Table {
                             h: crate::text::rich::HAnchor::Left,
                             v: crate::text::rich::VAnchor::Top,
                         },
-                        Affine::IDENTITY,
+                        transform,
                     ),
                 );
             }
@@ -1100,7 +1143,7 @@ impl Table {
                     y,
                     &crate::brush::Brush::Solid(cell.color),
                     cell.outline.as_ref(),
-                    Affine::IDENTITY,
+                    transform,
                     PickId::Skip,
                 );
             };
@@ -2239,6 +2282,7 @@ impl Table {
                 text: styled.text.clone(),
                 padding_px: styled.padding_px,
                 align: styled.align,
+                angle: styled.angle,
             };
             grid.place_mut(
                 Placement::at(spec.row + 1, spec.col + 1).span(spec.row_span, spec.col_span),
@@ -2463,10 +2507,10 @@ fn parse_valign(s: &str) -> Option<VAlign> {
 /// decorations, a linetype for the border dash. A scaled binding needs
 /// a scale producing that type.
 ///
-/// Deliberately not covered: `angle` / `margin` (slot-level fields the
-/// cell draw path doesn't read), OpenType features and variation axes
-/// (structured tag data no scale output maps to), and oblique angles
-/// (a style plus a number — two values).
+/// Deliberately not covered: `margin` (a slot-level field the cell
+/// draw path doesn't read — padding insets a cell instead), OpenType
+/// features and variation axes (structured tag data no scale output
+/// maps to), and oblique angles (a style plus a number — two values).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableCellAesthetic {
     // ── Background (RectElement) ──
@@ -2822,6 +2866,7 @@ impl TableCell {
                 background,
                 align: HAlign::Start,
                 valign: VAlign::Middle,
+                angle: 0.0,
                 color: crate::color::Color::TRANSPARENT,
                 outline: None,
                 filter: None,
@@ -2833,6 +2878,13 @@ impl TableCell {
             .or(el.align)
             .expect("text_concrete_defaults sets align");
         let valign = el.valign.expect("text_concrete_defaults sets valign");
+        // `Along` / `Across` follow a surface baseline; a cell has
+        // none, so they resolve flat here as they do in
+        // `draw_text_element_in_rect`.
+        let angle = match el.angle.or(text_concrete_defaults().angle) {
+            Some(Rotation::Degrees(d)) => (d as f64).to_radians(),
+            _ => 0.0,
+        };
         let anchors = crate::plot::theme::LengthAnchors::from_theme(theme);
         let style = text_style_from(&el, root_pt, anchors);
         // The fill the draw pass paints under this cell, cascaded the
@@ -2876,6 +2928,7 @@ impl TableCell {
             background,
             align,
             valign,
+            angle,
             color,
             outline,
             filter: crate::plot::chrome::ElementFilterCtx::new(el.filter.as_ref(), theme, dpi),
@@ -2898,6 +2951,8 @@ struct StyledCell {
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,
     valign: VAlign,
+    /// The text element's rotation in radians; `0.0` draws flat.
+    angle: f64,
     color: crate::color::Color,
     outline: Option<crate::plot::chrome::text::TextOutline>,
     /// The text element's filter, with its draw context.
@@ -3328,6 +3383,8 @@ struct CellMeasure {
     /// Raw cell padding in pixels, `(top, right, bottom, left)`.
     padding_px: (f64, f64, f64, f64),
     align: HAlign,
+    /// Text rotation in radians; `0.0` lays out flat.
+    angle: f64,
 }
 
 /// A cell's leaf measure: content-sized on both axes, with the height
@@ -3339,7 +3396,17 @@ struct CellMeasure {
 impl Measure for CellMeasure {
     fn width_hint(&self, _dpi: f64) -> WidthHint {
         let (_, r, _, l) = self.padding_px;
-        WidthHint::Min(self.text.as_ref().map_or(0.0, |t| t.natural_width()) + l + r)
+        let Some(text) = &self.text else {
+            return WidthHint::Min(l + r);
+        };
+        // A rotated cell reserves the rotated bounding box of its
+        // natural run.
+        let w = if self.angle.abs() > 1e-9 {
+            rotated_wrap_width(text.natural_width(), text.natural_height(), self.angle)
+        } else {
+            text.natural_width()
+        };
+        WidthHint::Min(w + l + r)
     }
 
     fn height_at(&self, width: f64, _dpi: f64) -> f64 {
@@ -3347,6 +3414,15 @@ impl Measure for CellMeasure {
         let Some(text) = &self.text else {
             return pt + pb;
         };
+        if self.angle.abs() > 1e-9 {
+            // A rotated cell draws its natural-width run — it never
+            // wraps — and reserves the rotated bounding box plus the
+            // raw padding: the descender rebalance is a baseline
+            // adjustment and does not translate across a rotation.
+            return rotated_wrap_width(text.natural_height(), text.natural_width(), self.angle)
+                + pt
+                + pb;
+        }
         let content_w = width - pl - pr;
         if !text.wraps_at(content_w) {
             let (t, b) = adjusted_v_padding(self.padding_px, text.natural_last_line_descender());
@@ -3403,6 +3479,7 @@ impl InnerGrid {
                 background: styled.background,
                 align: styled.align,
                 valign: styled.valign,
+                angle: styled.angle,
                 color: styled.color,
                 outline: styled.outline,
                 filter: styled.filter,
@@ -3480,6 +3557,8 @@ struct SolvedCell {
     background: Option<crate::plot::theme::RectElement>,
     align: HAlign,
     valign: VAlign,
+    /// The text element's rotation in radians; `0.0` draws flat.
+    angle: f64,
     color: crate::color::Color,
     outline: Option<crate::plot::chrome::text::TextOutline>,
     filter: Option<crate::plot::chrome::ElementFilterCtx>,

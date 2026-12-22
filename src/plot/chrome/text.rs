@@ -936,6 +936,50 @@ pub(crate) fn rotated_wrap_width(w: f64, h: f64, angle_rad: f64) -> f64 {
     w * angle_rad.cos().abs() + h * angle_rad.sin().abs()
 }
 
+/// Translate `transform` so the screen-space bounding box of `local`
+/// — a rect in the transform's local frame — lies inside `bounds`,
+/// centering it on an axis where the box is larger than the bounds.
+/// Rotated text aligns in its own frame, whose axes project wider
+/// than the slot on screen; this keeps the drawn block inside the
+/// rect the measure reserved without disturbing placements that
+/// already fit (a quarter-turned strip label among them).
+fn clamp_transform_to_rect(
+    transform: crate::geometry::Affine,
+    local: Rect,
+    bounds: Rect,
+) -> crate::geometry::Affine {
+    use crate::geometry::Point;
+    let corners = [
+        Point::new(local.x0, local.y0),
+        Point::new(local.x1, local.y0),
+        Point::new(local.x0, local.y1),
+        Point::new(local.x1, local.y1),
+    ];
+    let (mut min_x, mut min_y) = (f64::INFINITY, f64::INFINITY);
+    let (mut max_x, mut max_y) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for c in corners {
+        let p = transform * c;
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    let shift = |min: f64, max: f64, lo: f64, hi: f64| {
+        if max - min > hi - lo {
+            (lo + hi - min - max) * 0.5
+        } else if min < lo {
+            lo - min
+        } else if max > hi {
+            hi - max
+        } else {
+            0.0
+        }
+    };
+    let dx = shift(min_x, max_x, bounds.x0, bounds.x1);
+    let dy = shift(min_y, max_y, bounds.y0, bounds.y1);
+    crate::geometry::Affine::translate(crate::geometry::Vec2::new(dx, dy)) * transform
+}
+
 /// Render `text` styled by `el` inside `rect`, honoring every
 /// layout-affecting field on the [`TextElement`]: `margin` insets the
 /// rect before wrapping, `align` controls justification along the
@@ -951,7 +995,9 @@ pub(crate) fn rotated_wrap_width(w: f64, h: f64, angle_rad: f64) -> f64 {
 /// block aligns against the rect's extents projected onto its advance
 /// and stacking axes rather than against screen width and height: a
 /// quarter-turned label centres along the edge it runs down, and its
-/// `valign` moves it across that edge's thickness.
+/// `valign` moves it across that edge's thickness. Where those
+/// projections exceed the rect on screen — any angle that isn't a
+/// quarter turn — the drawn block is clamped back inside it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_text_element_in_rect(
     scene: &mut dyn SceneBuilder,
@@ -1146,16 +1192,24 @@ fn draw_text_element_unfiltered(
             )
         } else {
             let centre = Vec2::new((inset.x0 + inset.x1) * 0.5, (inset.y0 + inset.y1) * 0.5);
-            (
-                0.0,
-                0.0,
-                Affine::translate(centre)
-                    * Affine::rotate(angle_rad)
-                    * Affine::translate(Vec2::new(
-                        -along_px * 0.5 + (along_px - block_w) * hf,
-                        -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
-                    )),
-            )
+            let transform = Affine::translate(centre)
+                * Affine::rotate(angle_rad)
+                * Affine::translate(Vec2::new(
+                    -along_px * 0.5 + (along_px - block_w) * hf,
+                    -cross_px * 0.5 + (cross_px - block_h) * vf - ink_top,
+                ));
+            // The projected axes are wider than the inset on screen,
+            // so a non-quarter-turn block can land outside the slot
+            // the measure reserved; clamp the ink's screen bounding
+            // box back into it. `content_width` is the wrap box, not
+            // the ink: the lines sit inside it at `align_h`'s offset,
+            // so bound the ink by the natural width placed the same
+            // way — exact for an unwrapped block, the full box for a
+            // wrapped one.
+            let ink_w = rich.natural_width().min(block_w);
+            let ink_x0 = (block_w - ink_w) * hf;
+            let ink = Rect::new(ink_x0, ink_top, ink_x0 + ink_w, ink_top + block_h);
+            (0.0, 0.0, clamp_transform_to_rect(transform, ink, inset))
         };
         // Retain the placement so an in-place editor can find the very
         // layout on screen.
@@ -1193,6 +1247,7 @@ fn draw_text_element_unfiltered(
     // the parley layout reserves above the first line; the draw
     // helper compensates by shifting the layout up by that much so
     // the visible glyphs land flush with the slot edge.
+    let block_w = run.content_width();
     let block_h = run.inked_height();
     let ascender_offset = run.first_line_ascender_offset();
     let valign = el.valign.or(defaults.valign).expect("valign default");
@@ -1220,6 +1275,21 @@ fn draw_text_element_unfiltered(
                 -along_px * 0.5,
                 cross_offset - cross_px * 0.5 - ascender_offset,
             ));
+        // The projected axes are wider than the inset on screen, so a
+        // non-quarter-turn block can land outside the slot the measure
+        // reserved; clamp the ink's screen bounding box back into it.
+        let ink_x0 = match alignment {
+            HAlign::Start | HAlign::Justify => 0.0,
+            HAlign::Center => (along_px - block_w) * 0.5,
+            HAlign::End => along_px - block_w,
+        };
+        let ink = Rect::new(
+            ink_x0,
+            ascender_offset,
+            ink_x0 + block_w,
+            ascender_offset + block_h,
+        );
+        let transform = clamp_transform_to_rect(transform, ink, inset);
         // Both passes take the same transform and origin, so the
         // outline lands exactly under the rotated fill.
         draw_text_outline_pass(scene, outline.as_ref(), &run, 0.0, 0.0, transform);
@@ -1393,6 +1463,71 @@ mod tests {
     use crate::text::TextStyle;
 
     const DPI: f64 = 96.0;
+
+    /// A rotated element's glyphs land inside the rect the slot
+    /// reserved, whatever the alignment: alignment in the text's own
+    /// frame projects wider than the rect on screen, and the draw
+    /// clamps the block back.
+    #[test]
+    fn rotated_text_stays_inside_its_rect() {
+        use crate::plot::theme::{HAlign, Rotation, VAlign};
+        use crate::scene::recording::{Op, RecordingScene};
+
+        let rect = Rect::new(20.0, 10.0, 620.0, 310.0);
+        for (align, valign) in [
+            (HAlign::Start, VAlign::Top),
+            (HAlign::Center, VAlign::Middle),
+            (HAlign::End, VAlign::Bottom),
+        ] {
+            for markdown in [false, true] {
+                let el = TextElement {
+                    angle: Some(Rotation::Degrees(45.0)),
+                    align: Some(align),
+                    valign: Some(valign),
+                    markdown: Some(markdown),
+                    ..TextElement::default()
+                };
+                let theme = Theme::default();
+                let sheet = markdown.then(|| markdown_ctx(&theme).sheet);
+                let mut scene = RecordingScene::new();
+                draw_text_element_in_rect(
+                    &mut scene,
+                    "A rotated label, long enough to spill",
+                    &el,
+                    rect,
+                    &crate::Palette::default(),
+                    11.0,
+                    crate::plot::theme::LengthAnchors::DEFAULT,
+                    DPI,
+                    crate::pick::PickId::Skip,
+                    sheet.as_ref(),
+                    &crate::image_registry::no_images(),
+                );
+                // Glyph origins sit on the baseline; the ink the clamp
+                // bounds extends roughly an ascent above and a
+                // descender below, so allow that slack.
+                let slack = 14.0;
+                for op in scene.draw_ops() {
+                    let Op::DrawGlyphs(run) = op else {
+                        continue;
+                    };
+                    for g in &run.glyphs {
+                        let p = run.transform
+                            * crate::geometry::Point::new(f64::from(g.x), f64::from(g.y));
+                        assert!(
+                            p.x >= rect.x0 - slack
+                                && p.x <= rect.x1 + slack
+                                && p.y >= rect.y0 - slack
+                                && p.y <= rect.y1 + slack,
+                            "glyph at ({:.1}, {:.1}) escaped {rect:?} ({align:?}/{valign:?}, markdown={markdown})",
+                            p.x,
+                            p.y,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     fn markdown_ctx(theme: &Theme) -> RichChrome {
         let el = TextElement {

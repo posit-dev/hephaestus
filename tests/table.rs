@@ -4548,3 +4548,68 @@ fn column_labels_carry_their_grid_column_as_pick_item() {
         ]
     );
 }
+
+#[test]
+fn a_cell_text_element_angle_rotates_the_cell_text() {
+    use hephaestus::plot::theme::{Rotation, TextElement};
+
+    // Flat baseline: no glyph run carries a transform.
+    let flat = {
+        let mut comp = build();
+        let mut scene = RecordingScene::new();
+        comp.render(&mut scene, Size::new(700.0, 400.0), 96.0);
+        let flat_h = comp.natural_size(96.0).height;
+        let transformed = scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::DrawGlyphs(run) if run.transform != hephaestus::geometry::Affine::IDENTITY))
+            .count();
+        (flat_h, transformed)
+    };
+
+    let mut comp = build();
+    comp.update_theme(|theme| {
+        theme.table.heading.column_label.text = Element::Set(TextElement {
+            angle: Some(Rotation::Degrees(90.0)),
+            ..TextElement::default()
+        });
+    });
+    let mut scene = RecordingScene::new();
+    comp.render(&mut scene, Size::new(700.0, 400.0), 96.0);
+
+    // Exactly the three column labels draw rotated; everything else
+    // stays flat.
+    let mut rotated_labels = 0;
+    let mut rotated_other = 0;
+    for (i, op) in scene.ops.iter().enumerate() {
+        let Op::DrawGlyphs(run) = op else {
+            continue;
+        };
+        if run.transform == hephaestus::geometry::Affine::IDENTITY {
+            continue;
+        }
+        let is_label = scene
+            .scope_at(i)
+            .iter()
+            .any(|s| s.kind() == "part" && s.name() == Some("table_column_label"));
+        if is_label {
+            rotated_labels += 1;
+        } else {
+            rotated_other += 1;
+        }
+    }
+    assert_eq!(rotated_labels, 3, "the three column labels draw rotated");
+    assert_eq!(rotated_other, 0, "nothing else picks up the angle");
+    assert_eq!(flat.1, 0, "flat cells draw untransformed");
+
+    // A quarter-turned label reserves the rotated bounding box: the
+    // header band grows from the font's line height to the labels'
+    // natural width, and the table's natural height grows with it.
+    let rotated_h = comp.natural_size(96.0).height;
+    assert!(
+        rotated_h > flat.0 + 20.0,
+        "rotated labels reserve their rotated extent (flat {:.1} → rotated {:.1})",
+        flat.0,
+        rotated_h
+    );
+}
