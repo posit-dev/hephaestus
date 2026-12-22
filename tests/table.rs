@@ -160,6 +160,86 @@ fn a_themed_stripe_paints_one_background_per_even_row_cell() {
     assert_eq!(stripe_fills, 2 * 4, "one stripe fill per even-row cell");
 }
 
+/// Non-white solid fills, the stripe test's currency.
+fn stripe_fills(ops: &[Op]) -> usize {
+    ops.iter()
+        .filter(|op| matches!(op, Op::Fill { brush: hephaestus::brush::Brush::Solid(c), .. } if *c != hephaestus::color::Color::WHITE))
+        .count()
+}
+
+/// A table with the even parity layer themed to a visible stripe.
+fn striped(parity: &[(usize, hephaestus::plot::Parity)]) -> PlotComposition {
+    let comp = || beside(Patch::new("summary"), Patch::new("spare"));
+    let mut table = Table::new(&comp(), "summary")
+        .cells(fixture())
+        .stub_column(0);
+    for &(row, p) in parity {
+        table = table.row_parity(row, p);
+    }
+    let mut view = PlotComposition::new(&comp()).with_table(table);
+    gt_table(&mut view);
+    view.update_theme(|theme| {
+        theme.table.body.even = TableCellTheme {
+            background: Element::Set(RectElement {
+                fill: Some(ThemeColor::mix(ThemeColor::Paper, ThemeColor::Ink, 0.05)),
+                ..RectElement::default()
+            }),
+            ..TableCellTheme::default()
+        };
+    });
+    view
+}
+
+#[test]
+fn a_row_parity_override_moves_the_stripe() {
+    use hephaestus::plot::Parity;
+    // Body rows sit on grid rows 4–7 (ordinals 0–3); positionally the
+    // even layer stripes ordinals 1 and 3 — grid rows 5 and 7.
+    let positional = draw_calls(&mut striped(&[]), 700, 400);
+    assert_eq!(stripe_fills(&positional), 2 * 4, "grid rows 5 and 7");
+
+    // Pinning the first body row to Even stripes it too, without
+    // touching its ordinal — and so without touching pick identity.
+    let pinned = draw_calls(&mut striped(&[(4, Parity::Even)]), 700, 400);
+    assert_eq!(stripe_fills(&pinned), 3 * 4, "grid rows 4, 5 and 7");
+
+    // Pinning a row to the parity position already gives it changes
+    // nothing.
+    let restated = draw_calls(&mut striped(&[(5, Parity::Even)]), 700, 400);
+    assert_eq!(stripe_fills(&restated), 2 * 4, "grid rows 5 and 7");
+
+    // And pinning a striped row back to Odd unstripes it: every row's
+    // parity is the consumer's to state.
+    let flipped = draw_calls(
+        &mut striped(&[(5, Parity::Odd), (6, Parity::Even)]),
+        700,
+        400,
+    );
+    assert_eq!(stripe_fills(&flipped), 2 * 4, "grid rows 6 and 7");
+}
+
+#[cfg(feature = "document")]
+#[test]
+fn row_parity_round_trips_through_a_document() {
+    use hephaestus::document::{read_composition, write_composition, ReadContext, WriteOptions};
+    use hephaestus::plot::Parity;
+    let source = striped(&[(4, Parity::Even)]);
+    assert_eq!(
+        source.table("summary").expect("attached").rows()[4].parity,
+        Some(Parity::Even),
+    );
+    let bytes = write_composition(&source, &WriteOptions::new()).expect("a writable composition");
+    let mut reloaded = read_composition(&bytes, &ReadContext::new()).expect("a readable document");
+    assert_eq!(
+        reloaded.table("summary").expect("attached").rows()[4].parity,
+        Some(Parity::Even),
+        "the override travels"
+    );
+    let want = draw_calls(&mut striped(&[(4, Parity::Even)]), 700, 400);
+    let got = draw_calls(&mut reloaded, 700, 400);
+    assert_eq!(want.len(), got.len(), "same draw calls after a round trip");
+}
+
 /// Bounding box of the patch background — the one white fill in the
 /// default theme.
 fn patch_background_bounds(ops: &[Op]) -> hephaestus::geometry::Rect {

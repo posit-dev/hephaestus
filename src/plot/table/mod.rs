@@ -140,8 +140,9 @@ pub enum TableColumnRole {
 /// render time — styling stays kind-driven, and the header rule
 /// derives from header-cell kinds — and travels with the table so a
 /// consumer never has to infer row structure by inspecting cells
-/// (sticky headers / footers in scrolling tables). `group` is a
-/// render input: it drives the row-group rule.
+/// (sticky headers / footers in scrolling tables). `group` and
+/// `parity` are render inputs: they drive the row-group rule and the
+/// striping layer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TableRow {
     /// The row's structural role.
@@ -153,6 +154,35 @@ pub struct TableRow {
     /// carries no row-group rule. `None` opts the row out of
     /// grouping. Read at render time, unlike `role`.
     pub group: Option<u32>,
+    /// The row's striping parity. `None` derives it from position —
+    /// the first body row is [`Parity::Odd`], alternating from there.
+    pub parity: Option<Parity>,
+}
+
+/// Which of the theme's two alternating body layers a row resolves
+/// with — `body.odd` or `body.even` in the table theme. Positional
+/// striping counts the first body row as [`Parity::Odd`]; a row
+/// override ([`Table::row_parity`]) restates it explicitly, so a
+/// consumer reordering, filtering or grouping rows can keep the
+/// striping where it wants it without lying about row ordinals —
+/// which carry pick identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Parity {
+    /// The theme's `odd` layer — the first body row's, positionally.
+    Odd,
+    /// The theme's `even` layer — the second body row's, positionally.
+    Even,
+}
+
+impl Parity {
+    /// The parity a 0-based body row ordinal implies positionally.
+    pub(crate) fn of_ordinal(row: usize) -> Self {
+        if row % 2 == 0 {
+            Parity::Odd
+        } else {
+            Parity::Even
+        }
+    }
 }
 
 /// The structural role of a grid row.
@@ -348,6 +378,15 @@ impl Table {
     /// both edges, boxing the band.
     pub fn row_group(mut self, row: usize, group: u32) -> Self {
         self.row_mut(row).group = Some(group);
+        self
+    }
+
+    /// Pin grid row `row`'s striping parity, overriding the one its
+    /// body cells' ordinals imply. The override styles the row's body
+    /// and stub cells through the named alternating layer and leaves
+    /// the ordinals — and with them pick identity — untouched.
+    pub fn row_parity(mut self, row: usize, parity: Parity) -> Self {
+        self.row_mut(row).parity = Some(parity);
         self
     }
 
@@ -2193,6 +2232,7 @@ impl Table {
                 dpi,
                 images,
                 body_col,
+                self.rows.get(spec.row as usize).and_then(|row| row.parity),
                 self.label_editing,
             );
             let measure = CellMeasure {
@@ -2698,14 +2738,40 @@ impl TableCell {
         })
     }
 
+    /// The kind the cell resolves its theme layer with. `resolved_cell`
+    /// accepts no parity, only an ordinal — and reads the ordinal for
+    /// nothing but parity selection — so a row override is expressed
+    /// as an ordinal of the requested parity. Everything else reads
+    /// `self.kind`, pick identity included, so the swap is invisible
+    /// outside the striping layer. Only body and stub kinds stripe.
+    fn styling_kind(&self, row_parity: Option<Parity>) -> TableCellKind {
+        let Some(parity) = row_parity else {
+            return self.kind;
+        };
+        let pin = |row: usize| {
+            if Parity::of_ordinal(row) == parity {
+                row
+            } else {
+                row ^ 1
+            }
+        };
+        match self.kind {
+            TableCellKind::Body { row } => TableCellKind::Body { row: pin(row) },
+            TableCellKind::Stub { row } => TableCellKind::Stub { row: pin(row) },
+            _ => self.kind,
+        }
+    }
+
     /// Resolve the cell's theme style and shape its text. This is the
     /// single point where a cell meets the theme; measure and draw
     /// both go through it, so a cell can't reserve a box styled one
     /// way and paint one styled another.
     ///
     /// `body_col` is the cell's column ordinal among the non-stub
-    /// columns, which drives column-striping parity. `editable` shapes
-    /// markdown text for an in-place editor (see [`CellText::shape`]).
+    /// columns, which drives column-striping parity. `row_parity` is
+    /// the row's striping override, if the consumer pinned one.
+    /// `editable` shapes markdown text for an in-place editor (see
+    /// [`CellText::shape`]).
     #[allow(clippy::too_many_arguments)]
     fn shape(
         &self,
@@ -2715,11 +2781,12 @@ impl TableCell {
         dpi: f64,
         images: &Arc<crate::image_registry::ImageRegistry>,
         body_col: usize,
+        row_parity: Option<Parity>,
         editable: bool,
     ) -> StyledCell {
         let pt_to_px = dpi / 72.0;
         let table_theme = &theme.table;
-        let resolved = table_theme.resolved_cell(self.kind, body_col, theme);
+        let resolved = table_theme.resolved_cell(self.styling_kind(row_parity), body_col, theme);
         // The cell's own aesthetics sit above the structural cascade,
         // fixed and scaled bindings in one layer.
         let aesthetics = self.aesthetics_override(registry);

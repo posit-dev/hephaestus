@@ -15,7 +15,7 @@ use super::codec::{write_record, Encode, Writer};
 #[cfg(feature = "document-read")]
 use super::DocumentError;
 use crate::plot::table::{
-    CellAesthetic, ColumnWidth, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
+    CellAesthetic, ColumnWidth, Parity, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
     TableColumnRole, TableRow, TableRowRole,
 };
 #[cfg(feature = "document-read")]
@@ -30,11 +30,16 @@ impl_codec! {
     }
 
     record TableColumn { width, role }
-    record TableRow { role, group }
+    record TableRow { role, group, .. parity }
 
     enum TableColumnRole {
         0 => Body,
         1 => Stub,
+    }
+
+    enum Parity {
+        0 => Odd,
+        1 => Even,
     }
     record TableCell { text, row, col, row_span, col_span, kind, align, aesthetics }
 
@@ -143,4 +148,29 @@ pub(crate) fn decode_table_for(
         what: "table",
         why: e.to_string(),
     })
+}
+
+#[cfg(all(test, feature = "document-write", feature = "document-read"))]
+mod tests {
+    use super::*;
+
+    /// A record the pre-parity writer produced — `role` and `group`
+    /// with no tail — decodes with `parity: None`, exactly what the
+    /// older writer meant.
+    #[test]
+    fn a_row_record_without_the_parity_tail_decodes() {
+        let mut w = Writer::new();
+        let body = w.detached(|w| {
+            TableRowRole::Body.encode(w);
+            None::<u32>.encode(w);
+        });
+        w.bytes(&body);
+        let bytes = w.finish();
+        let mut r = Reader::new(&bytes);
+        assert_eq!(
+            TableRow::decode(&mut r).expect("a pre-parity record"),
+            TableRow::default(),
+        );
+        assert!(r.is_empty());
+    }
 }

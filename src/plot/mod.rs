@@ -59,7 +59,7 @@ pub use scale::{
     ScaleRegistry, ScaleTypeKind, Transform, TransformKind,
 };
 pub use table::{
-    CellAesthetic, Table, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
+    CellAesthetic, Parity, Table, TableCell, TableCellAesthetic, TableCellKind, TableColumn,
     TableColumnRole, TableRow, TableRowRole, TableTextSlot,
 };
 pub use value::{DataColumn, Date, DateTime, Duration, LinetypeStep, Time, Value};

@@ -58,7 +58,9 @@ pub(crate) const VERSION_MAJOR: u16 = 3;
 ///
 /// Minor 1 adds the trailing `filter` field on the three element records
 /// and the `Filter` variant on their clear enums, plus the framed,
-/// skippable filter vocabulary itself (`impls_filter`).
+/// skippable filter vocabulary itself (`impls_filter`); also the
+/// trailing `parity` field on the `TableRow` record and its `Parity`
+/// enum.
 #[cfg(feature = "document-write")]
 pub(crate) const VERSION_MINOR: u16 = 1;
 
