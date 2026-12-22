@@ -69,7 +69,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
 
-    use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+    use windows_sys::Win32::Foundation::GetLastError;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
@@ -141,7 +141,7 @@ mod imp {
         // SAFETY: ownership of the handle passes to the clipboard on success
         // — the deliberate leak on the error path is the documented contract,
         // since freeing a handle the system owns is the worse outcome.
-        if unsafe { SetClipboardData(format, HANDLE(handle)) }.is_null() {
+        if unsafe { SetClipboardData(format, handle) }.is_null() {
             return Err(clipboard_error("offer a flavor with"));
         }
         Ok(())
