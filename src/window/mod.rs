@@ -99,6 +99,18 @@ pub trait WindowApp {
     /// one that follows a resize.
     fn draw(&mut self, frame: &mut Frame<'_>);
 
+    /// Whether the next frame would differ from the one on screen.
+    /// Consulted before each redraw, on every host: when this is
+    /// `false` and nothing on the host's side forces a frame (a
+    /// resize, a scale-factor change, a previously dropped frame), the
+    /// redraw is skipped entirely — no scene build, no rasterisation,
+    /// no present. The default is `true`: always redraw. Ignored under
+    /// [`WindowConfig::continuous_redraw`], which drives frames on its
+    /// own schedule.
+    fn needs_redraw(&self) -> bool {
+        true
+    }
+
     /// React to a window event. Ignores everything by default.
     fn event(&mut self, ctx: &mut EventCtx<'_>, event: Event) {
         let _ = (ctx, event);

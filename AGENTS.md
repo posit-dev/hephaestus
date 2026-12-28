@@ -78,6 +78,7 @@ cargo clippy --target wasm32-unknown-unknown --no-default-features \
 cd crates/hephaestus-wasm && ./build.sh && node verify-dist.mjs   # assemble + check dist/
 cd crates/hephaestus-wasm && node bench/pixel-diff.mjs           # does a native pre-render match the client's frame?
 cd crates/hephaestus-wasm && node bench/swap.mjs                 # is first paint immediate, and the swap invisible?
+cd crates/hephaestus-wasm && node bench/idle-skip.mjs            # does the idle-frame skip engage, and the skipped frame survive recompositing?
 ```
 
 The SVG client is a third workspace, and needs no GPU to check anything:

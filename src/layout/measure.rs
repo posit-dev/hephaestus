@@ -1,6 +1,8 @@
 //! The intrinsic-size protocol for content leaves: the [`Measure`] trait,
 //! its [`WidthHint`] reply, and the [`Cell`] leaf that carries one.
 
+use std::rc::Rc;
+
 use super::CellId;
 
 /// Intrinsic-size protocol for content leaves (text, images, charts, etc.).
@@ -48,8 +50,12 @@ pub enum WidthHint {
 /// A leaf cell in the layout tree. Carries an optional [`Measure`] and an
 /// optional [`CellId`]. Build with [`Cell::empty`] or [`Cell::measured`];
 /// shorthand: [`Grid::cell`](super::Grid::cell) returns `Cell::empty()`.
+///
+/// The measure is shared (`Rc`, not `Box`) so a wired composition can be
+/// cloned cheaply — the orchestrator caches one across renders.
+#[derive(Clone)]
 pub struct Cell {
-    pub(crate) measure: Box<dyn Measure>,
+    pub(crate) measure: Rc<dyn Measure>,
     pub(crate) id: Option<CellId>,
 }
 
@@ -58,7 +64,7 @@ impl Cell {
     /// inside a parent grid track.
     pub fn empty() -> Self {
         Self {
-            measure: Box::new(EmptyMeasure),
+            measure: Rc::new(EmptyMeasure),
             id: None,
         }
     }
@@ -66,16 +72,24 @@ impl Cell {
     /// A leaf whose intrinsic size comes from `m`.
     pub fn measured(m: impl Measure + 'static) -> Self {
         Self {
-            measure: Box::new(m),
+            measure: Rc::new(m),
             id: None,
         }
     }
 
     /// Like [`Self::measured`] but takes an already-boxed measure.
-    /// Used when a caller has extracted a `Box<dyn Measure>` from
-    /// another cell (via [`Self::into_measure`]) and wants to
-    /// re-wrap it without unboxing.
     pub fn measured_boxed(m: Box<dyn Measure>) -> Self {
+        Self {
+            measure: Rc::from(m),
+            id: None,
+        }
+    }
+
+    /// Like [`Self::measured`] but takes an already-shared measure.
+    /// Used when a caller has extracted an `Rc<dyn Measure>` from
+    /// another cell (via [`Self::into_measure`]) and wants to
+    /// re-wrap it without unsharing.
+    pub fn measured_shared(m: Rc<dyn Measure>) -> Self {
         Self {
             measure: m,
             id: None,
@@ -93,8 +107,8 @@ impl Cell {
     /// need to merge multiple cells into one (e.g. the orchestrator
     /// when several plots contribute to the same patch slot) extract
     /// the inner measures here and wrap them in
-    /// [`MaxMergeMeasure`].
-    pub fn into_measure(self) -> Box<dyn Measure> {
+    /// [`MaxMergeMeasure`]. The returned `Rc` shares the measure.
+    pub fn into_measure(self) -> Rc<dyn Measure> {
         self.measure
     }
 
@@ -118,14 +132,14 @@ struct EmptyMeasure;
 /// seed. The iteration loop then queries `width_at` on the wrapper,
 /// which max-merges across the same children.
 pub struct MaxMergeMeasure {
-    children: Vec<Box<dyn Measure>>,
+    children: Vec<Rc<dyn Measure>>,
 }
 
 impl MaxMergeMeasure {
     /// Build a wrapper around a non-empty stack of measures. Passing
     /// an empty `Vec` is allowed; the wrapper then behaves like
     /// an empty measure (zero on every query).
-    pub fn new(children: Vec<Box<dyn Measure>>) -> Self {
+    pub fn new(children: Vec<Rc<dyn Measure>>) -> Self {
         Self { children }
     }
 }
