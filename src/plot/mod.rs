@@ -43,10 +43,10 @@ pub use chrome::legend::{Legend, LegendId, LegendKeySpec};
 pub use composition::{PlotComposition, ScopeEntry, ScopeKind, ValidationIssue};
 pub use diff::{diff_columns, diff_positional, KeyIndex};
 pub use geom::{
-    linetype, BSplineGeom, BuildableGeom, CatmullRomGeom, Channel, ChannelDecl, EllipseGeom,
-    ExpectedOutput, Geom, GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys, LineGeom,
-    PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom, PolygonS9Geom, Raw,
-    RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom, RibbonS9Geom, S9Geom,
+    linetype, BSplineGeom, BuildableGeom, CatmullRomGeom, Channel, ChannelDecl, DensityGeom,
+    EllipseGeom, ExpectedOutput, Geom, GeomBuilder, GeomContext, GeometryGeom, ImageGeom, Keys,
+    LineGeom, PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom, PolygonS9Geom,
+    Raw, RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom, RibbonS9Geom, S9Geom,
     ScaleResolver, SegmentGeom, WedgeGeom,
 };
 pub use geom::{TextFitGeom, TextGeom, TextPathGeom};

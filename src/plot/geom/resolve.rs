@@ -155,6 +155,29 @@ impl<'a> PositionMap<'a> {
             .as_number()
             .unwrap_or(f64::NAN)
     }
+
+    /// Project an already-numeric row value to a `[0, 1]` panel fraction
+    /// — the `map` result for a `Value::Number(v)`, without boxing the
+    /// number as a `Value` first. For a hot loop over a numeric
+    /// `DataColumn` variant, which reads typed slices rather than
+    /// materialising one `Value` per row.
+    pub(crate) fn map_number(&self, v: f64, band_offset: f64) -> f64 {
+        let Some(s) = self.scale else {
+            return v;
+        };
+        if let Some((dmin_t, dmax_t)) = self.endpoints {
+            let v_t = s.transform().forward(v);
+            let t = if dmax_t == dmin_t {
+                0.0
+            } else {
+                (v_t - dmin_t) / (dmax_t - dmin_t)
+            };
+            return s.direction().apply_fraction(t);
+        }
+        s.map_with_offset(&Value::Number(v), band_offset)
+            .as_number()
+            .unwrap_or(f64::NAN)
+    }
 }
 
 /// True when the channel can resolve to different values across rows —
