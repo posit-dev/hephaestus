@@ -22,6 +22,13 @@
 //! above):
 //!
 //! - `"x"`, `"y"` — control-point position (required; data; numeric).
+//! - `"z"` — control-point third spatial position (optional; data;
+//!   numeric; default `0.0`). Read only by 3-channel projections
+//!   (Ternary, as the third barycentric weight). Each control triple
+//!   passes through
+//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain)
+//!   before the closed spline is built, so under Ternary the ring is
+//!   smoothed in barycentric weights and stays inside the simplex.
 //! - `"x_offset"`, `"y_offset"`, `"x_band"`, `"y_band"` — per-row
 //!   offsets / band fractions, as on the curve geoms.
 //! - `"ring"` — per-row ring identifier (any DataColumn variant),
@@ -105,6 +112,7 @@ struct SplinePolygonDrawCtx<'a> {
     y_col: &'a DataColumn,
     x_scale: Option<&'a Scale>,
     y_scale: Option<&'a Scale>,
+    z: ChannelBind<'a>,
     degree: ChannelBind<'a>,
     alpha: ChannelBind<'a>,
     x_offset: ChannelBind<'a>,
@@ -150,6 +158,7 @@ impl<'a> SplinePolygonDrawCtx<'a> {
             y_col,
             x_scale,
             y_scale,
+            z: b("z"),
             degree: b("degree"),
             alpha: b("alpha"),
             x_offset: b("x_offset"),
@@ -196,10 +205,12 @@ fn build_spline_polygon_marks(state: &GeomState) -> Vec<PolygonMarkSlot> {
 /// control points when the family cannot fit the polygon. The
 /// samples' row positions run one lap, `u ∈ [0, n]`, with the final
 /// sample revisiting the first.
+#[allow(clippy::too_many_arguments)]
 fn solve_ring_cached(
     ring_slot: &mut SolveSlot,
     family: SplineFamily,
     ctrl_frac: Vec<Point>,
+    ctrl_z: Vec<f64>,
     family_param: super::spline_family::FamilyParam,
     panel: Rect,
     ctx: &GeomContext<'_>,
@@ -225,7 +236,7 @@ fn solve_ring_cached(
                 mode,
                 panel: panel_key,
             },
-            SolvedCurve::solve_closed(family, &ctrl_frac, family_param, panel, ctx, mode),
+            SolvedCurve::solve_closed(family, &ctrl_frac, &ctrl_z, family_param, panel, ctx, mode),
         ));
     }
     let Some((_, solved)) = ring_slot else {
@@ -234,7 +245,7 @@ fn solve_ring_cached(
     match solved {
         Some(solved) => solved.flatten(panel, ctx),
         None => {
-            let mut ring = build_polyline_fallback(&ctrl_frac, panel, ctx);
+            let mut ring = build_polyline_fallback(&ctrl_frac, &ctrl_z, panel, ctx);
             if let Some(first) = ring.first().copied() {
                 let u = ring.len() as f64;
                 ring.push((u, first.1));
@@ -266,6 +277,10 @@ fn draw_one_mark(
         y_col,
         x_scale,
         y_scale,
+        z: ChannelBind {
+            ch: z_ch,
+            scale: z_scale,
+        },
         degree: ChannelBind {
             ch: degree_ch,
             scale: degree_scale,
@@ -449,6 +464,7 @@ fn draw_one_mark(
     cache_slots.resize_with(mark.rings.len(), || None);
     for (ring_slot, ring) in cache_slots.iter_mut().zip(&mark.rings) {
         let mut ctrl_frac: Vec<Point> = Vec::with_capacity(ring.len());
+        let mut ctrl_z: Vec<f64> = Vec::with_capacity(ring.len());
         let mut ctrl_rows: Vec<usize> = Vec::with_capacity(ring.len());
         for &i in ring {
             let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
@@ -458,7 +474,18 @@ fn draw_one_mark(
             if !xf.is_finite() || !yf.is_finite() {
                 continue;
             }
-            ctrl_frac.push(Point::new(xf, yf));
+            // Ternary's third weight; 0.0 when `"z"` is unbound. The
+            // normalisation hook rescales the triple to barycentric
+            // weights under a 3-channel projection; it is a no-op
+            // elsewhere.
+            let zf = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+            let mut frac = [xf, yf, zf];
+            ctx.projection.normalize_domain(&mut frac);
+            if !frac.iter().all(|f| f.is_finite()) {
+                continue;
+            }
+            ctrl_frac.push(Point::new(frac[0], frac[1]));
+            ctrl_z.push(frac[2]);
             ctrl_rows.push(i);
         }
         if ctrl_frac.len() < 3 {
@@ -473,6 +500,7 @@ fn draw_one_mark(
             ring_slot,
             family,
             ctrl_frac,
+            ctrl_z,
             family_param,
             panel,
             ctx,
@@ -790,6 +818,7 @@ macro_rules! common_channels {
         [
             ("x", ExpectedOutput::Numbers),
             ("y", ExpectedOutput::Numbers),
+            ("z", ExpectedOutput::Numbers),
             ("x_offset", ExpectedOutput::Numbers),
             ("y_offset", ExpectedOutput::Numbers),
             ("x_band", ExpectedOutput::Numbers),
@@ -1161,5 +1190,83 @@ mod tests {
             .set("fill", red())
             .build();
         assert_eq!(g.mark_count(), 1);
+    }
+
+    #[test]
+    fn ternary_ring_stays_inside_the_triangle_and_interpolates() {
+        // Under Ternary the ring's control triples are normalised to
+        // barycentric weights before the closed spline is built: the
+        // interpolating families pass through the projected normalized
+        // vertices, and no flattened vertex leaves the simplex.
+        use crate::plot::projection::Projection;
+        let proj = Projection::ternary();
+        let panel = Rect::new(0.0, 0.0, 300.0, 260.0);
+        let xs = vec![40.0_f64, 60.0, 40.0, 20.0];
+        let ys = vec![45.0, 25.0, 10.0, 25.0];
+        let zs = vec![15.0, 15.0, 50.0, 55.0];
+        for family in [SplineFamily::CatmullRom, SplineFamily::S9] {
+            let mut g = PolygonCatmullRomGeom::builder();
+            let mut b: Box<dyn Geom> = match family {
+                SplineFamily::S9 => Box::new(
+                    PolygonS9Geom::builder()
+                        .set("x", Raw(xs.clone()))
+                        .set("y", Raw(ys.clone()))
+                        .set("z", Raw(zs.clone()))
+                        .set("fill", red())
+                        .build(),
+                ),
+                _ => {
+                    g.set("x", Raw(xs.clone()))
+                        .set("y", Raw(ys.clone()))
+                        .set("z", Raw(zs.clone()))
+                        .set("fill", red());
+                    Box::new(g.build())
+                }
+            };
+            b.rebuild_diff_against_previous();
+            let shapes = shapes();
+            let scales = DirectScaleResolver::new();
+            let mut scene = RecordingScene::default();
+            let ctx = GeomContext::with_projection(panel, 96.0, &shapes, &scales, &proj);
+            b.draw(&mut scene, &ctx);
+            let path = scene
+                .ops
+                .iter()
+                .find_map(|op| match op {
+                    Op::Fill { path, .. } => Some(path.clone()),
+                    _ => None,
+                })
+                .expect("a filled ring");
+            let pts: Vec<Point> = path
+                .elements()
+                .iter()
+                .filter_map(|el| match el {
+                    crate::path::PathEl::MoveTo(p) | crate::path::PathEl::LineTo(p) => Some(*p),
+                    _ => None,
+                })
+                .collect();
+            assert!(!pts.is_empty(), "{family:?}: expected ring vertices");
+            let tern = proj.as_ternary().unwrap();
+            let [va, vb, vc] = tern.vertices(panel);
+            let d = (vb.y - vc.y) * (va.x - vc.x) + (vc.x - vb.x) * (va.y - vc.y);
+            for p in &pts {
+                let a = ((vb.y - vc.y) * (p.x - vc.x) + (vc.x - vb.x) * (p.y - vc.y)) / d;
+                let bb = ((vc.y - va.y) * (p.x - vc.x) + (va.x - vc.x) * (p.y - vc.y)) / d;
+                for (k, w) in [a, bb, 1.0 - a - bb].iter().enumerate() {
+                    assert!(
+                        *w >= -1e-9,
+                        "{family:?}: vertex {p:?} escaped the simplex: weight {k} = {w}"
+                    );
+                }
+            }
+            for ((&x, &y), &z) in xs.iter().zip(&ys).zip(&zs) {
+                let (ex, ey) = proj.project_to_panel_px(panel, &[x, y, z]);
+                assert!(
+                    pts.iter()
+                        .any(|p| (p.x - ex).abs() < 1e-6 && (p.y - ey).abs() < 1e-6),
+                    "{family:?}: control point ({x}, {y}, {z}) not on the ring"
+                );
+            }
+        }
     }
 }

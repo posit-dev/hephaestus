@@ -834,3 +834,10 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
+
+# Sibling checkout while the three-channel theme containers
+# (`PerChannel` / `PerAxis`) are unreleased; covers graphe's agalma
+# dependency too, so the graph holds one agalma. Drop the patch once
+# the widening ships in a crates.io release.
+[patch.crates-io]
+agalma = { git = "https://github.com/posit-dev/agalma.git" }

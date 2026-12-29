@@ -669,6 +669,14 @@ impl Plot {
                     None
                 }
             }
+            crate::plot::projection::Projection::Ternary(t) => {
+                // Range mode centres the inscribed triangle in whatever
+                // panel rect the layout produces — no patch lock.
+                if self.aspect_mode == AspectMode::Range {
+                    return None;
+                }
+                Some(t.natural_aspect())
+            }
             crate::plot::projection::Projection::Polar(p) => {
                 // Range mode centres the inscribed disk in whatever
                 // panel rect the layout produces — no patch lock.
@@ -1127,7 +1135,8 @@ impl Plot {
             crate::plot::projection::Projection::Custom(c) => {
                 (c.x_channel.as_str(), c.y_channel.as_str())
             }
-            crate::plot::projection::Projection::Polar(_) => return overlay,
+            crate::plot::projection::Projection::Polar(_)
+            | crate::plot::projection::Projection::Ternary(_) => return overlay,
         };
         let Some(x_scale_name) = self.bindings.get(x_channel) else {
             return overlay;
@@ -1394,9 +1403,11 @@ impl Plot {
         let channels = self.projection.consume_channels();
         let channel_0 = channels.first().and_then(|n| lookup(n));
         let channel_1 = channels.get(1).and_then(|n| lookup(n));
+        let channel_2 = channels.get(2).and_then(|n| lookup(n));
         f(crate::plot::chrome::panel::PanelScales {
             channel_0,
             channel_1,
+            channel_2,
         })
     }
 
@@ -1722,6 +1733,7 @@ impl Plot {
                 AxisPlacement::PolarRadius { .. } | AxisPlacement::PolarAngular(_),
                 Projection::Polar(_),
             ) => {}
+            (AxisPlacement::Ternary(_), Projection::Ternary(_)) => {}
             (placement, projection) => {
                 return Err(PlotError::AxisProjectionMismatch {
                     placement: format!("{placement:?}"),
@@ -2024,23 +2036,25 @@ impl Plot {
                         }
                     }
                 }
-                AxisPlacement::PolarRadius { .. } | AxisPlacement::PolarAngular(_) => {
-                    // Polar axes draw in-panel during chrome
-                    // rendering; the only patch-slot contribution
-                    // is a bleed reservation handled below across
-                    // all polar axes at once.
+                AxisPlacement::PolarRadius { .. }
+                | AxisPlacement::PolarAngular(_)
+                | AxisPlacement::Ternary(_) => {
+                    // In-panel axes draw during chrome rendering and
+                    // reserve no patch slot. Polar's only contribution
+                    // is a bleed reservation handled below across all
+                    // polar axes at once; ternary chrome draws inside
+                    // the triangle and bleeds nothing.
                 }
             }
         }
         // InsidePanel chrome bleed reservation: axes that draw
-        // inside the panel rect (polar today; a future ternary or
-        // inset projection would join the family) need their
-        // labels to bleed past the panel boundary. Collect every
-        // such axis's label set, compute conservative per-side
-        // bleed, and drop the resulting measure into the four axis
-        // slots so the layout reserves room outside the inscribed
-        // shape. The per-projection bleed arithmetic lives inside
-        // the helper — polar is the only path implemented so far.
+        // inside the panel rect (polar, ternary) need their labels
+        // to bleed past the panel boundary. Collect every such
+        // axis's label set, compute conservative per-side bleed,
+        // and drop the resulting measure into the four axis slots
+        // so the layout reserves room outside the inscribed shape.
+        // The per-projection bleed arithmetic lives inside the
+        // helpers.
         if matches!(
             self.projection.chrome_strategy(),
             crate::plot::projection::ChromeStrategy::InsidePanel
@@ -2063,6 +2077,12 @@ impl Plot {
         };
         use crate::scales::breaks::DEFAULT_BREAK_COUNT;
         use crate::scales::value::Value;
+
+        // Ternary reserves its outward chrome through its own bleed
+        // computation — same slots, same effect, different geometry.
+        if self.projection.as_ternary().is_some() {
+            return self.wire_ternary_bleed(patch, registry, dpi, theme);
+        }
 
         // Polar projection's angle/sweep — needed to convert a
         // scale's break (as a `theta_frac`) into the math angle the
@@ -2105,7 +2125,9 @@ impl Plot {
                 AxisPlacement::PolarAngular(PolarRing::Outer) => BleedLabelKind::OuterAngular,
                 AxisPlacement::PolarAngular(PolarRing::Inner) => BleedLabelKind::InnerAngular,
                 AxisPlacement::PolarRadius { .. } => BleedLabelKind::Radius,
-                AxisPlacement::Cartesian(_) => continue,
+                // Ternary axes are routed to `wire_ternary_bleed`
+                // before this loop runs.
+                AxisPlacement::Cartesian(_) | AxisPlacement::Ternary(_) => continue,
             };
             let Some(scale_name) = axis.scale_name() else {
                 continue;
@@ -2236,6 +2258,79 @@ impl Plot {
         }
         let bleed =
             crate::plot::chrome::polar::compute_polar_bleed(&axes, dpi, theme, &self.images);
+        for side in [
+            AxisSide::Top,
+            AxisSide::Right,
+            AxisSide::Bottom,
+            AxisSide::Left,
+        ] {
+            let slot = cartesian_axis_slot(side);
+            patch = patch.slot(
+                slot,
+                Cell::measured(PolarBleedMeasure {
+                    side,
+                    bleed: bleed.clone(),
+                }),
+            );
+        }
+        patch
+    }
+
+    /// Ternary counterpart of [`Self::wire_chrome_bleed`]: the rails
+    /// draw ticks, labels and titles **outside** the triangle, so the
+    /// layout reserves that space in the four axis slots (shrinking
+    /// the panel, and with it the inscribed triangle). The per-side
+    /// arithmetic lives in
+    /// [`crate::plot::chrome::ternary::compute_ternary_bleed`]; the
+    /// reservation mechanism is polar's, reused unchanged.
+    fn wire_ternary_bleed(
+        &self,
+        mut patch: Patch,
+        registry: &ScaleRegistry,
+        dpi: f64,
+        theme: &crate::plot::theme::Theme,
+    ) -> Patch {
+        use crate::plot::chrome::axis::AxisPlacement;
+        use crate::plot::chrome::polar::PolarBleedMeasure;
+        use crate::plot::chrome::ternary::TernaryBleedAxis;
+        use crate::scales::breaks::DEFAULT_BREAK_COUNT;
+        use crate::scales::value::Value;
+
+        let mut axes: Vec<TernaryBleedAxis> = Vec::new();
+        for axis in &self.axes {
+            let AxisPlacement::Ternary(channel) = axis.placement() else {
+                continue;
+            };
+            let labels = axis
+                .scale_name()
+                .and_then(|name| registry.get(name))
+                .map(|scale| {
+                    scale
+                        .breaks(DEFAULT_BREAK_COUNT)
+                        .iter()
+                        .filter(|v| !matches!(v, Value::Null))
+                        .map(|v| scale.format(v))
+                        .collect()
+                })
+                .unwrap_or_default();
+            axes.push(TernaryBleedAxis {
+                channel,
+                labels,
+                title: axis.title_ref().map(str::to_string),
+            });
+        }
+        if axes.is_empty() {
+            return patch;
+        }
+        let bleed =
+            crate::plot::chrome::ternary::compute_ternary_bleed(&axes, dpi, theme, &self.images);
+        if bleed.top_px <= 0.0
+            && bleed.right_px <= 0.0
+            && bleed.bottom_px <= 0.0
+            && bleed.left_px <= 0.0
+        {
+            return patch;
+        }
         for side in [
             AxisSide::Top,
             AxisSide::Right,
@@ -2396,6 +2491,22 @@ impl Plot {
                                 &self.images,
                             );
                         }
+                    }
+                }
+                AxisPlacement::Ternary(channel) => {
+                    if let (Some(panel_rect), Some(ternary)) = (panel, self.projection.as_ternary())
+                    {
+                        crate::plot::chrome::ternary::draw_edge_axis(
+                            scene,
+                            panel_rect,
+                            ternary,
+                            axis.scale_name().and_then(|n| registry.get(n)),
+                            channel,
+                            dpi,
+                            axis.title_ref(),
+                            theme,
+                            &self.images,
+                        );
                     }
                 }
             }

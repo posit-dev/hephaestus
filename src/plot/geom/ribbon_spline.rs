@@ -18,6 +18,14 @@
 //! - `"x2"` / `"y2"` — curve B positions. Only `y2` → horizontal band
 //!   (curve B shares `x`); only `x2` → vertical; both → free. At least
 //!   one is required.
+//! - `"z"` — curve A's third spatial position (optional; data;
+//!   numeric; default `0.0`), and `"z2"` — curve B's, defaulting
+//!   per-row to A's value and falling back to `"z"`'s scale, the way
+//!   the shared-axis orientation modes work. Read only by 3-channel
+//!   projections (Ternary). Each control triple passes through
+//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain)
+//!   before the spline is built, so under Ternary the curves are
+//!   splined in barycentric weights and stay inside the simplex.
 //! - `"degree"` — B-spline family only: curve degree (per-mark;
 //!   default 3), shared by both boundary curves so their parameter
 //!   spaces stay row-aligned.
@@ -98,6 +106,8 @@ struct RibbonSplineDrawCtx<'a> {
     y_scale: Option<&'a Scale>,
     x2: ChannelBind<'a>,
     y2: ChannelBind<'a>,
+    z: ChannelBind<'a>,
+    z2: ChannelBind<'a>,
     degree: ChannelBind<'a>,
     alpha: ChannelBind<'a>,
     x_offset: ChannelBind<'a>,
@@ -146,6 +156,13 @@ impl<'a> RibbonSplineDrawCtx<'a> {
             y_scale,
             x2: b("x2"),
             y2: b("y2"),
+            z: b("z"),
+            // `"z2"` falls back to `"z"`'s scale, the way `"x2"` and
+            // `"y2"` fall back to `"x"`'s and `"y"`'s.
+            z2: ChannelBind {
+                ch: channels.get("z2"),
+                scale: ctx.scale_for("z2").or_else(|| ctx.scale_for("z")),
+            },
             degree: b("degree"),
             alpha: b("alpha"),
             x_offset: b("x_offset"),
@@ -206,6 +223,14 @@ fn draw_one_mark(
         y2: ChannelBind {
             ch: y2_ch,
             scale: y2_scale_bound,
+        },
+        z: ChannelBind {
+            ch: z_ch,
+            scale: z_scale,
+        },
+        z2: ChannelBind {
+            ch: z2_ch,
+            scale: z2_scale,
         },
         degree,
         alpha,
@@ -323,6 +348,8 @@ fn draw_one_mark(
     // drop out together so the two polygons stay length-aligned.
     let mut ctrl_a: Vec<Point> = Vec::with_capacity(mark.rows.len());
     let mut ctrl_b: Vec<Point> = Vec::with_capacity(mark.rows.len());
+    let mut ctrl_a_z: Vec<f64> = Vec::with_capacity(mark.rows.len());
+    let mut ctrl_b_z: Vec<f64> = Vec::with_capacity(mark.rows.len());
     let mut row_for_ctrl: Vec<usize> = Vec::with_capacity(mark.rows.len());
     for &i in &mark.rows {
         let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
@@ -349,8 +376,24 @@ fn draw_one_mark(
             Some(b) => b,
             None => continue,
         };
-        ctrl_a.push(Point::new(x_frac, y_frac));
-        ctrl_b.push(Point::new(b_x_frac, b_y_frac));
+        // Ternary's third weights: curve A reads `"z"`, curve B reads
+        // `"z2"` (defaulting to A's, the way the shared-axis
+        // orientation modes share a position). Each curve's triple is
+        // normalised on its own — a band between two barycentric
+        // curves normalises each boundary separately.
+        let z_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+        let z2_frac = resolve_number_channel_or(z2_ch, z2_scale, i, z_frac);
+        let mut frac_a = [x_frac, y_frac, z_frac];
+        let mut frac_b = [b_x_frac, b_y_frac, z2_frac];
+        ctx.projection.normalize_domain(&mut frac_a);
+        ctx.projection.normalize_domain(&mut frac_b);
+        if !frac_a.iter().all(|f| f.is_finite()) || !frac_b.iter().all(|f| f.is_finite()) {
+            continue;
+        }
+        ctrl_a.push(Point::new(frac_a[0], frac_a[1]));
+        ctrl_b.push(Point::new(frac_b[0], frac_b[1]));
+        ctrl_a_z.push(frac_a[2]);
+        ctrl_b_z.push(frac_b[2]);
         row_for_ctrl.push(i);
     }
 
@@ -390,6 +433,7 @@ fn draw_one_mark(
             SolvedCurve::solve(
                 family,
                 &ctrl_a,
+                &ctrl_a_z,
                 family_param,
                 panel,
                 ctx,
@@ -398,6 +442,7 @@ fn draw_one_mark(
             SolvedCurve::solve(
                 family,
                 &ctrl_b,
+                &ctrl_b_z,
                 family_param,
                 panel,
                 ctx,
@@ -412,8 +457,8 @@ fn draw_one_mark(
 
     let (samples_a, samples_b) = if degenerate {
         (
-            build_polyline_fallback(&ctrl_a, panel, ctx),
-            build_polyline_fallback(&ctrl_b, panel, ctx),
+            build_polyline_fallback(&ctrl_a, &ctrl_a_z, panel, ctx),
+            build_polyline_fallback(&ctrl_b, &ctrl_b_z, panel, ctx),
         )
     } else {
         (
@@ -864,6 +909,8 @@ macro_rules! common_channels {
             ("y", ExpectedOutput::Numbers),
             ("x2", ExpectedOutput::Numbers),
             ("y2", ExpectedOutput::Numbers),
+            ("z", ExpectedOutput::Numbers),
+            ("z2", ExpectedOutput::Numbers),
             ("x_offset", ExpectedOutput::Numbers),
             ("y_offset", ExpectedOutput::Numbers),
             ("x2_offset", ExpectedOutput::Numbers),
@@ -1601,6 +1648,43 @@ mod tests {
                 "{family:?}: expected only quad indices, got {}",
                 mesh.indices.len()
             );
+        }
+    }
+
+    #[test]
+    fn ternary_band_stays_inside_the_triangle() {
+        // Under Ternary both control triples are normalised before
+        // the splines are built, so the fill contour — spline samples
+        // plus the terminal caps — never leaves the simplex.
+        use crate::plot::projection::Projection;
+        let proj = Projection::ternary();
+        let panel = Rect::new(0.0, 0.0, 300.0, 260.0);
+        for family in FAMILIES {
+            let mut g = build_ribbon!(family, |b| b
+                .set("x", Raw(vec![10.0_f64, 20.0, 30.0, 25.0]))
+                .set("y", Raw(vec![20.0, 50.0, 20.0, 25.0]))
+                .set("z", Raw(vec![70.0, 30.0, 50.0, 50.0]))
+                .set("y2", Raw(vec![40.0, 60.0, 40.0, 45.0]))
+                .set("fill", red()));
+            g.rebuild_diff_against_previous();
+            let shapes = shapes();
+            let scales = DirectScaleResolver::new();
+            let mut scene = RecordingScene::default();
+            let ctx = GeomContext::with_projection(panel, 96.0, &shapes, &scales, &proj);
+            g.draw(&mut scene, &ctx);
+            let tern = proj.as_ternary().unwrap();
+            let [va, vb, vc] = tern.vertices(panel);
+            let d = (vb.y - vc.y) * (va.x - vc.x) + (vc.x - vb.x) * (va.y - vc.y);
+            for p in fill_points(&scene) {
+                let a = ((vb.y - vc.y) * (p.x - vc.x) + (vc.x - vb.x) * (p.y - vc.y)) / d;
+                let b = ((vc.y - va.y) * (p.x - vc.x) + (va.x - vc.x) * (p.y - vc.y)) / d;
+                for (k, w) in [a, b, 1.0 - a - b].iter().enumerate() {
+                    assert!(
+                        *w >= -1e-9,
+                        "{family:?}: fill vertex {p:?} escaped the simplex: weight {k} = {w}"
+                    );
+                }
+            }
         }
     }
 

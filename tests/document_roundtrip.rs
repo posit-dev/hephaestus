@@ -1458,3 +1458,69 @@ fn regenerate_the_fixture() {
     std::fs::create_dir_all("tests/fixtures").expect("fixture directory");
     std::fs::write("tests/fixtures/four_panel.hep", &bytes).expect("write the fixture");
 }
+
+/// A ternary plot round-trips: the projection variant and its rebound
+/// channel names survive the document, and the reloaded composition
+/// emits the same draw calls at a size the writer never saw.
+#[test]
+fn a_ternary_projection_round_trips() {
+    let build_ternary = || {
+        let comp = hephaestus::composition::grid(1, 1, vec![Patch::new("t").into()]);
+        let mut view = PlotComposition::new(&comp)
+            .add_scale("a", scale::continuous(0.0..=1.0))
+            .add_scale("b", scale::continuous(0.0..=1.0))
+            .add_scale("c", scale::continuous(0.0..=1.0));
+        let mut plot = Plot::new(&comp, "t")
+            .projection(Projection::Ternary(
+                hephaestus::plot::projection::TernaryProjection::new().channels("a", "b", "c"),
+            ))
+            .bind("x", "a")
+            .bind("y", "b")
+            .bind("z", "c");
+        plot.add_geom(
+            PointGeom::builder()
+                .set("x", vec![0.2, 0.5, 0.1])
+                .set("y", vec![0.3, 0.2, 0.1])
+                .set("z", vec![0.5, 0.3, 0.8])
+                .set("fill", MARK_COLORS[0])
+                .build(),
+        );
+        // One edge rail per channel — exercises the Ternary placement
+        // and TernaryChannel codecs, titles included.
+        for (scale_name, channel) in [
+            ("a", hephaestus::plot::chrome::axis::TernaryChannel::Apex),
+            (
+                "b",
+                hephaestus::plot::chrome::axis::TernaryChannel::BottomLeft,
+            ),
+            (
+                "c",
+                hephaestus::plot::chrome::axis::TernaryChannel::BottomRight,
+            ),
+        ] {
+            plot.add_axis(
+                Axis::rail(scale_name, AxisPlacement::Ternary(channel)).title(scale_name),
+            );
+        }
+        view.attach_plot(plot);
+        view
+    };
+
+    let source = build_ternary();
+    let bytes = write_composition(&source, &WriteOptions::new()).expect("a writable plot");
+    let mut reloaded = read_composition(&bytes, &ReadContext::new()).expect("a readable document");
+
+    assert_eq!(
+        reloaded.plot("t").expect("the plot").projection_ref(),
+        source.plot("t").expect("the plot").projection_ref(),
+        "the projection should survive the round trip whole"
+    );
+
+    let mut original = build_ternary();
+    let (w, h) = (700u32, 500u32);
+    assert_eq!(
+        draw_calls(&mut original, w, h),
+        draw_calls(&mut reloaded, w, h),
+        "the reloaded ternary plot draws differently"
+    );
+}

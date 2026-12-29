@@ -16,7 +16,9 @@
 
 use crate::geometry::{Point, Rect};
 
-use super::bspline_eval::{dedup_knots, project_ctrl_pts, InterpolationSpace};
+use super::bspline_eval::{
+    dedup_knots, project_ctrl_pts, project_domain_sample, InterpolationSpace,
+};
 use super::s9::{solve_closed, solve_open, Cubic};
 use super::GeomContext;
 
@@ -67,13 +69,14 @@ fn eval_chain(pieces: &[Cubic], start: (f64, f64), t: f64) -> (f64, f64) {
 /// ring).
 fn ctrl_in_frame(
     ctrl_frac: &[Point],
+    ctrl_z: &[f64],
     panel: Rect,
     ctx: &GeomContext<'_>,
     mode: InterpolationSpace,
     closed: bool,
 ) -> Option<Vec<(f64, f64)>> {
     let mut knots: Vec<(f64, f64)> = match mode {
-        InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, panel, ctx)
+        InterpolationSpace::Panel => project_ctrl_pts(ctrl_frac, ctrl_z, panel, ctx)
             .iter()
             .map(|p| (p.x, p.y))
             .collect(),
@@ -108,13 +111,14 @@ impl SolvedS9 {
     /// fails, or when fewer than two distinct control points remain.
     pub(crate) fn solve(
         ctrl_frac: &[Point],
+        ctrl_z: &[f64],
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
     ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 2);
 
-        let knots = ctrl_in_frame(ctrl_frac, panel, ctx, mode, false)?;
+        let knots = ctrl_in_frame(ctrl_frac, ctrl_z, panel, ctx, mode, false)?;
         let segments = solve_open(&knots)?;
 
         Some(Self {
@@ -133,13 +137,14 @@ impl SolvedS9 {
     /// control points remain.
     pub(crate) fn solve_closed(
         ctrl_frac: &[Point],
+        ctrl_z: &[f64],
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
     ) -> Option<Self> {
         debug_assert!(ctrl_frac.len() >= 3);
 
-        let knots = ctrl_in_frame(ctrl_frac, panel, ctx, mode, true)?;
+        let knots = ctrl_in_frame(ctrl_frac, ctrl_z, panel, ctx, mode, true)?;
         let segments = solve_closed(&knots)?;
 
         Some(Self {
@@ -169,10 +174,7 @@ impl SolvedS9 {
         let p = eval_chain(&self.segments[segment], self.knots[segment], t);
         match self.mode {
             InterpolationSpace::Panel => Point::new(p.0, p.1),
-            InterpolationSpace::Domain => {
-                let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.0, -p.1]);
-                Point::new(px, py)
-            }
+            InterpolationSpace::Domain => project_domain_sample(p.0, -p.1, panel, ctx),
         }
     }
 }
@@ -231,7 +233,14 @@ mod tests {
         let panel = Rect::new(0.0, 0.0, 200.0, 200.0);
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
-        let solved = SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel).unwrap();
+        let solved = SolvedS9::solve(
+            &ctrl_frac,
+            &[0.0; 4],
+            panel,
+            &ctx,
+            InterpolationSpace::Panel,
+        )
+        .unwrap();
         let samples = flatten_curve(
             &|g| solved.eval_px(g, panel, &ctx),
             (ctrl_frac.len() - 1) as f64,
@@ -257,7 +266,14 @@ mod tests {
         let panel = Rect::new(0.0, 0.0, 100.0, 100.0);
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
-        let solved = SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain).unwrap();
+        let solved = SolvedS9::solve(
+            &ctrl_frac,
+            &[0.0; 3],
+            panel,
+            &ctx,
+            InterpolationSpace::Domain,
+        )
+        .unwrap();
         let samples = flatten_curve(
             &|g| solved.eval_px(g, panel, &ctx),
             (ctrl_frac.len() - 1) as f64,
@@ -286,8 +302,14 @@ mod tests {
         let panel = Rect::new(0.0, 0.0, 200.0, 200.0);
         let (shapes, resolver) = ctx_for();
         let ctx = GeomContext::new(panel, 96.0, &shapes, &resolver);
-        let solved = SolvedS9::solve_closed(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel)
-            .expect("diamond solves");
+        let solved = SolvedS9::solve_closed(
+            &ctrl_frac,
+            &[0.0; 4],
+            panel,
+            &ctx,
+            InterpolationSpace::Panel,
+        )
+        .expect("diamond solves");
         let samples = flatten_curve(&|g| solved.eval_px(g, panel, &ctx), 4.0);
 
         assert!((samples.first().unwrap().0 - 0.0).abs() < 1e-12);
@@ -325,17 +347,29 @@ mod tests {
         let n_end = (ctrl_frac.len() - 1) as f64;
         let domain = flatten_curve(
             &|g| {
-                SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Domain)
-                    .unwrap()
-                    .eval_px(g, panel, &ctx)
+                SolvedS9::solve(
+                    &ctrl_frac,
+                    &[0.0; 4],
+                    panel,
+                    &ctx,
+                    InterpolationSpace::Domain,
+                )
+                .unwrap()
+                .eval_px(g, panel, &ctx)
             },
             n_end,
         );
         let panel_mode = flatten_curve(
             &|g| {
-                SolvedS9::solve(&ctrl_frac, panel, &ctx, InterpolationSpace::Panel)
-                    .unwrap()
-                    .eval_px(g, panel, &ctx)
+                SolvedS9::solve(
+                    &ctrl_frac,
+                    &[0.0; 4],
+                    panel,
+                    &ctx,
+                    InterpolationSpace::Panel,
+                )
+                .unwrap()
+                .eval_px(g, panel, &ctx)
             },
             n_end,
         );

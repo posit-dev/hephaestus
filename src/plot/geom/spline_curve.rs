@@ -27,6 +27,15 @@
 //!
 //! - `"x"` — control-point x (required; data; numeric).
 //! - `"y"` — control-point y (required; data; numeric).
+//! - `"z"` — control-point third spatial position (optional; data;
+//!   numeric; default `0.0`). Read only by 3-channel projections
+//!   (Ternary, as the third barycentric weight); ignored elsewhere.
+//!   Before the spline is built, each control triple passes through
+//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain),
+//!   which under Ternary rescales it to barycentric weights — so the
+//!   affine combinations spline evaluation performs stay inside the
+//!   simplex, and a row whose weights don't sum to a positive finite
+//!   value drops out.
 //! - `"degree"` — B-spline family only: curve degree (per-mark;
 //!   default 3).
 //! - `"alpha"` — Catmull-Rom family only: knot-spacing parameter
@@ -140,6 +149,7 @@ struct SplineDrawCtx<'a> {
     y_col: &'a DataColumn,
     x_scale: Option<&'a Scale>,
     y_scale: Option<&'a Scale>,
+    z: ChannelBind<'a>,
     degree: ChannelBind<'a>,
     alpha: ChannelBind<'a>,
     x_offset: ChannelBind<'a>,
@@ -185,6 +195,7 @@ impl<'a> SplineDrawCtx<'a> {
             y_col,
             x_scale,
             y_scale,
+            z: b("z"),
             degree: b("degree"),
             alpha: b("alpha"),
             x_offset: b("x_offset"),
@@ -224,6 +235,10 @@ fn draw_one_mark(
         y_col,
         x_scale,
         y_scale,
+        z: ChannelBind {
+            ch: z_ch,
+            scale: z_scale,
+        },
         degree,
         alpha,
         x_offset:
@@ -325,6 +340,7 @@ fn draw_one_mark(
     // unlike LineGeom, which splits the mark): the spline is fitted to
     // what's left rather than breaking at the gap.
     let mut ctrl_frac: Vec<Point> = Vec::with_capacity(mark.rows.len());
+    let mut ctrl_z: Vec<f64> = Vec::with_capacity(mark.rows.len());
     let mut ctrl_rows: Vec<usize> = Vec::with_capacity(mark.rows.len());
     for &i in &mark.rows {
         let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
@@ -334,7 +350,18 @@ fn draw_one_mark(
         if !xf.is_finite() || !yf.is_finite() {
             continue;
         }
-        ctrl_frac.push(Point::new(xf, yf));
+        // Ternary's third weight; 0.0 when `"z"` is unbound. The
+        // normalisation hook rescales the triple to barycentric
+        // weights under a 3-channel projection (and turns a bad
+        // weight sum NaN, dropping the row); it is a no-op elsewhere.
+        let zf = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+        let mut frac = [xf, yf, zf];
+        ctx.projection.normalize_domain(&mut frac);
+        if !frac.iter().all(|f| f.is_finite()) {
+            continue;
+        }
+        ctrl_frac.push(Point::new(frac[0], frac[1]));
+        ctrl_z.push(frac[2]);
         ctrl_rows.push(i);
     }
     if ctrl_frac.len() < 2 {
@@ -371,6 +398,7 @@ fn draw_one_mark(
             SolvedCurve::solve(
                 family,
                 &ctrl_frac,
+                &ctrl_z,
                 family_param,
                 panel,
                 ctx,
@@ -380,7 +408,7 @@ fn draw_one_mark(
     };
     let samples: Vec<(f64, Point)> = match &solved {
         Some(solved) => solved.flatten(panel, ctx),
-        None => build_polyline_fallback(&ctrl_frac, panel, ctx),
+        None => build_polyline_fallback(&ctrl_frac, &ctrl_z, panel, ctx),
     };
     *cache_slot = Some((key, solved));
     if samples.len() < 2 {
@@ -693,6 +721,7 @@ macro_rules! common_channels {
         [
             ("x", ExpectedOutput::Numbers),
             ("y", ExpectedOutput::Numbers),
+            ("z", ExpectedOutput::Numbers),
             ("x_offset", ExpectedOutput::Numbers),
             ("y_offset", ExpectedOutput::Numbers),
             ("x_band", ExpectedOutput::Numbers),
@@ -1381,6 +1410,183 @@ mod tests {
             moved > 1.0,
             "a quarter-turn should move the start marker; it sat at {upright:?} either way"
         );
+    }
+
+    // ── Ternary projection: the `"z"` channel and domain normalisation ──
+
+    use crate::plot::projection::Projection;
+
+    fn draw_ternary(mut g: impl Geom, proj: &Projection, panel: Rect) -> RecordingScene {
+        g.rebuild_diff_against_previous();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &GeomContext::with_projection(panel, 96.0, &shapes, &scales, proj),
+        );
+        scene
+    }
+
+    /// Soil-style percentage triples (summing to 100, not 1) plus the
+    /// panel they draw into.
+    fn ternary_ctrl() -> (Vec<f64>, Vec<f64>, Vec<f64>, Rect) {
+        (
+            vec![10.0, 20.0, 30.0, 25.0],
+            vec![20.0, 50.0, 20.0, 25.0],
+            vec![70.0, 30.0, 50.0, 50.0],
+            Rect::new(0.0, 0.0, 300.0, 260.0),
+        )
+    }
+
+    #[test]
+    fn ternary_interpolating_splines_pass_through_normalized_control_points() {
+        // The control triples are percentages: the domain
+        // normalisation must rescale them to barycentric weights
+        // before the spline is built, and the interpolating families
+        // then pass through the projected normalized points.
+        let proj = Projection::ternary();
+        let (xs, ys, zs, panel) = ternary_ctrl();
+        for family in [SplineFamily::S9, SplineFamily::CatmullRom] {
+            let mut b: Box<dyn Geom> = match family {
+                SplineFamily::S9 => Box::new(
+                    S9Geom::builder()
+                        .set("x", Raw(xs.clone()))
+                        .set("y", Raw(ys.clone()))
+                        .set("z", Raw(zs.clone()))
+                        .set("stroke", red())
+                        .build(),
+                ),
+                SplineFamily::CatmullRom => Box::new(
+                    CatmullRomGeom::builder()
+                        .set("x", Raw(xs.clone()))
+                        .set("y", Raw(ys.clone()))
+                        .set("z", Raw(zs.clone()))
+                        .set("stroke", red())
+                        .build(),
+                ),
+                _ => unreachable!(),
+            };
+            let scene = draw_ternary_boxed(&mut b, &proj, panel);
+            let pts = stroke_points(&scene);
+            assert!(!pts.is_empty(), "{family:?}: expected a stroked curve");
+            for ((&x, &y), &z) in xs.iter().zip(&ys).zip(&zs) {
+                let (ex, ey) = proj.project_to_panel_px(panel, &[x, y, z]);
+                assert!(
+                    pts.iter()
+                        .any(|p| (p.x - ex).abs() < 1e-6 && (p.y - ey).abs() < 1e-6),
+                    "{family:?}: control point ({x}, {y}, {z}) not on the curve"
+                );
+            }
+        }
+    }
+
+    fn draw_ternary_boxed(g: &mut Box<dyn Geom>, proj: &Projection, panel: Rect) -> RecordingScene {
+        g.rebuild_diff_against_previous();
+        let shapes = shapes();
+        let scales = DirectScaleResolver::new();
+        let mut scene = RecordingScene::default();
+        g.draw(
+            &mut scene,
+            &GeomContext::with_projection(panel, 96.0, &shapes, &scales, proj),
+        );
+        scene
+    }
+
+    /// Barycentric coordinates of a pixel point against the panel's
+    /// ternary triangle.
+    fn barycentric(proj: &Projection, panel: Rect, p: Point) -> [f64; 3] {
+        let t = proj.as_ternary().expect("ternary projection");
+        let [va, vb, vc] = t.vertices(panel);
+        let d = (vb.y - vc.y) * (va.x - vc.x) + (vc.x - vb.x) * (va.y - vc.y);
+        let a = ((vb.y - vc.y) * (p.x - vc.x) + (vc.x - vb.x) * (p.y - vc.y)) / d;
+        let b = ((vc.y - va.y) * (p.x - vc.x) + (va.x - vc.x) * (p.y - vc.y)) / d;
+        [a, b, 1.0 - a - b]
+    }
+
+    #[test]
+    fn ternary_bspline_stays_inside_the_triangle() {
+        // De Boor combines the normalized control points with affine
+        // weights, so the curve can never leave the simplex — every
+        // stroked vertex must have non-negative barycentric weights.
+        let proj = Projection::ternary();
+        let (xs, ys, zs, panel) = ternary_ctrl();
+        let scene = draw_ternary(
+            BSplineGeom::builder()
+                .set("x", Raw(xs))
+                .set("y", Raw(ys))
+                .set("z", Raw(zs))
+                .set("stroke", red())
+                .build(),
+            &proj,
+            panel,
+        );
+        let pts = stroke_points(&scene);
+        assert!(!pts.is_empty(), "expected a stroked curve");
+        for p in pts {
+            let w = barycentric(&proj, panel, p);
+            for (k, wk) in w.iter().enumerate() {
+                assert!(
+                    *wk >= -1e-9,
+                    "vertex {p:?} escaped the simplex: weight {k} = {wk}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ternary_spline_drops_a_zero_sum_row() {
+        // A row whose three weights sum to zero has no barycentric
+        // position: it drops out of the control polygon (spline
+        // convention), and the curve fits what remains.
+        let proj = Projection::ternary();
+        let (_, _, _, panel) = ternary_ctrl();
+        let scene = draw_ternary(
+            S9Geom::builder()
+                .set("x", Raw(vec![10.0_f64, 0.0, 30.0]))
+                .set("y", Raw(vec![20.0, 0.0, 20.0]))
+                .set("z", Raw(vec![70.0, 0.0, 50.0]))
+                .set("stroke", red())
+                .build(),
+            &proj,
+            panel,
+        );
+        let pts = stroke_points(&scene);
+        // Two surviving control points draw a straight segment
+        // between their projected positions.
+        assert!(!pts.is_empty(), "the surviving rows still draw");
+        for (x, y, z) in [(10.0, 20.0, 70.0), (30.0, 20.0, 50.0)] {
+            let (ex, ey) = proj.project_to_panel_px(panel, &[x, y, z]);
+            assert!(
+                pts.iter()
+                    .any(|p| (p.x - ex).abs() < 1e-6 && (p.y - ey).abs() < 1e-6),
+                "surviving point ({x}, {y}, {z}) not on the curve"
+            );
+        }
+    }
+
+    #[test]
+    fn ternary_spline_without_z_draws_on_the_ab_edge() {
+        // An unbound `"z"` defaults to 0.0 per row: every control
+        // point lands on the edge opposite the third vertex, and the
+        // curve follows it there.
+        let proj = Projection::ternary();
+        let panel = Rect::new(0.0, 0.0, 300.0, 260.0);
+        let scene = draw_ternary(
+            CatmullRomGeom::builder()
+                .set("x", Raw(vec![0.2_f64, 0.5, 0.8]))
+                .set("y", Raw(vec![0.8, 0.5, 0.2]))
+                .set("stroke", red())
+                .build(),
+            &proj,
+            panel,
+        );
+        let pts = stroke_points(&scene);
+        assert!(!pts.is_empty(), "expected a stroked curve");
+        for p in pts {
+            let w = barycentric(&proj, panel, p);
+            assert!(w[2].abs() < 1e-9, "vertex {p:?} lifted off the a–b edge");
+        }
     }
 
     #[test]
