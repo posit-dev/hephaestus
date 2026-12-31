@@ -834,3 +834,7 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
+
+[[example]]
+name = "density"
+required-features = ["vello-hybrid", "png"]
