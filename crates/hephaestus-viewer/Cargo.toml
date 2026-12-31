@@ -55,7 +55,7 @@ hephaestus = { path = "../..", default-features = false, features = [
 # sidebar's theme picker is built on. `yaml` is forwarded by hephaestus's
 # `theme-yaml` feature as well; declared here because this crate calls
 # `ThemeRegistry` / `ThemeLoader` / `Brand` directly.
-agalma = { version = "0.2.2", features = ["yaml", "brand"] }
+agalma = { version = "0.3.0", features = ["yaml", "brand"] }
 
 # image-png: decode the embedded @2x master icon for the About panel.
 tauri = { version = "2", features = ["image-png"] }

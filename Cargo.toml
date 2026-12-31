@@ -213,7 +213,7 @@ zygos = "0.5.2"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2.2"
+agalma = "0.3.0"
 # Feature-gated JSON (de)serialization support for the plot theme
 # system. `rc` lets `Arc<T>` fields (e.g. `Theme::rich_text`,
 # `LineElement::linetype`) round-trip without a custom shim.
