@@ -213,7 +213,7 @@ zygos = "0.5.2"
 # Theming vocabulary (`Length` / `Margin` / `Palette` / `ThemeColor` /
 # font-description types) and the theme tree, re-exported through
 # `plot::theme` and `text::rich`.
-agalma = "0.2.2"
+agalma = "0.3.0"
 # Feature-gated JSON (de)serialization support for the plot theme
 # system. `rc` lets `Arc<T>` fields (e.g. `Theme::rich_text`,
 # `LineElement::linetype`) round-trip without a custom shim.
@@ -365,6 +365,10 @@ required-features = ["svg", "vello", "png"]
 # theme — a visual review aid, not a renderable artifact elsewhere.
 [[example]]
 name = "theme_gallery"
+required-features = ["vello", "png"]
+
+[[example]]
+name = "ternary"
 required-features = ["vello", "png"]
 
 # A fully-chromed table beside a fully-chromed plot, as one PNG.
@@ -834,10 +838,3 @@ required-features = ["document", "svg"]
 name = "backend_perf"
 required-features = ["vello", "vello-hybrid", "png"]
 
-
-# Sibling checkout while the three-channel theme containers
-# (`PerChannel` / `PerAxis`) are unreleased; covers graphe's agalma
-# dependency too, so the graph holds one agalma. Drop the patch once
-# the widening ships in a crates.io release.
-[patch.crates-io]
-agalma = { git = "https://github.com/posit-dev/agalma.git" }
