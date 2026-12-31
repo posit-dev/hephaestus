@@ -40,6 +40,7 @@ use crate::plot::chrome::legend::{
     StackBody,
 };
 use crate::plot::geom::Channel;
+use crate::plot::interact::{Dims, Interaction, PanZoom, Reset, ScrollBehavior, Surfaces};
 use crate::plot::projection::{
     ChromeStrategy, CustomProjection, PolarEdgeStyle, PolarProjection, Projection,
 };
@@ -342,11 +343,46 @@ impl_codec! {
         bin_spacing,
         theme_variant,
         merge,
+        // Trailing: a pre-interactions document ends here, and an empty
+        // list is exactly what it declared.
+        .. interactions,
     }
     skip {
         // Viewer chrome: the stand-in drawn while the title is unset is
         // editing state, not document content.
         title_placeholder,
+    }
+}
+
+// ─── Interactions ────────────────────────────────────────────────────────────
+
+impl_codec! {
+    enum Dims {
+        0 => Both,
+        1 => X,
+        2 => Y,
+    }
+
+    enum Surfaces {
+        0 => PanelAndRails,
+        1 => PanelOnly,
+        2 => RailsOnly,
+    }
+
+    enum Reset {
+        0 => DoubleClick,
+        1 => Never,
+    }
+
+    enum ScrollBehavior {
+        0 => Zoom,
+        1 => Pan,
+    }
+
+    record PanZoom { dims, surfaces, pan, zoom, min_span, reset, .. max_span, scroll, x_bounds, y_bounds }
+
+    enum Interaction {
+        0 => PanZoom(spec),
     }
 }
 
@@ -554,6 +590,7 @@ impl Encode for Plot {
             parts.encode(w);
 
             self.filter_ref().encode(w);
+            self.interactions().to_vec().encode(w);
         });
     }
 }
@@ -653,6 +690,14 @@ pub(crate) fn decode_plot(
         if r.pos() < end {
             if let Some(filter) = Option::<agalma::filter::Filter>::decode(r)? {
                 plot = step(plot, |p| p.filter(filter));
+            }
+        }
+
+        // Interactions trail the filter; a pre-interactions document
+        // ends here and declares nothing.
+        if r.pos() < end {
+            for interaction in Vec::<Interaction>::decode(r)? {
+                plot.add_interaction(interaction);
             }
         }
 

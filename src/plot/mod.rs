@@ -26,6 +26,7 @@ pub mod chrome;
 pub mod composition;
 pub mod diff;
 pub mod geom;
+pub mod interact;
 pub mod mutator;
 pub mod pick;
 #[allow(clippy::module_inception)]
@@ -50,6 +51,10 @@ pub use geom::{
     ScaleResolver, SegmentGeom, WedgeGeom,
 };
 pub use geom::{TextFitGeom, TextGeom, TextPathGeom};
+pub use interact::{
+    Dims, DomainChange, Interaction, InteractionEffect, InteractionOutcome, PanZoom, Reset,
+    Surfaces,
+};
 pub use mutator::{MutatedScene, SceneMutator};
 pub use pick::{PlotPart, PlotPath};
 pub use plot::{AspectMode, GeomId, Plot};

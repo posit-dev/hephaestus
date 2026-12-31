@@ -83,6 +83,17 @@ export interface PlotViewOptions {
    */
   picking?: boolean;
   /**
+   * Forward pointer, wheel and keyboard events to the interactions the
+   * document declares (`PanZoom` today): scroll or ctrl+wheel (pinch)
+   * zooms, drag pans, double-click resets; with the container focused,
+   * arrow keys pan, `+`/`-` zoom and `0` resets (the container is made
+   * tabbable unless the page already did). Each change re-emits the
+   * markup. Requires `picking` on (the default); a document that
+   * declares nothing leaves every gesture — including page scroll — a
+   * no-op. Default `true`.
+   */
+  interactions?: boolean;
+  /**
    * Emit no background rect, letting the page show through. Default `false`,
    * which honours the paper color the document carried.
    */

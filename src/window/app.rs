@@ -11,19 +11,22 @@ use std::sync::Arc;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::ActiveEventLoop;
 #[cfg(not(target_arch = "wasm32"))]
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
-use crate::geometry::{Point, Size};
+use crate::geometry::{Point, Size, Vec2};
 use crate::window::renderer::HostRenderer;
 use crate::window::surface::WindowSurface;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::window::MessageApp;
 use crate::window::BASE_DPI;
-use crate::window::{Event, EventCtx, Frame, MouseButton, WindowApp, WindowConfig, WindowError};
+use crate::window::{
+    Event, EventCtx, Frame, GestureTracker, Key, KeyPhase, Modifier, Modifiers, MouseButton,
+    ScrollDelta, WindowApp, WindowConfig, WindowError,
+};
 
 /// Open the window and pump events until the app exits or something fails.
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,6 +41,8 @@ pub(crate) fn run<A: WindowApp>(config: WindowConfig, app: A) -> Result<(), Wind
         cursor: None,
         error: None,
         stale: false,
+        modifiers: Modifiers::NONE,
+        drag: GestureTracker::new(),
     };
     event_loop
         .run_app(&mut driver)
@@ -95,6 +100,8 @@ impl<T: Send + 'static> WindowHandle<T> {
                 cursor: None,
                 error: None,
                 stale: false,
+                modifiers: Modifiers::NONE,
+                drag: GestureTracker::new(),
             },
             _msg: PhantomData,
         };
@@ -158,6 +165,9 @@ struct Driver<A: WindowApp> {
     // uncovered without asking for a redraw, so the driver must retry itself
     // on the next event that plausibly accompanies visibility.
     stale: bool,
+    /// Modifier state as last reported, so `Event::Key` can carry it.
+    modifiers: Modifiers,
+    drag: GestureTracker,
 }
 
 impl<A: WindowApp> Driver<A> {
@@ -285,9 +295,15 @@ impl<A: WindowApp> Driver<A> {
         }
     }
 
-    /// Hand one translated event to the app, honouring an exit request.
+    /// Hand one translated event to the app, honouring an exit request. A
+    /// raw event that starts, advances or ends a drag is followed by the
+    /// synthesized [`Event::Drag`].
     fn dispatch(&mut self, event_loop: &ActiveEventLoop, event: Event) {
+        let drag = self.drag.track(&event);
         self.with_ctx(event_loop, |app, ctx| app.event(ctx, event));
+        if let Some(drag) = drag {
+            self.with_ctx(event_loop, |app, ctx| app.event(ctx, drag));
+        }
     }
 
     /// Record the failure and unwind the loop; `run` surfaces it to the caller.
@@ -380,19 +396,79 @@ impl<A: WindowApp> Driver<A> {
                 self.dispatch(event_loop, event);
             }
 
+            WindowEvent::MouseWheel { delta, .. } => {
+                // The wheel arrives without a position; the platform's
+                // scroll target is wherever the cursor already is.
+                let Some(position) = self.cursor else {
+                    return;
+                };
+                let delta = match delta {
+                    MouseScrollDelta::LineDelta(x, y) => {
+                        ScrollDelta::Lines(Vec2::new(x as f64, y as f64))
+                    }
+                    MouseScrollDelta::PixelDelta(p) => ScrollDelta::Pixels(Vec2::new(p.x, p.y)),
+                };
+                self.dispatch(event_loop, Event::Scroll { delta, position });
+            }
+
+            WindowEvent::PinchGesture { delta, .. } => {
+                // Like the wheel, the gesture targets wherever the cursor
+                // is. winit warns the delta may be NaN; a NaN zoom factor
+                // would poison the scale, so the event is dropped here.
+                let (Some(position), true) = (self.cursor, delta.is_finite()) else {
+                    return;
+                };
+                self.dispatch(event_loop, Event::Pinch { delta, position });
+            }
+
+            WindowEvent::KeyboardInput { event, .. } => {
+                let Some(key) = translate_key(&event.logical_key) else {
+                    return;
+                };
+                let phase = match event.state {
+                    ElementState::Pressed => KeyPhase::Down,
+                    ElementState::Released => KeyPhase::Up,
+                };
+                let modifiers = self.modifiers;
+                self.dispatch(
+                    event_loop,
+                    Event::Key {
+                        phase,
+                        key,
+                        modifiers,
+                        repeat: event.repeat,
+                    },
+                );
+            }
+
+            WindowEvent::ModifiersChanged(modifiers) => {
+                self.modifiers = translate_modifiers(modifiers.state());
+                let modifiers = self.modifiers;
+                self.dispatch(event_loop, Event::ModifiersChanged { modifiers });
+            }
+
             WindowEvent::CloseRequested => {
                 self.dispatch(event_loop, Event::CloseRequested);
             }
 
-            // Clicking the window to look at it is the other event that
-            // plausibly accompanies the window becoming visible again after
-            // a dropped frame. winit 0.30's `WindowEvent::Occluded` is
-            // iOS-only, so there is no direct visibility signal to hook on
-            // desktop.
-            WindowEvent::Focused(true) if self.stale => {
-                if let Some(state) = self.state.as_ref() {
-                    state.window.request_redraw();
+            // Clicking the window to look at it plausibly accompanies the
+            // window becoming visible again after a dropped frame. winit
+            // 0.30's `WindowEvent::Occluded` is iOS-only, so there is no
+            // direct visibility signal to hook on desktop.
+            WindowEvent::Focused(gained) => {
+                if gained && self.stale {
+                    if let Some(state) = self.state.as_ref() {
+                        state.window.request_redraw();
+                    }
                 }
+                self.dispatch(
+                    event_loop,
+                    if gained {
+                        Event::FocusGained
+                    } else {
+                        Event::FocusLost
+                    },
+                );
             }
 
             _ => {}
@@ -469,6 +545,50 @@ fn translate_button(button: winit::event::MouseButton) -> MouseButton {
     }
 }
 
+/// Map a winit logical key onto ours, or `None` for a key the vocabulary
+/// does not name and that produces no single character (dead keys, media
+/// keys, F-keys, multi-code-point sequences).
+fn translate_key(key: &winit::keyboard::Key) -> Option<Key> {
+    use winit::keyboard::{Key as WinitKey, NamedKey};
+    match key {
+        WinitKey::Named(named) => Some(match named {
+            NamedKey::ArrowLeft => Key::ArrowLeft,
+            NamedKey::ArrowRight => Key::ArrowRight,
+            NamedKey::ArrowUp => Key::ArrowUp,
+            NamedKey::ArrowDown => Key::ArrowDown,
+            NamedKey::PageUp => Key::PageUp,
+            NamedKey::PageDown => Key::PageDown,
+            NamedKey::Home => Key::Home,
+            NamedKey::End => Key::End,
+            NamedKey::Escape => Key::Escape,
+            NamedKey::Enter => Key::Enter,
+            NamedKey::Tab => Key::Tab,
+            NamedKey::Space => Key::Space,
+            NamedKey::Backspace => Key::Backspace,
+            NamedKey::Delete => Key::Delete,
+            _ => return None,
+        }),
+        WinitKey::Character(s) => {
+            let mut chars = s.chars();
+            let character = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Some(Key::Character(character.to_ascii_lowercase()))
+        }
+        _ => None,
+    }
+}
+
+fn translate_modifiers(state: winit::keyboard::ModifiersState) -> Modifiers {
+    let mut modifiers = Modifiers::NONE;
+    modifiers.with(Modifier::Shift, state.shift_key());
+    modifiers.with(Modifier::Ctrl, state.control_key());
+    modifiers.with(Modifier::Alt, state.alt_key());
+    modifiers.with(Modifier::Meta, state.super_key());
+    modifiers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,5 +615,34 @@ mod tests {
             translate_button(winit::event::MouseButton::Other(9)),
             MouseButton::Other(9)
         );
+    }
+
+    #[test]
+    fn named_keys_map_to_their_counterparts() {
+        use winit::keyboard::{Key as WinitKey, NamedKey};
+        assert_eq!(
+            translate_key(&WinitKey::Named(NamedKey::ArrowLeft)),
+            Some(Key::ArrowLeft)
+        );
+        assert_eq!(
+            translate_key(&WinitKey::Named(NamedKey::Escape)),
+            Some(Key::Escape)
+        );
+    }
+
+    #[test]
+    fn a_character_key_arrives_lowercase() {
+        use winit::keyboard::Key as WinitKey;
+        assert_eq!(
+            translate_key(&WinitKey::Character("A".into())),
+            Some(Key::Character('a'))
+        );
+    }
+
+    #[test]
+    fn unnamed_and_multi_character_keys_are_dropped() {
+        use winit::keyboard::{Key as WinitKey, NamedKey};
+        assert_eq!(translate_key(&WinitKey::Named(NamedKey::F5)), None);
+        assert_eq!(translate_key(&WinitKey::Character("ab".into())), None);
     }
 }

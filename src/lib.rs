@@ -19,6 +19,7 @@ pub use zygos::color;
 pub mod composition;
 #[cfg(any(feature = "document-read", feature = "document-write"))]
 pub mod document;
+pub mod event;
 pub mod filter;
 pub mod geometry;
 #[cfg(any(feature = "png", feature = "jpeg", feature = "tiff", feature = "webp"))]

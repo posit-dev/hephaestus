@@ -370,6 +370,11 @@ impl Geom for ImageGeom {
                 .map(|o| pt_to_px(o, ctx.dpi))
                 .unwrap_or(0.0);
 
+            // A bounded projection (polar) drops anchors that fall
+            // off the disk; cartesian anchors clip at the panel.
+            if !ctx.projection.position_in_view(&[x_frac, y_frac]) {
+                continue;
+            }
             let (ax, ay) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
             let anchor_px = ax + x_off_px;
             let anchor_py = ay - y_off_px;

@@ -29,7 +29,11 @@
 use wasm_bindgen::prelude::*;
 
 use hephaestus::document::{read_document, DocumentHints, ReadContext};
-use hephaestus::geometry::Size;
+use hephaestus::event::{
+    Event, GestureTracker, Key, KeyPhase, Modifier, Modifiers, MouseButton, ScrollDelta,
+};
+use hephaestus::geometry::{Point, Size, Vec2};
+use hephaestus::pick::{PickIndex, PickIndexScene};
 use hephaestus::plot::theme::Theme;
 use hephaestus::plot::PlotComposition;
 use hephaestus::svg::{encode_svg, SvgConfig, SvgScene};
@@ -217,6 +221,84 @@ pub struct PlotDocument {
     transparent: bool,
     pick_ids: bool,
     hints: DocumentHints,
+    /// The hit index the last [`Self::to_svg`] recorded, so a gesture can
+    /// resolve against the frame on screen. `None` while `pick_ids` is
+    /// off, which makes every event a no-op.
+    index: Option<PickIndex>,
+    /// Synthesizes drags and double-clicks from the raw pointer stream.
+    gestures: GestureTracker,
+}
+
+impl PlotDocument {
+    /// Run one input event through the gesture tracker and the
+    /// interactions the document declared, returning whether anything
+    /// changed. No-ops without a pick index, which is `pick_ids` off or
+    /// no frame drawn yet.
+    fn handle(&mut self, event: Event) -> u32 {
+        let follow_up = self.gestures.track(&event);
+        let mut bits = 0;
+        for event in std::iter::once(event).chain(follow_up) {
+            if let Some(index) = &self.index {
+                let outcome = self.view.handle_event(&event, index);
+                bits |=
+                    u32::from(outcome.needs_redraw()) | (u32::from(outcome.was_consumed()) << 1);
+            }
+        }
+        bits
+    }
+}
+
+/// The DOM `button` index to our button. Anything outside the three
+/// standard buttons is ignored (`Other`).
+fn dom_button(button: i32) -> MouseButton {
+    match button {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        other => MouseButton::Other(other as u16),
+    }
+}
+
+/// The DOM `KeyboardEvent.key` string to our key. Named keys map by
+/// name; a single-character string arrives as that character; anything
+/// else (F-keys, media keys, dead-key sequences) is not delivered.
+fn dom_key(key: &str) -> Option<Key> {
+    let named = match key {
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "Escape" => Key::Escape,
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        " " => Key::Space,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        _ => {
+            let mut chars = key.chars();
+            let character = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Key::Character(character.to_ascii_lowercase())
+        }
+    };
+    Some(named)
+}
+
+/// Modifier bits as the JS packs them — 1 shift, 2 ctrl, 4 alt, 8 meta —
+/// to our set.
+fn dom_modifiers(bits: u32) -> Modifiers {
+    let mut modifiers = Modifiers::NONE;
+    modifiers.with(Modifier::Shift, bits & 1 != 0);
+    modifiers.with(Modifier::Ctrl, bits & 2 != 0);
+    modifiers.with(Modifier::Alt, bits & 4 != 0);
+    modifiers.with(Modifier::Meta, bits & 8 != 0);
+    modifiers
 }
 
 #[wasm_bindgen]
@@ -244,6 +326,8 @@ impl PlotDocument {
             transparent: false,
             pick_ids: true,
             hints: doc.hints,
+            index: None,
+            gestures: GestureTracker::with_clock(js_sys::Date::now),
         };
         out.apply_theme();
         Ok(out)
@@ -268,8 +352,13 @@ impl PlotDocument {
             .id_prefix(id_prefix)
             .pick_ids(self.pick_ids);
 
-        let mut scene = SvgScene::with_config(size, CSS_DPI, config);
+        // The index rides the draw: recording happens as the scene is
+        // authored, and the frame a gesture describes is always the one
+        // on screen.
+        let mut scene = PickIndexScene::new(SvgScene::with_config(size, CSS_DPI, config), true);
         self.view.render(&mut scene, size, CSS_DPI);
+        let (scene, index) = scene.into_parts();
+        self.index = self.pick_ids.then_some(index);
         SvgRender {
             svg: encode_svg(&scene),
             // `SvgWarning` carries no `Display`, and the crate's own
@@ -277,6 +366,91 @@ impl PlotDocument {
             // more useful half for a caller that wants to switch on one.
             warnings: scene.warnings().iter().map(|w| format!("{w:?}")).collect(),
         }
+    }
+
+    /// Feed a pointer move, in CSS pixels. Returns flags: bit 0 a
+    /// re-render is needed, bit 1 the event engaged an interaction (the
+    /// caller claims the gesture — captures the pointer, suppresses
+    /// native drags and selection).
+    #[wasm_bindgen(js_name = pointerMove)]
+    pub fn pointer_move(&mut self, x: f64, y: f64) -> u32 {
+        self.handle(Event::CursorMoved {
+            position: Point::new(x, y),
+        })
+    }
+
+    /// Feed a pointer press. `button` is the DOM button index: 0 primary,
+    /// 1 middle, 2 secondary.
+    #[wasm_bindgen(js_name = pointerDown)]
+    pub fn pointer_down(&mut self, button: i32, x: f64, y: f64) -> u32 {
+        // A press without a preceding move (touch, pen) still positions
+        // the cursor, which the gesture tracker needs to open a drag.
+        let moved = self.pointer_move(x, y);
+        let pressed = self.handle(Event::MouseDown {
+            button: dom_button(button),
+        });
+        moved | pressed
+    }
+
+    /// Feed a pointer release. See [`Self::pointer_down`].
+    #[wasm_bindgen(js_name = pointerUp)]
+    pub fn pointer_up(&mut self, button: i32, x: f64, y: f64) -> u32 {
+        let moved = self.pointer_move(x, y);
+        let released = self.handle(Event::MouseUp {
+            button: dom_button(button),
+        });
+        moved | released
+    }
+
+    /// Feed a wheel event, in CSS pixels. `dx` / `dy` are the DOM deltas
+    /// (positive down / right), `pixels` is whether `deltaMode` reported
+    /// pixels rather than lines, and `pinch` marks the browser's
+    /// trackpad-pinch form (a wheel event with the control key held).
+    #[wasm_bindgen(js_name = wheel)]
+    pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, pixels: bool, pinch: bool) -> u32 {
+        let position = Point::new(x, y);
+        if pinch {
+            self.handle(Event::Pinch {
+                delta: -dy * 0.01,
+                position,
+            })
+        } else {
+            // DOM deltas scroll down-positive; the event vocabulary is
+            // scroll-up-positive.
+            let v = Vec2::new(-dx, -dy);
+            let delta = if pixels {
+                ScrollDelta::Pixels(v)
+            } else {
+                ScrollDelta::Lines(v)
+            };
+            self.handle(Event::Scroll { delta, position })
+        }
+    }
+
+    /// Feed a key event. `key` is the DOM `KeyboardEvent.key` string,
+    /// `modifiers` the bitset 1 shift / 2 ctrl / 4 alt / 8 meta, and
+    /// `repeat` the DOM auto-repeat flag. Keys the vocabulary does not
+    /// name are ignored. Returns flags as for [`Self::pointer_move`].
+    #[wasm_bindgen(js_name = key)]
+    pub fn key(&mut self, down: bool, key: &str, modifiers: u32, repeat: bool) -> u32 {
+        let Some(key) = dom_key(key) else {
+            return 0;
+        };
+        let phase = if down { KeyPhase::Down } else { KeyPhase::Up };
+        self.handle(Event::Key {
+            phase,
+            key,
+            modifiers: dom_modifiers(modifiers),
+            repeat,
+        })
+    }
+
+    /// The page or container lost focus: end any drag in flight, since
+    /// the events that would close it are going elsewhere. Returns flags
+    /// as for [`Self::pointer_move`].
+    #[wasm_bindgen(js_name = blur)]
+    pub fn blur(&mut self) -> u32 {
+        self.handle(Event::FocusLost)
     }
 
     /// Switch between the document's theme and its inverted form.

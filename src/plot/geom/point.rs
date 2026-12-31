@@ -310,6 +310,11 @@ impl Geom for PointGeom {
             if !px_frac.is_finite() || !py_frac.is_finite() {
                 continue;
             }
+            // A bounded projection (polar) drops rows that fall off
+            // the disk; cartesian rows clip at the panel instead.
+            if !ctx.projection.position_in_view(&[px_frac, py_frac]) {
+                continue;
+            }
             let (px0, py0) = ctx
                 .projection
                 .project_to_panel_px(panel, &[px_frac, py_frac]);
@@ -825,6 +830,85 @@ mod tests {
             .filter(|op| matches!(op, Op::Fill { .. }))
             .count();
         assert_eq!(fills, 2);
+    }
+
+    #[test]
+    fn polar_projection_drops_off_disk_rows() {
+        let projection = crate::plot::projection::Projection::polar();
+        let mut g = PointGeom::builder()
+            // x is theta: in view everywhere on a full circle. y is
+            // radius: 1.5 past the rim and -0.5 below zero both drop.
+            .set("x", vec![0.25_f64, 0.25, 0.25, 0.5])
+            .set("y", vec![0.5_f64, 1.5, -0.5, 0.5])
+            .set("fill", red_solid())
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let c = GeomContext::with_projection(
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+            96.0,
+            &shapes,
+            &scales,
+            &projection,
+        );
+        let mut scene = RecordingScene::default();
+        g.draw(&mut scene, &c);
+        let fills = scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Fill { .. }))
+            .count();
+        assert_eq!(fills, 2, "rows past the rim or below zero drop");
+    }
+
+    #[test]
+    fn cartesian_projection_keeps_off_panel_rows_for_the_clip() {
+        // The same out-of-range fractions under cartesian draw — the
+        // panel's clip layer owns their fate.
+        let mut g = PointGeom::builder()
+            .set("x", vec![0.25_f64, 0.25, 0.25, 0.5])
+            .set("y", vec![0.5_f64, 1.5, -0.5, 0.5])
+            .set("fill", red_solid())
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = no_scales();
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let mut scene = RecordingScene::default();
+        g.draw(&mut scene, &c);
+        let fills = scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Fill { .. }))
+            .count();
+        assert_eq!(fills, 4);
+    }
+
+    #[test]
+    fn censored_scale_drops_out_of_domain_rows() {
+        // Keep (the default) draws the out-of-range row for the clip;
+        // censor drops it before projection — the scale-level form of
+        // the bounded projection's off-disk drop.
+        let censored =
+            crate::plot::scale::continuous(0.0..=1.0).with_oob(crate::scales::OobPolicy::Censor);
+        let mut g = PointGeom::builder()
+            .set("x", vec![0.5_f64, 1.5, 0.75])
+            .set("y", vec![0.5_f64, 0.5, 0.5])
+            .set("fill", red_solid())
+            .build();
+        g.rebuild_diff_against_previous();
+        let shapes = registry();
+        let scales = DirectScaleResolver::new().with("x", &censored);
+        let c = ctx(Rect::new(0.0, 0.0, 100.0, 100.0), &shapes, &scales);
+        let mut scene = RecordingScene::default();
+        g.draw(&mut scene, &c);
+        let fills = scene
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::Fill { .. }))
+            .count();
+        assert_eq!(fills, 2, "the censored row never reaches the scene");
     }
 
     #[test]

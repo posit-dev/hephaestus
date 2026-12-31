@@ -46,7 +46,6 @@ mod app;
 // host compiles there and the feature is inert anywhere else.
 #[cfg(all(feature = "canvas", target_arch = "wasm32"))]
 mod canvas;
-mod event;
 // Presentation needs something to rasterise with, and there is no sensible
 // default to fall back on: the two backends differ in what the target texture
 // must be. Naming one is the caller's choice, so say so rather than failing
@@ -69,11 +68,14 @@ mod surface;
 #[cfg(all(feature = "webgl", target_arch = "wasm32"))]
 mod webgl_host;
 
+pub use crate::event::GestureTracker;
+pub use crate::event::{
+    DragPhase, Event, Key, KeyPhase, Modifier, Modifiers, MouseButton, ScrollDelta,
+};
 #[cfg(all(feature = "window", not(target_arch = "wasm32")))]
 pub use app::{WindowHandle, WindowSender};
 #[cfg(all(feature = "canvas", target_arch = "wasm32"))]
 pub use canvas::CanvasHost;
-pub use event::{Event, MouseButton};
 #[cfg(any(feature = "vello", feature = "vello-hybrid"))]
 pub use renderer::Backend;
 #[cfg(all(feature = "webgl", target_arch = "wasm32"))]

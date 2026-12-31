@@ -289,6 +289,12 @@ pub struct Plot {
     /// one unit. Set with [`Self::filter`]; travels in plot documents.
     filter: Option<agalma::filter::Filter>,
 
+    /// Behaviors declared for this plot's surfaces — panel and axis
+    /// rails — interpreted by
+    /// [`PlotComposition::handle_event`](crate::plot::PlotComposition::handle_event).
+    /// Set with [`Self::interact`]; travels in plot documents.
+    interactions: Vec<crate::plot::interact::Interaction>,
+
     /// Whether every draw rebuilds each geom's enter / update / exit
     /// sets. Off by default: the triples describe how a frame's rows
     /// relate to the previous frame's, which nothing consumes yet, and
@@ -439,6 +445,7 @@ impl Plot {
             projection: crate::plot::projection::Projection::Cartesian,
             clip: true,
             filter: None,
+            interactions: Vec::new(),
             track_identity: false,
             dirty: true,
             cartesian_aspect_ratio: None,
@@ -546,6 +553,24 @@ impl Plot {
     /// Whether geoms are clipped to the projection's outline.
     pub fn is_clipped(&self) -> bool {
         self.clip
+    }
+
+    /// Declare a behavior for this plot's surfaces. See
+    /// [`crate::plot::interact`].
+    pub fn interact(mut self, interaction: impl Into<crate::plot::interact::Interaction>) -> Self {
+        self.interactions.push(interaction.into());
+        self
+    }
+
+    /// The behaviors declared for this plot's surfaces, in attach order.
+    pub fn interactions(&self) -> &[crate::plot::interact::Interaction] {
+        &self.interactions
+    }
+
+    /// Declare a behavior in place; the mutating counterpart of
+    /// [`Self::interact`].
+    pub fn add_interaction(&mut self, interaction: impl Into<crate::plot::interact::Interaction>) {
+        self.interactions.push(interaction.into());
     }
 
     /// Rebuild each geom's key-based enter / update / exit sets on

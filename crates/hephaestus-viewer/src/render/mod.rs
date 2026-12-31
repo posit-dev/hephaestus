@@ -433,6 +433,15 @@ impl<H: Host> Worker<H> {
                 }
                 let _ = reply.send(result);
             }
+            Request::Interact { tab, event, reply } => {
+                let result = self
+                    .docs
+                    .iter_mut()
+                    .find(|doc| doc.id == tab)
+                    .ok_or(ViewerError::NoSuchTab(tab.0))
+                    .map(|doc| doc.interact(&event));
+                let _ = reply.send(result);
+            }
             Request::PickTheme { tab, x, y, reply } => {
                 let result = self
                     .docs
@@ -1245,6 +1254,7 @@ fn target_of(request: &Request) -> Option<TabId> {
         | Request::GetAdjustmentsYaml { tab, .. }
         | Request::ApplyAdjustmentsYaml { tab, .. }
         | Request::PickTheme { tab, .. }
+        | Request::Interact { tab, .. }
         | Request::ListScopes { tab, .. }
         | Request::ScopeRect { tab, .. }
         | Request::LabelSlots { tab, .. }

@@ -1711,6 +1711,29 @@ impl OpenDoc {
         });
     }
 
+    /// Run one frontend event through the interactions the document
+    /// declares, against the same frame index [`Self::pick_at`] queries
+    /// and with the same CSS→device scaling. Answers the wasm clients'
+    /// flag contract: bit 0 the frame on screen is stale, bit 1 the
+    /// event engaged an interaction.
+    ///
+    /// A stale index is a no-op rather than an error, like a pick: the
+    /// next frame's events land against a fresh one.
+    pub fn interact(&mut self, event: &crate::channel::InteractEvent) -> u32 {
+        let Some(pick) = self.pick.as_ref() else {
+            return 0;
+        };
+        if pick.generation != self.generation {
+            return 0;
+        }
+        let scale = (pick.spec.dpi / 96.0) * if pick.spec.draft { 0.5 } else { 1.0 };
+        let Some(event) = translate_event(event, scale) else {
+            return 0;
+        };
+        let outcome = self.comp.handle_event(&event, pick.scene.index());
+        u32::from(outcome.needs_redraw()) | (u32::from(outcome.was_consumed()) << 1)
+    }
+
     /// What is under `(x, y)` — CSS pixels relative to the canvas, as a
     /// pointer event on the frontend's `<canvas>` hands them over — as
     /// `(theme path, patch id)`, either half `None` when the hits there
@@ -1762,7 +1785,6 @@ impl OpenDoc {
     }
 
     // ─── In-render label editing session ─────────────────────────────
-
     /// Open a session on a label slot. A filled slot succeeds only when
     /// it was drawn as markdown on the last frame — the retained layout
     /// is what the cursor hit-tests against — so a plain-text slot first
@@ -2274,6 +2296,129 @@ fn create_temp_beside(path: &Path) -> Result<(PathBuf, std::fs::File), ViewerErr
             "no free temporary name to save through",
         ),
     ))
+}
+
+/// A frontend event to a device-pixel [`hephaestus::event::Event`], scaled
+/// by the same factor [`OpenDoc::pick_at`] applies. The DOM button index
+/// and `KeyboardEvent.key` string translate here, the only place both
+/// vocabularies are visible. `None` for an event the interaction layer
+/// cannot use (an unnamed key).
+fn translate_event(
+    event: &crate::channel::InteractEvent,
+    scale: f64,
+) -> Option<hephaestus::event::Event> {
+    use crate::channel::{DragPhaseWire, InteractEvent as Wire};
+    use hephaestus::event::{
+        DragPhase, Event, KeyPhase, Modifier, Modifiers, MouseButton, ScrollDelta,
+    };
+    let at = |x: f64, y: f64| Point::new(x * scale, y * scale);
+    let button = |b: i32| match b {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        other => MouseButton::Other(other as u16),
+    };
+    Some(match *event {
+        Wire::Move { x, y } => Event::CursorMoved { position: at(x, y) },
+        Wire::Leave => Event::CursorLeft,
+        Wire::Down { button: b } => Event::MouseDown { button: button(b) },
+        Wire::Up { button: b } => Event::MouseUp { button: button(b) },
+        Wire::Drag {
+            phase,
+            x,
+            y,
+            origin_x,
+            origin_y,
+        } => Event::Drag {
+            phase: match phase {
+                DragPhaseWire::Start => DragPhase::Started,
+                DragPhaseWire::Move => DragPhase::Moved,
+                DragPhaseWire::End => DragPhase::Ended,
+            },
+            button: MouseButton::Left,
+            position: at(x, y),
+            origin: at(origin_x, origin_y),
+        },
+        Wire::DoubleClick { x, y } => Event::DoubleClick {
+            button: MouseButton::Left,
+            position: at(x, y),
+        },
+        Wire::Wheel {
+            x,
+            y,
+            dx,
+            dy,
+            pixels,
+        } => {
+            // DOM deltas scroll down-positive; the event vocabulary is
+            // scroll-up-positive. Pixel deltas scale with the frame the
+            // way points do, so one wheel pixel pans one device pixel.
+            let v = hephaestus::geometry::Vec2::new(-dx * scale, -dy * scale);
+            Event::Scroll {
+                delta: if pixels {
+                    ScrollDelta::Pixels(v)
+                } else {
+                    ScrollDelta::Lines(v / scale)
+                },
+                position: at(x, y),
+            }
+        }
+        Wire::Pinch { x, y, delta } => Event::Pinch {
+            delta,
+            position: at(x, y),
+        },
+        Wire::Key {
+            down,
+            ref key,
+            modifiers,
+            repeat,
+        } => {
+            let key = translate_key(key)?;
+            let mut mods = Modifiers::NONE;
+            mods.with(Modifier::Shift, modifiers & 1 != 0);
+            mods.with(Modifier::Ctrl, modifiers & 2 != 0);
+            mods.with(Modifier::Alt, modifiers & 4 != 0);
+            mods.with(Modifier::Meta, modifiers & 8 != 0);
+            Event::Key {
+                phase: if down { KeyPhase::Down } else { KeyPhase::Up },
+                key,
+                modifiers: mods,
+                repeat,
+            }
+        }
+        Wire::Blur => Event::FocusLost,
+    })
+}
+
+/// A `KeyboardEvent.key` string to our key, like the wasm clients'
+/// `dom_key`: named keys by name, a single character as itself, and
+/// nothing else.
+fn translate_key(key: &str) -> Option<hephaestus::event::Key> {
+    use hephaestus::event::Key;
+    Some(match key {
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "Escape" => Key::Escape,
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        " " => Key::Space,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        other => {
+            let mut chars = other.chars();
+            let character = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Key::Character(character.to_ascii_lowercase())
+        }
+    })
 }
 
 #[cfg(test)]

@@ -490,6 +490,11 @@ impl Geom for TextGeom {
             if !x_frac.is_finite() || !y_frac.is_finite() {
                 continue;
             }
+            // A bounded projection (polar) drops anchors that fall
+            // off the disk; cartesian anchors clip at the panel.
+            if !ctx.projection.position_in_view(&[x_frac, y_frac]) {
+                continue;
+            }
             let (apx0, apy0) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
             let mut anchor_px = apx0;
             let mut anchor_py = apy0;

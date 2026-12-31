@@ -23,10 +23,12 @@
 use wasm_bindgen::prelude::*;
 
 use hephaestus::document::{read_document, ReadContext};
+use hephaestus::event::{Event, Key, KeyPhase, Modifier, Modifiers, MouseButton, ScrollDelta};
+use hephaestus::geometry::{Point, Vec2};
 use hephaestus::plot::theme::Theme;
 use hephaestus::plot::PlotComposition;
 use hephaestus::text::GenericFamilyKind;
-use hephaestus::window::{Frame, WindowApp, WindowConfig};
+use hephaestus::window::{EventCtx, Frame, WindowApp, WindowConfig};
 
 // The two hosts present the same surface; which one is compiled decides
 // whether the bundle carries wgpu.
@@ -190,6 +192,9 @@ pub fn set_generic_family(kind: &str, families: Vec<String>) -> Result<(), JsErr
 /// The composition being drawn, plus what it takes to re-theme it.
 struct DocumentApp {
     view: PlotComposition,
+    /// Whether the event being dispatched engaged an interaction, set by
+    /// the event handler for the entry points to report.
+    consumed: bool,
     /// The theme exactly as the document carried it. Never mutated, so
     /// deriving from it makes toggling light and dark idempotent — the
     /// alternative, inverting the live theme in place, drifts if a caller
@@ -202,6 +207,19 @@ impl WindowApp for DocumentApp {
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let (scene, size, dpi) = frame.parts();
         self.view.render(scene, size, dpi);
+    }
+
+    fn event(&mut self, ctx: &mut EventCtx<'_>, event: Event) {
+        // The interactions the document declared run here; the index is
+        // empty in a build created without picking, which makes every
+        // gesture a no-op.
+        if let Some(index) = ctx.pick_index() {
+            let outcome = self.view.handle_event(&event, index);
+            self.consumed |= outcome.was_consumed();
+            if outcome.needs_redraw() {
+                ctx.request_redraw();
+            }
+        }
     }
 }
 
@@ -236,6 +254,79 @@ pub struct PlotHandle {
     hint_dpi: Option<f64>,
 }
 
+impl PlotHandle {
+    /// Run one input event through the host, returning whether a redraw
+    /// was requested. The host's gesture tracker synthesizes drags and
+    /// double-clicks from the raw stream, and the app's event handler
+    /// runs the interactions the document declared.
+    fn dispatch(&mut self, event: Event) -> bool {
+        self.host.dispatch(&mut self.app, event)
+    }
+
+    /// Dispatch and report as flags: bit 0 a redraw was requested, bit 1
+    /// the event engaged an interaction (so the page should claim the
+    /// gesture even with nothing to redraw yet).
+    fn input(&mut self, event: Event) -> u32 {
+        self.app.consumed = false;
+        let redraw = self.dispatch(event);
+        u32::from(redraw) | (u32::from(self.app.consumed) << 1)
+    }
+}
+
+/// The DOM `button` index to our button. Anything outside the three
+/// standard buttons is ignored (`Other`), which includes the pen and
+/// back/forward indices.
+fn dom_button(button: i32) -> MouseButton {
+    match button {
+        0 => MouseButton::Left,
+        1 => MouseButton::Middle,
+        2 => MouseButton::Right,
+        other => MouseButton::Other(other as u16),
+    }
+}
+
+/// The DOM `KeyboardEvent.key` string to our key. Named keys map by
+/// name; a single-character string arrives as that character; anything
+/// else (F-keys, media keys, dead-key sequences) is not delivered.
+fn dom_key(key: &str) -> Option<Key> {
+    let named = match key {
+        "ArrowLeft" => Key::ArrowLeft,
+        "ArrowRight" => Key::ArrowRight,
+        "ArrowUp" => Key::ArrowUp,
+        "ArrowDown" => Key::ArrowDown,
+        "PageUp" => Key::PageUp,
+        "PageDown" => Key::PageDown,
+        "Home" => Key::Home,
+        "End" => Key::End,
+        "Escape" => Key::Escape,
+        "Enter" => Key::Enter,
+        "Tab" => Key::Tab,
+        " " => Key::Space,
+        "Backspace" => Key::Backspace,
+        "Delete" => Key::Delete,
+        _ => {
+            let mut chars = key.chars();
+            let character = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Key::Character(character.to_ascii_lowercase())
+        }
+    };
+    Some(named)
+}
+
+/// Modifier bits as the JS packs them — 1 shift, 2 ctrl, 4 alt, 8 meta —
+/// to our set.
+fn dom_modifiers(bits: u32) -> Modifiers {
+    let mut modifiers = Modifiers::NONE;
+    modifiers.with(Modifier::Shift, bits & 1 != 0);
+    modifiers.with(Modifier::Ctrl, bits & 2 != 0);
+    modifiers.with(Modifier::Alt, bits & 4 != 0);
+    modifiers.with(Modifier::Meta, bits & 8 != 0);
+    modifiers
+}
+
 #[wasm_bindgen]
 impl PlotHandle {
     /// Read `doc` and attach it to `canvas`.
@@ -268,6 +359,7 @@ impl PlotHandle {
             view,
             base,
             dark: false,
+            consumed: false,
         };
         let background = app.apply_theme();
 
@@ -346,6 +438,94 @@ impl PlotHandle {
     #[wasm_bindgen(js_name = pickAt)]
     pub fn pick_at(&self, x: f64, y: f64) -> Option<u32> {
         self.host.pick_at(x, y)
+    }
+
+    /// Feed a pointer move. Coordinates are device pixels, as for
+    /// [`Self::pick_at`]. Returns flags: bit 0 a redraw was requested,
+    /// bit 1 the event engaged an interaction.
+    #[wasm_bindgen(js_name = pointerMove)]
+    pub fn pointer_move(&mut self, x: f64, y: f64) -> u32 {
+        self.input(Event::CursorMoved {
+            position: Point::new(x, y),
+        })
+    }
+
+    /// Feed a pointer press. `button` is the DOM button index: 0 primary,
+    /// 1 middle, 2 secondary. Returns whether a redraw was requested.
+    #[wasm_bindgen(js_name = pointerDown)]
+    pub fn pointer_down(&mut self, button: i32, x: f64, y: f64) -> u32 {
+        // A press without a preceding move (touch, pen) still positions
+        // the cursor, which the gesture tracker needs to open a drag.
+        let moved = self.pointer_move(x, y);
+        let pressed = self.input(Event::MouseDown {
+            button: dom_button(button),
+        });
+        moved | pressed
+    }
+
+    /// Feed a pointer release. See [`Self::pointer_down`].
+    #[wasm_bindgen(js_name = pointerUp)]
+    pub fn pointer_up(&mut self, button: i32, x: f64, y: f64) -> u32 {
+        let moved = self.pointer_move(x, y);
+        let released = self.input(Event::MouseUp {
+            button: dom_button(button),
+        });
+        moved | released
+    }
+
+    /// Feed a wheel event. `dx` / `dy` are the DOM deltas (positive
+    /// down / right), `pixels` is whether `deltaMode` reported pixels
+    /// rather than lines, and `pinch` marks the browser's trackpad-pinch
+    /// form (a wheel event with the control key held). Returns whether a
+    /// redraw was requested.
+    #[wasm_bindgen(js_name = wheel)]
+    pub fn wheel(&mut self, x: f64, y: f64, dx: f64, dy: f64, pixels: bool, pinch: bool) -> u32 {
+        let position = Point::new(x, y);
+        if pinch {
+            // The browser reports pinch as ctrl+wheel: negative `dy` is
+            // magnification, so the domain zoom inverts it. The constant
+            // is the relative magnification change per delta pixel.
+            self.input(Event::Pinch {
+                delta: -dy * 0.01,
+                position,
+            })
+        } else {
+            // DOM deltas scroll down-positive; the event vocabulary is
+            // scroll-up-positive.
+            let v = Vec2::new(-dx, -dy);
+            let delta = if pixels {
+                ScrollDelta::Pixels(v)
+            } else {
+                ScrollDelta::Lines(v)
+            };
+            self.input(Event::Scroll { delta, position })
+        }
+    }
+
+    /// Feed a key event. `key` is the DOM `KeyboardEvent.key` string,
+    /// `modifiers` the bitset 1 shift / 2 ctrl / 4 alt / 8 meta, and
+    /// `repeat` the DOM auto-repeat flag. Keys the vocabulary does not
+    /// name are ignored. Returns flags as for [`Self::pointer_move`].
+    #[wasm_bindgen(js_name = key)]
+    pub fn key(&mut self, down: bool, key: &str, modifiers: u32, repeat: bool) -> u32 {
+        let Some(key) = dom_key(key) else {
+            return 0;
+        };
+        let phase = if down { KeyPhase::Down } else { KeyPhase::Up };
+        self.input(Event::Key {
+            phase,
+            key,
+            modifiers: dom_modifiers(modifiers),
+            repeat,
+        })
+    }
+
+    /// The page or container lost focus: end any drag in flight, since
+    /// the events that would close it are going elsewhere. Returns flags
+    /// as for [`Self::pointer_move`].
+    #[wasm_bindgen(js_name = blur)]
+    pub fn blur(&mut self) -> u32 {
+        self.input(Event::FocusLost)
     }
 
     /// Width, in points, the document's writer rendered at, if it recorded one.

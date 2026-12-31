@@ -652,11 +652,157 @@ impl PolarProjection {
         }
     }
 
+    /// Inverse of [`Self::project_frac`]: the `(theta_frac, r_frac)`
+    /// whose projection lands at `(px, py)`.
+    ///
+    /// The radius fraction is measured against the boundary the theta
+    /// fraction names — the rim circle for geodesic edges, the chord
+    /// polygon for chord edges — so the round trip is exact under
+    /// either edge style. On a full-circle projection the angle wraps
+    /// into the sweep, so the theta fraction always lands in
+    /// `[0, 1)`; on a partial arc it may fall outside, which reports
+    /// a pixel off the sweep. A radius fraction outside `[0, 1]`
+    /// likewise reports a pixel inside the hole or beyond the rim.
+    /// Degenerate geometry (an empty panel or a zero-width radial
+    /// band) reports NaN.
+    pub(crate) fn unproject_frac(&self, panel: Rect, px: f64, py: f64) -> (f64, f64) {
+        let g = self.geometry(panel);
+        let band = g.r_outer - g.r_inner;
+        if band <= 0.0 {
+            return (f64::NAN, f64::NAN);
+        }
+        // Screen y down → math y up, mirroring project_frac's `cy -`.
+        let dx = px - g.cx;
+        let dy = g.cy - py;
+        let dist = dx.hypot(dy);
+        let theta = dy.atan2(dx);
+        // Chord edges bend the boundary between breaks, so the angle
+        // map is only piecewise linear — invert it edge by edge,
+        // falling back to the circular map when no polygon edge
+        // crosses the ray (a direction off a partial arc's coverage).
+        let theta_frac = if matches!(self.edge_style, PolarEdgeStyle::Chord)
+            && !self.theta_break_fracs.is_empty()
+        {
+            match self.chord_frac_for_theta(theta) {
+                Some(f) => f,
+                None => self.linear_theta_frac(theta),
+            }
+        } else {
+            self.linear_theta_frac(theta)
+        };
+        // project_frac scales both radii by the boundary's unit
+        // length at this angle (1 for a circle, the polygon vertex
+        // distance for chord edges), so divide it back out to keep
+        // the round trip exact.
+        let (ux, uy) = self.unit_position(theta_frac);
+        let unit = ux.hypot(uy);
+        let r_frac = (dist / unit - g.r_inner) / band;
+        (theta_frac, r_frac)
+    }
+
+    /// Theta fraction under the circular (geodesic) angle map. On a
+    /// full circle the angle wraps into the sweep so the fraction
+    /// lands in `[0, 1)`; on a partial arc it may fall outside.
+    fn linear_theta_frac(&self, theta: f64) -> f64 {
+        let sweep = self.theta_end - self.theta_start;
+        let mut d = theta - self.theta_start;
+        if self.is_full_circle() {
+            // Bring d into [0, TAU) — or (-TAU, 0] for a reversed
+            // (clockwise) sweep — so the fraction lands in [0, 1).
+            d = d.rem_euclid(std::f64::consts::TAU);
+            if sweep < 0.0 && d > 0.0 {
+                d -= std::f64::consts::TAU;
+            }
+        }
+        d / sweep
+    }
+
     /// True when the angular sweep covers a complete turn, which makes
     /// `theta_frac` cyclic — frac 1 and frac 0 land on the same angle,
     /// so the domain has a **seam** there rather than two free ends.
     pub fn is_full_circle(&self) -> bool {
         ((self.theta_end - self.theta_start).abs() - std::f64::consts::TAU).abs() < 1e-6
+    }
+
+    /// The chord polygon's vertices as `(frac, unit_position)` pairs,
+    /// sorted by frac. Partial arcs include both sweep endpoints so
+    /// the polygon spans the whole sweep; a full circle relies on the
+    /// wrap edge from the last vertex back to the first.
+    fn chord_vertices(&self) -> Vec<(f64, (f64, f64))> {
+        let is_full_circle = self.is_full_circle();
+        let mut verts: Vec<(f64, (f64, f64))> =
+            Vec::with_capacity(self.theta_break_fracs.len() + 2);
+        if !is_full_circle {
+            let th = self.theta_for_frac(0.0);
+            verts.push((0.0, (th.cos(), th.sin())));
+        }
+        for &b in &self.theta_break_fracs {
+            let th = self.theta_for_frac(b);
+            verts.push((b, (th.cos(), th.sin())));
+        }
+        if !is_full_circle {
+            let th = self.theta_for_frac(1.0);
+            verts.push((1.0, (th.cos(), th.sin())));
+        }
+        verts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        verts
+    }
+
+    /// Inverse of [`Self::chord_unit_position`]'s angular component:
+    /// the fraction whose polygon boundary point lies on the ray at
+    /// `theta` (math convention). `None` when no polygon edge crosses
+    /// the ray — a direction outside a partial arc's coverage.
+    fn chord_frac_for_theta(&self, theta: f64) -> Option<f64> {
+        let verts = self.chord_vertices();
+        if verts.len() < 2 {
+            return None;
+        }
+        let (dx, dy) = (theta.cos(), theta.sin());
+        // Cross product against the ray direction; a boundary point
+        // lies on the ray when this is zero and the dot product is
+        // positive.
+        let cross = |ax: f64, ay: f64| ax * dy - ay * dx;
+        let n = verts.len();
+        // Interior edges, then the wrap edge from the last vertex
+        // back to the first on a full circle.
+        let edge_count = if self.is_full_circle() { n } else { n - 1 };
+        for i in 0..edge_count {
+            let (f_lo, p_lo) = verts[i];
+            let (f_hi, p_hi) = verts[(i + 1) % n];
+            // The wrap edge spans (f_lo, 1] ∪ [0, f_hi); interior
+            // edges span [f_lo, f_hi].
+            let span = if f_hi >= f_lo {
+                f_hi - f_lo
+            } else {
+                (1.0 - f_lo) + f_hi
+            };
+            if span <= 0.0 {
+                continue;
+            }
+            let ex = p_hi.0 - p_lo.0;
+            let ey = p_hi.1 - p_lo.1;
+            let denom = cross(ex, ey);
+            if denom.abs() < 1e-12 {
+                continue;
+            }
+            let u = -cross(p_lo.0, p_lo.1) / denom;
+            if !(-1e-9..=1.0 + 1e-9).contains(&u) {
+                continue;
+            }
+            let u = u.clamp(0.0, 1.0);
+            let bx = p_lo.0 + u * ex;
+            let by = p_lo.1 + u * ey;
+            if bx * dx + by * dy <= 0.0 {
+                // The edge crosses the ray's line, not the ray.
+                continue;
+            }
+            let mut t = f_lo + u * span;
+            if t >= 1.0 {
+                t -= 1.0;
+            }
+            return Some(t);
+        }
+        None
     }
 
     fn chord_unit_position(&self, theta_frac: f64) -> (f64, f64) {
@@ -675,25 +821,7 @@ impl PolarProjection {
             theta_frac
         };
 
-        // Build the polygon vertex list, sorted by frac. For partial
-        // arcs include 0.0 and 1.0 as sweep endpoints so points
-        // between theta_start/end and the first/last break also land
-        // on the polygon.
-        let mut verts: Vec<(f64, (f64, f64))> =
-            Vec::with_capacity(self.theta_break_fracs.len() + 2);
-        if !is_full_circle {
-            let th = self.theta_for_frac(0.0);
-            verts.push((0.0, (th.cos(), th.sin())));
-        }
-        for &b in &self.theta_break_fracs {
-            let th = self.theta_for_frac(b);
-            verts.push((b, (th.cos(), th.sin())));
-        }
-        if !is_full_circle {
-            let th = self.theta_for_frac(1.0);
-            verts.push((1.0, (th.cos(), th.sin())));
-        }
-        verts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let verts = self.chord_vertices();
 
         if verts.is_empty() {
             let th = self.theta_for_frac(theta_frac);
@@ -1020,6 +1148,59 @@ impl Projection {
             Projection::Polar(p) => {
                 let (theta_frac, r_frac) = p.theta_r_from_xy(x_frac, y_frac);
                 p.project_frac(panel, theta_frac, r_frac)
+            }
+        }
+    }
+
+    /// Inverse of [`Self::project_to_panel_px`]: the `(x, y)` channel
+    /// fractions whose projection lands at `(px, py)`, in the same
+    /// slot order — position 0 is the `"x"` channel's fraction,
+    /// position 1 the `"y"` channel's (Polar's `angle_channel` /
+    /// `radius_channel` routing applies, so a projection with
+    /// `angle_channel = "y"` returns `(r_frac, theta_frac)`).
+    ///
+    /// Fractions outside `[0, 1]` report a pixel outside the surface:
+    /// past a Cartesian edge, inside a polar hole or beyond its rim,
+    /// or off a partial arc's sweep. Degenerate geometry reports NaN.
+    pub fn unproject(&self, panel: Rect, px: f64, py: f64) -> (f64, f64) {
+        match self {
+            Projection::Cartesian | Projection::Custom(_) => {
+                let panel_w = panel.x1 - panel.x0;
+                let panel_h = panel.y1 - panel.y0;
+                // y flips, mirroring project_to_panel_px.
+                ((px - panel.x0) / panel_w, (panel.y1 - py) / panel_h)
+            }
+            Projection::Polar(p) => {
+                let (theta_frac, r_frac) = p.unproject_frac(panel, px, py);
+                // Inverse of theta_r_from_xy's slot routing.
+                if p.angle_channel == "y" || p.radius_channel == "x" {
+                    (r_frac, theta_frac)
+                } else {
+                    (theta_frac, r_frac)
+                }
+            }
+        }
+    }
+
+    /// Whether a channel-fraction position lands on the drawn
+    /// surface. Cartesian and Custom draw the whole fraction plane —
+    /// positions outside `[0, 1]` fall to the panel's clip layer — so
+    /// this is always true. A polar disk is bounded: a position past
+    /// the rim, inside the hole, or off a partial arc's sweep lands
+    /// somewhere no scale put it (a radius below zero even flips to
+    /// the far side of the disk), so discrete-position geoms consult
+    /// this to drop such rows. A full circle's theta wraps, so only
+    /// the radius is bounded there.
+    pub fn position_in_view(&self, channels: &[f64]) -> bool {
+        match self {
+            Projection::Cartesian | Projection::Custom(_) => true,
+            Projection::Polar(p) => {
+                let (theta_frac, r_frac) = p.theta_r_from_xy(
+                    channels.first().copied().unwrap_or(0.0),
+                    channels.get(1).copied().unwrap_or(0.0),
+                );
+                (p.is_full_circle() || (0.0..=1.0).contains(&theta_frac))
+                    && (0.0..=1.0).contains(&r_frac)
             }
         }
     }
@@ -2340,5 +2521,150 @@ mod tests {
             small_r.len(),
             large_r.len()
         );
+    }
+
+    #[test]
+    fn cartesian_unproject_corners() {
+        let panel = panel_400_300();
+        let (x, y) = Projection::Cartesian.unproject(panel, panel.x0, panel.y1);
+        approx(x, 0.0, "origin x");
+        approx(y, 0.0, "origin y");
+        let (x, y) = Projection::Cartesian.unproject(panel, panel.x1, panel.y0);
+        approx(x, 1.0, "far x");
+        approx(y, 1.0, "far y");
+    }
+
+    #[test]
+    fn cartesian_unproject_outside_panel_reports_fractions_past_one() {
+        let panel = panel_400_300();
+        let (x, y) = Projection::Cartesian.unproject(panel, panel.x1 + 40.0, panel.y0 - 30.0);
+        approx(x, 1.1, "x past right edge");
+        approx(y, 1.1, "y past top edge");
+    }
+
+    #[test]
+    fn cartesian_unproject_round_trip() {
+        let panel = panel_400_300();
+        for x_frac in [-0.25, 0.0, 0.33, 0.5, 1.0, 1.25] {
+            for y_frac in [-0.25, 0.0, 0.5, 1.0, 1.25] {
+                let (px, py) = Projection::Cartesian.project_to_panel_px(panel, &[x_frac, y_frac]);
+                let (x, y) = Projection::Cartesian.unproject(panel, px, py);
+                approx(x, x_frac, "x round trip");
+                approx(y, y_frac, "y round trip");
+            }
+        }
+    }
+
+    #[test]
+    fn polar_full_circle_unproject_round_trip() {
+        let panel = panel_400_300();
+        let p = Projection::polar();
+        // r_frac stays off 0: at the exact centre the angle is
+        // undefined, so no theta round trip is possible there.
+        for theta_frac in [0.02, 0.13, 0.25, 0.5, 0.77, 0.98] {
+            for r_frac in [0.1, 0.55, 1.0] {
+                let (px, py) = p.project_to_panel_px(panel, &[theta_frac, r_frac]);
+                let (t, r) = p.unproject(panel, px, py);
+                approx(t, theta_frac, "theta round trip");
+                approx(r, r_frac, "radius round trip");
+            }
+        }
+    }
+
+    #[test]
+    fn polar_gauge_unproject_round_trip() {
+        let panel = panel_400_300();
+        let p = Projection::gauge();
+        for theta_frac in [0.1, 0.5, 0.9] {
+            for r_frac in [0.0, 0.5, 1.0] {
+                let (px, py) = p.project_to_panel_px(panel, &[theta_frac, r_frac]);
+                let (t, r) = p.unproject(panel, px, py);
+                approx(t, theta_frac, "theta round trip");
+                approx(r, r_frac, "radius round trip");
+            }
+        }
+    }
+
+    #[test]
+    fn polar_gauge_unproject_off_sweep_reports_fraction_past_one() {
+        // A gauge sweeps the upper half; a pixel at 6 o'clock sits off
+        // the sweep, which a theta fraction outside [0, 1] reports.
+        let panel = panel_400_300();
+        let p = Projection::gauge();
+        let g = p.as_polar().unwrap().geometry(panel);
+        let (t, _) = p.unproject(panel, g.cx, g.cy + g.r_outer * 0.75);
+        assert!(t > 1.0, "off-sweep theta frac should exceed 1, got {t}");
+    }
+
+    #[test]
+    fn polar_radar_unproject_round_trip_off_break() {
+        // Chord edge style: the radius fraction is measured against
+        // the polygon boundary, so fracs between breaks round-trip too.
+        let panel = panel_400_300();
+        let p = Projection::radar(5);
+        for theta_frac in [0.13, 0.37, 0.61, 0.9] {
+            for r_frac in [0.3, 0.7, 1.0] {
+                let (px, py) = p.project_to_panel_px(panel, &[theta_frac, r_frac]);
+                let (t, r) = p.unproject(panel, px, py);
+                approx(t, theta_frac, "theta round trip");
+                approx(r, r_frac, "radius round trip");
+            }
+        }
+    }
+
+    #[test]
+    fn polar_unproject_honours_channel_swap() {
+        // angle_channel = "y" puts theta in slot 1 and radius in
+        // slot 0, and unproject returns the same slot order.
+        let panel = panel_400_300();
+        let p = Projection::Polar(PolarProjection::full_circle().channels("y", "x"));
+        let (px, py) = p.project_to_panel_px(panel, &[0.4, 0.3]);
+        let (slot0, slot1) = p.unproject(panel, px, py);
+        approx(slot0, 0.4, "radius slot");
+        approx(slot1, 0.3, "theta slot");
+    }
+
+    #[test]
+    fn polar_unproject_degenerate_panel_reports_nan() {
+        let p = Projection::polar();
+        let (t, r) = p.unproject(Rect::new(0.0, 0.0, 0.0, 0.0), 10.0, 10.0);
+        assert!(t.is_nan(), "theta should be NaN, got {t}");
+        assert!(r.is_nan(), "radius should be NaN, got {r}");
+    }
+
+    #[test]
+    fn cartesian_position_in_view_is_always_true() {
+        let p = Projection::Cartesian;
+        // Off-panel fractions are the panel clip's business.
+        assert!(p.position_in_view(&[0.5, 0.5]));
+        assert!(p.position_in_view(&[-0.5, 1.5]));
+    }
+
+    #[test]
+    fn polar_full_circle_position_in_view_bounds_only_radius() {
+        let p = Projection::polar();
+        assert!(p.position_in_view(&[0.5, 0.5]));
+        // Theta wraps on a full circle, so no fraction is out of view.
+        assert!(p.position_in_view(&[1.5, 0.5]));
+        assert!(p.position_in_view(&[-0.5, 0.5]));
+        // Past the rim or below zero (which flips to the far side).
+        assert!(!p.position_in_view(&[0.5, 1.2]));
+        assert!(!p.position_in_view(&[0.5, -0.1]));
+    }
+
+    #[test]
+    fn polar_gauge_position_in_view_bounds_theta_and_radius() {
+        let p = Projection::gauge();
+        assert!(p.position_in_view(&[0.5, 0.5]));
+        assert!(!p.position_in_view(&[1.2, 0.5]), "off the sweep");
+        assert!(!p.position_in_view(&[0.5, 1.2]), "past the rim");
+    }
+
+    #[test]
+    fn polar_position_in_view_honours_channel_swap() {
+        let p = Projection::Polar(PolarProjection::full_circle().channels("y", "x"));
+        // Theta reads slot 1 now (wrapping); slot 0 is the radius.
+        assert!(p.position_in_view(&[0.5, 1.5]));
+        assert!(!p.position_in_view(&[1.5, 0.5]));
     }
 }

@@ -15,7 +15,7 @@ use crate::backend::hybrid::HybridWebGlRenderer;
 use crate::color::Color;
 use crate::geometry::{Point, Size};
 use crate::scene::SceneBuilder as _;
-use crate::window::{Event, EventCtx, Frame, WindowApp, WindowConfig, WindowError};
+use crate::window::{Event, EventCtx, Frame, GestureTracker, WindowApp, WindowConfig, WindowError};
 
 /// Presents a scene onto an existing `<canvas>` through WebGL2.
 pub struct WebGlHost {
@@ -23,6 +23,7 @@ pub struct WebGlHost {
     background: Color,
     dpi: f64,
     cursor: Option<Point>,
+    drag: GestureTracker,
 }
 
 impl WebGlHost {
@@ -49,6 +50,7 @@ impl WebGlHost {
             background: config.background,
             dpi: super::BASE_DPI,
             cursor: None,
+            drag: GestureTracker::with_clock(performance_now_ms),
         })
     }
 
@@ -80,15 +82,20 @@ impl WebGlHost {
         // A page owns its canvas's lifetime, so an exit request has no meaning
         // here: accepted and dropped, as on the wgpu canvas host.
         let mut exit = false;
-        let mut ctx = EventCtx {
-            index: self.renderer.pick_index(),
-            redraw: &redraw,
-            cursor: self.cursor,
-            size,
-            dpi: self.dpi,
-            exit: &mut exit,
-        };
-        app.event(&mut ctx, event);
+        // A raw event that starts, advances or ends a drag is followed by
+        // the synthesized `Event::Drag`.
+        let follow_up = self.drag.track(&event);
+        for event in std::iter::once(event).chain(follow_up) {
+            let mut ctx = EventCtx {
+                index: self.renderer.pick_index(),
+                redraw: &redraw,
+                cursor: self.cursor,
+                size,
+                dpi: self.dpi,
+                exit: &mut exit,
+            };
+            app.event(&mut ctx, event);
+        }
         redraw.get()
     }
 
@@ -137,4 +144,14 @@ impl WebGlHost {
     pub fn set_background(&mut self, background: Color) {
         self.background = background;
     }
+}
+
+/// Monotonic milliseconds from the page's `Performance`, or 0 outside a
+/// browsing context: `Instant` panics on wasm, so the gesture tracker's
+/// clock comes from here.
+fn performance_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or(0.0)
 }

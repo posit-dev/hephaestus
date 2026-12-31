@@ -144,6 +144,12 @@ impl<'a> PositionMap<'a> {
                 return f64::NAN;
             };
             let v_t = s.transform().forward(v);
+            // The oob policy: censoring drops the row (a NaN fraction),
+            // squishing clamps in transformed space, which a monotonic
+            // transform makes the same edge as clamping the raw value.
+            let Some(v_t) = s.oob().apply(v_t, dmin_t, dmax_t) else {
+                return f64::NAN;
+            };
             let t = if dmax_t == dmin_t {
                 0.0
             } else {

@@ -184,6 +184,11 @@
   const view = await PlotView.create(canvas, new Uint8Array(await docResponse.arrayBuffer()), {
     colorScheme: 'light',
     saveOnRightClick: 'plot.png',
+    // The hit index the document's declared pan/zoom steers through:
+    // scroll or pinch to zoom (an axis rail narrows it to that scale),
+    // drag to pan, double-click to reset. The two plots share their
+    // scales, so both move together.
+    picking: true,
     // The <img> already on screen. It is retired in the same task as the
     // first draw, so one paint reveals the canvas and hides the picture —
     // and then goes on being the save overlay.

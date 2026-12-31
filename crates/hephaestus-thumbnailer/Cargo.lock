@@ -2482,9 +2482,9 @@ checksum = "34b31d188d9d685a4f9c7b46d6e36631b07058d2cfe190267adce54dc230bf12"
 
 [[package]]
 name = "zygos"
-version = "0.5.2"
+version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06a5eb36336722f8a112b87a63cee3eaf77e7efcf3a85b06238f4362ecc27e5f"
+checksum = "c4995daeb00d8b8f15a3c91b864d11342c8891faad5119e181ee85c91d13fa7a"
 dependencies = [
  "peniko",
 ]

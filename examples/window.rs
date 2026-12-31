@@ -1,7 +1,7 @@
 //! Live window: the same `PlotComposition` an export example builds, shown on
 //! screen instead of written to a PNG.
 //!
-//! Three things worth watching:
+//! Four things worth watching:
 //!
 //! - **Resize.** Nothing in the app handles it. The composition is re-solved
 //!   at whatever size the frame reports, so axes, ticks and titles re-lay-out
@@ -13,6 +13,11 @@
 //!   under the cursor and redraws it enlarged. The scene records a spatial
 //!   index as it draws, so a hover is a CPU query against the frame on
 //!   screen — there is no second rasterisation and nothing to read back.
+//! - **Zoom and pan.** The plot declares a [`PanZoom`] interaction, and the
+//!   event handler is one call: [`PlotComposition::handle_event`] resolves
+//!   the surface under the gesture (panel, axis rail, or neither), steers
+//!   the scales behind it, and reports what changed. Scroll or pinch to
+//!   zoom around the cursor, drag to pan, double-click to reset.
 //!
 //! The point count is the first CLI argument, so the same scene scales up for
 //! a rough feel of how the pipeline copes:
@@ -34,13 +39,25 @@
 //! ```sh
 //! cargo run --release --example window --features window,vello-hybrid -- 200000 hybrid
 //! ```
+//!
+//! Pass `polar` anywhere in the arguments to project the same scatter onto a
+//! full circle instead, beside a Cartesian twin bound to the same two scales:
+//! a gesture on either panel moves both. On the disk, dragging round it
+//! rotates the theta scale, dragging in or out pans the radius scale, and a
+//! zoom anchors at the cursor's angle and radius:
+//!
+//! ```sh
+//! cargo run --release --example window --features window -- 2000 polar
+//! ```
 
 use hephaestus::backend::vello::MAX_DRAW_INFO_WORDS;
 use hephaestus::color::{rgb8, Color};
 use hephaestus::composition::{Composition, Patch, Span};
-use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
-use hephaestus::plot::{scale, Plot, PlotComposition, PointGeom};
+use hephaestus::plot::chrome::axis::{Axis, AxisPlacement, PolarRing};
+use hephaestus::plot::projection::Projection;
+use hephaestus::plot::{scale, PanZoom, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
+use hephaestus::scales::OobPolicy;
 use hephaestus::window::{run, Backend, Event, EventCtx, Frame, WindowApp, WindowConfig};
 
 const BASE_SIZE: f64 = 1.0;
@@ -98,18 +115,27 @@ impl WindowApp for Demo {
                 self.rebuild_geom();
                 ctx.request_redraw();
             }
-            Event::MouseDown { button } => {
-                println!("{button:?} press over {:?}", self.hovered);
-            }
             Event::CloseRequested => ctx.exit(),
             _ => {}
+        }
+        // The declared interactions — pan, zoom, reset — run after the
+        // app's own logic; both see every event.
+        if let Some(index) = ctx.pick_index() {
+            let outcome = self.view.handle_event(&event, index);
+            if outcome.needs_redraw() {
+                ctx.request_redraw();
+            }
         }
     }
 }
 
 impl Demo {
-    /// Build the demo with `n` points scattered over the panel.
-    fn new(n: usize) -> Self {
+    /// Build the demo with `n` points scattered over the panel —
+    /// Cartesian, or projected onto a full circle when `polar` (x is
+    /// theta, y is radius). The polar variant adds a Cartesian twin
+    /// bound to the same two scales, so a gesture on either panel
+    /// moves both.
+    fn new(n: usize, polar: bool) -> Self {
         let mut rng = Xorshift::new();
         let xs: Vec<f64> = (0..n)
             .map(|_| X_RANGE.0 + rng.unit() * (X_RANGE.1 - X_RANGE.0))
@@ -118,25 +144,72 @@ impl Demo {
             .map(|_| Y_RANGE.0 + rng.unit() * (Y_RANGE.1 - Y_RANGE.0))
             .collect();
 
-        let comp = || Composition::empty(1, 1).place(1, 1, Span::cell(), Patch::new("panel"));
-
-        let mut plot = Plot::new(&comp(), "panel")
-            .bind("x", "time")
-            .bind("y", "price");
-        plot.set_title("Hover a point");
-        plot.add_axis(Axis::rail(
-            "time",
-            AxisPlacement::Cartesian(AxisSide::Bottom),
-        ));
-        plot.add_axis(Axis::rail(
-            "price",
-            AxisPlacement::Cartesian(AxisSide::Left),
-        ));
-
-        let view = PlotComposition::new(&comp())
-            .add_scale("time", scale::continuous(X_RANGE.0..=X_RANGE.1))
-            .add_scale("price", scale::continuous(Y_RANGE.0..=Y_RANGE.1))
-            .with_plot(plot);
+        let view = if polar {
+            let comp = || {
+                Composition::empty(1, 2)
+                    .place(1, 1, Span::cell(), Patch::new("polar"))
+                    .place(1, 2, Span::cell(), Patch::new("cartesian"))
+            };
+            let mut polar_plot = Plot::new(&comp(), "polar")
+                .projection(Projection::polar())
+                .bind("x", "time")
+                .bind("y", "price")
+                .interact(PanZoom::new());
+            polar_plot.set_title(
+                "Drag round to rotate, in or out to pan the radius, \
+                 scroll to zoom, double-click to reset",
+            );
+            // A radius axis along the 12 o'clock spoke and an angular
+            // axis on the outer ring — both draggable: along the spoke
+            // pans the radius, around the ring rotates theta.
+            polar_plot.add_axis(
+                Axis::rail("price", AxisPlacement::PolarRadius { theta_frac: 0.0 }).title("price"),
+            );
+            polar_plot.add_axis(
+                Axis::rail("time", AxisPlacement::PolarAngular(PolarRing::Outer)).title("time"),
+            );
+            let mut twin = Plot::new(&comp(), "cartesian")
+                .bind("x", "time")
+                .bind("y", "price")
+                .interact(PanZoom::new());
+            twin.set_title("The same two scales, cartesian");
+            twin.add_axis(
+                Axis::rail("time", AxisPlacement::Cartesian(AxisSide::Bottom)).title("time"),
+            );
+            twin.add_axis(
+                Axis::rail("price", AxisPlacement::Cartesian(AxisSide::Left)).title("price"),
+            );
+            PlotComposition::new(&comp())
+                // The angular scale censors: rotate a point past the
+                // domain edge and it disappears — in the disk instead
+                // of wrapping, in the twin instead of clipping.
+                .add_scale(
+                    "time",
+                    scale::continuous(X_RANGE.0..=X_RANGE.1).with_oob(OobPolicy::Censor),
+                )
+                .add_scale("price", scale::continuous(Y_RANGE.0..=Y_RANGE.1))
+                .with_plot(polar_plot)
+                .with_plot(twin)
+        } else {
+            let comp = || Composition::empty(1, 1).place(1, 1, Span::cell(), Patch::new("panel"));
+            let mut plot = Plot::new(&comp(), "panel")
+                .bind("x", "time")
+                .bind("y", "price")
+                .interact(PanZoom::new());
+            plot.set_title("Scroll or pinch to zoom, drag to pan, double-click to reset");
+            plot.add_axis(Axis::rail(
+                "time",
+                AxisPlacement::Cartesian(AxisSide::Bottom),
+            ));
+            plot.add_axis(Axis::rail(
+                "price",
+                AxisPlacement::Cartesian(AxisSide::Left),
+            ));
+            PlotComposition::new(&comp())
+                .add_scale("time", scale::continuous(X_RANGE.0..=X_RANGE.1))
+                .add_scale("price", scale::continuous(Y_RANGE.0..=Y_RANGE.1))
+                .with_plot(plot)
+        };
 
         let mut demo = Self {
             view,
@@ -174,32 +247,42 @@ impl Demo {
             })
             .collect();
 
-        let xs = self.xs.clone();
-        let ys = self.ys.clone();
-        self.view.update_plot("panel", |plot| {
-            let existing: Vec<_> = plot.geom_ids().collect();
-            for id in existing {
-                plot.remove_geom(id);
-            }
-            plot.add_geom(
-                PointGeom::builder()
-                    .set("x", xs)
-                    .set("y", ys)
-                    .set("fill", fills)
-                    .set("size", sizes)
-                    .set("pick_id", ids)
-                    .build(),
-            );
-        });
+        // Every plot shows the same rows, so a hover in one panel
+        // highlights the row in all of them.
+        let patch_ids: Vec<String> = self.view.plots().map(|(id, _)| id.to_string()).collect();
+        for patch_id in &patch_ids {
+            let (xs, ys) = (self.xs.clone(), self.ys.clone());
+            let (ids, sizes, fills) = (ids.clone(), sizes.clone(), fills.clone());
+            self.view.update_plot(patch_id, |plot| {
+                let existing: Vec<_> = plot.geom_ids().collect();
+                for id in existing {
+                    plot.remove_geom(id);
+                }
+                plot.add_geom(
+                    PointGeom::builder()
+                        .set("x", xs)
+                        .set("y", ys)
+                        .set("fill", fills)
+                        .set("size", sizes)
+                        .set("pick_id", ids)
+                        .build(),
+                );
+            });
+        }
     }
 }
 
 fn main() {
-    let points = match std::env::args().nth(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let polar = args.iter().any(|arg| arg == "polar");
+    let points = match args.iter().find(|arg| arg.parse::<usize>().is_ok()) {
         Some(arg) => arg.parse().expect("point count must be a positive integer"),
         None => DEFAULT_POINTS,
     };
-    let backend = pick_backend(std::env::args().nth(2).as_deref());
+    let backend =
+        pick_backend(args.iter().find_map(|arg| {
+            (arg != "polar" && arg.parse::<usize>().is_err()).then_some(arg.as_str())
+        }));
     println!(
         "drawing {points} points on {backend:?}; \
          the compute-shader cap is {MAX_DRAW_INFO_WORDS} draws per scene"
@@ -211,7 +294,7 @@ fn main() {
         .picking(true)
         .backend(backend);
 
-    if let Err(err) = run(config, Demo::new(points)) {
+    if let Err(err) = run(config, Demo::new(points, polar)) {
         eprintln!("window: {err}");
         std::process::exit(1);
     }

@@ -111,6 +111,20 @@ pub(crate) fn draw_panel_chrome(
             dpi,
         );
         scene.pop_pick_scope();
+    } else {
+        // A blank panel background still owns its surface: record it
+        // transparently so hit testing can point at the panel, the same
+        // role the rail band plays for an axis.
+        scene.push_pick_scope(&part_scope(PlotPart::PanelBackground));
+        scene.fill(
+            bg_fill_rule,
+            Affine::IDENTITY,
+            &Brush::Solid(crate::color::Color::TRANSPARENT),
+            None,
+            &outline_path,
+            PickId::Skip,
+        );
+        scene.pop_pick_scope();
     }
 
     // Grid lines, per channel. Wrapped in a `push_layer` clip so

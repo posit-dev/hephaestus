@@ -66,6 +66,11 @@ pub enum PlotPart {
     PanelOutline,
     // Axis.
     AxisLine,
+    /// The whole rail band the axis draws in — line, ticks, labels and
+    /// the gaps between them — so a point anywhere on the rail reports
+    /// the axis rather than whatever shows through the gaps. Drawn
+    /// transparent; the line, ticks and labels layer over it.
+    AxisRail,
     AxisTick,
     AxisMinorTick,
     AxisTickLabel,
@@ -115,6 +120,7 @@ impl PlotPart {
             PlotPart::Graticule => "graticule",
             PlotPart::PanelOutline => "panel_outline",
             PlotPart::AxisLine => "axis_line",
+            PlotPart::AxisRail => "axis_rail",
             PlotPart::AxisTick => "axis_tick",
             PlotPart::AxisMinorTick => "axis_minor_tick",
             PlotPart::AxisTickLabel => "axis_tick_label",
@@ -156,6 +162,7 @@ impl PlotPart {
             "graticule" => PlotPart::Graticule,
             "panel_outline" => PlotPart::PanelOutline,
             "axis_line" => PlotPart::AxisLine,
+            "axis_rail" => PlotPart::AxisRail,
             "axis_tick" => PlotPart::AxisTick,
             "axis_minor_tick" => PlotPart::AxisMinorTick,
             "axis_tick_label" => PlotPart::AxisTickLabel,
@@ -525,8 +532,9 @@ pub fn theme_path(path: &PlotPath<'_>) -> Option<String> {
         }
         PlotPart::TableFootnote => "table.footnote".to_string(),
         PlotPart::TableRule => "table.rules".to_string(),
-        // Styled by data mappings, not the chrome theme.
-        PlotPart::Graticule => return None,
+        // Styled by data mappings, not the chrome theme — or, for the
+        // rail band, not visible at all.
+        PlotPart::Graticule | PlotPart::AxisRail => return None,
     })
 }
 

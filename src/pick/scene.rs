@@ -192,6 +192,12 @@ impl<S: SceneBuilder> PickIndexScene<S> {
         self.inner
     }
 
+    /// Split into the wrapped scene and the recorded index, for a caller
+    /// that answers queries against the frame after the scene is spent.
+    pub fn into_parts(self) -> (S, crate::pick::PickIndex) {
+        (self.inner, self.index)
+    }
+
     /// Every hit at `p`, topmost first. See [`PickIndex::hits_at`].
     pub fn hits_at(&self, p: Point) -> Vec<Hit<'_>> {
         self.index.hits_at(p)

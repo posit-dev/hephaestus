@@ -308,6 +308,111 @@ export class PlotView {
     this._syncSize();
 
     if (this._saveAs !== null) this._enableSaveAffordance(this._saveAs);
+
+    // The interactions a document declares (pan/zoom today) need the hit
+    // index, so they ride the `picking` flag. A document that declares
+    // nothing leaves every gesture a no-op — and, for the wheel, leaves
+    // the page's own scrolling alone.
+    this._onWheel = null;
+    this._onPointerDown = null;
+    this._onPointerMove = null;
+    this._onPointerUp = null;
+    this._onKeyDown = null;
+    this._onWindowBlur = null;
+    this._listeners = null;
+    if (opts.picking === true && opts.interactions !== false) {
+      this._attachInteractions();
+    }
+  }
+
+  /**
+   * Forward pointer and wheel events to the document's declared
+   * interactions.
+   *
+   * The wasm side runs `PlotComposition::handle_event` against the pick
+   * index and answers whether anything changed; only then is a frame
+   * scheduled and — for the wheel — the page's default (scrolling,
+   * pinch-zooming the page) suppressed. A document with no interactions
+   * therefore behaves exactly as if the listeners were absent.
+   *
+   * Drags and double-clicks are recognized wasm-side from the raw
+   * stream, so a double-click needs no DOM event of its own.
+   */
+  _attachInteractions() {
+    const c = this.canvas;
+    // Listen on the container, not the canvas: the placeholder / save
+    // overlay sits over the canvas and takes the hit test, and its events
+    // bubble up in the same coordinate space.
+    const target = c.parentElement ?? c;
+    // The entry points answer flags: bit 0 a redraw is needed, bit 1 the
+    // event engaged an interaction.
+    this._onWheel = (e) => {
+      const p = this._devicePoint(e);
+      const r = this.handle.wheel(p.x, p.y, e.deltaX, e.deltaY, e.deltaMode === 0, e.ctrlKey);
+      if (r & 1) {
+        e.preventDefault();
+        this._schedule();
+      }
+    };
+    this._onPointerDown = (e) => {
+      // Focus follows the click explicitly: the preventDefault below
+      // suppresses the browser's own focus move, and keyboard steering
+      // needs the container focused.
+      target.focus({ preventScroll: true });
+      const p = this._devicePoint(e);
+      const r = this.handle.pointerDown(e.button, p.x, p.y);
+      if (r & 2) {
+        // Claim the gesture: preventDefault stops the save overlay's
+        // native image drag, and capture keeps the pan fed when the
+        // pointer leaves the canvas. Both wait on *engaged*, not
+        // *changed* — a pan's first frame comes with the first move.
+        e.preventDefault();
+        target.setPointerCapture(e.pointerId);
+      }
+      if (r & 1) this._schedule();
+    };
+    this._onPointerMove = (e) => {
+      const p = this._devicePoint(e);
+      if (this.handle.pointerMove(p.x, p.y) & 1) this._schedule();
+    };
+    this._onPointerUp = (e) => {
+      const p = this._devicePoint(e);
+      const r = this.handle.pointerUp(e.button, p.x, p.y);
+      if (target.hasPointerCapture(e.pointerId)) target.releasePointerCapture(e.pointerId);
+      if (r & 1) this._schedule();
+    };
+    this._onKeyDown = (e) => {
+      const mods =
+        (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+      const r = this.handle.key(true, e.key, mods, e.repeat);
+      // Only keys a binding consumed are kept from the page — arrows and
+      // +/-/0 on an interactive plot scroll and zoom it, not the page.
+      if (r & 2) e.preventDefault();
+      if (r & 1) this._schedule();
+    };
+    // The window losing focus strands any drag in flight; the wasm side
+    // closes it out.
+    this._onWindowBlur = () => {
+      if (this.handle.blur() & 1) this._schedule();
+    };
+    // Keyboard events need a focused element to land on; make the
+    // container tabbable unless the page already did.
+    if (target.tabIndex < 0) target.tabIndex = 0;
+    // Not passive: the wheel handler must be able to preventDefault.
+    target.addEventListener('wheel', this._onWheel, { passive: false });
+    target.addEventListener('pointerdown', this._onPointerDown);
+    target.addEventListener('pointermove', this._onPointerMove);
+    target.addEventListener('pointerup', this._onPointerUp);
+    target.addEventListener('pointercancel', this._onPointerUp);
+    target.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('blur', this._onWindowBlur);
+    this._listeners = target;
+  }
+
+  /** An event's offset coordinates in device pixels. */
+  _devicePoint(e) {
+    const ratio = this.canvas.width / (this.canvas.clientWidth || this.canvas.width);
+    return { x: e.offsetX * ratio, y: e.offsetY * ratio };
   }
 
   /**
@@ -602,6 +707,23 @@ export class PlotView {
     if (this._frame !== null) cancelAnimationFrame(this._frame);
     this._observer?.disconnect();
     this._detachMedia();
+    if (this._onWheel) {
+      this._listeners.removeEventListener('wheel', this._onWheel);
+      this._listeners.removeEventListener('pointerdown', this._onPointerDown);
+      this._listeners.removeEventListener('pointermove', this._onPointerMove);
+      this._listeners.removeEventListener('pointerup', this._onPointerUp);
+      this._listeners.removeEventListener('pointercancel', this._onPointerUp);
+      this._listeners.removeEventListener('keydown', this._onKeyDown);
+      window.removeEventListener('blur', this._onWindowBlur);
+      this._onWheel =
+        this._onPointerDown =
+        this._onPointerMove =
+        this._onPointerUp =
+        this._onKeyDown =
+        this._onWindowBlur =
+          null;
+      this._listeners = null;
+    }
     this._overlay?.remove();
     this._overlay = null;
     this.handle.free();

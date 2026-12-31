@@ -292,6 +292,20 @@ export class PlotView {
     if (opts.picking === false) this.plot.setPickIds(false);
     if (opts.transparent === true) this.plot.setTransparent(true);
 
+    // The interactions a document declares (pan/zoom today) steer through
+    // the pick index, which rides the `picking` flag. A document that
+    // declares nothing leaves every gesture — including page scroll — a
+    // no-op.
+    this._onWheel = null;
+    this._onPointerDown = null;
+    this._onPointerMove = null;
+    this._onPointerUp = null;
+    this._onKeyDown = null;
+    this._onWindowBlur = null;
+    if (opts.picking !== false && opts.interactions !== false) {
+      this._attachInteractions();
+    }
+
     this.setColorScheme(opts.colorScheme ?? 'light');
 
     if (opts.autoResize !== false) {
@@ -485,7 +499,93 @@ export class PlotView {
     if (this._frame !== null) cancelAnimationFrame(this._frame);
     this._observer?.disconnect();
     this._detachMedia();
+    if (this._onWheel) {
+      this.container.removeEventListener('wheel', this._onWheel);
+      this.container.removeEventListener('pointerdown', this._onPointerDown);
+      this.container.removeEventListener('pointermove', this._onPointerMove);
+      this.container.removeEventListener('pointerup', this._onPointerUp);
+      this.container.removeEventListener('pointercancel', this._onPointerUp);
+      this.container.removeEventListener('keydown', this._onKeyDown);
+      window.removeEventListener('blur', this._onWindowBlur);
+      this._onWheel =
+        this._onPointerDown =
+        this._onPointerMove =
+        this._onPointerUp =
+        this._onKeyDown =
+        this._onWindowBlur =
+          null;
+    }
     this.plot.free();
+  }
+
+  /**
+   * Forward pointer and wheel events to the document's declared
+   * interactions.
+   *
+   * The wasm side runs `PlotComposition::handle_event` against the pick
+   * index the last draw recorded and answers whether anything changed;
+   * only then is the markup re-emitted and — for the wheel — the page's
+   * default (scrolling, pinch-zooming the page) suppressed. Drags and
+   * double-clicks are recognized wasm-side from the raw stream.
+   */
+  _attachInteractions() {
+    const c = this.container;
+    // The entry points answer flags: bit 0 a re-render is needed, bit 1
+    // the event engaged an interaction.
+    this._onWheel = (e) => {
+      const r = this.plot.wheel(e.offsetX, e.offsetY, e.deltaX, e.deltaY, e.deltaMode === 0, e.ctrlKey);
+      if (r & 1) {
+        e.preventDefault();
+        this._renderNow();
+      }
+    };
+    this._onPointerDown = (e) => {
+      // Focus follows the click explicitly: the preventDefault below
+      // suppresses the browser's own focus move, and keyboard steering
+      // needs the container focused.
+      c.focus({ preventScroll: true });
+      const r = this.plot.pointerDown(e.button, e.offsetX, e.offsetY);
+      if (r & 2) {
+        // Claim the gesture: preventDefault stops a text selection from
+        // starting under the drag, and capture keeps the pan fed when
+        // the pointer leaves the container.
+        e.preventDefault();
+        c.setPointerCapture(e.pointerId);
+      }
+      if (r & 1) this._renderNow();
+    };
+    this._onPointerMove = (e) => {
+      if (this.plot.pointerMove(e.offsetX, e.offsetY) & 1) this._renderNow();
+    };
+    this._onPointerUp = (e) => {
+      const r = this.plot.pointerUp(e.button, e.offsetX, e.offsetY);
+      if (c.hasPointerCapture(e.pointerId)) c.releasePointerCapture(e.pointerId);
+      if (r & 1) this._renderNow();
+    };
+    this._onKeyDown = (e) => {
+      const mods =
+        (e.shiftKey ? 1 : 0) | (e.ctrlKey ? 2 : 0) | (e.altKey ? 4 : 0) | (e.metaKey ? 8 : 0);
+      const r = this.plot.key(true, e.key, mods, e.repeat);
+      // Only keys a binding consumed are kept from the page.
+      if (r & 2) e.preventDefault();
+      if (r & 1) this._renderNow();
+    };
+    // The window losing focus strands any drag in flight; the wasm side
+    // closes it out.
+    this._onWindowBlur = () => {
+      if (this.plot.blur() & 1) this._renderNow();
+    };
+    // Keyboard events need a focused element to land on; make the
+    // container tabbable unless the page already did.
+    if (c.tabIndex < 0) c.tabIndex = 0;
+    // Not passive: the wheel handler must be able to preventDefault.
+    c.addEventListener('wheel', this._onWheel, { passive: false });
+    c.addEventListener('pointerdown', this._onPointerDown);
+    c.addEventListener('pointermove', this._onPointerMove);
+    c.addEventListener('pointerup', this._onPointerUp);
+    c.addEventListener('pointercancel', this._onPointerUp);
+    c.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('blur', this._onWindowBlur);
   }
 
   /**

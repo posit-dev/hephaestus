@@ -406,9 +406,25 @@ pub(crate) fn read_record<T, F>(
 where
     F: FnOnce(&mut Reader<'_>) -> Result<T, DocumentError>,
 {
+    read_record_with_end(r, type_name, |r, _| f(r))
+}
+
+/// [`read_record`], but the closure also receives the record's end
+/// position, for decoders whose tail fields are optional: a field
+/// written after this reader's build is read when `r.pos() < end`
+/// and defaulted otherwise.
+#[cfg(feature = "document-read")]
+pub(crate) fn read_record_with_end<T, F>(
+    r: &mut Reader<'_>,
+    type_name: &'static str,
+    f: F,
+) -> Result<T, DocumentError>
+where
+    F: FnOnce(&mut Reader<'_>, usize) -> Result<T, DocumentError>,
+{
     let len = r.count()?;
     let end = r.pos() + len;
-    let out = f(r)?;
+    let out = f(r, end)?;
     r.skip_to(end, type_name)?;
     Ok(out)
 }
@@ -788,14 +804,61 @@ impl<V: Decode> Decode for std::collections::BTreeMap<String, V> {
 macro_rules! impl_codec {
     () => {};
 
+    // ── framed record with an optional tail plus unsaved fields ──
+    //
+    // The `..` tail and `skip` forms combined. Tail fields decode as
+    // `Default` when a pre-existing document ends without them — absence
+    // means what the type's default means (an empty list of interactions,
+    // say), which is what the older writer wrote by omission.
+    (
+        record $ty:ident { $($field:ident),+ , .. $($tail:ident),+ $(,)? } skip { $($skip:ident),+ $(,)? }
+        $($rest:tt)*
+    ) => {
+        const _: () = {
+            #[allow(unused_variables, dead_code)]
+            fn every_field_listed(v: &$ty) {
+                let $ty { $($field),+, $($tail),+, $($skip),+ } = v;
+            }
+        };
+
+        #[cfg(feature = "document-write")]
+        impl Encode for $ty {
+            fn encode(&self, w: &mut Writer) {
+                let body = w.detached(|w| {
+                    $( self.$field.encode(w); )+
+                    $( self.$tail.encode(w); )+
+                });
+                w.bytes(&body);
+            }
+        }
+
+        #[cfg(feature = "document-read")]
+        impl Decode for $ty {
+            fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+                let len = r.count()?;
+                let end = r.pos() + len;
+                #[allow(clippy::needless_update)]
+                let out = $ty {
+                    $( $field: Decode::decode(r)?, )+
+                    $( $tail: if r.pos() < end { Decode::decode(r)? } else { Default::default() }, )+
+                    $($skip: Default::default(),)+
+                };
+                r.skip_to(end, stringify!($ty))?;
+                Ok(out)
+            }
+        }
+
+        impl_codec! { $($rest)* }
+    };
+
     // ── framed record with an optional tail ──
     //
     // `..` separates the fields every same-major document carries from
-    // trailing fields a pre-existing document may end without. Each tail
-    // field must be an `Option`: its absence on the wire decodes as
-    // `None`, exactly what the older writer meant. This is the macro
-    // answer to the hand-rolled `r.pos() < end` guards on `Theme` and
-    // `GeomParts`, for records whose tail is a single optional field.
+    // trailing fields a pre-existing document may end without. A tail
+    // field's absence on the wire decodes as its `Default` — `None` for
+    // an `Option`, exactly what the older writer meant. This is the
+    // macro answer to the hand-rolled `r.pos() < end` guards on `Theme`
+    // and `GeomParts`.
     (
         record $ty:ident { $($field:ident),+ , .. $($tail:ident),+ $(,)? }
         $($rest:tt)*
@@ -825,7 +888,7 @@ macro_rules! impl_codec {
                 let end = r.pos() + len;
                 let out = $ty {
                     $( $field: Decode::decode(r)?, )+
-                    $( $tail: if r.pos() < end { Decode::decode(r)? } else { None }, )+
+                    $( $tail: if r.pos() < end { Decode::decode(r)? } else { Default::default() }, )+
                 };
                 r.skip_to(end, stringify!($ty))?;
                 Ok(out)

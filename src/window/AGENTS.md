@@ -52,15 +52,15 @@ Both shapes live behind `WindowSurface::draw_frame`, which acquires the frame, h
 - `mod.rs` — the public surface: `run`, `WindowApp`, `WindowConfig`, `PresentMode`, `Frame`, `EventCtx`, `WindowError`. Also the `compile_error!` that fires when a presentation feature is enabled with no backend behind it.
 - `renderer.rs` — `Backend` (public selection) and `HostRenderer` (the boxed per-backend enum). Compiled only where a wgpu backend is.
 - `webgl_host.rs` — `WebGlHost`: the same `render` / `resize` / `dispatch` surface as `CanvasHost`, against a canvas's WebGL2 context. No surface, no swap chain, no blit — the canvas's default framebuffer is the target — and no wgpu in the build at all.
-- `event.rs` — `Event` and `MouseButton`.
 - `surface.rs` — `WindowSurface`: adapter / device selection against the surface, swap-chain config, the intermediate texture, the blit, and `present`.
 - `app.rs` — the winit `ApplicationHandler`, window creation, and winit → `Event` translation. The only file that names winit.
+- `gesture.rs` — `GestureTracker`: synthesizes `Event::Drag` and `Event::DoubleClick` from the raw button / cursor stream, since platforms report neither consistently. Shared by all three hosts; raw events keep flowing and the synthesized one follows the event it was recognized from. One drag at a time — a second button mid-drag is ignored, and a press that completes a double-click does not also start a drag.
 - `canvas.rs` — `CanvasHost`: the browser host. The only file that names `web_sys`. Compiled only for `wasm32`, since `wgpu::SurfaceTarget::Canvas` exists nowhere else.
 
 ## Not built yet
 
 - **A winit-driven web path.** `CanvasHost` deliberately skips winit: it keeps winit out of a wasm bundle, and winit's web backend wants to own canvas sizing, which a page embedding a plot does not want. Nothing needs `EventLoopExtWebSys::spawn_app` as a result.
-- **Keyboard and scroll events.** `Event` covers resize, cursor, and mouse buttons. Adding more is additive; the enum is not exhaustive-matched anywhere outside `app.rs`.
+- **Keyboard translation is the host's, per host.** The winit host translates `KeyboardInput` / `ModifiersChanged` / `Focused` itself. A page driving `CanvasHost` / `WebGlHost` must translate DOM keyboard events itself — the hosts only dispatch what they are given — which both wasm clients do at their JS seam (`key` / `blur` entry points). The enum is not exhaustive-matched anywhere outside `app.rs`, so additions stay additive.
 - **Multiple windows.** One window per `run` call.
 
 ## Cross-references

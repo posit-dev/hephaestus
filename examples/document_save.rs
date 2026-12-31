@@ -13,8 +13,9 @@ use hephaestus::color::{rgb8, Color};
 use hephaestus::composition::{beside, Patch};
 use hephaestus::document::{unsupported_items, write_composition, WriteOptions};
 use hephaestus::plot::chrome::axis::{Axis, AxisPlacement};
+use hephaestus::plot::chrome::legend::Legend;
 use hephaestus::plot::theme::Theme;
-use hephaestus::plot::{scale, LineGeom, Plot, PlotComposition, PointGeom};
+use hephaestus::plot::{scale, LineGeom, PanZoom, Plot, PlotComposition, PointGeom};
 use hephaestus::scales::chrome::AxisSide;
 use hephaestus::scales::value::Value;
 use hephaestus::text::rich::{rem, RichMargin, RichTextStyleSheet, StyleDelta};
@@ -42,20 +43,28 @@ fn main() {
     let mut scatter = Plot::new(&comp(), "scatter")
         .bind("x", "t")
         .bind("y", "value")
-        .bind("fill", "band")
+        .bind("fill", "reading")
+        .interact(PanZoom::new())
         .title("Observations")
         .caption("one mark per reading");
     scatter.add_geom(
         PointGeom::builder()
             .set("x", xs.clone())
             .set("y", ys.clone())
-            .set("fill", groups.clone())
+            .set("fill", ys.clone())
             .set("size", 5.0_f64)
             .build(),
     );
     scatter.add_axis(Axis::rail("t", AxisPlacement::Cartesian(AxisSide::Bottom)).title("hours"));
     scatter
         .add_axis(Axis::rail("value", AxisPlacement::Cartesian(AxisSide::Left)).title("reading"));
+    // The colorbar steers the fill scale: scroll over it to zoom the
+    // gradient's domain, drag to pan it, double-click to reset.
+    scatter.add_legend(
+        Legend::colorbar("reading")
+            .title("reading")
+            .interact(PanZoom::new()),
+    );
 
     // Both captions sit at patch level, so each wraps inside its own panel's
     // band. A caption on the *composition* spans the full drawing width
@@ -65,6 +74,7 @@ fn main() {
     let mut trend = Plot::new(&comp(), "trend")
         .bind("x", "t")
         .bind("y", "value")
+        .interact(PanZoom::new())
         .title("Trend")
         .caption("laid out per size by document_load");
     trend.add_geom(
@@ -121,8 +131,9 @@ fn main() {
         .add_scale("t", scale::continuous(0.0..=32.0))
         .add_scale("value", scale::continuous(30.0..=80.0))
         .add_scale(
-            "band",
-            scale::discrete(["low", "mid", "high"].map(Value::from)).range_colors(vec![
+            "reading",
+            scale::continuous(30.0..=80.0).range_colors([
+                rgb8(50, 70, 140),
                 rgb8(80, 130, 210),
                 rgb8(90, 175, 120),
                 rgb8(215, 95, 85),

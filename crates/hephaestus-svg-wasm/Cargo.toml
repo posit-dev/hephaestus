@@ -34,6 +34,8 @@ hephaestus = { path = "../..", default-features = false, features = [
     "png",
 ] }
 wasm-bindgen = "0.2"
+# `Date.now()` is the gesture tracker's clock — `Instant` panics on wasm.
+js-sys = "0.3"
 
 # Panic messages cost real bytes, so the hook is opt-in and off in the
 # bundle a site ships. Build with `--features debug-panics` while developing.

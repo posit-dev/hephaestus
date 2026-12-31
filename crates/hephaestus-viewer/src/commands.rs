@@ -1033,6 +1033,30 @@ pub async fn pick_theme_element(
         .await
 }
 
+/// Run one pointer, wheel or key event through the interactions the
+/// document declares.
+///
+/// The frontend recognizes drags and double-clicks (the canvas is a
+/// raster image, so the DOM gives click-count natively) and sends the
+/// synthesized gestures alongside the raw stream; the render thread
+/// scales coordinates against the frame on screen exactly as
+/// [`pick_theme_element`]'s are scaled. Answers a bitmask: bit 0 the
+/// frame is stale and should be re-requested at the current size — a
+/// domain changed with the geometry untouched, so this lands in the
+/// same supersession batching a pan produces — bit 1 the event engaged
+/// an interaction, for gesture claiming and cursor affordances.
+#[tauri::command]
+pub async fn interact(
+    window: WebviewWindow,
+    render: State<'_, Render>,
+    event: crate::channel::InteractEvent,
+) -> Result<u32, ViewerError> {
+    let tab = tab_for(&window)?;
+    render
+        .ask(|reply| Request::Interact { tab, event, reply })
+        .await
+}
+
 /// Write this window's document back to the file it was opened from.
 ///
 /// Unlike [`export_document`], there is no dialog: a save always targets the

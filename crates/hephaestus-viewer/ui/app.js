@@ -245,6 +245,173 @@ dom.plot.addEventListener('click', async (event) => {
   }
 });
 
+// ─── Document interactions (pan / zoom) ─────────────────────────────────────
+
+/**
+ * Forward gestures to the interactions the document declares. The canvas
+ * is a raster image, so the DOM recognizes clicks and drags natively —
+ * unlike the wasm clients there is no gesture tracker on the Rust side to
+ * feed, and the synthesized `drag` / `doubleclick` events go over beside
+ * the raw stream. `interact` answers the wasm clients' flag contract:
+ * bit 0 the frame is stale (re-request at the current size — no resize,
+ * so a pan's frames land in the same supersession batching), bit 1 the
+ * event engaged an interaction.
+ */
+const interact = {
+  /** A drag in flight, or null: `{ originX, originY, moved }`, CSS px. */
+  drag: null,
+  /** Whether the cursor is over a steerable surface (drives the cursor). */
+  hoverClaim: false,
+
+  /** Send one wire event; returns the flags, 0 with no document open. */
+  async send(event) {
+    if (current === null) return 0;
+    try {
+      const flags = await invoke('interact', { event });
+      if (flags & 1) view.refresh();
+      return flags;
+    } catch {
+      return 0;
+    }
+  },
+
+  /** Fire-and-forget form for high-frequency moves. */
+  post(event) {
+    void this.send(event);
+  },
+};
+
+dom.plot.addEventListener('pointermove', (event) => {
+  if (interact.drag) {
+    const d = interact.drag;
+    d.moved = true;
+    interact.post({
+      kind: 'drag',
+      phase: 'move',
+      x: event.offsetX,
+      y: event.offsetY,
+      originX: d.originX,
+      originY: d.originY,
+    });
+  } else {
+    interact
+      .send({ kind: 'move', x: event.offsetX, y: event.offsetY })
+      .then((flags) => {
+        const claim = (flags & 2) !== 0;
+        if (claim !== interact.hoverClaim) {
+          interact.hoverClaim = claim;
+          dom.plot.style.cursor = claim ? 'grab' : '';
+        }
+      });
+  }
+});
+
+dom.plot.addEventListener('pointerleave', () => {
+  interact.post({ kind: 'leave' });
+});
+
+dom.plot.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || event.altKey) return;
+  // Claim the gesture synchronously: a canvas has no native drag of its
+  // own, but suppressing selection and capturing the pointer keep the pan
+  // fed wherever the cursor goes.
+  event.preventDefault();
+  dom.plot.setPointerCapture(event.pointerId);
+  dom.plot.focus({ preventScroll: true });
+  interact.drag = { originX: event.offsetX, originY: event.offsetY, moved: false };
+  interact.post({ kind: 'down', button: event.button });
+  interact.post({
+    kind: 'drag',
+    phase: 'start',
+    x: event.offsetX,
+    y: event.offsetY,
+    originX: event.offsetX,
+    originY: event.offsetY,
+  });
+  dom.plot.style.cursor = 'grabbing';
+});
+
+dom.plot.addEventListener('pointerup', (event) => {
+  const d = interact.drag;
+  if (!d) return;
+  interact.drag = null;
+  dom.plot.style.cursor = interact.hoverClaim ? 'grab' : '';
+  interact.post({ kind: 'up', button: event.button });
+  interact.post({
+    kind: 'drag',
+    phase: 'end',
+    x: event.offsetX,
+    y: event.offsetY,
+    originX: d.originX,
+    originY: d.originY,
+  });
+});
+
+dom.plot.addEventListener('pointercancel', () => {
+  const d = interact.drag;
+  if (!d) return;
+  interact.drag = null;
+  dom.plot.style.cursor = interact.hoverClaim ? 'grab' : '';
+  interact.post({ kind: 'blur' });
+});
+
+dom.plot.addEventListener('dblclick', (event) => {
+  if (event.button !== 0) return;
+  interact.post({ kind: 'doubleClick', x: event.offsetX, y: event.offsetY });
+});
+
+dom.plot.addEventListener(
+  'wheel',
+  (event) => {
+    if (current === null) return;
+    // ctrl+wheel is the trackpad's pinch gesture; deltaY is magnification.
+    if (event.ctrlKey) {
+      event.preventDefault();
+      interact.post({
+        kind: 'pinch',
+        x: event.offsetX,
+        y: event.offsetY,
+        delta: -event.deltaY * 0.01,
+      });
+      return;
+    }
+    // Only a surface that steers something may keep the wheel from the
+    // window's own scrolling, and only the Rust side knows which.
+    void interact
+      .send({
+        kind: 'wheel',
+        x: event.offsetX,
+        y: event.offsetY,
+        dx: event.deltaX,
+        dy: event.deltaY,
+        pixels: event.deltaMode === 0,
+      })
+      .then((flags) => {
+        if (flags & 2) event.preventDefault();
+      });
+  },
+  { passive: false },
+);
+
+dom.plot.addEventListener('keydown', (event) => {
+  if (current === null) return;
+  const modifiers =
+    (event.shiftKey ? 1 : 0) |
+    (event.ctrlKey ? 2 : 0) |
+    (event.altKey ? 4 : 0) |
+    (event.metaKey ? 8 : 0);
+  void interact
+    .send({ kind: 'key', down: true, key: event.key, modifiers, repeat: event.repeat })
+    .then((flags) => {
+      if (flags & 2) event.preventDefault();
+    });
+});
+
+window.addEventListener('blur', () => {
+  interact.drag = null;
+  interact.post({ kind: 'blur' });
+});
+
 /**
  * Alt+drag on the canvas drags the plot out as a file — the platform's
  * vector flavor, or PNG with Shift. There is no HTML5 drag here: Tauri's

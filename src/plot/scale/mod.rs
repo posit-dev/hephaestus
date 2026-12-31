@@ -40,7 +40,7 @@ pub use crate::scales::{
     temporal_breaks_with_target, temporal_minor_breaks, temporal_minor_breaks_with_interval,
     transform, transform_allowed_domain, transform_forward, transform_inverse, value,
     wrap_temporal_value, AxisSide, BreakTarget, CalendarUnit, Closed, Direction, InputRange,
-    LabelSpec, LegendSide, OutputRange, Placeholder, Rel, ScaleTypeKind, Template,
+    LabelSpec, LegendSide, OobPolicy, OutputRange, Placeholder, Rel, ScaleTypeKind, Template,
     TemporalInterval, TemporalUnit, Transform, TransformKind, DEFAULT_BREAK_COUNT,
 };
 
@@ -206,6 +206,13 @@ pub struct Scale {
     /// and discrete / ordinal values outside the domain. Defaults to
     /// [`Value::Null`], which renders as nothing.
     na_value: Value,
+    /// What a continuous input outside the domain maps to. Defaults
+    /// to [`OobPolicy::Keep`] — extrapolate, and let the panel clip
+    /// own the overflow. `Censor` drops the observation (maps it to
+    /// the NA value, so a position fraction goes NaN and the row
+    /// disappears instead of clipping or wrapping); `Squish` clamps
+    /// it to the domain edge.
+    oob: OobPolicy,
     /// How major-tick density is specified: a plain count, or a
     /// desired physical spacing in pt that resolves to a count against
     /// the rendered axis extent at break time (see
@@ -255,6 +262,7 @@ impl Clone for Scale {
             color_space: self.color_space,
             direction: self.direction,
             na_value: self.na_value.clone(),
+            oob: self.oob,
             break_target: self.break_target,
             labels: self.labels.clone(),
             generation: self.generation,
@@ -279,6 +287,7 @@ impl Scale {
             color_space: ColorSpace::default(),
             direction: Direction::default(),
             na_value: Value::Null,
+            oob: OobPolicy::Keep,
             break_target: BreakTarget::Count(DEFAULT_BREAK_COUNT),
             labels: LabelSpec::new(),
             generation: 0,
@@ -438,6 +447,13 @@ impl Scale {
         self
     }
 
+    /// Set the out-of-bounds policy for continuous inputs outside the
+    /// domain. See [`Self::oob`].
+    pub fn with_oob(mut self, oob: OobPolicy) -> Self {
+        self.oob = oob;
+        self
+    }
+
     // ── Mutators (`&mut self`; bump generation) ──
 
     /// Replace the continuous domain in place. Bumps the generation
@@ -545,6 +561,13 @@ impl Scale {
     /// counter.
     pub fn set_direction(&mut self, direction: Direction) {
         self.direction = direction;
+        self.bump_generation();
+    }
+
+    /// Replace the out-of-bounds policy in place. Bumps the
+    /// generation counter. See [`Self::with_oob`].
+    pub fn set_oob(&mut self, oob: OobPolicy) {
+        self.oob = oob;
         self.bump_generation();
     }
 
@@ -761,15 +784,37 @@ impl Scale {
     /// [`crate::scales`].
     pub fn map(&self, input: &Value) -> Value {
         match self.scale_type {
-            ScaleTypeKind::Continuous | ScaleTypeKind::Temporal(_) => continuous_map(
-                input,
-                self.input_range.as_ref(),
-                self.output_range.as_ref(),
-                &self.na_value,
-                &self.transform,
-                self.color_space,
-                self.direction,
-            ),
+            ScaleTypeKind::Continuous | ScaleTypeKind::Temporal(_) => {
+                let owned;
+                let input = if self.oob == OobPolicy::Keep {
+                    input
+                } else {
+                    // Censor / squish against the domain: censored
+                    // observations take the NA value, squished clamp
+                    // to the edge and map normally.
+                    match (input.as_number(), self.input_range.as_ref()) {
+                        (Some(v), Some(InputRange::Continuous { min, max })) => {
+                            match self.oob.apply(v, *min, *max) {
+                                Some(v) => {
+                                    owned = Value::Number(v);
+                                    &owned
+                                }
+                                None => return self.na_value.clone(),
+                            }
+                        }
+                        _ => input,
+                    }
+                };
+                continuous_map(
+                    input,
+                    self.input_range.as_ref(),
+                    self.output_range.as_ref(),
+                    &self.na_value,
+                    &self.transform,
+                    self.color_space,
+                    self.direction,
+                )
+            }
             ScaleTypeKind::Discrete => {
                 let domain = match self.input_range.as_ref() {
                     Some(InputRange::Discrete(d)) => d,
@@ -1263,6 +1308,15 @@ impl Scale {
         self.direction
     }
 
+    /// The out-of-bounds policy: what a continuous input outside the
+    /// domain maps to. Position mapping honours it too — a censored
+    /// fraction is NaN, so the row drops out of the geom rather than
+    /// clipping at the panel or, on a full-circle polar plot,
+    /// wrapping round the disk.
+    pub fn oob(&self) -> OobPolicy {
+        self.oob
+    }
+
     /// The space this scale's colour output range interpolates through.
     /// The output missing data maps to. See [`Self::with_na_value`].
     pub fn na_value(&self) -> &Value {
@@ -1689,6 +1743,45 @@ mod tests {
             1.5,
             1e-12,
             "above",
+        );
+    }
+
+    #[test]
+    fn continuous_oob_censor_maps_to_the_na_value() {
+        let s = continuous(0.0..=10.0).with_oob(OobPolicy::Censor);
+        assert!(
+            s.map(&Value::Number(15.0)).key_eq(&Value::Null),
+            "censored above"
+        );
+        assert!(
+            s.map(&Value::Number(-5.0)).key_eq(&Value::Null),
+            "censored below"
+        );
+        approx(
+            s.map(&Value::Number(5.0)).as_number().unwrap(),
+            0.5,
+            1e-12,
+            "in range maps normally",
+        );
+        // A configured NA value is what a censored observation takes.
+        let s = s.with_na_value(Value::Number(-1.0));
+        assert!(s.map(&Value::Number(15.0)).key_eq(&Value::Number(-1.0)));
+    }
+
+    #[test]
+    fn continuous_oob_squish_clamps_to_the_edges() {
+        let s = continuous(0.0..=10.0).with_oob(OobPolicy::Squish);
+        approx(
+            s.map(&Value::Number(15.0)).as_number().unwrap(),
+            1.0,
+            1e-12,
+            "above clamps high",
+        );
+        approx(
+            s.map(&Value::Number(-5.0)).as_number().unwrap(),
+            0.0,
+            1e-12,
+            "below clamps low",
         );
     }
 

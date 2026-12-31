@@ -479,6 +479,49 @@ pub fn draw(
     let majors = axis_ticks(&breaks, scale);
     let minors = axis_minor_ticks(&scale.minor_breaks_for_extent(axis_len_pt), scale);
 
+    // The rail band: the slot plus the strip joining it to the panel
+    // edge, recorded as a transparent target so a point anywhere on the
+    // rail reports the axis, not whatever shows through the gaps between
+    // ticks and labels.
+    let band = match side {
+        AxisSide::Bottom => slot_rect.union(Rect::new(
+            panel_rect.x0,
+            panel_rect.y1,
+            panel_rect.x1,
+            slot_rect.y0,
+        )),
+        AxisSide::Top => slot_rect.union(Rect::new(
+            panel_rect.x0,
+            slot_rect.y1,
+            panel_rect.x1,
+            panel_rect.y0,
+        )),
+        AxisSide::Left => slot_rect.union(Rect::new(
+            slot_rect.x1,
+            panel_rect.y0,
+            panel_rect.x0,
+            panel_rect.y1,
+        )),
+        AxisSide::Right => slot_rect.union(Rect::new(
+            panel_rect.x1,
+            panel_rect.y0,
+            slot_rect.x0,
+            panel_rect.y1,
+        )),
+    };
+    scene.push_pick_scope(&crate::plot::pick::part_scope(
+        crate::plot::pick::PlotPart::AxisRail,
+    ));
+    scene.fill(
+        crate::path::FillRule::NonZero,
+        crate::geometry::Affine::IDENTITY,
+        &crate::Brush::Solid(crate::color::Color::TRANSPARENT),
+        None,
+        &crate::primitives::rect(band),
+        crate::pick::PickId::Skip,
+    );
+    scene.pop_pick_scope();
+
     // Resolve the (channel, side) axis from the theme. Channel
     // is determined by which axis side this is — Bottom/Top
     // belong to channel 0 (x), Left/Right to channel 1 (y).

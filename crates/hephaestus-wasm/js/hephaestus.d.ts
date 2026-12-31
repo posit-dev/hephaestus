@@ -90,6 +90,16 @@ export interface PlotViewOptions {
   /** Record a hit index while drawing, enabling `pickAt`. Default `false`. */
   picking?: boolean;
   /**
+   * Forward pointer, wheel and keyboard events to the interactions the
+   * document declares (`PanZoom` today): scroll or ctrl+wheel (pinch)
+   * zooms, drag pans, double-click resets; with the container focused,
+   * arrow keys pan, `+`/`-` zoom and `0` resets (the container is made
+   * tabbable unless the page already did). Requires `picking: true`; a
+   * document that declares nothing leaves every gesture — including page
+   * scroll — a no-op. Default `true` when `picking` is on.
+   */
+  interactions?: boolean;
+  /**
    * Give the canvas the context menu an ordinary image has. A string names
    * the saved file (`true` means `plot.png`); the name is a hint a browser
    * may ignore, since a `data:` URL carries no path.

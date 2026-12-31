@@ -182,6 +182,10 @@ pub struct Legend {
     /// `false` keeps it as its own block even when a compatible
     /// legend precedes it; it can still be folded *into*.
     pub(crate) merge: bool,
+    /// Behaviors declared for this legend's surfaces — a colorbar's
+    /// bar — interpreted by
+    /// [`PlotComposition::handle_event`](crate::plot::PlotComposition::handle_event).
+    pub(crate) interactions: Vec<crate::plot::interact::Interaction>,
 }
 
 /// How a binned legend distributes its bins along the bar.
@@ -293,6 +297,7 @@ impl Legend {
             bin_spacing: BinSpacing::Proportional,
             theme_variant: None,
             merge: true,
+            interactions: Vec::new(),
         }
     }
     /// Continuous colorbar legend: gradient bar sampled from
@@ -310,6 +315,7 @@ impl Legend {
             bin_spacing: BinSpacing::Proportional,
             theme_variant: None,
             merge: true,
+            interactions: Vec::new(),
         }
     }
     /// Opt into a named theme variant. The renderer looks up
@@ -325,6 +331,19 @@ impl Legend {
         self.side = s;
         self
     }
+    /// Declare a behavior for this legend's surfaces. See
+    /// [`crate::plot::interact`]. A [`PanZoom`](crate::plot::interact::PanZoom)
+    /// on a colorbar pans and zooms the color scale itself.
+    pub fn interact(mut self, interaction: impl Into<crate::plot::interact::Interaction>) -> Self {
+        self.interactions.push(interaction.into());
+        self
+    }
+
+    /// The behaviors declared for this legend's surfaces, in attach order.
+    pub fn interactions(&self) -> &[crate::plot::interact::Interaction] {
+        &self.interactions
+    }
+
     /// Set the legend title.
     pub fn title(mut self, t: impl Into<String>) -> Self {
         self.title = Some(t.into());

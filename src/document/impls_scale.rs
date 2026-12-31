@@ -28,6 +28,7 @@ use crate::scales::breaks::{CalendarUnit, TemporalInterval};
 use crate::scales::direction::Direction;
 use crate::scales::input::InputRange;
 use crate::scales::locale::Locale;
+use crate::scales::oob::OobPolicy;
 use crate::scales::output::OutputRange;
 use crate::scales::scale_type::TemporalUnit;
 use crate::scales::transform::{Transform, TransformKind};
@@ -75,6 +76,12 @@ impl_codec! {
     enum Direction {
         0 => Forward,
         1 => Reversed,
+    }
+
+    enum OobPolicy {
+        0 => Censor,
+        1 => Keep,
+        2 => Squish,
     }
 
     enum InputRange {
@@ -168,6 +175,7 @@ impl Encode for Scale {
                 .encode(w);
             self.na_value().clone().encode(w);
             self.break_target().encode(w);
+            self.oob().encode(w);
             // `generation` and the break memo are not written: the counter
             // only keys a cache that starts empty, so a rebuilt scale
             // recomputes rather than trusting a number from the wire.
@@ -178,7 +186,7 @@ impl Encode for Scale {
 #[cfg(feature = "document-read")]
 impl Decode for Scale {
     fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
-        super::codec::read_record(r, "Scale", |r| {
+        super::codec::read_record_with_end(r, "Scale", |r, end| {
             let kind = ScaleTypeKind::decode(r)?;
             let transform = Transform::decode(r)?;
             let input = Option::<InputRange>::decode(r)?;
@@ -192,6 +200,13 @@ impl Decode for Scale {
             let template = Option::<String>::decode(r)?;
             let na_value = Value::decode(r)?;
             let break_target = BreakTarget::decode(r)?;
+            // Tail field: documents written before the policy existed
+            // extrapolate, the behavior they were authored against.
+            let oob = if r.pos() < end {
+                OobPolicy::decode(r)?
+            } else {
+                OobPolicy::Keep
+            };
 
             let mut labels = LabelSpec::new();
             for (v, label) in renames {
@@ -211,6 +226,7 @@ impl Decode for Scale {
             let mut s = Scale::new(kind);
             s.set_na_value(na_value);
             s.set_break_target(break_target);
+            s.set_oob(oob);
             s.set_labels(labels);
             s.set_transform(transform.kind);
             s.set_color_space(color_space);
@@ -319,6 +335,7 @@ mod tests {
         assert_eq!(a.direction(), b.direction());
         assert!(a.na_value().key_eq(b.na_value()));
         assert_eq!(a.break_target(), b.break_target());
+        assert_eq!(a.oob(), b.oob());
         // `LabelSpec` has no `PartialEq`; the wire form is the
         // comparison — same rename pairs, same template source.
         let renames_of = |s: &Scale| {
@@ -444,8 +461,47 @@ mod tests {
             .with_direction(Direction::Reversed)
             .with_break_target(BreakTarget::Spacing(24.0))
             .with_breaks(vec![Value::Number(1.0), Value::Number(10.0)])
-            .with_minor_count(4);
+            .with_minor_count(4)
+            .with_oob(OobPolicy::Censor);
         assert_same_config(&roundtrip(&s), &s);
+    }
+
+    #[test]
+    fn oob_policies_round_trip() {
+        for policy in [OobPolicy::Censor, OobPolicy::Keep, OobPolicy::Squish] {
+            assert_roundtrip(policy);
+        }
+    }
+
+    /// A record written before the policy existed ends at the break
+    /// target; decoding it keeps the extrapolation the document was
+    /// authored against.
+    #[test]
+    fn a_scale_without_an_oob_tail_decodes_as_keep() {
+        let mut w = super::Writer::new();
+        super::super::codec::write_record(&mut w, |w| {
+            ScaleTypeKind::Continuous.encode(w);
+            Transform::default().encode(w);
+            Some(InputRange::Continuous { min: 0.0, max: 1.0 }).encode(w);
+            Option::<OutputRange>::None.encode(w);
+            Option::<Vec<f64>>::None.encode(w);
+            Option::<BreaksSpec>::None.encode(w);
+            Option::<MinorBreaksSpec>::None.encode(w);
+            crate::color::ColorSpace::default().encode(w);
+            Direction::default().encode(w);
+            Vec::<(Value, Option<String>)>::new().encode(w);
+            Option::<String>::None.encode(w);
+            Value::Null.encode(w);
+            BreakTarget::Count(crate::scales::breaks::DEFAULT_BREAK_COUNT).encode(w);
+        });
+        let bytes = w.finish();
+        let mut r = Reader::with_tables(
+            &bytes,
+            super::super::read::default_context(),
+            Default::default(),
+        );
+        let s = Scale::decode(&mut r).expect("a pre-oob scale record");
+        assert_eq!(s.oob(), OobPolicy::Keep);
     }
 
     #[test]

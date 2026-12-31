@@ -1050,6 +1050,9 @@ pub struct PlotComposition {
     /// it at every rebuild, and plots and tables attached while it is
     /// on inherit it.
     label_editing: bool,
+    /// Runtime state for [`Self::handle_event`]: the drag in progress
+    /// and each steered scale's home domain.
+    pub(crate) interaction_state: crate::plot::interact::InteractionState,
 }
 
 impl PlotComposition {
@@ -1086,6 +1089,7 @@ impl PlotComposition {
             filter: None,
             mutator: None,
             label_editing: false,
+            interaction_state: Default::default(),
         }
     }
 
@@ -1137,6 +1141,7 @@ impl PlotComposition {
             filter: None,
             mutator: None,
             label_editing: false,
+            interaction_state: Default::default(),
         }
     }
 
@@ -2023,6 +2028,56 @@ impl PlotComposition {
             f(p);
             self.plot_dirty.insert(patch_id.to_string(), true);
             self.layout_dirty = true;
+        }
+    }
+
+    /// The plot at the address a pick hit reports, borrowed.
+    pub(crate) fn plot_at_ref(&self, patch_id: &str, index: u32) -> Option<&Plot> {
+        self.plots.get(patch_id)?.get(index as usize)
+    }
+
+    /// The first [`PanZoom`](crate::plot::interact::PanZoom) declared on
+    /// the plot at `(patch_id, index)`.
+    pub(crate) fn pan_zoom_of(
+        &self,
+        patch_id: &str,
+        index: u32,
+    ) -> Option<crate::plot::interact::PanZoom> {
+        self.plot_at_ref(patch_id, index)?
+            .interactions()
+            .iter()
+            .map(|i| match i {
+                crate::plot::interact::Interaction::PanZoom(spec) => spec.clone(),
+            })
+            .next()
+    }
+
+    /// The first [`PanZoom`](crate::plot::interact::PanZoom) declared on
+    /// a legend whose domain scale is `scale` — on the plot the hit
+    /// belongs to, or on the composition's own legends when it belongs
+    /// to none.
+    pub(crate) fn pan_zoom_of_legend(
+        &self,
+        plot_addr: Option<(&str, u32)>,
+        scale: &str,
+    ) -> Option<crate::plot::interact::PanZoom> {
+        let find = |legends: &[crate::plot::chrome::legend::Legend]| {
+            legends
+                .iter()
+                .filter(|legend| legend.domain_scale == scale)
+                .find_map(|legend| {
+                    legend
+                        .interactions()
+                        .iter()
+                        .map(|i| match i {
+                            crate::plot::interact::Interaction::PanZoom(spec) => spec.clone(),
+                        })
+                        .next()
+                })
+        };
+        match plot_addr {
+            Some((patch, index)) => find(self.plot_at_ref(patch, index)?.legends()),
+            None => find(self.legends()),
         }
     }
 

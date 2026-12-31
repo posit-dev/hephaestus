@@ -18,7 +18,7 @@ use crate::geometry::{Point, Size};
 use crate::window::renderer::HostRenderer;
 use crate::window::surface::WindowSurface;
 use crate::window::BASE_DPI;
-use crate::window::{Event, EventCtx, Frame, WindowApp, WindowConfig, WindowError};
+use crate::window::{Event, EventCtx, Frame, GestureTracker, WindowApp, WindowConfig, WindowError};
 
 /// A canvas set up to present rendered frames, driven by the page.
 ///
@@ -30,6 +30,7 @@ pub struct CanvasHost {
     background: Color,
     dpi: f64,
     cursor: Option<Point>,
+    drag: GestureTracker,
 }
 
 impl CanvasHost {
@@ -92,6 +93,7 @@ impl CanvasHost {
             background: config.background,
             dpi,
             cursor: None,
+            drag: GestureTracker::with_clock(performance_now_ms),
         })
     }
 
@@ -143,15 +145,20 @@ impl CanvasHost {
         // Nothing on a canvas host can honour an exit request — the page owns
         // the element's lifetime — so the flag is accepted and dropped.
         let mut exit = false;
-        let mut ctx = EventCtx {
-            index: self.renderer.pick_index(),
-            redraw: &redraw,
-            cursor: self.cursor,
-            size: Size::new(width as f64, height as f64),
-            dpi: self.dpi,
-            exit: &mut exit,
-        };
-        app.event(&mut ctx, event);
+        // A raw event that starts, advances or ends a drag is followed by
+        // the synthesized `Event::Drag`.
+        let follow_up = self.drag.track(&event);
+        for event in std::iter::once(event).chain(follow_up) {
+            let mut ctx = EventCtx {
+                index: self.renderer.pick_index(),
+                redraw: &redraw,
+                cursor: self.cursor,
+                size: Size::new(width as f64, height as f64),
+                dpi: self.dpi,
+                exit: &mut exit,
+            };
+            app.event(&mut ctx, event);
+        }
         redraw.get()
     }
 
@@ -206,4 +213,14 @@ fn device_pixel_ratio() -> f64 {
         .map(|w| w.device_pixel_ratio())
         .filter(|r| *r > 0.0)
         .unwrap_or(1.0)
+}
+
+/// Monotonic milliseconds from the page's `Performance`, or 0 outside a
+/// browsing context: `Instant` panics on wasm, so the gesture tracker's
+/// clock comes from here.
+fn performance_now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .unwrap_or(0.0)
 }

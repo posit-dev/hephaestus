@@ -135,6 +135,7 @@ pub fn run() {
             commands::theme_yaml_schema,
             commands::set_labels,
             commands::pick_theme_element,
+            commands::interact,
             commands::save_document,
             commands::cancel_quit,
             commands::quit_if_clean,

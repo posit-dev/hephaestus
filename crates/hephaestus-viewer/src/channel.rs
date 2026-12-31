@@ -232,6 +232,69 @@ pub struct FrameSpec {
     pub seq: u32,
 }
 
+/// One pointer, wheel or key event as the frontend reports it, translated
+/// into [`hephaestus::event::Event`] on the render thread — where the
+/// document, the frame's hit index and the scaling factor all live. The
+/// wire types are `serde` and `Copy`; nothing hephaestus-shaped crosses
+/// here, per the `assert_send` guard below.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum InteractEvent {
+    /// The cursor moved. CSS pixels relative to the canvas element, like
+    /// every frontend coordinate.
+    Move { x: f64, y: f64 },
+    /// The cursor left the canvas.
+    Leave,
+    /// A mouse button went down (`button` is the DOM index: 0 primary).
+    Down { button: i32 },
+    /// A mouse button came back up.
+    Up { button: i32 },
+    /// A drag began, moved, or ended — the frontend recognizes drags, so
+    /// these carry the grab point alongside the current one.
+    Drag {
+        phase: DragPhaseWire,
+        x: f64,
+        y: f64,
+        origin_x: f64,
+        origin_y: f64,
+    },
+    /// A double-click over the canvas.
+    DoubleClick { x: f64, y: f64 },
+    /// The wheel turned. `dx` / `dy` are the DOM deltas (down/right
+    /// positive), `pixels` whether `deltaMode` reported pixels.
+    Wheel {
+        x: f64,
+        y: f64,
+        dx: f64,
+        dy: f64,
+        pixels: bool,
+    },
+    /// A trackpad pinch (ctrl+wheel): `delta` the relative magnification
+    /// change, positive zooming in.
+    Pinch { x: f64, y: f64, delta: f64 },
+    /// A key went down or came back up.
+    Key {
+        down: bool,
+        key: String,
+        modifiers: u32,
+        repeat: bool,
+    },
+    /// The window lost focus: ends any drag in flight.
+    Blur,
+}
+
+/// Where in a drag one [`InteractEvent::Drag`] falls.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum DragPhaseWire {
+    /// The button went down; position and origin coincide.
+    Start,
+    /// The cursor moved with the button held.
+    Move,
+    /// The button came up.
+    End,
+}
+
 /// The size the window is showing a document at, in the frame wire's terms:
 /// device pixels, and `96 × devicePixelRatio` for the dpi. Copy and drag
 /// render their payloads at this size — what you see is what you get — since
@@ -443,6 +506,19 @@ pub enum Request {
         scope: Option<String>,
         yaml: String,
         reply: oneshot::Sender<Result<(), AdjustmentsError>>,
+    },
+    /// Run one input event through the interactions the document declares.
+    ///
+    /// Coordinates are CSS pixels, scaled render-thread-side exactly as
+    /// [`Request::PickTheme`]'s are. Answers a bitmask: bit 0 the frame on
+    /// screen is stale (the frontend re-requests it at its current size —
+    /// no resize, so this lands in the same supersession batching a pan
+    /// produces), bit 1 the event engaged an interaction (for cursor
+    /// affordances and gesture claiming).
+    Interact {
+        tab: TabId,
+        event: InteractEvent,
+        reply: Reply<u32>,
     },
     /// Map a click on the canvas to the theme-tree path of whatever is
     /// under it, for the sidebar to filter to.
