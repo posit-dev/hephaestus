@@ -55,7 +55,7 @@ fn main() {
             panel_border: Element::Blank,
             panel_grid_minor: PerChannel {
                 all: Element::Blank,
-                by_channel: [Element::Inherit, Element::Inherit, Element::Inherit],
+                by_channel: [Element::Inherit, Element::Inherit],
             },
             ..PlotTheme::default()
         },
