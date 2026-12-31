@@ -227,65 +227,67 @@ fn two_patch_doc() -> (OpenDoc, PathBuf) {
 
 #[test]
 fn a_patch_scope_edits_one_patches_theme_and_labels() {
-    use hephaestus::color::rgb;
-    use hephaestus::plot::theme::ThemePart;
-    use hephaestus::PalettePart;
+    big_stack(|| {
+        use hephaestus::color::rgb;
+        use hephaestus::plot::theme::ThemePart;
+        use hephaestus::PalettePart;
 
-    let (mut doc, path) = two_patch_doc();
+        let (mut doc, path) = two_patch_doc();
 
-    // The scope tree names both patches, "b" by its plot's title.
-    let tree = doc.comp.scope_tree();
-    assert_eq!(tree.len(), 2);
-    assert_eq!(tree[0].id, "a");
-    assert_eq!(tree[1].label, "Right");
+        // The scope tree names both patches, "b" by its plot's title.
+        let tree = doc.comp.scope_tree();
+        assert_eq!(tree.len(), 2);
+        assert_eq!(tree[0].id, "a");
+        assert_eq!(tree[1].label, "Right");
 
-    // Reading a patch's scope hands the sidebar both layers.
-    let payload = doc.theme_json_for(Some("a")).unwrap();
-    assert!(payload.get("document").is_some());
-    assert!(payload["override"].is_null());
+        // Reading a patch's scope hands the sidebar both layers.
+        let payload = doc.theme_json_for(Some("a")).unwrap();
+        assert!(payload.get("document").is_some());
+        assert!(payload["override"].is_null());
 
-    // An override lands on "a"'s plot only.
-    let part = ThemePart {
-        palette: Some(PalettePart {
-            paper: Some(rgb(1.0, 0.0, 0.0)),
-            ink: Some(rgb(0.0, 0.0, 0.0)),
-            accent: Some(rgb(0.0, 0.0, 1.0)),
-            ..PalettePart::default()
-        }),
-        ..ThemePart::default()
-    };
-    doc.set_patch_theme("a", Some(part)).unwrap();
-    assert!(doc.comp.plots_in("a")[0].theme_override_ref().is_some());
-    assert!(doc.comp.plots_in("b")[0].theme_override_ref().is_none());
-    assert!(doc.dirty);
+        // An override lands on "a"'s plot only.
+        let part = ThemePart {
+            palette: Some(PalettePart {
+                paper: Some(rgb(1.0, 0.0, 0.0)),
+                ink: Some(rgb(0.0, 0.0, 0.0)),
+                accent: Some(rgb(0.0, 0.0, 1.0)),
+                ..PalettePart::default()
+            }),
+            ..ThemePart::default()
+        };
+        doc.set_patch_theme("a", Some(part)).unwrap();
+        assert!(doc.comp.plots_in("a")[0].theme_override_ref().is_some());
+        assert!(doc.comp.plots_in("b")[0].theme_override_ref().is_none());
+        assert!(doc.dirty);
 
-    // Labels route to the patch's own plot.
-    let labels = doc.labels_json_for(Some("b")).unwrap();
-    assert_eq!(labels["title"], serde_json::json!("Right"));
-    let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
-        "title": "Renamed",
-    }))
-    .unwrap();
-    doc.set_labels_for(Some("b"), edits).unwrap();
-    assert_eq!(doc.comp.plot("b").unwrap().title_ref(), Some("Renamed"));
-    assert_eq!(doc.comp.plot("a").unwrap().title_ref(), None);
+        // Labels route to the patch's own plot.
+        let labels = doc.labels_json_for(Some("b")).unwrap();
+        assert_eq!(labels["title"], serde_json::json!("Right"));
+        let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
+            "title": "Renamed",
+        }))
+        .unwrap();
+        doc.set_labels_for(Some("b"), edits).unwrap();
+        assert_eq!(doc.comp.plot("b").unwrap().title_ref(), Some("Renamed"));
+        assert_eq!(doc.comp.plot("a").unwrap().title_ref(), None);
 
-    // A save replays both onto the fresh read the file is written from.
-    doc.save().unwrap();
-    let read = hephaestus::document::read_document(
-        &doc.bytes,
-        hephaestus::document::ReadContext::builtin(),
-    )
-    .expect("the saved bytes read");
-    assert!(read.composition.plots_in("a")[0]
-        .theme_override_ref()
-        .is_some());
-    assert_eq!(
-        read.composition.plot("b").unwrap().title_ref(),
-        Some("Renamed")
-    );
+        // A save replays both onto the fresh read the file is written from.
+        doc.save().unwrap();
+        let read = hephaestus::document::read_document(
+            &doc.bytes,
+            hephaestus::document::ReadContext::builtin(),
+        )
+        .expect("the saved bytes read");
+        assert!(read.composition.plots_in("a")[0]
+            .theme_override_ref()
+            .is_some());
+        assert_eq!(
+            read.composition.plot("b").unwrap().title_ref(),
+            Some("Renamed")
+        );
 
-    let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
+    });
 }
 
 #[test]
@@ -1102,51 +1104,53 @@ fn nested_doc() -> (OpenDoc, PathBuf) {
 
 #[test]
 fn a_composition_scope_edits_chrome_and_cascades_theme() {
-    use hephaestus::color::rgb;
-    use hephaestus::plot::theme::ThemePart;
-    use hephaestus::PalettePart;
+    big_stack(|| {
+        use hephaestus::color::rgb;
+        use hephaestus::plot::theme::ThemePart;
+        use hephaestus::PalettePart;
 
-    let (mut doc, path) = nested_doc();
+        let (mut doc, path) = nested_doc();
 
-    // The scope tree names the composition between its patches.
-    let tree = doc.comp.scope_tree();
-    let inner = tree.iter().find(|e| e.id == "inner").expect("inner");
-    assert_eq!(inner.kind, hephaestus::plot::ScopeKind::Composition);
+        // The scope tree names the composition between its patches.
+        let tree = doc.comp.scope_tree();
+        let inner = tree.iter().find(|e| e.id == "inner").expect("inner");
+        assert_eq!(inner.kind, hephaestus::plot::ScopeKind::Composition);
 
-    // Labels route to the composition's chrome.
-    let labels = doc.labels_json_for(Some("inner")).unwrap();
-    assert_eq!(labels["title"], serde_json::json!(null));
-    let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
-        "title": "Figures",
-        "caption": "Both panels",
-    }))
-    .unwrap();
-    doc.set_labels_for(Some("inner"), edits).unwrap();
-    assert_eq!(doc.comp.title_for("inner"), Some("Figures"));
-    assert_eq!(doc.comp.caption_for("inner"), Some("Both panels"));
-    // The patches inside keep their own labels.
-    assert_eq!(doc.comp.plot("b").unwrap().title_ref(), Some("Right"));
+        // Labels route to the composition's chrome.
+        let labels = doc.labels_json_for(Some("inner")).unwrap();
+        assert_eq!(labels["title"], serde_json::json!(null));
+        let edits = hephaestus_viewer::render::doc::LabelEdits::from_json(&serde_json::json!({
+            "title": "Figures",
+            "caption": "Both panels",
+        }))
+        .unwrap();
+        doc.set_labels_for(Some("inner"), edits).unwrap();
+        assert_eq!(doc.comp.title_for("inner"), Some("Figures"));
+        assert_eq!(doc.comp.caption_for("inner"), Some("Both panels"));
+        // The patches inside keep their own labels.
+        assert_eq!(doc.comp.plot("b").unwrap().title_ref(), Some("Right"));
 
-    // A theme override lands on the composition's chrome and cascades
-    // to every plot inside — and not outside it.
-    let part = ThemePart {
-        palette: Some(PalettePart {
-            paper: Some(rgb(1.0, 0.0, 0.0)),
-            ink: Some(rgb(0.0, 0.0, 0.0)),
-            accent: Some(rgb(0.0, 0.0, 1.0)),
-            ..PalettePart::default()
-        }),
-        ..ThemePart::default()
-    };
-    doc.set_patch_theme("inner", Some(part)).unwrap();
-    assert!(doc.comp.theme_override_for("inner").is_some());
-    assert!(doc.comp.plots_in("a")[0].theme_override_ref().is_some());
-    assert!(doc.comp.plots_in("b")[0].theme_override_ref().is_some());
-    // The sidebar reads the composition's override back from its chrome.
-    let payload = doc.theme_json_for(Some("inner")).unwrap();
-    assert!(!payload["override"]["palette"]["paper"].is_null());
+        // A theme override lands on the composition's chrome and cascades
+        // to every plot inside — and not outside it.
+        let part = ThemePart {
+            palette: Some(PalettePart {
+                paper: Some(rgb(1.0, 0.0, 0.0)),
+                ink: Some(rgb(0.0, 0.0, 0.0)),
+                accent: Some(rgb(0.0, 0.0, 1.0)),
+                ..PalettePart::default()
+            }),
+            ..ThemePart::default()
+        };
+        doc.set_patch_theme("inner", Some(part)).unwrap();
+        assert!(doc.comp.theme_override_for("inner").is_some());
+        assert!(doc.comp.plots_in("a")[0].theme_override_ref().is_some());
+        assert!(doc.comp.plots_in("b")[0].theme_override_ref().is_some());
+        // The sidebar reads the composition's override back from its chrome.
+        let payload = doc.theme_json_for(Some("inner")).unwrap();
+        assert!(!payload["override"]["palette"]["paper"].is_null());
 
-    let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path);
+    });
 }
 
 #[test]

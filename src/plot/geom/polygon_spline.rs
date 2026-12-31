@@ -26,7 +26,7 @@
 //!   numeric; default `0.0`). Read only by 3-channel projections
 //!   (Ternary, as the third barycentric weight). Each control triple
 //!   passes through
-//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain)
+//!   `Projection::normalize_domain`
 //!   before the closed spline is built, so under Ternary the ring is
 //!   smoothed in barycentric weights and stays inside the simplex.
 //! - `"x_offset"`, `"y_offset"`, `"x_band"`, `"y_band"` — per-row

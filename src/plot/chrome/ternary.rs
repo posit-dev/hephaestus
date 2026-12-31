@@ -1,6 +1,7 @@
 //! Ternary axis renderer. Per-axis entry point called from
 //! `draw_frame_into` for each `Axis` whose placement is
-//! [`AxisPlacement::Ternary`]; the triangle outline and the per-channel
+//! [`AxisPlacement::Ternary`](crate::plot::chrome::axis::AxisPlacement::Ternary);
+//! the triangle outline and the per-channel
 //! grid live in [`crate::plot::chrome::panel`].
 //!
 //! A ternary rail runs along the edge that leads into its channel's
@@ -13,9 +14,8 @@
 //! tick geometry itself says which grid family the rail measures.
 //! Labels and the title follow the same angled direction, and the
 //! space they paint into is reserved at wire time —
-//! [`compute_ternary_bleed`] measures every label and title and its
-//! result feeds per-side
-//! [`PolarBleedMeasure`](crate::plot::chrome::polar::PolarBleedMeasure)s
+//! `compute_ternary_bleed` measures every label and title and its
+//! result feeds per-side `PolarBleedMeasure`s
 //! in the four axis slots, so the layout shrinks the panel (and with
 //! it the inscribed triangle) to make room, exactly as polar's bleed
 //! does. The rail itself is the shared linear-axis helper
@@ -132,7 +132,7 @@ fn resolved_for_channel(theme: &Theme, channel: TernaryChannel) -> ResolvedAxis 
 /// Draw a ternary edge axis: the rail (baseline, minor + major ticks,
 /// labels) when `scale` is present, then the title parallel to the
 /// edge when `title` is present. Both sit **outside** the triangle,
-/// in the space [`compute_ternary_bleed`] reserved at wire time;
+/// in the space `compute_ternary_bleed` reserved at wire time;
 /// labels the culler drops are simply not drawn, like every other
 /// rail.
 #[allow(clippy::too_many_arguments)]

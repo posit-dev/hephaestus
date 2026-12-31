@@ -31,7 +31,7 @@
 //!   numeric; default `0.0`). Read only by 3-channel projections
 //!   (Ternary, as the third barycentric weight); ignored elsewhere.
 //!   Before the spline is built, each control triple passes through
-//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain),
+//!   `Projection::normalize_domain`,
 //!   which under Ternary rescales it to barycentric weights — so the
 //!   affine combinations spline evaluation performs stay inside the
 //!   simplex, and a row whose weights don't sum to a positive finite

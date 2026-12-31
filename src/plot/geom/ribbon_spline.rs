@@ -23,7 +23,7 @@
 //!   per-row to A's value and falling back to `"z"`'s scale, the way
 //!   the shared-axis orientation modes work. Read only by 3-channel
 //!   projections (Ternary). Each control triple passes through
-//!   [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain)
+//!   `Projection::normalize_domain`
 //!   before the spline is built, so under Ternary the curves are
 //!   splined in barycentric weights and stay inside the simplex.
 //! - `"degree"` — B-spline family only: curve degree (per-mark;
