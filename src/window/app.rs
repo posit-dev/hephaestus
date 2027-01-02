@@ -38,6 +38,7 @@ pub(crate) fn run<A: WindowApp>(config: WindowConfig, app: A) -> Result<(), Wind
         cursor: None,
         error: None,
         stale: false,
+        last_drawn: None,
     };
     event_loop
         .run_app(&mut driver)
@@ -95,6 +96,7 @@ impl<T: Send + 'static> WindowHandle<T> {
                 cursor: None,
                 error: None,
                 stale: false,
+                last_drawn: None,
             },
             _msg: PhantomData,
         };
@@ -158,6 +160,10 @@ struct Driver<A: WindowApp> {
     // uncovered without asking for a redraw, so the driver must retry itself
     // on the next event that plausibly accompanies visibility.
     stale: bool,
+    // Size and dpi of the frame most recently drawn, for the
+    // `WindowApp::needs_redraw` skip: a redraw is droppable only when the
+    // app reports no change AND the window still matches the drawn frame.
+    last_drawn: Option<(u32, u32, f64)>,
 }
 
 impl<A: WindowApp> Driver<A> {
@@ -221,6 +227,19 @@ impl<A: WindowApp> Driver<A> {
         };
         let (width, height) = state.surface.size();
         let size = Size::new(width as f64, height as f64);
+
+        // Nothing new to show: the app reports an unchanged model, the
+        // window still matches the last drawn frame, and no earlier
+        // frame was dropped. The presented frame stays on screen.
+        let frame_key = (width, height, state.dpi);
+        if !self.stale
+            && !self.config.continuous_redraw
+            && !self.app.needs_redraw()
+            && self.last_drawn == Some(frame_key)
+        {
+            return Ok(());
+        }
+        self.last_drawn = Some(frame_key);
 
         state.renderer.scene().clear();
         {

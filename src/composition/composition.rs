@@ -22,6 +22,7 @@ use super::{CompositionLayout, Patch, PatchPlacement, Slot, Span};
 /// plain patch, with the inner composition's panel band collapsed into the
 /// outer block's panel cell and the inner border plots' chrome propagated
 /// to the outer block's chrome slots.
+#[derive(Clone)]
 pub struct Composition {
     pub(super) placements: Vec<CompositionPlacement>,
     pub(super) cols: usize,
@@ -55,6 +56,7 @@ pub struct Composition {
     pub(super) error: Option<CompositionError>,
 }
 
+#[derive(Clone)]
 pub(crate) struct CompositionPlacement {
     /// 1-indexed top-left cell within the composition.
     pub(super) row: u16,
@@ -71,6 +73,7 @@ pub(crate) struct CompositionPlacement {
 // constructed (one per patch in a composition); boxing margin/padding inside
 // `Patch` would add allocations on every construction.
 #[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
 pub enum Element {
     Patch(Patch),
     Composition(Composition),

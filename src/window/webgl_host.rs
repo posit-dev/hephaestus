@@ -23,6 +23,10 @@ pub struct WebGlHost {
     background: Color,
     dpi: f64,
     cursor: Option<Point>,
+    /// Size and dpi of the frame most recently presented, for the
+    /// [`WindowApp::needs_redraw`] skip — same contract as
+    /// [`super::CanvasHost`]. `None` after a background change.
+    last_drawn: Option<(u32, u32, f64)>,
 }
 
 impl WebGlHost {
@@ -49,12 +53,28 @@ impl WebGlHost {
             background: config.background,
             dpi: super::BASE_DPI,
             cursor: None,
+            last_drawn: None,
         })
     }
 
     /// Draw one frame onto the canvas.
+    ///
+    /// Skipped wholesale when [`WindowApp::needs_redraw`] is `false`
+    /// and the canvas still matches the last presented frame. The
+    /// context is created without `preserveDrawingBuffer`, so the
+    /// drawing buffer itself is undefined once composited — what keeps
+    /// the skipped frame on screen is the compositor's snapshot of the
+    /// canvas, which persists until the next draw. `bench/idle-skip.mjs`
+    /// in the wasm client checks that this holds in a real browser.
     pub fn render<A: WindowApp>(&mut self, app: &mut A) -> Result<(), WindowError> {
         let size = self.size();
+        let (w, h) = self.renderer.size();
+        let frame_key = (w, h, self.dpi);
+        if !app.needs_redraw() && self.last_drawn == Some(frame_key) {
+            return Ok(());
+        }
+        self.last_drawn = Some(frame_key);
+
         self.renderer.scene().clear();
         {
             let mut frame = Frame {
@@ -134,7 +154,10 @@ impl WebGlHost {
     }
 
     /// Set the colour the scene is rasterised over for later frames.
+    /// Invalidates the last-drawn key: the next frame differs whether
+    /// the app changed or not.
     pub fn set_background(&mut self, background: Color) {
         self.background = background;
+        self.last_drawn = None;
     }
 }

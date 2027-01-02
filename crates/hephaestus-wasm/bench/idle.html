@@ -1,0 +1,91 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>hephaestus — idle-frame skip, live</title>
+<!--
+  The idle-frame skip as a thing you can watch, for browsers the harness does
+  not drive (Safari). Three things happen at once, deliberately:
+
+    - a render call on the unchanged model every 500 ms, which the host
+      should skip — the GL draw counter must stay flat;
+    - constant compositing churn on the canvas (a pulsing opacity and a box
+      sliding across it), which is what would blank it if the compositor
+      re-read the undefined drawing buffer;
+    - a readout of both counters plus a verdict.
+
+  The plot staying solid while "GL draws" never moves is the whole test.
+  A blank or flickering canvas means the skip's assumption fails here.
+-->
+<style>
+  body { margin: 2em; font: 14px/1.4 system-ui, sans-serif; }
+  #frame { position: relative; width: 900px; height: 420px; overflow: hidden; }
+  #plot { position: absolute; inset: 0; width: 100%; height: 100%; display: block;
+          animation: pulse 2.3s ease-in-out infinite; }
+  /* Opacity below 1 keeps the canvas's layer recompositing from its snapshot. */
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.94; } }
+  #mover { position: absolute; top: 0; bottom: 0; width: 120px; pointer-events: none;
+           background: rgba(30, 120, 200, 0.10); border-right: 1px solid rgba(30, 120, 200, 0.35);
+           animation: slide 3.7s linear infinite alternate; }
+  @keyframes slide { from { left: 0; } to { left: calc(100% - 120px); } }
+  #status { margin-top: 1em; font-family: ui-monospace, monospace; white-space: pre; }
+</style>
+
+<div id="frame">
+  <canvas id="plot" width="900" height="420"></canvas>
+  <div id="mover"></div>
+</div>
+<div id="status">booting…</div>
+
+<script>
+  // Count the GL calls a present goes through, installed before the module
+  // loads so the renderer's own context is the one wrapped.
+  window.__gl = { draws: 0 };
+  {
+    const counted = new Set(['drawArrays', 'drawElements', 'drawElementsInstanced', 'drawArraysInstanced']);
+    const original = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (kind, attrs) {
+      const ctx = original.call(this, kind, attrs);
+      if (!ctx || kind !== 'webgl2') return ctx;
+      return new Proxy(ctx, {
+        get(target, prop) {
+          const v = target[prop];
+          if (typeof v !== 'function') return v;
+          if (counted.has(prop)) return (...a) => { window.__gl.draws += 1; return v.apply(target, a); };
+          return v.bind(target);
+        },
+      });
+    };
+  }
+</script>
+
+<script type="module">
+  const status = document.getElementById('status');
+  try {
+    const { default: init, PlotView } = await import('../dist/hephaestus.js');
+    await init();
+    const res = await fetch('../www/document.hep');
+    if (!res.ok) throw new Error(`document.hep: ${res.status} — see the repo README for how to generate it`);
+    const view = await PlotView.create(document.getElementById('plot'), new Uint8Array(await res.arrayBuffer()), {
+      colorScheme: 'light',
+    });
+    window.__view = view;
+
+    // The first frame draws; after that, nothing about the model changes.
+    const drawsAfterBoot = window.__gl.draws;
+    let renderCalls = 0;
+    let skippedAll = true;
+    setInterval(() => {
+      const before = window.__gl.draws;
+      view.handle.render();
+      renderCalls += 1;
+      if (window.__gl.draws !== before) skippedAll = false;
+      status.textContent =
+        `render calls on an unchanged model  ${renderCalls}\n` +
+        `GL draws since the first frame      ${window.__gl.draws - drawsAfterBoot}  (should stay 0)\n` +
+        (skippedAll
+          ? 'skip is engaging; the plot should look completely steady'
+          : 'A RENDER DREW GL — the skip did not engage');
+    }, 500);
+  } catch (e) {
+    status.textContent = `failed: ${e?.message ?? e}`;
+  }
+</script>

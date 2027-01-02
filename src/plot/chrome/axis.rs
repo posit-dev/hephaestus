@@ -34,7 +34,10 @@ use crate::scales::chrome::AxisSide;
 pub struct AxisId(u32);
 
 impl AxisId {
-    pub(crate) fn new(raw: u32) -> Self {
+    /// Construct from a raw handle — one previously read through
+    /// [`Self::raw`], e.g. off a pick path. Handles are per-plot, so a
+    /// raw value means nothing across plots.
+    pub fn new(raw: u32) -> Self {
         Self(raw)
     }
 

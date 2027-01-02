@@ -1,0 +1,8 @@
+# Decoding a document builds the theme tree by value on the stack, and a
+# debug-build decode frame runs far larger than the types themselves —
+# agalma's three-channel `PerAxis` alone holds ten `AxisTheme`s. The test
+# harness spawns each test on a 2 MiB thread, which a debug decode
+# overflows; 8 MiB passes with room to spare. Release builds need far
+# less, so this matters for tests, not for the shipped app.
+[env]
+RUST_MIN_STACK = "8388608"

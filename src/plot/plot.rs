@@ -219,6 +219,19 @@ impl Plot {
 
 // ─── Plot ────────────────────────────────────────────────────────────────────
 
+/// How far a plot mutation's effect reaches. Ordered, so escalating a
+/// dirty mark keeps the stronger of the two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PlotDirty {
+    /// Only the plot's drawn output changes — geoms, their channels,
+    /// and post-processing. Chrome measure is unaffected, so the
+    /// composition's layout still holds.
+    Paint,
+    /// Chrome measure or scale bindings may change — titles, strips,
+    /// axes, bindings. The next render re-measures and re-solves.
+    Layout,
+}
+
 /// A view spec bound to a named patch. Carries channel→scale-name
 /// bindings and a list of geoms; the scales themselves live in a
 /// [`ScaleRegistry`] (owned by the orchestrator in the canonical flow).
@@ -296,12 +309,11 @@ pub struct Plot {
     /// geom per frame.
     track_identity: bool,
 
-    /// Set on mutation, cleared after a draw. Plumbed for the
-    /// orchestrator's partial-repaint heuristics — the consumer this
-    /// and `PlotComposition`'s per-plot / per-scale bits exist for;
-    /// the current render redraws every plot.
-    #[allow(dead_code)]
-    dirty: bool,
+    /// Set on mutation at the severity the mutation reaches, cleared
+    /// after a draw. The orchestrator reads it after an `update_plot`
+    /// closure to decide whether the plot needs redrawing only or the
+    /// composition's chrome must be re-measured and re-solved.
+    dirty: Option<PlotDirty>,
 
     /// Data-space aspect ratio for cartesian plots — how much screen
     /// space one x-axis unit takes compared to one y-axis unit. A
@@ -440,7 +452,7 @@ impl Plot {
             clip: true,
             filter: None,
             track_identity: false,
-            dirty: true,
+            dirty: Some(PlotDirty::Layout),
             cartesian_aspect_ratio: None,
             aspect_mode: AspectMode::default(),
             theme_override: None,
@@ -458,9 +470,11 @@ impl Plot {
         self
     }
 
-    /// Install or clear the per-plot theme override.
+    /// Install or clear the per-plot theme override. Flips the plot's
+    /// dirty flag, since an override can change a chrome band's measure.
     pub fn set_theme_override(&mut self, part: Option<crate::plot::theme::ThemePart>) {
         self.theme_override = part;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Borrow the per-plot theme override, if any.
@@ -578,6 +592,18 @@ impl Plot {
     /// Read accessor for the bound patch id.
     pub fn patch_id(&self) -> &str {
         &self.patch_id
+    }
+
+    /// Escalate the dirty mark to at least `level` — a paint mark
+    /// upgrades to layout, never the reverse.
+    pub(crate) fn mark_dirty(&mut self, level: PlotDirty) {
+        self.dirty = Some(self.dirty.map_or(level, |cur| cur.max(level)));
+    }
+
+    /// The strongest un-rendered mutation's reach, if any. Read by the
+    /// orchestrator after an update closure to classify the change.
+    pub(crate) fn dirty_level(&self) -> Option<PlotDirty> {
+        self.dirty
     }
 
     /// Position of this plot within its patch's attach list.
@@ -757,7 +783,7 @@ impl Plot {
         let idx = axis_side_index(side);
         if self.strips[idx] != text {
             self.strips[idx] = text;
-            self.dirty = true;
+            self.mark_dirty(PlotDirty::Layout);
         }
     }
 
@@ -792,17 +818,22 @@ impl Plot {
     /// closure.
     pub fn set_shape_registry(&mut self, r: ShapeRegistry) {
         self.shapes = r;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Mutably borrow the shape registry, to add or replace entries
-    /// without discarding the built-ins already in it.
+    /// without discarding the built-ins already in it. Flags the layout
+    /// dirty, since a replacement glyph can change a marker's extent.
     pub fn shape_registry_mut(&mut self) -> &mut ShapeRegistry {
+        self.mark_dirty(PlotDirty::Layout);
         &mut self.shapes
     }
 
     /// Mutably borrow the image registry, to add entries without
-    /// replacing the whole table.
+    /// replacing the whole table. Flags the layout dirty, since an
+    /// image in a label changes its measure.
     pub fn image_registry_mut(&mut self) -> &mut ImageRegistry {
+        self.mark_dirty(PlotDirty::Layout);
         std::sync::Arc::make_mut(&mut self.images)
     }
 
@@ -835,7 +866,7 @@ impl Plot {
         for (_, geom) in &mut self.geoms {
             geom.invalidate_caches();
         }
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Replace this plot's [`ImageRegistry`] in place, for use inside a
@@ -843,6 +874,7 @@ impl Plot {
     /// closure.
     pub fn set_image_registry(&mut self, r: ImageRegistry) {
         self.images = std::sync::Arc::new(r);
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     // ── Mutators ──
@@ -850,37 +882,37 @@ impl Plot {
     /// Replace the title text. Flips the plot's dirty flag.
     pub fn set_title(&mut self, s: impl Into<String>) {
         self.title = Some(s.into());
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Clear the title. Flips the plot's dirty flag.
     pub fn clear_title(&mut self) {
         self.title = None;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Replace the subtitle text. Flips the plot's dirty flag.
     pub fn set_subtitle(&mut self, s: impl Into<String>) {
         self.subtitle = Some(s.into());
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Clear the subtitle. Flips the plot's dirty flag.
     pub fn clear_subtitle(&mut self) {
         self.subtitle = None;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Replace the caption text. Flips the plot's dirty flag.
     pub fn set_caption(&mut self, s: impl Into<String>) {
         self.caption = Some(s.into());
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Clear the caption. Flips the plot's dirty flag.
     pub fn clear_caption(&mut self) {
         self.caption = None;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Set or clear the stand-in text shown while the title is unset. A
@@ -889,21 +921,21 @@ impl Plot {
     /// written to a document. Flips the plot's dirty flag.
     pub fn set_title_placeholder(&mut self, text: Option<String>) {
         self.title_placeholder = text;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Set or clear the subtitle's placeholder stand-in. Flips the plot's
     /// dirty flag.
     pub fn set_subtitle_placeholder(&mut self, text: Option<String>) {
         self.subtitle_placeholder = text;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Set or clear the caption's placeholder stand-in. Flips the plot's
     /// dirty flag.
     pub fn set_caption_placeholder(&mut self, text: Option<String>) {
         self.caption_placeholder = text;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Shape the plot's markdown labels — title, subtitle, caption and
@@ -915,7 +947,7 @@ impl Plot {
     /// Flips the plot's dirty flag.
     pub fn set_label_editing(&mut self, on: bool) {
         self.label_editing = on;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// True while the plot's labels are shaped for in-place editing.
@@ -950,7 +982,7 @@ impl Plot {
             }
         }
         self.drop_empty_title_only_axes();
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Remove the grown axes (see `grown_axes`) that carry neither a
@@ -994,7 +1026,7 @@ impl Plot {
     /// plot's dirty flag.
     pub fn set_binding(&mut self, channel: impl Into<String>, scale_name: impl Into<String>) {
         self.bindings.insert(channel.into(), scale_name.into());
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Remove the binding for `channel`. Returns the previous scale name
@@ -1002,7 +1034,7 @@ impl Plot {
     pub fn unbind(&mut self, channel: &str) -> Option<String> {
         let removed = self.bindings.remove(channel);
         if removed.is_some() {
-            self.dirty = true;
+            self.mark_dirty(PlotDirty::Layout);
         }
         removed
     }
@@ -1037,14 +1069,14 @@ impl Plot {
         let id = GeomId::new(self.next_geom_id);
         self.next_geom_id = self.next_geom_id.wrapping_add(1);
         self.geoms.push((id, geom));
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Paint);
         id
     }
 
     /// Remove and return the geom with the given id, if any.
     pub fn remove_geom(&mut self, id: GeomId) -> Option<Box<dyn Geom>> {
         let idx = self.geoms.iter().position(|(g, _)| *g == id)?;
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Paint);
         Some(self.geoms.remove(idx).1)
     }
 
@@ -1057,7 +1089,7 @@ impl Plot {
                     "Plot::update_geom: type mismatch — geom at this id is not the requested type",
                 );
                 f(concrete);
-                self.dirty = true;
+                self.mark_dirty(PlotDirty::Paint);
                 return;
             }
         }
@@ -1573,7 +1605,7 @@ impl Plot {
         if clip_path.is_some() {
             scene.pop_layer();
         }
-        self.dirty = false;
+        self.dirty = None;
     }
 
     /// Route everything this plot draws — patch, chrome, geoms and
@@ -1595,6 +1627,7 @@ impl Plot {
     /// Remove the mutator set with [`Self::mutator`].
     pub fn clear_mutator(&mut self) {
         self.mutator = None;
+        self.mark_dirty(PlotDirty::Paint);
     }
 
     /// This plot's mutator behind its shared handle, for the draw
@@ -1618,13 +1651,18 @@ impl Plot {
             return false;
         }
         self.geom_mutators.insert(id, Box::new(mutator));
+        self.mark_dirty(PlotDirty::Paint);
         true
     }
 
     /// Remove the mutator set on `id` by [`Self::geom_mutator`].
     /// Returns `false` when the geom had none.
     pub fn clear_geom_mutator(&mut self, id: GeomId) -> bool {
-        self.geom_mutators.remove(&id).is_some()
+        let removed = self.geom_mutators.remove(&id).is_some();
+        if removed {
+            self.mark_dirty(PlotDirty::Paint);
+        }
+        removed
     }
 
     /// One-call panel draw: panel background + grid, then geoms.
@@ -1746,6 +1784,7 @@ impl Plot {
         let mut axis = axis;
         axis.set_id(id);
         self.axes.push(axis);
+        self.mark_dirty(PlotDirty::Layout);
         Ok(id)
     }
 
@@ -1792,13 +1831,55 @@ impl Plot {
             }
         }
         self.drop_empty_title_only_axes();
-        self.dirty = true;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
-    /// Remove all attached axes.
+    /// The title of the axis attached under `id`, whatever its
+    /// placement — [`Self::axis_title_at`]'s counterpart for
+    /// projections whose axes have no side (polar spokes and rings,
+    /// ternary rails).
+    pub fn axis_title_for(&self, id: crate::plot::chrome::axis::AxisId) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|axis| axis.id() == Some(id))
+            .and_then(|axis| axis.title_ref())
+    }
+
+    /// Replace the title of the axis attached under `id`, whatever its
+    /// placement — [`Self::set_axis_title`]'s counterpart for
+    /// projections whose axes have no side. No-op when `id` names no
+    /// axis on this plot; flips the plot's dirty flag otherwise.
+    pub fn set_axis_title_by_id(
+        &mut self,
+        id: crate::plot::chrome::axis::AxisId,
+        text: Option<String>,
+    ) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| axis.id() == Some(id)) {
+            axis.set_title(text);
+            self.mark_dirty(PlotDirty::Layout);
+        }
+    }
+
+    /// Set or clear the placeholder stand-in for the title of the axis
+    /// attached under `id` — [`Self::set_axis_title_placeholder`]'s
+    /// counterpart for sideless placements. Flips the plot's dirty
+    /// flag when an axis matches.
+    pub fn set_axis_title_placeholder_by_id(
+        &mut self,
+        id: crate::plot::chrome::axis::AxisId,
+        text: Option<String>,
+    ) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| axis.id() == Some(id)) {
+            axis.set_title_placeholder(text);
+            self.mark_dirty(PlotDirty::Layout);
+        }
+    }
+
+    /// Remove all attached axes. Flips the plot's dirty flag.
     pub fn clear_axes(&mut self) {
         self.axes.clear();
         self.grown_axes.clear();
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Attach a legend to this plot and return its id.
@@ -1840,9 +1921,10 @@ impl Plot {
         &self.legends
     }
 
-    /// Remove all attached legends.
+    /// Remove all attached legends. Flips the plot's dirty flag.
     pub fn clear_legends(&mut self) {
         self.legends.clear();
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Wire chrome cells into `patch` based on this plot's current
@@ -2316,7 +2398,9 @@ impl Plot {
             axes.push(TernaryBleedAxis {
                 channel,
                 labels,
-                title: axis.title_ref().map(str::to_string),
+                title: axis
+                    .title_or_placeholder()
+                    .map(|(title, _)| title.to_string()),
             });
         }
         if axes.is_empty() {
@@ -2503,7 +2587,7 @@ impl Plot {
                             axis.scale_name().and_then(|n| registry.get(n)),
                             channel,
                             dpi,
-                            axis.title_ref(),
+                            axis.title_or_placeholder().map(|(title, _)| title),
                             theme,
                             &self.images,
                         );

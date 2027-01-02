@@ -13,6 +13,9 @@
 //!   under the cursor and redraws it enlarged. The scene records a spatial
 //!   index as it draws, so a hover is a CPU query against the frame on
 //!   screen — there is no second rasterisation and nothing to read back.
+//! - **Idle frames are free.** `needs_redraw` answers the composition's
+//!   `needs_repaint`, so a requested frame in which nothing mutated is
+//!   skipped by the driver before the scene is even built.
 //!
 //! The point count is the first CLI argument, so the same scene scales up for
 //! a rough feel of how the pipeline copes:
@@ -82,6 +85,13 @@ impl WindowApp for Demo {
     fn draw(&mut self, frame: &mut Frame<'_>) {
         let (scene, size, dpi) = frame.parts();
         self.view.render(scene, size, dpi);
+    }
+
+    /// The composition only changes when a hover mutation lands, so on
+    /// every other requested frame the driver skips the redraw — no
+    /// scene build, no rasterisation, no present.
+    fn needs_redraw(&self) -> bool {
+        self.view.needs_repaint()
     }
 
     fn event(&mut self, ctx: &mut EventCtx<'_>, event: Event) {

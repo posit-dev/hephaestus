@@ -17,6 +17,7 @@ use super::{CompositionLayout, Element, Slot};
 /// [`beside`]: super::beside
 /// [`stack`]: super::stack
 /// [`grid`]: super::grid
+#[derive(Clone)]
 pub struct Patch {
     /// `None` only for anonymous spacers — those don't expose addressable
     /// regions in the final [`CompositionLayout`].
@@ -36,6 +37,7 @@ pub struct Patch {
 /// One slot placement inside a [`Patch`] — captures the anatomical
 /// position, the region name (used for lookups in the resolved
 /// layout), and the [`Cell`] whose measure drives sizing.
+#[derive(Clone)]
 pub struct PatchPlacement {
     pub placement: Placement,
     pub region: String,

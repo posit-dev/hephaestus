@@ -203,6 +203,13 @@ impl WindowApp for DocumentApp {
         let (scene, size, dpi) = frame.parts();
         self.view.render(scene, size, dpi);
     }
+
+    /// A rendered document changes only when the page re-themes it, so
+    /// every other render call is skipped by the host before the scene
+    /// is built.
+    fn needs_redraw(&self) -> bool {
+        self.view.needs_repaint()
+    }
 }
 
 impl DocumentApp {

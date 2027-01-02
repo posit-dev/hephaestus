@@ -1,6 +1,6 @@
 # bench/ — what the client actually costs, and what the placeholder buys
 
-Three scripts, no dependencies. Node's own `WebSocket` drives the Chrome
+Four scripts, no dependencies. Node's own `WebSocket` drives the Chrome
 DevTools Protocol, and `node:zlib` is enough of a PNG codec for the frames
 under test.
 
@@ -102,6 +102,36 @@ The script also asserts the degradation case: with `?nowasm=1` the picture is
 still in the DOM, still opaque, actually loaded, and still the topmost thing at
 the plot's centre, so a browser that cannot run the renderer is left with a
 real image and its real context menu.
+
+## `idle-skip.mjs` — does the idle-frame skip hold in a real browser?
+
+The other two scripts measure; this one verifies. `WebGlHost::render` skips
+a frame wholesale when the app reports no change, on a context created
+without `preserveDrawingBuffer` — so the drawing buffer is undefined once
+composited and the skipped frame stays on screen only as the compositor's
+snapshot of the canvas. That is an assumption about browser behaviour, and
+it is the kind that fails silently, so it is checked rather than believed.
+
+```
+$ node bench/idle-skip.mjs
+
+baseline frame   68554 bytes  216644f56928
+ok   rendering an unchanged model draws nothing (the skip engages)  7 draw(s) before, 7 after 3 render calls
+after 10 recomposites   68554 bytes  216644f56928
+ok   the skipped frame survives recompositing without preserveDrawingBuffer
+ok   a resize after skipped frames still draws
+
+all checks passed
+```
+
+The identical hash before and after the recomposites is the result the skip
+is betting on: the composited page does not change when renders do.
+
+The skip is observed, not inferred: a `getContext` wrapper installed before
+the module loads counts every `drawArrays` / `drawElements` / `clear`, so
+"rendering an unchanged model draws nothing" is a GL-call count, and the
+recomposite survival is judged from screenshot bytes — a blanked canvas over
+the white page encodes several times smaller than the plot.
 
 ## `server.mjs` — the static server, and why not `python3 -m http.server`
 
