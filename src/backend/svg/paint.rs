@@ -26,7 +26,7 @@ pub(crate) fn solid(color: Color) -> Paint {
     let [r, g, b, a] = color.to_rgba8().to_u8_array();
     Paint {
         value: format!("#{r:02x}{g:02x}{b:02x}"),
-        opacity: (a != 255).then(|| a as f32 / 255.0),
+        opacity: (a != 255).then_some(a as f32 / 255.0),
     }
 }
 

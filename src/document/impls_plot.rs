@@ -34,7 +34,7 @@ use super::codec::{Encode, Writer};
 use super::DocumentError;
 use crate::layout::Axis as LayoutAxis;
 use crate::layout::{Extent, Inset, Placement, Track};
-use crate::plot::chrome::axis::{Axis, AxisPlacement, PolarRing};
+use crate::plot::chrome::axis::{Axis, AxisPlacement, PolarRing, TernaryChannel};
 use crate::plot::chrome::legend::{
     AestheticSource, BinSpacing, ColorbarSpec, Legend, LegendBody, LegendKey, LegendKeySpec,
     StackBody,
@@ -42,6 +42,7 @@ use crate::plot::chrome::legend::{
 use crate::plot::geom::Channel;
 use crate::plot::projection::{
     ChromeStrategy, CustomProjection, PolarEdgeStyle, PolarProjection, Projection,
+    TernaryProjection,
 };
 use crate::scales::chrome::{Anchor, AxisSide, LegendSide};
 
@@ -177,6 +178,33 @@ impl_codec! {
         0 => Cartesian,
         1 => Polar(p),
         2 => Custom(p),
+        3 => Ternary(t),
+    }
+}
+
+// `TernaryProjection` keeps its fields private; the codec round-trips
+// through the same accessors and builder a hand configuration would
+// use, exactly as `PolarProjection` does above.
+#[cfg(feature = "document-write")]
+impl Encode for TernaryProjection {
+    fn encode(&self, w: &mut Writer) {
+        super::codec::write_record(w, |w| {
+            self.channel_a().encode(w);
+            self.channel_b().encode(w);
+            self.channel_c().encode(w);
+        });
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for TernaryProjection {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        super::codec::read_record(r, "TernaryProjection", |r| {
+            let a = String::decode(r)?;
+            let b = String::decode(r)?;
+            let c = String::decode(r)?;
+            Ok(TernaryProjection::new().channels(a, b, c))
+        })
     }
 }
 
@@ -241,10 +269,17 @@ impl_codec! {
         1 => Inner,
     }
 
+    enum TernaryChannel {
+        0 => Apex,
+        1 => BottomLeft,
+        2 => BottomRight,
+    }
+
     enum AxisPlacement {
         0 => Cartesian(side),
         1 => PolarRadius { theta_frac },
         2 => PolarAngular(ring),
+        3 => Ternary(channel),
     }
 }
 

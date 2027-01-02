@@ -31,6 +31,14 @@
 //! - `"y"` — required; data; numeric.
 //! - `"x2"` — optional; data; numeric.
 //! - `"y2"` — optional; data; numeric.
+//! - `"z"` — third spatial position of curve A (optional; data;
+//!   numeric). Read only by projections that consume a third spatial
+//!   channel (Ternary, as the third barycentric weight); ignored
+//!   elsewhere.
+//! - `"z2"` — third spatial position of curve B (optional; data;
+//!   numeric). Defaults to curve A's resolved value per row, mirroring
+//!   how the horizontal / vertical orientations share an axis between
+//!   the curves.
 //! - `"x_offset"` / `"y_offset"` / `"x2_offset"` / `"y2_offset"` — per-row
 //!   absolute pt offset added to the projected vertex. Unsuffixed
 //!   addresses curve A, `2`-suffixed addresses curve B. `y_offset` /
@@ -110,6 +118,8 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("y", ExpectedOutput::Numbers),
     ("x2", ExpectedOutput::Numbers),
     ("y2", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
+    ("z2", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x2_offset", ExpectedOutput::Numbers),
@@ -245,6 +255,12 @@ struct RibbonDrawCtx<'a> {
     y_scale: Option<&'a Scale>,
     x2: ChannelBind<'a>,
     y2: ChannelBind<'a>,
+    /// Third spatial channel for curve A (Ternary's third weight).
+    z: ChannelBind<'a>,
+    /// Third spatial channel for curve B; defaults to curve A's
+    /// resolved value per row, mirroring how the horizontal /
+    /// vertical orientations share an axis between the curves.
+    z2: ChannelBind<'a>,
     x_offset: ChannelBind<'a>,
     y_offset: ChannelBind<'a>,
     x2_offset: ChannelBind<'a>,
@@ -290,6 +306,13 @@ impl<'a> RibbonDrawCtx<'a> {
             y_scale,
             x2: b("x2"),
             y2: b("y2"),
+            z: b("z"),
+            // `"z2"` falls back to `"z"`'s scale, the way `"x2"` and
+            // `"y2"` fall back to the unprimed axes' scales elsewhere.
+            z2: ChannelBind {
+                ch: channels.get("z2"),
+                scale: ctx.scale_for("z2").or_else(|| ctx.scale_for("z")),
+            },
             x_offset: b("x_offset"),
             y_offset: b("y_offset"),
             x2_offset: b("x2_offset"),
@@ -412,6 +435,8 @@ fn draw_one_ribbon_mark(
             ch: y2_ch,
             scale: y2_scale_bound,
         },
+        z,
+        z2,
         x_offset:
             ChannelBind {
                 ch: x_offset_ch,
@@ -541,10 +566,10 @@ fn draw_one_ribbon_mark(
     let mut curve_b_pts: Vec<Point> = Vec::with_capacity(mark.rows.len());
     let mut row_for_vertex: Vec<usize> = Vec::with_capacity(mark.rows.len());
     let mut vertex_origins: Vec<VertexOrigin> = Vec::with_capacity(mark.rows.len());
-    let mut prev_real: Option<(usize, [f64; 2], [f64; 2])> = None;
+    let mut prev_real: Option<(usize, [f64; 3], [f64; 3])> = None;
     // First real row's (a_ch, b_ch); used after the loop to densify
     // the start cap (curve B's first → curve A's first in data space).
-    let mut first_real: Option<([f64; 2], [f64; 2])> = None;
+    let mut first_real: Option<([f64; 3], [f64; 3])> = None;
 
     for &i in &mark.rows {
         let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
@@ -572,8 +597,15 @@ fn draw_one_ribbon_mark(
             None => continue,
         };
 
-        let a_ch = [x_frac, y_frac];
-        let b_ch = [b_x_frac, b_y_frac];
+        // Ternary's third weights: curve A reads `"z"`, curve B reads
+        // `"z2"` (defaulting to A's, the way the shared-axis
+        // orientations work); 0.0 when unbound. Ignored by 2-channel
+        // projections.
+        let z_frac = resolve_number_channel_or(z.ch, z.scale, i, 0.0);
+        let z2_frac = resolve_number_channel_or(z2.ch, z2.scale, i, z_frac);
+
+        let a_ch = [x_frac, y_frac, z_frac];
+        let b_ch = [b_x_frac, b_y_frac, z2_frac];
 
         if !is_linear {
             if let Some((prev_row, prev_a, prev_b)) = prev_real {
@@ -592,10 +624,12 @@ fn draw_one_ribbon_mark(
                     let a_lerp = [
                         (1.0 - t) * prev_a[0] + t * a_ch[0],
                         (1.0 - t) * prev_a[1] + t * a_ch[1],
+                        (1.0 - t) * prev_a[2] + t * a_ch[2],
                     ];
                     let b_lerp = [
                         (1.0 - t) * prev_b[0] + t * b_ch[0],
                         (1.0 - t) * prev_b[1] + t * b_ch[1],
+                        (1.0 - t) * prev_b[2] + t * b_ch[2],
                     ];
                     let (apx, apy) = ctx.projection.project_to_panel_px(panel, &a_lerp);
                     let (bpx, bpy) = ctx.projection.project_to_panel_px(panel, &b_lerp);

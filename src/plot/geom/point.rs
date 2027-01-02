@@ -5,6 +5,9 @@
 //!
 //! - `"x"` — position along x axis (required; numeric data).
 //! - `"y"` — position along y axis (required; numeric data).
+//! - `"z"` — third spatial position (optional; numeric data). Read only
+//!   by projections that consume a third spatial channel (Ternary, as
+//!   its third barycentric weight); ignored elsewhere.
 //! - `"x_offset"` — absolute **pt** offset added to the resolved x
 //!   position (optional). Positive → right.
 //! - `"y_offset"` — absolute **pt** offset added to the resolved y
@@ -115,6 +118,7 @@ pub(crate) const GLYPH_BBOX_REFERENCE: f64 = 1.6;
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
@@ -197,6 +201,7 @@ impl Geom for PointGeom {
         // resolution + band_width_at uniformly skip it.
         let x_scale_bound = ctx.scale_for("x");
         let y_scale_bound = ctx.scale_for("y");
+        let z_scale = ctx.scale_for("z");
         let fill_scale = ctx.scale_for("fill");
         let stroke_scale = ctx.scale_for("stroke");
         let fill_opacity_scale = ctx.scale_for("fill_opacity");
@@ -227,6 +232,7 @@ impl Geom for PointGeom {
             _ => return,
         };
 
+        let z_ch = channels.get("z");
         let fill_ch = channels.get("fill");
         let stroke_ch = channels.get("stroke");
         let fill_opacity_ch = channels.get("fill_opacity");
@@ -310,9 +316,13 @@ impl Geom for PointGeom {
             if !px_frac.is_finite() || !py_frac.is_finite() {
                 continue;
             }
+            // Ternary's third weight; 0.0 when `"z"` is unbound (the
+            // point lands on the a–b edge). Ignored by 2-channel
+            // projections.
+            let pz_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
             let (px0, py0) = ctx
                 .projection
-                .project_to_panel_px(panel, &[px_frac, py_frac]);
+                .project_to_panel_px(panel, &[px_frac, py_frac, pz_frac]);
             let mut px = px0;
             let mut py = py0;
 

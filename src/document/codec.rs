@@ -1248,6 +1248,26 @@ pub(crate) mod test_support {
         let out = roundtrip(&v);
         assert_eq!(out, v);
     }
+
+    /// Decode `T` from bytes produced by hand — the layout an older
+    /// writer emitted, for tests asserting a pre-change document still
+    /// reads. Empty intern tables: the legacy streams these tests build
+    /// hold no interned references.
+    pub(crate) fn decode<T: Decode>(bytes: &[u8]) -> T {
+        let mut r = Reader::with_tables(
+            bytes,
+            super::super::read::default_context(),
+            super::super::intern::ReadTables::default(),
+        );
+        let out = T::decode(&mut r).expect("decoding the legacy stream");
+        assert!(
+            r.is_empty(),
+            "decode left {} of {} bytes unread",
+            r.remaining(),
+            bytes.len()
+        );
+        out
+    }
 }
 
 #[cfg(all(test, feature = "document-read", feature = "document-write"))]

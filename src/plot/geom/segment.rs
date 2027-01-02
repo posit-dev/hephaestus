@@ -9,6 +9,10 @@
 //!
 //! - `"x"`, `"y"` — segment start (required; data; numeric).
 //! - `"x2"`, `"y2"` — segment end (required; data; numeric).
+//! - `"z"`, `"z2"` — third spatial position of start / end (optional;
+//!   data; numeric). Read only by projections that consume a third
+//!   spatial channel (Ternary, as the endpoint's third barycentric
+//!   weight); ignored elsewhere. `"z2"` falls back to `"z"`'s scale.
 //! - `"x_offset"`, `"y_offset"`, `"x2_offset"`, `"y2_offset"` — per-edge
 //!   absolute pt offsets after scale resolution.
 //! - `"x_band"`, `"y_band"`, `"x2_band"`, `"y2_band"` — per-edge
@@ -53,6 +57,8 @@ const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("y", ExpectedOutput::Numbers),
     ("x2", ExpectedOutput::Numbers),
     ("y2", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
+    ("z2", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x2_offset", ExpectedOutput::Numbers),
@@ -145,6 +151,8 @@ impl Geom for SegmentGeom {
         let y_scale_bound = ctx.scale_for("y");
         let x2_scale_bound = ctx.scale_for("x2").or(x_scale_bound);
         let y2_scale_bound = ctx.scale_for("y2").or(y_scale_bound);
+        let z_scale = ctx.scale_for("z");
+        let z2_scale = ctx.scale_for("z2").or(z_scale);
         let x_offset_scale = ctx.scale_for("x_offset");
         let y_offset_scale = ctx.scale_for("y_offset");
         let x2_offset_scale = ctx.scale_for("x2_offset");
@@ -192,6 +200,8 @@ impl Geom for SegmentGeom {
         let y_offset_ch = channels.get("y_offset");
         let x2_offset_ch = channels.get("x2_offset");
         let y2_offset_ch = channels.get("y2_offset");
+        let z_ch = channels.get("z");
+        let z2_ch = channels.get("z2");
         let x_band_ch = channels.get("x_band");
         let y_band_ch = channels.get("y_band");
         let x2_band_ch = channels.get("x2_band");
@@ -280,10 +290,15 @@ impl Geom for SegmentGeom {
                 continue;
             }
 
-            let (px0, py0) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
-            let (px20, py20) = ctx
-                .projection
-                .project_to_panel_px(panel, &[x2_frac, y2_frac]);
+            // Ternary's third weights; 0.0 when unbound (the endpoint
+            // lands on the a–b edge). Ignored by 2-channel projections.
+            let z_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+            let z2_frac = resolve_number_channel_or(z2_ch, z2_scale, i, 0.0);
+            let start_ch = [x_frac, y_frac, z_frac];
+            let end_ch = [x2_frac, y2_frac, z2_frac];
+
+            let (px0, py0) = ctx.projection.project_to_panel_px(panel, &start_ch);
+            let (px20, py20) = ctx.projection.project_to_panel_px(panel, &end_ch);
             let mut px = px0;
             let mut px2 = px20;
             let mut py = py0;
@@ -397,12 +412,8 @@ impl Geom for SegmentGeom {
             pre_clip.push(p0);
             if !is_linear {
                 let mut interior: Vec<(f64, f64)> = Vec::new();
-                ctx.projection.interpolate_segment(
-                    panel,
-                    &[x_frac, y_frac],
-                    &[x2_frac, y2_frac],
-                    &mut interior,
-                );
+                ctx.projection
+                    .interpolate_segment(panel, &start_ch, &end_ch, &mut interior);
                 for (ipx, ipy) in &interior {
                     pre_clip.push(Point::new(*ipx, *ipy));
                 }

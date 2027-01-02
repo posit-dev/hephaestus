@@ -41,12 +41,14 @@ use crate::stroke::Stroke;
 // ─── Entry point ────────────────────────────────────────────────────────────
 
 /// Channels the projection consumes, in order. Channel 0 is x for
-/// Cartesian, theta for Polar; channel 1 is y / radius. Passed in as
-/// the scales bound to each channel — either may be `None`, in which
-/// case the corresponding grid set is skipped.
+/// Cartesian, theta for Polar; channel 1 is y / radius; channel 2 is
+/// Ternary's third barycentric weight (`None` for every other
+/// projection). Passed in as the scales bound to each channel — any
+/// may be `None`, in which case the corresponding grid set is skipped.
 pub(crate) struct PanelScales<'a> {
     pub channel_0: Option<&'a Scale>,
     pub channel_1: Option<&'a Scale>,
+    pub channel_2: Option<&'a Scale>,
 }
 
 /// Draw the in-panel chrome that always sits under the geoms:
@@ -189,6 +191,23 @@ pub(crate) fn draw_panel_chrome(
                 anchors,
             );
         }
+        if let Some(scale) = scales.channel_2 {
+            let major_2 = grid(&theme.plot.panel_grid_major, 2);
+            let minor_2 = grid(&theme.plot.panel_grid_minor, 2);
+            draw_grid_lines(
+                scene,
+                scale,
+                2,
+                channel_extent_pt(projection, panel, 2, dpi),
+                |frac| channel_grid_path(projection, panel, 2, frac),
+                major_2.as_ref(),
+                minor_2.as_ref(),
+                &theme.line,
+                &theme.palette,
+                dpi,
+                anchors,
+            );
+        }
     }
     scene.pop_layer();
 }
@@ -235,7 +254,7 @@ pub(crate) fn draw_panel_outline(
         // A non-rectangular outline has no axis-aligned sides;
         // per-side widths have no meaning on it, so it strokes
         // uniformly.
-        Projection::Polar(_) | Projection::Custom(_) => {
+        Projection::Polar(_) | Projection::Custom(_) | Projection::Ternary(_) => {
             let outline_path = panel_outline_path(
                 projection,
                 panel,
@@ -1105,6 +1124,25 @@ pub(crate) fn panel_outline_path(
             }
         }
         Projection::Custom(c) => custom_panel_outline(c, panel, x_scale, y_scale),
+        Projection::Ternary(t) => {
+            let [va, vb, vc] = t.vertices(panel);
+            let mut path = Path::new();
+            path.move_to(va);
+            path.line_to(vb);
+            path.line_to(vc);
+            path.close_path();
+            if corner_radius_px > 0.0 {
+                crate::primitives::round_path_corners(
+                    &path,
+                    crate::primitives::CornerRounding {
+                        max_cut: corner_radius_px,
+                        ..crate::primitives::CornerRounding::default()
+                    },
+                )
+            } else {
+                path
+            }
+        }
     }
 }
 
@@ -1179,7 +1217,40 @@ pub(crate) fn channel_grid_path(
         // Custom projections supply their graticules directly; the
         // per-break grid path is unused.
         Projection::Custom(_) => None,
+        Projection::Ternary(t) => ternary_grid(t, panel, channel, frac),
     }
+}
+
+// ─── Ternary ────────────────────────────────────────────────────────────────
+
+/// Grid line for one ternary channel at fraction `frac`: the line of
+/// constant weight `frac` for that channel's vertex, running parallel
+/// to the opposite edge between the two edges adjacent to the vertex.
+/// Returns `None` at the degenerate endpoints — `frac == 0` is the
+/// opposite edge itself (already the outline) and `frac == 1`
+/// collapses to the vertex.
+fn ternary_grid(
+    t: &crate::plot::projection::TernaryProjection,
+    panel: Rect,
+    channel: usize,
+    frac: f64,
+) -> Option<Path> {
+    if frac <= 0.0 || frac >= 1.0 || channel > 2 {
+        return None;
+    }
+    let rest = 1.0 - frac;
+    // Weights (w_a, w_b, w_c) of the two endpoints: the channel's
+    // weight fixed at `frac`, the other two split between 0 and the
+    // remainder, which puts each endpoint on one edge adjacent to the
+    // channel's vertex.
+    let (u, v) = match channel {
+        0 => ((frac, rest, 0.0), (frac, 0.0, rest)),
+        1 => ((rest, frac, 0.0), (0.0, frac, rest)),
+        _ => ((rest, 0.0, frac), (0.0, rest, frac)),
+    };
+    let (x0, y0) = t.barycentric_point(panel, u.0, u.1, u.2);
+    let (x1, y1) = t.barycentric_point(panel, v.0, v.1, v.2);
+    Some(segment(Point::new(x0, y0), Point::new(x1, y1)))
 }
 
 // The rendered extent a channel's break target resolves against — the
@@ -1197,6 +1268,12 @@ fn channel_extent_pt(projection: &Projection, panel: Rect, channel: u8, dpi: f64
             } else {
                 g.r_outer - g.r_inner
             }
+        }
+        // Every ternary channel runs the full length of an edge, and
+        // all three edges are the same length.
+        Projection::Ternary(t) => {
+            let [va, vb, _] = t.vertices(panel);
+            va.distance(vb)
         }
         _ => {
             if channel == 0 {

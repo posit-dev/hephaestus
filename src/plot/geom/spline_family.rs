@@ -22,7 +22,8 @@ use crate::plot::theme::geom::{LineDefaults, ShapeDefaults};
 use crate::plot::theme::Theme;
 
 use super::bspline_eval::{
-    de_boor, de_boor_periodic, dedup_knots, flatten_curve, project_ctrl_pts, InterpolationSpace,
+    de_boor, de_boor_periodic, dedup_knots, flatten_curve, project_ctrl_pts, project_domain_sample,
+    InterpolationSpace,
 };
 use super::catmull_rom_eval::{SolvedCatmullRom, DEFAULT_ALPHA};
 use super::resolve::{resolve_number_channel_or, ChannelBind};
@@ -158,18 +159,23 @@ pub(crate) enum SolvedCurve {
 impl SolvedCurve {
     /// Solve the family's **open** spline through the control points
     /// in the mode's frame. `param` is the per-mark family setting
-    /// from [`resolve_family_param`]. Returns `None` for an S9 solver
-    /// failure and when fewer than two distinct control points
+    /// from [`resolve_family_param`]. `ctrl_z` carries each control
+    /// point's third fraction slot (post
+    /// [`Projection::normalize_domain`](crate::plot::projection::Projection::normalize_domain),
+    /// `0.0` when no `"z"` channel is bound); only `"panel"` mode
+    /// reads it, projecting all three slots. Returns `None` for an S9
+    /// solver failure and when fewer than two distinct control points
     /// remain.
     pub(crate) fn solve(
         family: SplineFamily,
         ctrl_frac: &[Point],
+        ctrl_z: &[f64],
         param: FamilyParam,
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
     ) -> Option<Self> {
-        Self::solve_impl(family, ctrl_frac, param, panel, ctx, mode, false)
+        Self::solve_impl(family, ctrl_frac, ctrl_z, param, panel, ctx, mode, false)
     }
 
     /// Solve the family's **closed** spline: the control polygon
@@ -180,19 +186,22 @@ impl SolvedCurve {
     pub(crate) fn solve_closed(
         family: SplineFamily,
         ctrl_frac: &[Point],
+        ctrl_z: &[f64],
         param: FamilyParam,
         panel: Rect,
         ctx: &GeomContext<'_>,
         mode: InterpolationSpace,
     ) -> Option<Self> {
-        Self::solve_impl(family, ctrl_frac, param, panel, ctx, mode, true)
+        Self::solve_impl(family, ctrl_frac, ctrl_z, param, panel, ctx, mode, true)
     }
 
     /// Shared solve: `closed` selects the open curve or the closed
     /// ring.
+    #[allow(clippy::too_many_arguments)]
     fn solve_impl(
         family: SplineFamily,
         ctrl_frac: &[Point],
+        ctrl_z: &[f64],
         param: FamilyParam,
         panel: Rect,
         ctx: &GeomContext<'_>,
@@ -201,13 +210,20 @@ impl SolvedCurve {
     ) -> Option<Self> {
         #[cfg(test)]
         SOLVE_COUNTER.with(|c| c.set(c.get() + 1));
+        debug_assert_eq!(ctrl_frac.len(), ctrl_z.len());
         match family {
             SplineFamily::BSpline => {
                 // A ring closed by repeating its first vertex (the
                 // GeoJSON convention) would weight that vertex twice.
-                let mut ctrl_frac = ctrl_frac.to_vec();
-                dedup_knots(&mut ctrl_frac, closed);
-                let n = ctrl_frac.len();
+                // The dedup runs on the (point, z) pairs so the third
+                // slot stays row-aligned with its point.
+                let mut ctrl: Vec<(Point, f64)> = ctrl_frac
+                    .iter()
+                    .copied()
+                    .zip(ctrl_z.iter().copied())
+                    .collect();
+                dedup_knots(&mut ctrl, closed);
+                let n = ctrl.len();
                 let minimum = if closed { 3 } else { 2 };
                 if n < minimum {
                     return None;
@@ -220,9 +236,13 @@ impl SolvedCurve {
                     _ => DEFAULT_DEGREE as f64,
                 };
                 let degree = (raw.round() as usize).clamp(1, n - 1);
+                let ctrl_pts: Vec<Point> = ctrl.iter().map(|(p, _)| *p).collect();
                 let ctrl_frame = match mode {
-                    InterpolationSpace::Panel => project_ctrl_pts(&ctrl_frac, panel, ctx),
-                    InterpolationSpace::Domain => ctrl_frac,
+                    InterpolationSpace::Panel => {
+                        let ctrl_zv: Vec<f64> = ctrl.iter().map(|(_, z)| *z).collect();
+                        project_ctrl_pts(&ctrl_pts, &ctrl_zv, panel, ctx)
+                    }
+                    InterpolationSpace::Domain => ctrl_pts,
                 };
                 Some(Self::BSpline {
                     ctrl_frame,
@@ -232,18 +252,18 @@ impl SolvedCurve {
                 })
             }
             SplineFamily::S9 if closed => {
-                SolvedS9::solve_closed(ctrl_frac, panel, ctx, mode).map(Self::S9)
+                SolvedS9::solve_closed(ctrl_frac, ctrl_z, panel, ctx, mode).map(Self::S9)
             }
-            SplineFamily::S9 => SolvedS9::solve(ctrl_frac, panel, ctx, mode).map(Self::S9),
+            SplineFamily::S9 => SolvedS9::solve(ctrl_frac, ctrl_z, panel, ctx, mode).map(Self::S9),
             SplineFamily::CatmullRom => {
                 let alpha = match param {
                     FamilyParam::Alpha(a) => a,
                     _ => DEFAULT_ALPHA,
                 };
                 let solved = if closed {
-                    SolvedCatmullRom::solve_closed(ctrl_frac, panel, ctx, mode, alpha)
+                    SolvedCatmullRom::solve_closed(ctrl_frac, ctrl_z, panel, ctx, mode, alpha)
                 } else {
-                    SolvedCatmullRom::solve(ctrl_frac, panel, ctx, mode, alpha)
+                    SolvedCatmullRom::solve(ctrl_frac, ctrl_z, panel, ctx, mode, alpha)
                 };
                 solved.map(Self::CatmullRom)
             }
@@ -284,10 +304,7 @@ impl SolvedCurve {
                 };
                 match mode {
                     InterpolationSpace::Panel => p,
-                    InterpolationSpace::Domain => {
-                        let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.x, p.y]);
-                        Point::new(px, py)
-                    }
+                    InterpolationSpace::Domain => project_domain_sample(p.x, p.y, panel, ctx),
                 }
             }
             SolvedCurve::S9(s) => s.eval_px(u, panel, ctx),
@@ -356,6 +373,7 @@ mod tests {
         let solved = SolvedCurve::solve(
             SplineFamily::BSpline,
             &ctrl_frac,
+            &[0.0; 6],
             FamilyParam::Degree(3.0),
             panel,
             &ctx,
@@ -408,6 +426,7 @@ mod tests {
         let solved = SolvedCurve::solve(
             SplineFamily::BSpline,
             &ctrl_frac,
+            &[0.0; 2],
             FamilyParam::Degree(3.0),
             panel,
             &ctx,

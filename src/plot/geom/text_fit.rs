@@ -17,6 +17,10 @@
 //!
 //! - `"x"`, `"y"` — one corner of the target rect (required; data; numeric).
 //! - `"x2"`, `"y2"` — the opposite corner (required; data; numeric).
+//! - `"z"`, `"z2"` — third spatial position of each corner (optional;
+//!   data; numeric). Read only by projections that consume a third
+//!   spatial channel (Ternary, as the corner's third barycentric
+//!   weight); ignored elsewhere. `"z2"` falls back to `"z"`'s scale.
 //! - `"x_offset"`, `"y_offset"`, `"x2_offset"`, `"y2_offset"` — per-edge
 //!   absolute pt offsets after scale resolution.
 //! - `"x_band"`, `"y_band"`, `"x2_band"`, `"y2_band"` — per-edge
@@ -129,6 +133,8 @@ fn default_fill(ctx: &super::GeomContext) -> crate::color::Color {
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
+    ("z2", ExpectedOutput::Numbers),
     ("x2", ExpectedOutput::Numbers),
     ("y2", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
@@ -376,6 +382,8 @@ impl Geom for TextFitGeom {
         let y_scale_bound = ctx.scale_for("y");
         let x2_scale_bound = ctx.scale_for("x2").or(x_scale_bound);
         let y2_scale_bound = ctx.scale_for("y2").or(y_scale_bound);
+        let z_scale = ctx.scale_for("z");
+        let z2_scale = ctx.scale_for("z2").or(z_scale);
         let x_offset_scale = ctx.scale_for("x_offset");
         let y_offset_scale = ctx.scale_for("y_offset");
         let x2_offset_scale = ctx.scale_for("x2_offset");
@@ -432,6 +440,8 @@ impl Geom for TextFitGeom {
             _ => return,
         };
 
+        let z_ch = channels.get("z");
+        let z2_ch = channels.get("z2");
         let text_ch = channels.get("text");
         let family_ch = channels.get("family");
         let weight_ch = channels.get("weight");
@@ -521,10 +531,17 @@ impl Geom for TextFitGeom {
                 continue;
             }
 
-            let (px0, py0) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
+            // Ternary's third weights; 0.0 when unbound (the corner
+            // lands on the a–b edge). Ignored by 2-channel projections.
+            let z_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+            let z2_frac = resolve_number_channel_or(z2_ch, z2_scale, i, 0.0);
+
+            let (px0, py0) = ctx
+                .projection
+                .project_to_panel_px(panel, &[x_frac, y_frac, z_frac]);
             let (px20, py20) = ctx
                 .projection
-                .project_to_panel_px(panel, &[x2_frac, y2_frac]);
+                .project_to_panel_px(panel, &[x2_frac, y2_frac, z2_frac]);
             let mut px = px0;
             let mut px2 = px20;
             let mut py = py0;

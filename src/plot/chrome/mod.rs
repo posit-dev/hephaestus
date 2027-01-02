@@ -10,6 +10,7 @@ pub(crate) mod linear_axis;
 pub mod panel;
 pub mod polar;
 pub mod strip;
+pub mod ternary;
 pub(crate) mod text;
 
 /// The font size a chrome slot's `Length::Rel` text size resolves
