@@ -556,8 +556,15 @@ jobs:
       # The header round-trip, the reload classifier, and SVG/PDF export.
       # None of it needs an adapter, which is deliberate: a machine that
       # cannot rasterize can still export a figure.
+      # RUST_MIN_STACK: document decoding recurses over the theme tree with
+      # large by-value frames, which in a debug build sits right at the
+      # default 2 MiB test-thread stack on Linux — which test tips over
+      # varies run to run. 32 MiB matches the big_stack helper the
+      # theme_edit suite wraps its own heavy cases in.
       - name: cargo test
         working-directory: crates/hephaestus-viewer
+        env:
+          RUST_MIN_STACK: 33554432
         run: cargo test
 
       # Frames and raster export, on lavapipe.

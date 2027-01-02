@@ -86,6 +86,27 @@ pub enum AxisPlacement {
     /// has `inner_radius_frac == 0` (no hole, no inner ring), so a
     /// single axis definition works for both disk and ring layouts.
     PolarAngular(PolarRing),
+    /// Ternary axis along the edge leading into one vertex of the
+    /// triangle. The rail sits on the edge with ticks, labels and
+    /// title pointing **outward**; the space they need past the panel
+    /// is reserved in the axis slots at wire time (the same bleed
+    /// mechanism polar uses). Pair the channel with the scale bound
+    /// to that channel's name — the placement picks the edge, the
+    /// scale supplies the breaks.
+    Ternary(TernaryChannel),
+}
+
+/// Which vertex's edge a ternary axis runs along: the edge leading
+/// into the named vertex, with values increasing toward it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TernaryChannel {
+    /// Left edge, from the bottom-left vertex up to the apex.
+    Apex,
+    /// Base edge, from the bottom-right vertex leftward to the
+    /// bottom-left vertex.
+    BottomLeft,
+    /// Right edge, from the apex down to the bottom-right vertex.
+    BottomRight,
 }
 
 /// Which ring an angular axis runs along.

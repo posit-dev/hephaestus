@@ -32,9 +32,17 @@ pub(crate) struct VertexAttrs {
 
 /// One source vertex's resolved inputs.
 pub(crate) struct PathVertex {
-    /// Channel-space position as `[x, y]` panel fractions. A non-finite
-    /// component makes the vertex unresolvable.
-    pub frac: [f64; 2],
+    /// Channel-space position as panel fractions. The first
+    /// [`Projection::arity`](crate::plot::projection::Projection::arity)
+    /// slots are read — two for every projection except Ternary, which
+    /// also reads the third; the remaining slots are ignored. A geom
+    /// without a third spatial channel leaves slot 2 as `0.0`, which
+    /// places the vertex on the edge opposite the missing vertex under
+    /// Ternary (the same "missing channel = 0.0" rule
+    /// [`Projection::project_to_panel_px`](crate::plot::projection::Projection::project_to_panel_px)
+    /// documents). A non-finite component among the read slots makes
+    /// the vertex unresolvable.
+    pub frac: [f64; 3],
     /// Pixel offset applied after projection: `x` adds, `y` subtracts.
     pub offset_px: (f64, f64),
     /// Ribbon attributes, or `None` for a plain path.
@@ -160,11 +168,12 @@ where
 {
     let panel = ctx.panel_rect;
     let is_linear = ctx.projection.is_linear();
+    let arity = ctx.projection.arity();
     let mut runs: Vec<VertexRun> = Vec::new();
     let mut run = VertexRun::default();
     let mut samples: Vec<InteriorSample> = Vec::new();
-    let mut prev: Option<([f64; 2], Option<VertexAttrs>)> = None;
-    let mut first: Option<([f64; 2], Option<VertexAttrs>)> = None;
+    let mut prev: Option<([f64; 3], Option<VertexAttrs>)> = None;
+    let mut first: Option<([f64; 3], Option<VertexAttrs>)> = None;
 
     for k in 0..count {
         let v = vertex(k);
@@ -178,8 +187,12 @@ where
         if !is_linear {
             if let Some((prev_frac, prev_attrs)) = prev {
                 samples.clear();
-                ctx.projection
-                    .interpolate_segment_with_t(panel, &prev_frac, &v.frac, &mut samples);
+                ctx.projection.interpolate_segment_with_t(
+                    panel,
+                    &prev_frac[..arity],
+                    &v.frac[..arity],
+                    &mut samples,
+                );
                 push_interior(&mut run, &samples, prev_attrs, v.attrs, opts.color_space);
             }
         }
@@ -203,8 +216,8 @@ where
                 samples.clear();
                 ctx.projection.interpolate_closing_segment_with_t(
                     panel,
-                    &prev_frac,
-                    &first_frac,
+                    &prev_frac[..arity],
+                    &first_frac[..arity],
                     &mut samples,
                 );
                 push_interior(
@@ -239,12 +252,15 @@ where
 }
 
 // Panel pixels for one source vertex, or `None` when either the
-// channel-space position or the projected pixel is non-finite.
+// channel-space position or the projected pixel is non-finite. Only
+// the projection's arity-many leading fraction slots participate; the
+// rest are padding the geom never filled.
 fn project_vertex(ctx: &GeomContext<'_>, panel: Rect, v: &PathVertex) -> Option<Point> {
-    if !v.frac[0].is_finite() || !v.frac[1].is_finite() {
+    let arity = ctx.projection.arity();
+    if !v.frac[..arity].iter().all(|f| f.is_finite()) {
         return None;
     }
-    let (px, py) = ctx.projection.project_to_panel_px(panel, &v.frac);
+    let (px, py) = ctx.projection.project_to_panel_px(panel, &v.frac[..arity]);
     let pt = Point::new(px + v.offset_px.0, py - v.offset_px.1);
     (pt.x.is_finite() && pt.y.is_finite()).then_some(pt)
 }

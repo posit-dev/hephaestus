@@ -66,10 +66,11 @@ pub(crate) fn dedup_knots<T: PartialEq>(knots: &mut Vec<T>, closed: bool) {
 /// emission code the spline path uses.
 pub(crate) fn build_polyline_fallback(
     ctrl_frac: &[Point],
+    ctrl_z: &[f64],
     panel: Rect,
     ctx: &GeomContext<'_>,
 ) -> Vec<(f64, Point)> {
-    let ctrl_px = project_ctrl_pts(ctrl_frac, panel, ctx);
+    let ctrl_px = project_ctrl_pts(ctrl_frac, ctrl_z, panel, ctx);
     (0..ctrl_px.len()).map(|i| (i as f64, ctrl_px[i])).collect()
 }
 
@@ -154,6 +155,19 @@ pub(crate) fn refine_segment(
     }
 }
 
+/// Project one channel-fraction spline sample to pixel space,
+/// recovering the third fraction slot from the first two via
+/// [`Projection::complete_domain`](crate::plot::projection::Projection::complete_domain).
+/// Every spline family combines its control points with affine
+/// weights, so the recovered slot is exact for a normalising
+/// projection and `0.0` (ignored) elsewhere.
+pub(crate) fn project_domain_sample(x: f64, y: f64, panel: Rect, ctx: &GeomContext<'_>) -> Point {
+    let (px, py) = ctx
+        .projection
+        .project_to_panel_px(panel, &[x, y, ctx.projection.complete_domain(x, y)]);
+    Point::new(px, py)
+}
+
 /// Evaluate a periodic uniform-knot B-spline at `t ∈ [0, n]` via de
 /// Boor's algorithm. Control points index cyclically, so the curve is
 /// closed and C2 across the seam. Caller guarantees
@@ -191,17 +205,22 @@ pub(crate) fn de_boor_periodic(ctrl: &[Point], degree: usize, t: f64) -> Point {
 }
 
 /// Project every channel-fraction control point to pixel space via
-/// `ctx.projection`. Used by `InterpolationSpace::Panel`, which
-/// builds the spline in pixel space.
+/// `ctx.projection`, passing all three fraction slots so a 3-channel
+/// projection reads its third weight. Used by
+/// `InterpolationSpace::Panel`, which builds the spline in pixel
+/// space.
 pub(crate) fn project_ctrl_pts(
     ctrl_frac: &[Point],
+    ctrl_z: &[f64],
     panel: Rect,
     ctx: &GeomContext<'_>,
 ) -> Vec<Point> {
+    debug_assert_eq!(ctrl_frac.len(), ctrl_z.len());
     ctrl_frac
         .iter()
-        .map(|p| {
-            let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.x, p.y]);
+        .zip(ctrl_z)
+        .map(|(p, &z)| {
+            let (px, py) = ctx.projection.project_to_panel_px(panel, &[p.x, p.y, z]);
             Point::new(px, py)
         })
         .collect()

@@ -3,11 +3,16 @@
 //!
 //! Ships [`Projection::Cartesian`] (default rectilinear),
 //! [`Projection::Polar`] (with configurable angular range — see
-//! [`PolarProjection`]), and [`Projection::Custom`] (drawing surface
+//! [`PolarProjection`]), [`Projection::Custom`] (drawing surface
 //! shaped by an arbitrary set of polygons + user-supplied graticules —
-//! see [`CustomProjection`]). The signature is N-channel
-//! (`project_to_panel_px(panel, &[f64])`) so a future Ternary variant
-//! (deferred) can drop in without touching geom code.
+//! see [`CustomProjection`]), and [`Projection::Ternary`] (three
+//! barycentric channels on an inscribed triangle — see
+//! [`TernaryProjection`]). The signature is N-channel
+//! (`project_to_panel_px(panel, &[f64])`) so projections consuming
+//! more than two channels (Ternary's three weights) drop in without
+//! changing the projection call — though a geom still has to *supply*
+//! a third channel, which is why the ternary-aware geoms declare an
+//! optional `"z"` channel.
 //!
 //! ## Why this exists
 //!
@@ -84,7 +89,7 @@ use crate::scales::geometry::{Coord, Polygon as GeoPolygon};
 
 /// Where this projection wants its axis chrome drawn. Cartesian uses
 /// the standard patch axis slots (`AxisLeft`, `AxisBottom`, etc.).
-/// Polar / Ternary draw circular / triangular axes inside the panel
+/// Polar / Custom / Ternary draw their chrome inside the panel
 /// rect because there's no rectilinear edge to align to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ChromeStrategy {
@@ -92,8 +97,9 @@ pub enum ChromeStrategy {
     /// layout.
     PatchSlots,
     /// Draw axes inside the panel rect; leave the axis slots empty.
-    /// Used by Polar (concentric arcs + radial spokes) and a future
-    /// Ternary (triangular tick rails).
+    /// Used by Polar (concentric arcs + radial spokes), Custom
+    /// (graticules only) and Ternary (triangle outline + per-channel
+    /// grid lines).
     ///
     /// **Known limitation:** tick / break *labels* may extend outside
     /// the panel rect (e.g. polar theta labels sit just beyond the
@@ -133,8 +139,11 @@ pub enum Projection {
     /// outline shapes the panel surface and the clip, it does not warp
     /// coordinates. See [`CustomProjection`].
     Custom(CustomProjection),
-    // Ternary(TernaryProjection) — deferred (design accommodated via
-    // the N-channel signature).
+    /// Ternary (barycentric) coordinates: three channel fractions
+    /// normalised to weights on an inscribed equilateral triangle.
+    /// Linear under [`Projection::is_linear`] — no edge densification.
+    /// See [`TernaryProjection`].
+    Ternary(TernaryProjection),
 }
 
 /// How edges between data points are interpreted under a polar
@@ -755,6 +764,156 @@ pub(crate) struct PolarGeometry {
     pub r_inner: f64,
 }
 
+/// Ternary projection — three channel fractions normalised to
+/// barycentric weights and mapped onto an equilateral triangle
+/// inscribed in the panel.
+///
+/// Reads three channels (`"x"`, `"y"`, `"z"` by default — see
+/// [`Self::channels`]). Their fractions are normalised to sum to one
+/// and interpreted as barycentric weights on the triangle's vertices:
+/// channel 0 at the apex (top), channel 1 bottom-left, channel 2
+/// bottom-right. Normalising inside the projection means the bound
+/// scales can each map their own domain independently — compositional
+/// data that already sums to one passes through unchanged, and data
+/// that doesn't (parts-per-hundred, raw counts) is made compositional
+/// at the projection. A row whose three fractions don't sum to a
+/// positive finite value has no position; the projection reports
+/// non-finite pixels and the geoms drop it like any other missing
+/// position.
+///
+/// The map is **linear** in the sense [`Projection::is_linear`]
+/// defines: normalisation is a projective map and the barycentric
+/// combination is affine in its weights, so a straight line in
+/// channel-fraction space stays straight in pixel space and connected
+/// geoms need no densification.
+///
+/// Perimeter axis slots are left empty under this projection
+/// ([`ChromeStrategy::InsidePanel`]); the triangle's outline and the
+/// per-channel grid lines are drawn as in-panel chrome, and axes
+/// ([`AxisPlacement::Ternary`]) run along the triangle's edges with
+/// ticks, labels and titles pointing outward, into space reserved at
+/// wire time (the same bleed mechanism polar uses).
+///
+/// [`AxisPlacement::Ternary`]: crate::plot::chrome::axis::AxisPlacement::Ternary
+#[derive(Debug, Clone, PartialEq)]
+pub struct TernaryProjection {
+    /// Channel name read as the apex weight.
+    channel_a: String,
+    /// Channel name read as the bottom-left weight.
+    channel_b: String,
+    /// Channel name read as the bottom-right weight.
+    channel_c: String,
+}
+
+/// Height-to-width ratio of an equilateral triangle: `√3 / 2`.
+const SQRT_3_OVER_2: f64 = 0.866_025_403_784_438_6;
+
+impl Default for TernaryProjection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TernaryProjection {
+    /// Apex-up equilateral triangle reading channels `"x"` (apex),
+    /// `"y"` (bottom-left) and `"z"` (bottom-right).
+    pub fn new() -> Self {
+        TernaryProjection {
+            channel_a: "x".into(),
+            channel_b: "y".into(),
+            channel_c: "z".into(),
+        }
+    }
+
+    /// Set the channel names read as the three barycentric weights, in
+    /// apex / bottom-left / bottom-right order. Geoms pass their first
+    /// three spatial channel fractions in `"x"`, `"y"`, `"z"` slot
+    /// order; the names set here are the *bindings* the plot resolves
+    /// scales and grids for, matching how
+    /// [`PolarProjection::channels`] routes theta and radius.
+    pub fn channels(
+        mut self,
+        a: impl Into<String>,
+        b: impl Into<String>,
+        c: impl Into<String>,
+    ) -> Self {
+        self.channel_a = a.into();
+        self.channel_b = b.into();
+        self.channel_c = c.into();
+        self
+    }
+
+    /// Channel name read as the apex weight.
+    pub fn channel_a(&self) -> &str {
+        &self.channel_a
+    }
+
+    /// Channel name read as the bottom-left weight.
+    pub fn channel_b(&self) -> &str {
+        &self.channel_b
+    }
+
+    /// Channel name read as the bottom-right weight.
+    pub fn channel_c(&self) -> &str {
+        &self.channel_c
+    }
+
+    /// The triangle's vertices in panel pixels, in apex / bottom-left /
+    /// bottom-right order — the same order the channels' weights
+    /// combine in. The triangle is the largest equilateral one that
+    /// fits the panel, centred in the slack of whichever dimension it
+    /// doesn't fill.
+    pub(crate) fn vertices(&self, panel: Rect) -> [Point; 3] {
+        let panel_w = (panel.x1 - panel.x0).max(0.0);
+        let panel_h = (panel.y1 - panel.y0).max(0.0);
+        // The triangle's height is its binding dimension unless the
+        // panel is too narrow to fit the matching width.
+        let h = panel_h.min(panel_w * SQRT_3_OVER_2);
+        let w = h / SQRT_3_OVER_2;
+        let cx = panel.x0 + panel_w * 0.5;
+        let top = panel.y0 + (panel_h - h) * 0.5;
+        let bottom = top + h;
+        [
+            Point::new(cx, top),
+            Point::new(cx - w * 0.5, bottom),
+            Point::new(cx + w * 0.5, bottom),
+        ]
+    }
+
+    /// Pixel position of barycentric weights `(a, b, c)` against the
+    /// panel's triangle. Weights are used as given — normalisation is
+    /// the caller's concern ([`Projection::project_to_panel_px`]
+    /// normalises); the grid-line builder passes pre-normalised
+    /// weights so its lines land exactly on the edges.
+    pub(crate) fn barycentric_point(&self, panel: Rect, a: f64, b: f64, c: f64) -> (f64, f64) {
+        let [va, vb, vc] = self.vertices(panel);
+        (
+            a * va.x + b * vb.x + c * vc.x,
+            a * va.y + b * vb.y + c * vc.y,
+        )
+    }
+
+    /// Project three channel fractions to pixel space: normalise to
+    /// barycentric weights, then combine the vertices. Returns a
+    /// non-finite position when the fractions don't sum to a positive
+    /// finite value, so the caller drops the point.
+    pub(crate) fn project_frac(&self, panel: Rect, a: f64, b: f64, c: f64) -> (f64, f64) {
+        let sum = a + b + c;
+        // `<= 0.0` or NaN (a non-finite input makes the sum non-finite).
+        if sum.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+            return (f64::NAN, f64::NAN);
+        }
+        self.barycentric_point(panel, a / sum, b / sum, c / sum)
+    }
+
+    /// The panel aspect the triangle wants, as `(width, height)`.
+    /// Equilateral geometry fixes this at `2 : √3` regardless of
+    /// configuration.
+    pub(crate) fn natural_aspect(&self) -> (f64, f64) {
+        (2.0, 2.0 * SQRT_3_OVER_2)
+    }
+}
+
 /// Custom drawing surface — arbitrary outline polygons plus
 /// user-supplied graticules.
 ///
@@ -979,6 +1138,12 @@ impl Projection {
         Projection::Custom(CustomProjection::new(outline))
     }
 
+    /// Ternary projection on an inscribed equilateral triangle. See
+    /// [`TernaryProjection`].
+    pub fn ternary() -> Self {
+        Projection::Ternary(TernaryProjection::new())
+    }
+
     /// Channel names this projection reads, in argument order for
     /// [`Self::project_to_panel_px`]. The returned slice borrows from
     /// `self` so configured channel names (Polar's angle/radius
@@ -990,12 +1155,66 @@ impl Projection {
             Projection::Cartesian => vec!["x", "y"],
             Projection::Polar(p) => vec![p.angle_channel.as_str(), p.radius_channel.as_str()],
             Projection::Custom(c) => vec![c.x_channel.as_str(), c.y_channel.as_str()],
+            Projection::Ternary(t) => vec![
+                t.channel_a.as_str(),
+                t.channel_b.as_str(),
+                t.channel_c.as_str(),
+            ],
+        }
+    }
+
+    /// Number of channel fractions [`Self::project_to_panel_px`]
+    /// consumes — two for every projection except
+    /// [`Projection::Ternary`], which reads three. Geoms use this to
+    /// size their per-vertex fraction buffer and to know whether a
+    /// third spatial channel participates.
+    pub const fn arity(&self) -> usize {
+        match self {
+            Projection::Ternary(_) => 3,
+            _ => 2,
+        }
+    }
+
+    /// Normalise a channel-fraction triple into the domain the spline
+    /// geoms solve in, in place. Projections whose fraction space is
+    /// already affine (everything except Ternary) leave the triple
+    /// untouched; Ternary rescales it to barycentric weights summing
+    /// to one, so the affine combinations spline evaluation performs
+    /// stay inside the simplex. A triple whose fractions don't sum to
+    /// a positive finite value becomes all-NaN, so the caller drops
+    /// the row.
+    pub(crate) fn normalize_domain(&self, frac: &mut [f64; 3]) {
+        if let Projection::Ternary(_) = self {
+            let sum = frac[0] + frac[1] + frac[2];
+            if sum.partial_cmp(&0.0) == Some(std::cmp::Ordering::Greater) {
+                frac[0] /= sum;
+                frac[1] /= sum;
+                frac[2] /= sum;
+            } else {
+                *frac = [f64::NAN; 3];
+            }
+        }
+    }
+
+    /// The third fraction slot of a normalised spline-domain sample,
+    /// recovered from its first two slots. Spline evaluation combines
+    /// control points with affine weights (they sum to one), so under
+    /// a normalising projection the third slot of any sample is
+    /// determined by the first two — for Ternary, `1 − x − y`. For
+    /// every other projection the third slot is unconsumed and this
+    /// returns `0.0`.
+    pub(crate) fn complete_domain(&self, x: f64, y: f64) -> f64 {
+        match self {
+            Projection::Ternary(_) => 1.0 - x - y,
+            _ => 0.0,
         }
     }
 
     /// Map a geom's `(x, y)` panel-fractions to a pixel position inside
     /// `panel`: position 0 = the `"x"` channel fraction, position 1 =
     /// the `"y"` channel fraction (the order every geom passes).
+    /// [`Projection::Ternary`] additionally reads position 2 (the `"z"`
+    /// channel fraction) as its third barycentric weight.
     ///
     /// For Polar, `angle_channel` / `radius_channel` decide which of
     /// those two feeds theta vs radius (see
@@ -1004,7 +1223,11 @@ impl Projection {
     /// how [`Self::consume_channels`] routes the scales for chrome, so
     /// geometry and axes agree.
     ///
-    /// Missing channels default to `0.0`. Extra channels are ignored.
+    /// Missing channels default to `0.0` — except under Ternary, where
+    /// a missing third fraction leaves the weights summing short and
+    /// the point lands on the edge opposite the missing vertex (or
+    /// nowhere, when all three are missing). Extra channels are
+    /// ignored.
     pub fn project_to_panel_px(&self, panel: Rect, channels: &[f64]) -> (f64, f64) {
         let x_frac = channels.first().copied().unwrap_or(0.0);
         let y_frac = channels.get(1).copied().unwrap_or(0.0);
@@ -1021,6 +1244,10 @@ impl Projection {
                 let (theta_frac, r_frac) = p.theta_r_from_xy(x_frac, y_frac);
                 p.project_frac(panel, theta_frac, r_frac)
             }
+            Projection::Ternary(t) => {
+                let z_frac = channels.get(2).copied().unwrap_or(0.0);
+                t.project_frac(panel, x_frac, y_frac, z_frac)
+            }
         }
     }
 
@@ -1028,13 +1255,17 @@ impl Projection {
     pub const fn chrome_strategy(&self) -> ChromeStrategy {
         match self {
             Projection::Cartesian => ChromeStrategy::PatchSlots,
-            Projection::Polar(_) | Projection::Custom(_) => ChromeStrategy::InsidePanel,
+            Projection::Polar(_) | Projection::Custom(_) | Projection::Ternary(_) => {
+                ChromeStrategy::InsidePanel
+            }
         }
     }
 
     /// `true` when channel-space straight lines map to panel-space
-    /// straight lines. Cartesian is linear; Polar (and future
-    /// Ternary) are not.
+    /// straight lines. Cartesian, Custom and Ternary are linear;
+    /// Polar is not. Ternary qualifies because its normalisation is a
+    /// projective map and the barycentric combination affine in its
+    /// weights — both preserve straight lines.
     ///
     /// Geoms that draw connected shapes (LineGeom, PolygonGeom,
     /// SegmentGeom, RectGeom, TextPathGeom) consult this to decide
@@ -1045,7 +1276,10 @@ impl Projection {
     /// so the rendered polyline follows the projected geodesic instead
     /// of cutting across it as a chord.
     pub const fn is_linear(&self) -> bool {
-        matches!(self, Projection::Cartesian | Projection::Custom(_))
+        matches!(
+            self,
+            Projection::Cartesian | Projection::Custom(_) | Projection::Ternary(_)
+        )
     }
 
     /// Borrow the polar projection's config, if this is one.
@@ -1060,6 +1294,14 @@ impl Projection {
     pub fn as_custom(&self) -> Option<&CustomProjection> {
         match self {
             Projection::Custom(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Borrow the ternary projection's config, if this is one.
+    pub fn as_ternary(&self) -> Option<&TernaryProjection> {
+        match self {
+            Projection::Ternary(t) => Some(t),
             _ => None,
         }
     }
@@ -1264,7 +1506,7 @@ impl Projection {
         out: &mut Vec<InteriorSample>,
     ) {
         match self {
-            Projection::Cartesian | Projection::Custom(_) => {
+            Projection::Cartesian | Projection::Custom(_) | Projection::Ternary(_) => {
                 // No-op: straight segments need no interior samples.
             }
             Projection::Polar(p) => {
@@ -2340,5 +2582,137 @@ mod tests {
             small_r.len(),
             large_r.len()
         );
+    }
+
+    // ─── Ternary ────────────────────────────────────────────────────
+
+    #[test]
+    fn ternary_consume_channels_and_arity() {
+        let t = Projection::ternary();
+        assert_eq!(t.consume_channels(), &["x", "y", "z"]);
+        assert_eq!(t.arity(), 3);
+        assert_eq!(Projection::Cartesian.arity(), 2);
+        assert_eq!(t.chrome_strategy(), ChromeStrategy::InsidePanel);
+        // Barycentric straight lines stay straight — no densification.
+        assert!(t.is_linear());
+    }
+
+    #[test]
+    fn ternary_vertices_land_on_the_triangle_corners() {
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let tern = t.as_ternary().unwrap();
+        let [va, vb, vc] = tern.vertices(panel);
+        for (weights, corner, name) in [
+            ([1.0, 0.0, 0.0], va, "apex"),
+            ([0.0, 1.0, 0.0], vb, "bottom-left"),
+            ([0.0, 0.0, 1.0], vc, "bottom-right"),
+        ] {
+            let (px, py) = t.project_to_panel_px(panel, &weights);
+            approx(px, corner.x, name);
+            approx(py, corner.y, name);
+        }
+    }
+
+    #[test]
+    fn ternary_centroid_is_the_triangle_centre() {
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let tern = t.as_ternary().unwrap();
+        let [va, vb, vc] = tern.vertices(panel);
+        let (px, py) = t.project_to_panel_px(panel, &[1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0]);
+        approx(px, (va.x + vb.x + vc.x) / 3.0, "x");
+        approx(py, (va.y + vb.y + vc.y) / 3.0, "y");
+    }
+
+    #[test]
+    fn ternary_normalises_unnormalised_weights() {
+        // (20, 30, 50) and (0.2, 0.3, 0.5) are the same composition.
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let (px_a, py_a) = t.project_to_panel_px(panel, &[20.0, 30.0, 50.0]);
+        let (px_b, py_b) = t.project_to_panel_px(panel, &[0.2, 0.3, 0.5]);
+        approx(px_a, px_b, "x");
+        approx(py_a, py_b, "y");
+    }
+
+    #[test]
+    fn ternary_zero_sum_has_no_position() {
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let (px, py) = t.project_to_panel_px(panel, &[0.0, 0.0, 0.0]);
+        assert!(!px.is_finite() && !py.is_finite());
+    }
+
+    #[test]
+    fn normalize_domain_rescales_ternary_triples() {
+        let t = Projection::ternary();
+        let mut frac = [20.0, 30.0, 50.0];
+        t.normalize_domain(&mut frac);
+        approx(frac[0], 0.2, "a");
+        approx(frac[1], 0.3, "b");
+        approx(frac[2], 0.5, "c");
+        // Idempotent: an already-normalised triple is unchanged.
+        let mut again = frac;
+        t.normalize_domain(&mut again);
+        approx(again[0], frac[0], "a");
+        approx(again[1], frac[1], "b");
+        approx(again[2], frac[2], "c");
+        // A zero (or negative, or non-finite) sum has no barycentric
+        // position: the whole triple goes NaN so the row drops.
+        let mut bad = [0.0, 0.0, 0.0];
+        t.normalize_domain(&mut bad);
+        assert!(bad.iter().all(|f| f.is_nan()));
+    }
+
+    #[test]
+    fn normalize_domain_is_a_no_op_for_two_channel_projections() {
+        for proj in [Projection::Cartesian, Projection::polar()] {
+            let mut frac = [0.2, 0.3, 0.5];
+            proj.normalize_domain(&mut frac);
+            assert_eq!(frac, [0.2, 0.3, 0.5]);
+        }
+    }
+
+    #[test]
+    fn complete_domain_recovers_the_third_weight() {
+        let t = Projection::ternary();
+        approx(t.complete_domain(0.2, 0.3), 0.5, "z");
+        for proj in [Projection::Cartesian, Projection::polar()] {
+            assert_eq!(proj.complete_domain(0.2, 0.3), 0.0);
+        }
+    }
+
+    #[test]
+    fn ternary_missing_third_channel_sits_on_the_ab_edge() {
+        // A two-channel caller's point at (a, b) lands where z = 0:
+        // the edge between the apex and bottom-left vertices.
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let tern = t.as_ternary().unwrap();
+        let [va, vb, _] = tern.vertices(panel);
+        let (px, py) = t.project_to_panel_px(panel, &[0.25, 0.75]);
+        approx(px, 0.25 * va.x + 0.75 * vb.x, "x");
+        approx(py, 0.25 * va.y + 0.75 * vb.y, "y");
+    }
+
+    #[test]
+    fn ternary_triangle_is_equilateral_and_centred() {
+        let panel = panel_400_300();
+        let t = Projection::ternary();
+        let [va, vb, vc] = t.as_ternary().unwrap().vertices(panel);
+        let ab = va.distance(vb);
+        let bc = vb.distance(vc);
+        let ca = vc.distance(va);
+        approx(ab, bc, "ab = bc");
+        approx(bc, ca, "bc = ca");
+        // Centred horizontally in the panel.
+        approx(va.x, (panel.x0 + panel.x1) * 0.5, "apex x");
+    }
+
+    #[test]
+    fn ternary_custom_channel_names_flow_to_consume_channels() {
+        let t = Projection::Ternary(TernaryProjection::new().channels("sand", "silt", "clay"));
+        assert_eq!(t.consume_channels(), &["sand", "silt", "clay"]);
     }
 }

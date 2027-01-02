@@ -48,6 +48,7 @@ cargo run --example filter_levels --no-default-features --features vello-hybrid,
 cargo run --example glow --no-default-features --features vello-hybrid,png  # a zero-offset DropShadowOnly halo as emphasis
 cargo run --example inner_glow_bars --no-default-features --features vello-hybrid,png  # inner glow on geom marks: chiseled bars
 cargo run --example svg_export --features svg            # one plot as both SVG and PNG, for side-by-side review
+cargo run --example ternary                              # ternary projection: barycentric scatter + mixing path, triangle grid
 cargo run --example table --features svg                 # a table beside a plot, as both SVG and PNG
 cargo run --example pdf_export --features pdf,vello,png  # the same plot as both PDF and PNG
 cargo run --example markdown_measure --features svg,vello-hybrid,png  # markdown table with a rowspanned cell, sized to content; plus a filtered variant as SVG and PNG
