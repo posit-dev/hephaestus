@@ -17,6 +17,10 @@
 //! Channels consumed:
 //!
 //! - `"x"`, `"y"` — vertex position (required; data; numeric).
+//! - `"z"` — third spatial position of each vertex (optional; data;
+//!   numeric). Read only by projections that consume a third spatial
+//!   channel (Ternary, as the third barycentric weight); ignored
+//!   elsewhere.
 //! - `"x_offset"`, `"y_offset"`, `"x_band"`, `"y_band"` — per-vertex
 //!   offsets / band fractions, applied uniformly to every vertex of
 //!   every ring in the mark. The whole polygon translates together;
@@ -111,6 +115,7 @@ const MITER_LIMIT: f64 = 4.0;
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
@@ -240,6 +245,10 @@ struct PolygonDrawCtx<'a> {
     y_col: &'a DataColumn,
     x_scale: Option<&'a Scale>,
     y_scale: Option<&'a Scale>,
+    /// Third spatial channel, read only by projections whose arity
+    /// reaches it (Ternary); `None` when the geom carries no `"z"`.
+    z_col: Option<&'a DataColumn>,
+    z_scale: Option<&'a Scale>,
     x_offset: ChannelBind<'a>,
     y_offset: ChannelBind<'a>,
     x_band: ChannelBind<'a>,
@@ -281,12 +290,19 @@ impl<'a> PolygonDrawCtx<'a> {
             Channel::RawData(c) => (c, None),
             _ => return None,
         };
+        let (z_col, z_scale) = match channels.get("z") {
+            Some(Channel::Data(c)) => (Some(c), ctx.scale_for("z")),
+            Some(Channel::RawData(c)) => (Some(c), None),
+            _ => (None, None),
+        };
         let b = |name: &str| ChannelBind::from_ctx(channels, ctx, name);
         Some(Self {
             x_col,
             y_col,
             x_scale,
             y_scale,
+            z_col,
+            z_scale,
             x_offset: b("x_offset"),
             y_offset: b("y_offset"),
             x_band: b("x_band"),
@@ -493,12 +509,15 @@ fn draw_one_polygon_mark(
         },
         vmarker_ch,
         vmarker_sc,
+        z_col,
+        z_scale,
     } = dc;
 
     // Prepared position scales: transform constants resolved once per
     // mark rather than once per row.
     let x_pos = PositionMap::new(x_scale);
     let y_pos = PositionMap::new(y_scale);
+    let z_pos = PositionMap::new(z_scale);
 
     let i0 = mark.first_row;
 
@@ -638,6 +657,9 @@ fn draw_one_polygon_mark(
                 frac: [
                     x_pos.map(&x_col.get(i), x_band),
                     y_pos.map(&y_col.get(i), y_band),
+                    // Ternary's third weight; 0.0 when the geom carries
+                    // no `"z"` (the vertex lands on the a–b edge).
+                    z_col.map_or(0.0, |c| z_pos.map(&c.get(i), 0.0)),
                 ],
                 offset_px: (
                     offset_px(x_offset_ch, x_offset_scale, i, ctx.dpi),

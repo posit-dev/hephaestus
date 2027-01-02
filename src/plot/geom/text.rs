@@ -8,6 +8,10 @@
 //!
 //! - `"x"`, `"y"` — anchor position (required; data; numeric). Standard
 //!   `x_offset` / `y_offset` / `x_band` / `y_band` companions apply.
+//! - `"z"` — third spatial position of the anchor (optional; data;
+//!   numeric). Read only by projections that consume a third spatial
+//!   channel (Ternary, as the third barycentric weight); ignored
+//!   elsewhere.
 //! - `"text"` — the label string (required; data; strings).
 //! - `"size"` — font size in **pt** (optional; default 12pt). Converted
 //!   to px at draw via `dpi / 72`.
@@ -155,6 +159,7 @@ fn default_fill(ctx: &super::GeomContext) -> crate::color::Color {
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
@@ -300,6 +305,7 @@ impl Geom for TextGeom {
 
         let x_scale_bound = ctx.scale_for("x");
         let y_scale_bound = ctx.scale_for("y");
+        let z_scale = ctx.scale_for("z");
         let x_offset_scale = ctx.scale_for("x_offset");
         let y_offset_scale = ctx.scale_for("y_offset");
         let x_band_scale = ctx.scale_for("x_band");
@@ -345,6 +351,7 @@ impl Geom for TextGeom {
             _ => return,
         };
         let text_ch = channels.get("text");
+        let z_ch = channels.get("z");
         let x_offset_ch = channels.get("x_offset");
         let y_offset_ch = channels.get("y_offset");
         let x_band_ch = channels.get("x_band");
@@ -490,7 +497,13 @@ impl Geom for TextGeom {
             if !x_frac.is_finite() || !y_frac.is_finite() {
                 continue;
             }
-            let (apx0, apy0) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
+            // Ternary's third weight; 0.0 when `"z"` is unbound (the
+            // anchor lands on the a–b edge). Ignored by 2-channel
+            // projections.
+            let z_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+            let (apx0, apy0) = ctx
+                .projection
+                .project_to_panel_px(panel, &[x_frac, y_frac, z_frac]);
             let mut anchor_px = apx0;
             let mut anchor_py = apy0;
             if let Some(off) = resolve_number_channel(x_offset_ch, x_offset_scale, i) {

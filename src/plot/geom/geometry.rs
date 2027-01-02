@@ -489,12 +489,15 @@ struct DrawCtx<'a> {
 }
 
 impl DrawCtx<'_> {
-    /// Channel-space fractions `[x_frac, y_frac]` for a data
-    /// coordinate, with the row's band offsets folded in.
-    fn frac(&self, c: Coord) -> [f64; 2] {
+    /// Channel-space fractions for a data coordinate, with the row's
+    /// band offsets folded in. Slot 2 is `0.0` — geometry coordinates
+    /// carry no third channel, so under a ternary projection every
+    /// point sits on the edge opposite the third vertex.
+    fn frac(&self, c: Coord) -> [f64; 3] {
         [
             self.fixed.x_pos.map(&Value::Number(c.0), self.x_band),
             self.fixed.y_pos.map(&Value::Number(c.1), self.y_band),
+            0.0,
         ]
     }
 
@@ -506,7 +509,7 @@ impl DrawCtx<'_> {
 
     /// Panel-space pixels for already-resolved channel fractions,
     /// including the row's pt offsets.
-    fn point_at(&self, ctx: &GeomContext<'_>, frac: &[f64; 2]) -> Point {
+    fn point_at(&self, ctx: &GeomContext<'_>, frac: &[f64; 3]) -> Point {
         let (px, py) = ctx.projection.project_to_panel_px(ctx.panel_rect, frac);
         Point::new(px + self.dx_px, py - self.dy_px)
     }

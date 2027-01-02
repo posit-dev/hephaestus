@@ -144,8 +144,17 @@ fn slot_identity(
         PlotPart::Subtitle => Some((plot_scope?, serde_json::json!(["subtitle"]))),
         PlotPart::Caption => Some((plot_scope?, serde_json::json!(["caption"]))),
         PlotPart::AxisTitle => {
-            let side = side_name(path.region()?)?;
-            Some((plot_scope?, serde_json::json!(["axis", side])))
+            // A cartesian axis sits in an anatomical slot named by side;
+            // a polar or ternary axis picks with the panel as its
+            // region, so it is addressed by the axis's own id instead.
+            if let Some(side) = side_name(path.region()?) {
+                return Some((plot_scope?, serde_json::json!(["axis", side])));
+            }
+            let id = path.axis()?;
+            Some((
+                plot_scope?,
+                serde_json::json!(["axis_ids", id.raw().to_string()]),
+            ))
         }
         // Legend titles belong to the document scope, wherever the
         // legend block happens to be drawn.
@@ -211,6 +220,9 @@ fn slot_rank(field: &[serde_json::Value]) -> (u8, u64, u64, u64) {
             };
             (3, side, 0, 0)
         }
+        // Id-addressed axes (polar spokes, ternary rails) sort with the
+        // axis family, after the four sides, in id order.
+        Some("axis_ids") => (3, 4, col(1), 0),
         Some("legends") => (4, at(1), 0, 0),
         Some("tables") => {
             let (kind, column) = match field.get(2).and_then(|v| v.as_str()) {
@@ -405,6 +417,11 @@ pub struct LabelEdits {
     pub caption: Option<String>,
     /// Indexed by [`TITLE_SIDES`].
     pub axis_titles: [Option<String>; 4],
+    /// Titles of axes no side addresses — polar spokes and rings,
+    /// ternary rails — keyed by the axis's raw id, as the pick path
+    /// reports it. Meaningful at patch scope only: composition chrome
+    /// axes are all cartesian.
+    pub axis_titles_by_id: std::collections::BTreeMap<u32, Option<String>>,
     /// One entry per composition legend, in attach order.
     pub legend_titles: Vec<Option<String>>,
     /// The scope's table labels. Populated at patch scope only: a table
@@ -463,6 +480,7 @@ impl LabelEdits {
             subtitle: comp.subtitle_ref().map(str::to_string),
             caption: comp.caption_ref().map(str::to_string),
             axis_titles: TITLE_SIDES.map(|side| comp.axis_title_ref(side).map(str::to_string)),
+            axis_titles_by_id: Default::default(),
             legend_titles: comp
                 .legend_labels()
                 .into_iter()
@@ -508,6 +526,7 @@ impl LabelEdits {
             subtitle: comp.subtitle_for(id).map(str::to_string),
             caption: comp.caption_for(id).map(str::to_string),
             axis_titles: TITLE_SIDES.map(|side| comp.axis_title_for(id, side).map(str::to_string)),
+            axis_titles_by_id: Default::default(),
             legend_titles: Vec::new(),
             table_labels: Vec::new(),
         }
@@ -542,6 +561,20 @@ impl LabelEdits {
             subtitle: plot.subtitle_ref().map(str::to_string),
             caption: plot.caption_ref().map(str::to_string),
             axis_titles: TITLE_SIDES.map(|side| plot.axis_title_at(side).map(str::to_string)),
+            axis_titles_by_id: plot
+                .axes()
+                .iter()
+                .filter(|axis| {
+                    !matches!(
+                        axis.placement(),
+                        hephaestus::plot::chrome::axis::AxisPlacement::Cartesian(_)
+                    )
+                })
+                .filter_map(|axis| {
+                    axis.id()
+                        .map(|id| (id.raw(), axis.title_ref().map(str::to_string)))
+                })
+                .collect(),
             legend_titles: Vec::new(),
             table_labels: Vec::new(),
         }
@@ -566,6 +599,12 @@ impl LabelEdits {
         }
         for (side, value) in TITLE_SIDES.into_iter().zip(&self.axis_titles) {
             plot.set_axis_title(side, value.clone());
+        }
+        for (raw, value) in &self.axis_titles_by_id {
+            plot.set_axis_title_by_id(
+                hephaestus::plot::chrome::axis::AxisId::new(*raw),
+                value.clone(),
+            );
         }
     }
 
@@ -593,6 +632,21 @@ impl LabelEdits {
                 AxisSide::Top => "top",
             };
             axis_titles[index] = text(axis.and_then(|a| a.get(name)))?;
+        }
+        // Sideless axes (polar, ternary) are addressed by raw id under
+        // `axis_ids` — `{"3": "title" | null}`.
+        let mut axis_titles_by_id = std::collections::BTreeMap::new();
+        match value.get("axis_ids") {
+            None | Some(serde_json::Value::Null) => {}
+            Some(serde_json::Value::Object(map)) => {
+                for (raw, title) in map {
+                    let Ok(raw) = raw.parse::<u32>() else {
+                        return Err(err());
+                    };
+                    axis_titles_by_id.insert(raw, text(Some(title))?);
+                }
+            }
+            _ => return Err(err()),
         }
         let legend_titles = match value.get("legends") {
             None | Some(serde_json::Value::Null) => Vec::new(),
@@ -651,6 +705,7 @@ impl LabelEdits {
             subtitle: text(value.get("subtitle"))?,
             caption: text(value.get("caption"))?,
             axis_titles,
+            axis_titles_by_id,
             legend_titles,
             table_labels,
         })
@@ -1296,6 +1351,11 @@ impl OpenDoc {
             .zip(&edits.axis_titles)
             .map(|(side, title)| (side_name(side).to_string(), serde_json::json!(title)))
             .collect::<serde_json::Map<_, _>>();
+        let axis_ids = edits
+            .axis_titles_by_id
+            .iter()
+            .map(|(raw, title)| (raw.to_string(), serde_json::json!(title)))
+            .collect::<serde_json::Map<_, _>>();
         let tables: Vec<_> = edits
             .table_labels
             .iter()
@@ -1319,6 +1379,7 @@ impl OpenDoc {
             "subtitle": edits.subtitle,
             "caption": edits.caption,
             "axis": axis,
+            "axis_ids": axis_ids,
             "legends": legends,
             "tables": tables,
         })
@@ -1665,6 +1726,31 @@ impl OpenDoc {
                     &mut labels,
                 );
             }
+            // Sideless axes (polar spokes, ternary rails): one slot per
+            // attached axis, addressed by id. Patch scope only — chrome
+            // axes are all cartesian.
+            if let Some(plot) = scope
+                .filter(|patch| !self.is_composition_scope(patch))
+                .and_then(|patch| self.comp.plot(patch))
+            {
+                for axis in plot.axes() {
+                    if matches!(
+                        axis.placement(),
+                        hephaestus::plot::chrome::axis::AxisPlacement::Cartesian(_)
+                    ) {
+                        continue;
+                    }
+                    let Some(id) = axis.id() else { continue };
+                    empty(
+                        vec![json!("axis_ids"), json!(id.raw().to_string())],
+                        edits
+                            .axis_titles_by_id
+                            .get(&id.raw())
+                            .is_some_and(Option::is_some),
+                        &mut labels,
+                    );
+                }
+            }
         }
         if scope.is_none() {
             for index in 0..self.comp.legend_labels().len() {
@@ -1858,6 +1944,20 @@ impl OpenDoc {
                 if let Some(side) = field.get(1).and_then(serde_json::Value::as_str) {
                     self.comp.update_plot(patch, |plot| {
                         plot.set_axis_title_placeholder(wire_side(side), text);
+                    });
+                }
+            }
+            (Some(patch), Some("axis_ids")) => {
+                if let Some(raw) = field
+                    .get(1)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(|raw| raw.parse::<u32>().ok())
+                {
+                    self.comp.update_plot(patch, |plot| {
+                        plot.set_axis_title_placeholder_by_id(
+                            hephaestus::plot::chrome::axis::AxisId::new(raw),
+                            text,
+                        );
                     });
                 }
             }

@@ -30,6 +30,11 @@ pub struct CanvasHost {
     background: Color,
     dpi: f64,
     cursor: Option<Point>,
+    /// Size and dpi of the frame most recently presented, for the
+    /// [`WindowApp::needs_redraw`] skip: a render is droppable only when
+    /// the app reports no change AND the canvas still matches the drawn
+    /// frame. `None` after a background change or a dropped frame.
+    last_drawn: Option<(u32, u32, f64)>,
 }
 
 impl CanvasHost {
@@ -92,6 +97,7 @@ impl CanvasHost {
             background: config.background,
             dpi,
             cursor: None,
+            last_drawn: None,
         })
     }
 
@@ -103,6 +109,17 @@ impl CanvasHost {
     pub fn render<A: WindowApp>(&mut self, app: &mut A) -> Result<(), WindowError> {
         let (width, height) = self.surface.size();
         let size = Size::new(width as f64, height as f64);
+
+        // Nothing new to show: the app reports an unchanged model and
+        // the canvas still matches the last presented frame, which
+        // stays on screen. `WindowConfig::continuous_redraw` has no
+        // meaning here — the page owns the schedule — so the skip
+        // applies on every render call.
+        let frame_key = (width, height, self.dpi);
+        if !app.needs_redraw() && self.last_drawn == Some(frame_key) {
+            return Ok(());
+        }
+        self.last_drawn = Some(frame_key);
 
         self.renderer.scene().clear();
         {
@@ -116,7 +133,7 @@ impl CanvasHost {
 
         let renderer = &mut self.renderer;
         let background = self.background;
-        self.surface.draw_frame(
+        let presented = self.surface.draw_frame(
             |view| {
                 renderer
                     .render_to_texture(view, width, height, background)
@@ -124,6 +141,11 @@ impl CanvasHost {
             },
             || {},
         )?;
+        // A frame that could not be presented is not on screen, so the
+        // next render must not be skipped on the strength of it.
+        if !presented {
+            self.last_drawn = None;
+        }
         Ok(())
     }
 
@@ -194,9 +216,12 @@ impl CanvasHost {
         self.dpi
     }
 
-    /// Set the color the scene is rasterised over.
+    /// Set the color the scene is rasterised over. Invalidates the
+    /// last-drawn key: the next frame differs whether the app changed
+    /// or not.
     pub fn set_background(&mut self, background: Color) {
         self.background = background;
+        self.last_drawn = None;
     }
 }
 

@@ -12,6 +12,9 @@
 //!
 //! - `"x"` — vertex x (required; data; numeric).
 //! - `"y"` — vertex y (required; data; numeric).
+//! - `"z"` — vertex z (optional; data; numeric). Read only by
+//!   projections that consume a third spatial channel (Ternary, as its
+//!   third barycentric weight); ignored elsewhere.
 //! - `"x_offset"` / `"y_offset"` — absolute pt offset added per vertex.
 //! - `"x_band"` / `"y_band"` — band-fraction offset folded into the
 //!   scale's `map_with_offset` (per vertex).
@@ -134,6 +137,7 @@ use super::{BuildableGeom, Channel, ExpectedOutput, Geom, GeomBuilder, GeomConte
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
@@ -248,6 +252,10 @@ struct LineDrawCtx<'a> {
     y_col: &'a DataColumn,
     x_scale: Option<&'a Scale>,
     y_scale: Option<&'a Scale>,
+    /// Third spatial channel, read only by projections whose arity
+    /// reaches it (Ternary); `None` when the geom carries no `"z"`.
+    z_col: Option<&'a DataColumn>,
+    z_scale: Option<&'a Scale>,
     /// Marker interior colour override, handed to
     /// [`resolve_outline_spec`] as the outline's marker fill.
     fill: ChannelBind<'a>,
@@ -289,12 +297,19 @@ impl<'a> LineDrawCtx<'a> {
             Channel::RawData(c) => (c, None),
             _ => return None,
         };
+        let (z_col, z_scale) = match channels.get("z") {
+            Some(Channel::Data(c)) => (Some(c), ctx.scale_for("z")),
+            Some(Channel::RawData(c)) => (Some(c), None),
+            _ => (None, None),
+        };
         let b = |name: &str| ChannelBind::from_ctx(channels, ctx, name);
         Some(Self {
             x_col,
             y_col,
             x_scale,
             y_scale,
+            z_col,
+            z_scale,
             fill: b("fill"),
             stroke: b("stroke"),
             stroke_opacity: b("stroke_opacity"),
@@ -473,12 +488,15 @@ fn draw_one_mark(
         outline_sc,
         vmarker_ch,
         vmarker_sc,
+        z_col,
+        z_scale,
     } = dc;
 
     // Prepared position scales: transform constants resolved once per
     // mark rather than once per row.
     let x_pos = PositionMap::new(x_scale);
     let y_pos = PositionMap::new(y_scale);
+    let z_pos = PositionMap::new(z_scale);
 
     // ── Per-mark channel resolution (first row of mark). ──
     //
@@ -614,6 +632,9 @@ fn draw_one_mark(
             frac: [
                 x_pos.map(&x_col.get(i), x_band),
                 y_pos.map(&y_col.get(i), y_band),
+                // Ternary's third weight; 0.0 when the geom carries no
+                // `"z"` (the vertex lands on the a–b edge).
+                z_col.map_or(0.0, |c| z_pos.map(&c.get(i), 0.0)),
             ],
             offset_px: (
                 offset_px(x_offset_ch, x_offset_scale, i, ctx.dpi),

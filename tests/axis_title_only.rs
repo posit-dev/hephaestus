@@ -158,3 +158,34 @@ fn a_caller_built_title_less_axis_round_trips_and_is_kept() {
     assert_eq!(plot.axes().len(), 1);
     assert_eq!(plot.axes()[0].title_ref(), None);
 }
+
+#[test]
+fn a_ternary_rail_axis_retitles_by_id() {
+    use hephaestus::plot::chrome::axis::{AxisId, TernaryChannel};
+    use hephaestus::plot::projection::{Projection, TernaryProjection};
+
+    let layout = beside(Patch::new("only"), Patch::new("spare"));
+    let mut plot = Plot::new(&layout, "only").projection(Projection::Ternary(
+        TernaryProjection::new().channels("a", "b", "c"),
+    ));
+    let rail = plot.add_axis(Axis::rail(
+        "a",
+        AxisPlacement::Ternary(TernaryChannel::Apex),
+    ));
+
+    // The side-keyed setter cannot reach a ternary rail, and grows no
+    // husk: a cartesian title-only axis mismatches the projection.
+    plot.set_axis_title(AxisSide::Left, Some("unreachable".to_string()));
+    assert_eq!(plot.axes().len(), 1);
+    assert_eq!(plot.axis_title_for(rail), None);
+
+    // The id-keyed setter addresses the rail directly.
+    plot.set_axis_title_by_id(rail, Some("apex".to_string()));
+    assert_eq!(plot.axis_title_for(rail), Some("apex"));
+    plot.set_axis_title_by_id(rail, None);
+    assert_eq!(plot.axis_title_for(rail), None);
+
+    // An id the plot never issued is a no-op.
+    plot.set_axis_title_by_id(AxisId::new(999), Some("nobody".to_string()));
+    assert_eq!(plot.axes().len(), 1);
+}

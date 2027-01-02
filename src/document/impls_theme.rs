@@ -61,9 +61,147 @@ impl_codec! {
         2 => Set(v),
     }
 
-    record PerChannel<T> { all, by_channel }
     record Sided<T> { all, by_channel, by_channel_side }
     record Alternating<T> { all, odd, even }
+}
+
+// `PerChannel<T>` is hand-rolled rather than macro-generated because
+// `by_channel` widened from two slots to three after documents had
+// shipped with the two-slot layout, and a fixed array's length lives
+// in the type rather than on the wire. The record keeps the legacy
+// prefix — `all`, then the first two slots — and appends the third
+// slot as a trailing field, the codec's ordinary minor-bump
+// mechanism: pre-widening documents decode their third slot as the
+// empty override (`Element::Inherit`, exactly what the older writer
+// meant), and pre-widening readers skip the tail.
+#[cfg(feature = "document-write")]
+impl<T: Encode> Encode for PerChannel<T> {
+    fn encode(&self, w: &mut Writer) {
+        let body = w.detached(|w| {
+            self.all.encode(w);
+            self.by_channel[0].encode(w);
+            self.by_channel[1].encode(w);
+            self.by_channel[2].encode(w);
+        });
+        w.bytes(&body);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl<T: Decode> Decode for PerChannel<T> {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let len = r.count()?;
+        let end = r.pos() + len;
+        let out = PerChannel {
+            all: Decode::decode(r)?,
+            by_channel: [
+                Decode::decode(r)?,
+                Decode::decode(r)?,
+                if r.pos() < end {
+                    Decode::decode(r)?
+                } else {
+                    Element::Inherit
+                },
+            ],
+        };
+        r.skip_to(end, "PerChannel")?;
+        Ok(out)
+    }
+}
+
+// `PerAxis` / `PerAxisPart` carry the same widening one level down:
+// `by_channel` grew a third slot and `by_channel_side` a third row.
+// Both are hand-rolled over one pair of helpers, with the same layout
+// rule as `PerChannel<T>` — the legacy prefix (`all`, two channel
+// slots, two side rows) is byte-identical to what a pre-widening
+// writer produced, and the third channel's slot and side row are
+// appended as trailing fields. A pre-widening document decodes them
+// as the empty theme (`Default`, matching `PerAxis::new`), and a
+// pre-widening reader skips the tail.
+#[cfg(feature = "document-write")]
+fn encode_axis_cascade<T: Encode>(
+    all: &T,
+    by_channel: &[T; 3],
+    by_channel_side: &[[T; 2]; 3],
+    w: &mut Writer,
+) {
+    let body = w.detached(|w| {
+        all.encode(w);
+        by_channel[0].encode(w);
+        by_channel[1].encode(w);
+        by_channel_side[0].encode(w);
+        by_channel_side[1].encode(w);
+        by_channel[2].encode(w);
+        by_channel_side[2].encode(w);
+    });
+    w.bytes(&body);
+}
+
+/// The decoded halves of an axis cascade record: `all`, the three
+/// per-channel slots, and the three (channel, side) rows.
+#[cfg(feature = "document-read")]
+type AxisCascade<T> = (T, [T; 3], [[T; 2]; 3]);
+
+/// Read an axis cascade record, tolerating the pre-widening layout
+/// that ends after the second side row. `type_name` is reported by
+/// [`Reader::skip_to`] when the record's length prefix is corrupt.
+#[cfg(feature = "document-read")]
+fn decode_axis_cascade<T: Decode + Default>(
+    r: &mut Reader<'_>,
+    type_name: &'static str,
+) -> Result<AxisCascade<T>, DocumentError> {
+    let len = r.count()?;
+    let end = r.pos() + len;
+    let all = T::decode(r)?;
+    let c0 = T::decode(r)?;
+    let c1 = T::decode(r)?;
+    let s0 = <[T; 2]>::decode(r)?;
+    let s1 = <[T; 2]>::decode(r)?;
+    let (c2, s2) = if r.pos() < end {
+        (T::decode(r)?, <[T; 2]>::decode(r)?)
+    } else {
+        (T::default(), [T::default(), T::default()])
+    };
+    r.skip_to(end, type_name)?;
+    Ok((all, [c0, c1, c2], [s0, s1, s2]))
+}
+
+#[cfg(feature = "document-write")]
+impl Encode for PerAxis {
+    fn encode(&self, w: &mut Writer) {
+        encode_axis_cascade(&self.all, &self.by_channel, &self.by_channel_side, w);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for PerAxis {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let (all, by_channel, by_channel_side) = decode_axis_cascade(r, "PerAxis")?;
+        Ok(PerAxis {
+            all,
+            by_channel,
+            by_channel_side,
+        })
+    }
+}
+
+#[cfg(feature = "document-write")]
+impl Encode for PerAxisPart {
+    fn encode(&self, w: &mut Writer) {
+        encode_axis_cascade(&self.all, &self.by_channel, &self.by_channel_side, w);
+    }
+}
+
+#[cfg(feature = "document-read")]
+impl Decode for PerAxisPart {
+    fn decode(r: &mut Reader<'_>) -> Result<Self, DocumentError> {
+        let (all, by_channel, by_channel_side) = decode_axis_cascade(r, "PerAxisPart")?;
+        Ok(PerAxisPart {
+            all,
+            by_channel,
+            by_channel_side,
+        })
+    }
 }
 
 // ─── Fonts ───────────────────────────────────────────────────────────────────
@@ -147,8 +285,6 @@ impl_codec! {
         0 => Outside,
         1 => Inside,
     }
-
-    record PerAxis { all, by_channel, by_channel_side }
 
     record AxisTheme {
         title,
@@ -558,8 +694,6 @@ impl_codec! {
         title_location,
         label_location,
     }
-    record PerAxisPart { all, by_channel, by_channel_side }
-
     record KeyThemePart { frame, width, height, spacing }
     record BarThemePart { length, width, frame }
     record LegendThemePart { background, title, margin, padding, direction, axis, key, bar }
@@ -980,6 +1114,94 @@ mod tests {
                 ..RectElement::default()
             });
         });
+    }
+
+    /// The third cascade slot survives a round trip: a theme that
+    /// styles the third channel must get its override back whole.
+    #[test]
+    fn third_channel_overrides_round_trip() {
+        big_stack(|| {
+            let third = Element::Set(LineElement {
+                linewidth_pt: Some(Length::Abs(3.0)),
+                ..LineElement::default()
+            });
+            let mut pc = PerChannel::<LineElement>::default();
+            pc.by_channel[2] = third.clone();
+            assert_roundtrip(pc);
+
+            let mut pa = PerAxis::default();
+            pa.by_channel[2].tick_length = Some(Length::Abs(42.0));
+            pa.by_channel_side[2][0].tick_gap = Some(Length::Abs(9.0));
+            assert_roundtrip(pa);
+
+            let mut pp = PerAxisPart::default();
+            pp.by_channel[2].tick_length = Some(Some(Length::Abs(42.0)));
+            pp.by_channel_side[2][0].tick_gap = Some(Some(Length::Abs(9.0)));
+            assert_roundtrip(pp);
+        });
+    }
+
+    /// Documents written before the cascade widened to three channels
+    /// end each record after the second slot. Hand-building that
+    /// legacy layout and decoding it pins the compatibility rule: the
+    /// prefix reads as before and the missing third slot decodes as
+    /// the empty override.
+    #[test]
+    fn pre_widening_cascade_records_still_decode() {
+        use super::super::codec::test_support::decode;
+
+        let all = Element::Set(LineElement {
+            linewidth_pt: Some(Length::Abs(2.0)),
+            ..LineElement::default()
+        });
+        let c0 = Element::<LineElement>::Blank;
+        let c1 = Element::Set(LineElement {
+            style: Some(LineStyle::Double),
+            ..LineElement::default()
+        });
+        let mut w = Writer::new();
+        let body = w.detached(|w| {
+            all.encode(w);
+            c0.encode(w);
+            c1.encode(w);
+        });
+        w.bytes(&body);
+        let decoded: PerChannel<LineElement> = decode(&w.finish());
+        assert_eq!(decoded.all, all);
+        assert_eq!(decoded.by_channel[0], c0);
+        assert_eq!(decoded.by_channel[1], c1);
+        assert_eq!(decoded.by_channel[2], Element::Inherit);
+
+        let a0 = AxisTheme {
+            tick_length: Some(Length::Abs(7.0)),
+            ..AxisTheme::default()
+        };
+        let a1 = AxisTheme {
+            tick_gap: Some(Length::Abs(3.0)),
+            ..AxisTheme::default()
+        };
+        let s0: [AxisTheme; 2] = [a0.clone(), AxisTheme::default()];
+        let s1: [AxisTheme; 2] = [AxisTheme::default(), a1.clone()];
+        let mut w = Writer::new();
+        let body = w.detached(|w| {
+            a0.encode(w);
+            a0.encode(w);
+            a1.encode(w);
+            s0.encode(w);
+            s1.encode(w);
+        });
+        w.bytes(&body);
+        let decoded: PerAxis = decode(&w.finish());
+        assert_eq!(decoded.all, a0);
+        assert_eq!(decoded.by_channel[0], a0);
+        assert_eq!(decoded.by_channel[1], a1);
+        assert_eq!(decoded.by_channel[2], AxisTheme::default());
+        assert_eq!(decoded.by_channel_side[0], s0);
+        assert_eq!(decoded.by_channel_side[1], s1);
+        assert_eq!(
+            decoded.by_channel_side[2],
+            [AxisTheme::default(), AxisTheme::default()]
+        );
     }
 
     #[test]

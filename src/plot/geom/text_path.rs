@@ -19,6 +19,10 @@
 //! Channels consumed:
 //!
 //! - `"x"` / `"y"` — vertex position (required; data; numeric, per row).
+//! - `"z"` — third spatial position of each vertex (optional; data;
+//!   numeric). Read only by projections that consume a third spatial
+//!   channel (Ternary, as the third barycentric weight); ignored
+//!   elsewhere.
 //! - `"x_offset"` / `"y_offset"` — per-row absolute pt offset added to
 //!   each projected vertex (per row). Positive `y_offset` shifts the
 //!   vertex up (decrements pixel y). Distinct from the per-mark
@@ -138,6 +142,7 @@ fn default_fill(ctx: &super::GeomContext) -> Color {
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("x_offset", ExpectedOutput::Numbers),
     ("y_offset", ExpectedOutput::Numbers),
     ("x_band", ExpectedOutput::Numbers),
@@ -370,6 +375,7 @@ impl Geom for TextPathGeom {
 
         let x_scale_bound = ctx.scale_for("x");
         let y_scale_bound = ctx.scale_for("y");
+        let z_scale = ctx.scale_for("z");
         let x_offset_scale = ctx.scale_for("x_offset");
         let y_offset_scale = ctx.scale_for("y_offset");
         let x_band_scale = ctx.scale_for("x_band");
@@ -406,6 +412,7 @@ impl Geom for TextPathGeom {
             _ => return,
         };
 
+        let z_ch = channels.get("z");
         let x_offset_ch = channels.get("x_offset");
         let y_offset_ch = channels.get("y_offset");
         let x_band_ch = channels.get("x_band");
@@ -576,7 +583,7 @@ impl Geom for TextPathGeom {
             // is a no-op so `points` is identical to the per-row build.
             let is_linear = ctx.projection.is_linear();
             let mut interior: Vec<(f64, f64)> = Vec::new();
-            let mut prev_channels: Option<[f64; 2]> = None;
+            let mut prev_channels: Option<[f64; 3]> = None;
             let mut points: Vec<Point> = Vec::with_capacity(mark.rows.len());
             for &i in &mark.rows {
                 let x_band = resolve_number_channel_or(x_band_ch, x_band_scale, i, 0.0);
@@ -586,7 +593,11 @@ impl Geom for TextPathGeom {
                 if !x_frac.is_finite() || !y_frac.is_finite() {
                     continue;
                 }
-                let curr_channels = [x_frac, y_frac];
+                // Ternary's third weight; 0.0 when `"z"` is unbound
+                // (the vertex lands on the a–b edge). Ignored by
+                // 2-channel projections.
+                let z_frac = resolve_number_channel_or(z_ch, z_scale, i, 0.0);
+                let curr_channels = [x_frac, y_frac, z_frac];
                 if !is_linear {
                     if let Some(prev) = prev_channels {
                         interior.clear();

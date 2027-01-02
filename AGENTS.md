@@ -48,6 +48,7 @@ cargo run --example filter_levels --no-default-features --features vello-hybrid,
 cargo run --example glow --no-default-features --features vello-hybrid,png  # a zero-offset DropShadowOnly halo as emphasis
 cargo run --example inner_glow_bars --no-default-features --features vello-hybrid,png  # inner glow on geom marks: chiseled bars
 cargo run --example svg_export --features svg            # one plot as both SVG and PNG, for side-by-side review
+cargo run --example ternary                              # ternary projection: barycentric scatter + mixing path, triangle grid
 cargo run --example table --features svg                 # a table beside a plot, as both SVG and PNG
 cargo run --example pdf_export --features pdf,vello,png  # the same plot as both PDF and PNG
 cargo run --example markdown_measure --features svg,vello-hybrid,png  # markdown table with a rowspanned cell, sized to content; plus a filtered variant as SVG and PNG
@@ -78,6 +79,7 @@ cargo clippy --target wasm32-unknown-unknown --no-default-features \
 cd crates/hephaestus-wasm && ./build.sh && node verify-dist.mjs   # assemble + check dist/
 cd crates/hephaestus-wasm && node bench/pixel-diff.mjs           # does a native pre-render match the client's frame?
 cd crates/hephaestus-wasm && node bench/swap.mjs                 # is first paint immediate, and the swap invisible?
+cd crates/hephaestus-wasm && node bench/idle-skip.mjs            # does the idle-frame skip engage, and the skipped frame survive recompositing?
 ```
 
 The SVG client is a third workspace, and needs no GPU to check anything:

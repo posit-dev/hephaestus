@@ -396,7 +396,7 @@ impl Geom for RectGeom {
             // Linear projection (Cartesian): axis-aligned kurbo rect,
             // honouring corner_radius. The fast path.
             //
-            // Non-linear projection (Polar / future Ternary): walk the
+            // Non-linear projection (Polar / Custom): walk the
             // four channel-space corners, project each, densify each
             // edge via `interpolate_segment`, and build a closed
             // polygon. `corner_radius_px` is ignored in this path

@@ -18,11 +18,18 @@
 //!    cached and reused across renders when nothing layout-affecting
 //!    has changed.
 //!
-//! Dirty tracking is conservative: any mutation through
-//! `update_scale` / `update_plot` / `attach_plot` / `detach_plot` flips
-//! `layout_dirty` so the next render re-solves. Size / dpi changes
-//! implicitly invalidate too. Per-plot and per-scale dirty bits are
-//! plumbed but not yet consumed; every render re-draws every plot.
+//! Dirty tracking is classified by reach. Mutations through
+//! `update_scale` / `attach_plot` / `detach_plot` — and `update_plot`
+//! closures that touch chrome — flip `layout_dirty` so the next render
+//! re-solves; a paint-only `update_plot` (geom channels, filters)
+//! leaves the solved layout valid. Size / dpi changes implicitly
+//! invalidate too. Per-plot and per-scale dirty stamps are generation
+//! values compared against the generation the last render observed;
+//! the materialized scale registry is cached against them, and the
+//! wired (unsolved) composition is cached against a wire generation
+//! that paint-only mutations and size changes leave alone — a resize
+//! re-solves a clone instead of re-measuring chrome. Draw passes are
+//! not yet gated: every render re-draws every plot.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -66,6 +73,7 @@ fn draw_plot_phase_mut(
 use crate::shape::ShapeRegistry;
 
 use super::plot::Plot;
+use super::plot::PlotDirty;
 use super::scale::{Scale, ScaleRegistry};
 use super::theme::Theme;
 
@@ -418,7 +426,11 @@ fn wire_merged_patch(
     // plots' contributions to the same region must match (they
     // resolve through the same `Slot::name()` →
     // `Slot::placement()` mapping).
-    type RegionEntry = (String, Placement, Vec<Box<dyn crate::layout::Measure>>);
+    type RegionEntry = (
+        String,
+        Placement,
+        Vec<std::rc::Rc<dyn crate::layout::Measure>>,
+    );
     let mut by_region: Vec<RegionEntry> = Vec::new();
     for plot in plots {
         let effective_theme = match plot.theme_override_ref() {
@@ -466,7 +478,7 @@ fn wire_merged_patch(
     for (region, placement, mut measures) in by_region {
         let cell = if measures.len() == 1 {
             // Single contribution — no need to wrap.
-            Cell::measured_boxed(measures.pop().unwrap())
+            Cell::measured_shared(measures.pop().unwrap())
         } else {
             Cell::measured(MaxMergeMeasure::new(measures))
         };
@@ -1026,13 +1038,36 @@ pub struct PlotComposition {
     /// against — a title or caption that names one in markdown. Each
     /// plot's chrome reads its own plot's register.
     pub(crate) images: std::sync::Arc<crate::image_registry::ImageRegistry>,
-    /// Per-plot dirty bits, plumbed for partial-repaint heuristics. Not
-    /// currently consumed — every render re-draws the full table.
-    plot_dirty: HashMap<String, bool>,
-    /// Per-scale dirty bits (same role as plot_dirty).
-    scale_dirty: HashMap<String, bool>,
+    /// Per-plot dirty stamps: the `dirty_generation` at which each plot
+    /// last changed. An entry newer than `rendered_generation` marks a
+    /// plot that changed since the last completed render — plumbed for
+    /// partial-repaint heuristics, not yet consumed beyond that.
+    plot_dirty: HashMap<String, u64>,
+    /// Per-scale dirty stamps (same role as `plot_dirty`).
+    scale_dirty: HashMap<String, u64>,
+    /// Monotonic counter stamping dirty entries, so a cache can tell
+    /// "changed since I was built" rather than "changed at some point".
+    dirty_generation: u64,
+    /// The `dirty_generation` the last completed render observed.
+    rendered_generation: u64,
+    /// The `wire_generation` the last completed render observed.
+    rendered_wire_generation: u64,
     /// `true` if the next render must re-solve the composition.
     layout_dirty: bool,
+    /// Generation bumped by every mutation that can change what
+    /// `template.rebuild` produces — chrome, scales, theme, registries,
+    /// plot wiring. Paint-only plot mutations and size changes leave it
+    /// alone, which is what lets the wire cache below hit.
+    wire_generation: u64,
+    /// The last rebuilt (wired, unsolved) composition, keyed on
+    /// `wire_generation` and dpi. Reused across renders whose changes
+    /// don't reach wiring — a resize re-solves from the clone.
+    wire_cache: Option<(u64, f64, Composition)>,
+    /// Materialized effective registry plus the `dirty_generation` it
+    /// was built at; rebuilt when a scale, binding or theme change has
+    /// landed since. Always owned — a cache that borrows `scales`
+    /// could not live next to it.
+    registry_cache: Option<(u64, ScaleRegistry)>,
     /// Cached solved layout — reused when nothing layout-affecting has
     /// changed AND size/dpi match.
     last_layout: Option<CompositionLayout>,
@@ -1079,7 +1114,13 @@ impl PlotComposition {
             images: std::sync::Arc::new(crate::image_registry::ImageRegistry::new()),
             plot_dirty: HashMap::new(),
             scale_dirty: HashMap::new(),
+            dirty_generation: 0,
+            rendered_generation: 0,
+            rendered_wire_generation: 0,
             layout_dirty: true,
+            wire_generation: 0,
+            wire_cache: None,
+            registry_cache: None,
             last_layout: None,
             last_size: None,
             last_dpi: None,
@@ -1112,9 +1153,10 @@ impl PlotComposition {
     ) -> Self {
         // Seeded to match what `attach_plot` / `insert_scale` would
         // have left behind, so a rebuilt composition is in the same
-        // state as one assembled call by call.
-        let plot_dirty = plot_order.iter().map(|id| (id.clone(), true)).collect();
-        let scale_dirty = scales.names().map(|n| (n.to_string(), true)).collect();
+        // state as one assembled call by call. Generation 1 predates
+        // any mutation the caller makes from here.
+        let plot_dirty = plot_order.iter().map(|id| (id.clone(), 1)).collect();
+        let scale_dirty = scales.names().map(|n| (n.to_string(), 1)).collect();
         Self {
             template,
             scales,
@@ -1130,7 +1172,13 @@ impl PlotComposition {
             images: std::sync::Arc::new(crate::image_registry::ImageRegistry::new()),
             plot_dirty,
             scale_dirty,
+            dirty_generation: 1,
+            rendered_generation: 0,
+            rendered_wire_generation: 0,
             layout_dirty: true,
+            wire_generation: 0,
+            wire_cache: None,
+            registry_cache: None,
             last_layout: None,
             last_size: None,
             last_dpi: None,
@@ -1155,7 +1203,8 @@ impl PlotComposition {
     /// styling.
     pub fn set_theme(&mut self, theme: Theme) {
         self.theme = Arc::new(theme);
-        self.layout_dirty = true;
+        self.bump_dirty();
+        self.mark_layout_dirty();
     }
 
     /// Mutate the active theme through a closure. Flags the layout
@@ -1164,7 +1213,8 @@ impl PlotComposition {
     pub fn update_theme(&mut self, f: impl FnOnce(&mut Theme)) {
         let theme = Arc::make_mut(&mut self.theme);
         f(theme);
-        self.layout_dirty = true;
+        self.bump_dirty();
+        self.mark_layout_dirty();
     }
 
     /// Borrow the active theme. Cheap — `Arc` deref.
@@ -1204,7 +1254,7 @@ impl PlotComposition {
     /// Borrow the chrome of the composition named `id`, creating the
     /// entry on first use. Flags the layout dirty.
     fn chrome_mut(&mut self, id: &str) -> &mut CompositionChrome {
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         if !self.chrome.contains_key(id) {
             self.chrome_order.push(id.to_string());
         }
@@ -1231,7 +1281,7 @@ impl PlotComposition {
         for table in self.tables.values_mut() {
             table.set_label_editing(on);
         }
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// True while the figure's labels are shaped for in-place editing.
@@ -1344,6 +1394,10 @@ impl PlotComposition {
 
     /// Borrow the composition's only plot mutably, flagging the layout
     /// and the plot dirty. `None` exactly when [`Self::single_plot`] is.
+    ///
+    /// The borrow outlives the call, so the mutation can't be
+    /// classified the way an [`Self::update_plot`] closure can — this
+    /// always flags the layout dirty, the conservative choice.
     pub fn single_plot_mut(&mut self) -> Option<&mut Plot> {
         let mut target: Option<(String, usize)> = None;
         for id in &self.plot_order {
@@ -1358,10 +1412,9 @@ impl PlotComposition {
             }
         }
         let (id, index) = target?;
-        self.layout_dirty = true;
-        if let Some(dirty) = self.plot_dirty.get_mut(&id) {
-            *dirty = true;
-        }
+        let generation = self.bump_dirty();
+        self.mark_layout_dirty();
+        self.plot_dirty.insert(id.clone(), generation);
         self.plots.get_mut(&id)?.get_mut(index)
     }
 
@@ -1775,14 +1828,14 @@ impl PlotComposition {
     /// layout dirty, since a legend key's glyph can change its measure.
     pub fn set_shape_registry(&mut self, r: ShapeRegistry) {
         self.shapes = r;
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// Mutably borrow the composition-level shape registry, to add or
     /// replace entries without discarding the built-ins. Flags the
     /// layout dirty.
     pub fn shape_registry_mut(&mut self) -> &mut ShapeRegistry {
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         &mut self.shapes
     }
 
@@ -1807,14 +1860,14 @@ impl PlotComposition {
     /// measure.
     pub fn set_image_registry(&mut self, r: crate::image_registry::ImageRegistry) {
         self.images = std::sync::Arc::new(r);
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// Mutably borrow the composition-level image register, to add
     /// entries without replacing the whole table. Flags the layout
     /// dirty.
     pub fn image_registry_mut(&mut self) -> &mut crate::image_registry::ImageRegistry {
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         std::sync::Arc::make_mut(&mut self.images)
     }
 
@@ -1835,7 +1888,7 @@ impl PlotComposition {
         // A fresh allocation, made while the old one is alive, gives the
         // register a new address: the identity shaped-text caches key on.
         self.images = std::sync::Arc::new(images);
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
         let targets: Vec<(String, usize)> = self
             .plots
             .iter()
@@ -1861,10 +1914,11 @@ impl PlotComposition {
     /// the scale dirty, every plot that binds to it, and the layout.
     pub fn insert_scale(&mut self, name: impl Into<String>, scale: Scale) {
         let name = name.into();
-        self.scale_dirty.insert(name.clone(), true);
-        self.flag_plots_referencing(&name);
+        let generation = self.bump_dirty();
+        self.scale_dirty.insert(name.clone(), generation);
+        self.flag_plots_referencing(&name, generation);
         self.scales.insert(name, scale);
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// Remove the scale registered under `name`. Returns the removed
@@ -1872,9 +1926,10 @@ impl PlotComposition {
     pub fn remove_scale(&mut self, name: &str) -> Option<Scale> {
         let removed = self.scales.remove(name);
         if removed.is_some() {
-            self.scale_dirty.insert(name.to_string(), true);
-            self.flag_plots_referencing(name);
-            self.layout_dirty = true;
+            let generation = self.bump_dirty();
+            self.scale_dirty.insert(name.to_string(), generation);
+            self.flag_plots_referencing(name, generation);
+            self.mark_layout_dirty();
         }
         removed
     }
@@ -1924,17 +1979,12 @@ impl PlotComposition {
     /// bit and every plot that binds to it, plus the global layout
     /// dirty bit.
     pub fn update_scale(&mut self, name: &str, f: impl FnOnce(&mut Scale)) {
-        let dirty_was_set;
         if let Some(s) = self.scales.get_mut(name) {
             f(s);
-            self.scale_dirty.insert(name.to_string(), true);
-            dirty_was_set = true;
-        } else {
-            dirty_was_set = false;
-        }
-        if dirty_was_set {
-            self.flag_plots_referencing(name);
-            self.layout_dirty = true;
+            let generation = self.bump_dirty();
+            self.scale_dirty.insert(name.to_string(), generation);
+            self.flag_plots_referencing(name, generation);
+            self.mark_layout_dirty();
         }
     }
 
@@ -1952,7 +2002,8 @@ impl PlotComposition {
     /// flag.
     pub fn attach_plot(&mut self, mut plot: Plot) {
         let id = plot.patch_id().to_string();
-        self.plot_dirty.insert(id.clone(), true);
+        let generation = self.bump_dirty();
+        self.plot_dirty.insert(id.clone(), generation);
         if !self.plots.contains_key(&id) {
             self.plot_order.push(id.clone());
         }
@@ -1962,7 +2013,7 @@ impl PlotComposition {
         let list = self.plots.entry(id).or_default();
         plot.set_index_in_patch(list.len() as u32);
         list.push(plot);
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// Detach every plot attached to `patch_id`, returning the full
@@ -1971,8 +2022,9 @@ impl PlotComposition {
         let removed = self.plots.remove(patch_id).unwrap_or_default();
         self.plot_order.retain(|id| id != patch_id);
         if !removed.is_empty() {
-            self.plot_dirty.insert(patch_id.to_string(), true);
-            self.layout_dirty = true;
+            let generation = self.bump_dirty();
+            self.plot_dirty.insert(patch_id.to_string(), generation);
+            self.mark_layout_dirty();
         }
         removed
     }
@@ -2005,24 +2057,42 @@ impl PlotComposition {
     }
 
     /// Mutate the **first** plot at `patch_id` through a closure.
-    /// Flags its dirty bit and the global layout dirty bit. Use
+    /// Stamps the plot's dirty entry; whether the layout is flagged
+    /// too follows the mutation's severity — a paint-only change (a
+    /// geom's channels, say) leaves the solved layout valid. Use
     /// [`Self::update_plot_at`] to target a specific plot when the
     /// patch holds multiple.
     pub fn update_plot(&mut self, patch_id: &str, f: impl FnOnce(&mut Plot)) {
-        if let Some(p) = self.plots.get_mut(patch_id).and_then(|v| v.first_mut()) {
-            f(p);
-            self.plot_dirty.insert(patch_id.to_string(), true);
-            self.layout_dirty = true;
+        let level = self
+            .plots
+            .get_mut(patch_id)
+            .and_then(|v| v.first_mut())
+            .map(|p| {
+                f(p);
+                p.dirty_level()
+            });
+        if let Some(level) = level {
+            // A closure that left no mark went through an accessor
+            // that doesn't classify itself (a registry's `&mut`, say)
+            // — the conservative read is a layout-affecting change.
+            self.flag_plot_dirty(patch_id, level.unwrap_or(PlotDirty::Layout));
         }
     }
 
     /// Mutate the plot at `(patch_id, index)` (zero-based, in
-    /// attach order). No-op if the index is out of range.
+    /// attach order). No-op if the index is out of range. Severity is
+    /// classified exactly as [`Self::update_plot`] does.
     pub fn update_plot_at(&mut self, patch_id: &str, index: usize, f: impl FnOnce(&mut Plot)) {
-        if let Some(p) = self.plots.get_mut(patch_id).and_then(|v| v.get_mut(index)) {
-            f(p);
-            self.plot_dirty.insert(patch_id.to_string(), true);
-            self.layout_dirty = true;
+        let level = self
+            .plots
+            .get_mut(patch_id)
+            .and_then(|v| v.get_mut(index))
+            .map(|p| {
+                f(p);
+                p.dirty_level()
+            });
+        if let Some(level) = level {
+            self.flag_plot_dirty(patch_id, level.unwrap_or(PlotDirty::Layout));
         }
     }
 
@@ -2095,6 +2165,18 @@ impl PlotComposition {
         self.last_layout.as_ref()
     }
 
+    /// `true` when a mutation since the last completed render would
+    /// change the output — any scale, plot, chrome, theme, registry or
+    /// table change, or a forced invalidation. A host driving an
+    /// event loop can skip `render` entirely on frames where this is
+    /// `false`. Size and dpi are the host's own inputs, so a resize is
+    /// not reported here: the host knows it happened.
+    pub fn needs_repaint(&self) -> bool {
+        self.layout_dirty
+            || self.dirty_generation != self.rendered_generation
+            || self.wire_generation != self.rendered_wire_generation
+    }
+
     // ── Tables ────────────────────────────────────────────────────────
 
     /// Attach a table bound to its patch id. Chainable builder form of
@@ -2116,7 +2198,7 @@ impl PlotComposition {
             self.table_order.push(id.clone());
         }
         self.tables.insert(id, table);
-        self.layout_dirty = true;
+        self.mark_layout_dirty();
     }
 
     /// Detach the table attached to `patch_id`, if any. Flips the
@@ -2125,7 +2207,7 @@ impl PlotComposition {
         let removed = self.tables.remove(patch_id);
         self.table_order.retain(|id| id != patch_id);
         if removed.is_some() {
-            self.layout_dirty = true;
+            self.mark_layout_dirty();
         }
         removed
     }
@@ -2147,7 +2229,7 @@ impl PlotComposition {
     pub fn update_table(&mut self, patch_id: &str, f: impl FnOnce(&mut crate::plot::table::Table)) {
         if let Some(t) = self.tables.get_mut(patch_id) {
             f(t);
-            self.layout_dirty = true;
+            self.mark_layout_dirty();
         }
     }
 
@@ -2205,7 +2287,9 @@ impl PlotComposition {
 
     /// Force a re-solve on the next render regardless of dirty state.
     /// Useful after mutating a plot via lower-level primitives that
-    /// bypass `update_plot`.
+    /// bypass `update_plot`. Wiring is reused: the mutation this
+    /// compensates for is invisible to the wire cache by construction,
+    /// so only the solve is repeated.
     pub fn invalidate_layout(&mut self) {
         self.layout_dirty = true;
         self.last_layout = None;
@@ -2283,35 +2367,68 @@ impl PlotComposition {
 
     fn render_inner(&mut self, scene: &mut dyn SceneBuilder, size: Size, dpi: f64) {
         // The registry every phase sees: theme defaults materialized
-        // onto bound, range-less scales. Computed once per render so
-        // geoms, legends and tables agree.
-        let bindings = self.union_bindings();
-        let effective_registry = Self::effective_registry(&self.scales, &self.theme, bindings);
-        let registry = &*effective_registry;
+        // onto bound, range-less scales. Cached across renders; a
+        // scale, binding or theme change bumps `dirty_generation` and
+        // forces a rebuild, so geoms, legends and tables still agree.
+        if self
+            .registry_cache
+            .as_ref()
+            .is_none_or(|(generation, _)| *generation != self.dirty_generation)
+        {
+            let bindings = self.union_bindings();
+            let effective = Self::effective_registry(&self.scales, &self.theme, bindings);
+            self.registry_cache = Some((self.dirty_generation, effective.into_owned()));
+        }
+        let registry = &self
+            .registry_cache
+            .as_ref()
+            .expect("registry cache just built")
+            .1;
 
         // Detect size/dpi change → layout invalidates implicitly.
         let size_or_dpi_changed = match (self.last_size, self.last_dpi) {
             (Some(s), Some(d)) => s.width != size.width || s.height != size.height || d != dpi,
             _ => true,
         };
+        // A size change re-solves but does not re-wire: the rebuilt
+        // composition is size-independent, so the wire cache key is
+        // untouched and a pure resize hits the cache.
         if size_or_dpi_changed {
             self.layout_dirty = true;
         }
 
-        // Re-solve when needed.
+        // Re-solve when needed. The wired composition is cached
+        // against the wire generation and dpi, so a render whose
+        // changes don't reach wiring — a resize, say — re-solves a
+        // clone instead of re-measuring every plot's chrome.
         if self.layout_dirty || self.last_layout.is_none() {
-            let comp = self.template.rebuild(&RebuildCtx {
-                plots: &self.plots,
-                tables: &self.tables,
-                registry,
-                dpi,
-                theme: &self.theme,
-                chrome: &self.chrome,
-                shapes: &self.shapes,
-                images: &self.images,
-                label_editing: self.label_editing,
-            });
-            self.last_layout = Some(comp.solve(size, dpi));
+            let wired = match &self.wire_cache {
+                Some((generation, cached_dpi, comp))
+                    if *generation == self.wire_generation && *cached_dpi == dpi =>
+                {
+                    comp.clone()
+                }
+                _ => {
+                    let comp = self.template.rebuild(&RebuildCtx {
+                        plots: &self.plots,
+                        tables: &self.tables,
+                        registry,
+                        dpi,
+                        theme: &self.theme,
+                        chrome: &self.chrome,
+                        shapes: &self.shapes,
+                        images: &self.images,
+                        label_editing: self.label_editing,
+                    });
+                    self.wire_cache = Some((self.wire_generation, dpi, comp));
+                    self.wire_cache
+                        .as_ref()
+                        .expect("wire cache just built")
+                        .2
+                        .clone()
+                }
+            };
+            self.last_layout = Some(wired.solve(size, dpi));
             self.last_size = Some(size);
             self.last_dpi = Some(dpi);
             self.layout_dirty = false;
@@ -2577,9 +2694,9 @@ impl PlotComposition {
             scene.pop_layer();
         }
 
-        // Clear dirty bits after a successful render.
-        self.plot_dirty.clear();
-        self.scale_dirty.clear();
+        // A completed render has observed every dirty stamp so far.
+        self.rendered_generation = self.dirty_generation;
+        self.rendered_wire_generation = self.wire_generation;
     }
 
     // ── Validation ────────────────────────────────────────────────────
@@ -2714,17 +2831,42 @@ impl PlotComposition {
         out
     }
 
-    /// Internal: flag every plot that binds `scale_name` (any channel)
-    /// as dirty. Called from scale insert/remove/update so partial
+    /// Advance the dirty generation and return the new value. One bump
+    /// per logical mutation, so every entry a mutation stamps shares a
+    /// generation.
+    fn bump_dirty(&mut self) -> u64 {
+        self.dirty_generation += 1;
+        self.dirty_generation
+    }
+
+    /// Stamp a plot's dirty entry after an update closure, flagging
+    /// the layout only when the mutation reaches chrome measure.
+    fn flag_plot_dirty(&mut self, patch_id: &str, level: PlotDirty) {
+        let generation = self.bump_dirty();
+        self.plot_dirty.insert(patch_id.to_string(), generation);
+        if level == PlotDirty::Layout {
+            self.mark_layout_dirty();
+        }
+    }
+
+    /// Flag the layout dirty and bump the wire generation, so the next
+    /// render re-wires the composition instead of cloning the cache.
+    fn mark_layout_dirty(&mut self) {
+        self.wire_generation += 1;
+        self.layout_dirty = true;
+    }
+
+    /// Stamp every plot that binds `scale_name` (any channel) with
+    /// `generation`. Called from scale insert/remove/update so partial
     /// repaint can target only affected plots once partial-repaint
-    /// heuristics consume the dirty bits.
-    fn flag_plots_referencing(&mut self, scale_name: &str) {
+    /// heuristics consume the dirty stamps.
+    fn flag_plots_referencing(&mut self, scale_name: &str, generation: u64) {
         for (pid, list) in &self.plots {
             let referenced = list
                 .iter()
                 .any(|plot| plot.bindings().any(|(_, sn)| sn == scale_name));
             if referenced {
-                self.plot_dirty.insert(pid.clone(), true);
+                self.plot_dirty.insert(pid.clone(), generation);
             }
         }
     }
@@ -2912,7 +3054,7 @@ mod tests {
         view.layout_dirty = false; // pretend a render just happened
         view.insert_scale("x", scale::continuous(0.0..=1.0));
         assert!(view.layout_dirty);
-        assert!(view.scale_dirty.get("x").copied().unwrap_or(false));
+        assert!(view.scale_dirty.contains_key("x"));
     }
 
     #[test]
@@ -2929,10 +3071,10 @@ mod tests {
         view.update_scale("time", |s| s.set_domain_continuous(0.0, 50.0));
 
         assert!(view.layout_dirty);
-        assert!(view.scale_dirty.get("time").copied().unwrap_or(false));
+        assert!(view.scale_dirty.contains_key("time"));
         // Both plots reference "time" → both flagged.
-        assert!(view.plot_dirty.get("a").copied().unwrap_or(false));
-        assert!(view.plot_dirty.get("b").copied().unwrap_or(false));
+        assert!(view.plot_dirty.contains_key("a"));
+        assert!(view.plot_dirty.contains_key("b"));
     }
 
     #[test]
@@ -2961,7 +3103,7 @@ mod tests {
         view.update_plot("a", |p| p.set_title("hello"));
         // Should have re-flagged.
         assert!(view.layout_dirty);
-        assert!(view.plot_dirty.get("a").copied().unwrap_or(false));
+        assert!(view.plot_dirty.contains_key("a"));
     }
 
     #[test]
@@ -3023,6 +3165,126 @@ mod tests {
         // remained cached. layout_dirty stays false because nothing
         // changed.)
         assert!(!view.layout_dirty);
+    }
+
+    #[test]
+    fn effective_registry_is_cached_until_a_mutation_lands() {
+        let mut view = PlotComposition::new(&comp_two())
+            .add_scale("x", scale::continuous(0.0..=1.0))
+            .with_plot(crate::plot::Plot::new(&comp_two(), "a").bind("x", "x"));
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        let built_at = view.registry_cache.as_ref().unwrap().0;
+        assert_eq!(built_at, view.dirty_generation);
+
+        // A mutation-free render reuses the cached registry.
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert_eq!(view.registry_cache.as_ref().unwrap().0, built_at);
+
+        // A scale change bumps the dirty generation, so the next
+        // render rebuilds the registry.
+        view.update_scale("x", |s| s.set_domain_continuous(0.0, 10.0));
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        let rebuilt_at = view.registry_cache.as_ref().unwrap().0;
+        assert_eq!(rebuilt_at, view.dirty_generation);
+        assert!(rebuilt_at > built_at);
+    }
+
+    #[test]
+    fn paint_only_plot_mutation_keeps_the_solved_layout() {
+        let g = PointGeom::builder()
+            .set("x", vec![0.0_f64, 1.0, 2.0])
+            .set("y", vec![0.0_f64, 1.0, 2.0])
+            .build();
+        let mut plot = crate::plot::Plot::new(&comp_two(), "a");
+        let gid = plot.add_geom(g);
+        let mut view = PlotComposition::new(&comp_two()).with_plot(plot);
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(!view.layout_dirty);
+
+        // A geom channel change redraws the plot but leaves the
+        // solved layout valid.
+        view.update_plot("a", move |p| {
+            p.update_geom(gid, |g: &mut PointGeom| {
+                g.set("fill", crate::color::Color::new([0.0, 0.0, 1.0, 1.0]))
+            })
+        });
+        assert!(view.plot_dirty.contains_key("a"));
+        assert!(!view.layout_dirty, "paint-only change must not re-solve");
+
+        // A chrome-text change reaches the measure, so it re-solves.
+        view.update_plot("a", |p| p.set_title("hello"));
+        assert!(view.layout_dirty);
+    }
+
+    #[test]
+    fn resize_reuses_the_wired_composition() {
+        let g = PointGeom::builder()
+            .set("x", vec![0.0_f64, 1.0, 2.0])
+            .set("y", vec![0.0_f64, 1.0, 2.0])
+            .build();
+        let mut plot = crate::plot::Plot::new(&comp_two(), "a");
+        let gid = plot.add_geom(g);
+        let mut view = PlotComposition::new(&comp_two()).with_plot(plot);
+        let mut scene = crate::scene::recording::RecordingScene::default();
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        let wired_at = view.wire_cache.as_ref().unwrap().0;
+
+        // A pure resize re-solves but does not re-wire.
+        view.render(&mut scene, Size::new(600.0, 300.0), 96.0);
+        assert_eq!(view.wire_cache.as_ref().unwrap().0, wired_at);
+
+        // A chrome mutation re-wires; a paint-only one leaves the
+        // wire cache untouched.
+        view.set_title("hello");
+        view.render(&mut scene, Size::new(600.0, 300.0), 96.0);
+        let rewired_at = view.wire_cache.as_ref().unwrap().0;
+        assert!(rewired_at > wired_at);
+
+        view.update_plot("a", move |p| {
+            p.update_geom(gid, |g: &mut PointGeom| {
+                g.set("fill", crate::color::Color::new([0.0, 1.0, 0.0, 1.0]))
+            })
+        });
+        view.render(&mut scene, Size::new(700.0, 300.0), 96.0);
+        assert_eq!(view.wire_cache.as_ref().unwrap().0, rewired_at);
+    }
+
+    #[test]
+    fn needs_repaint_tracks_mutations_against_renders() {
+        let g = PointGeom::builder()
+            .set("x", vec![0.0_f64, 1.0, 2.0])
+            .set("y", vec![0.0_f64, 1.0, 2.0])
+            .build();
+        let mut plot = crate::plot::Plot::new(&comp_two(), "a");
+        let gid = plot.add_geom(g);
+        let mut view = PlotComposition::new(&comp_two()).with_plot(plot);
+        let mut scene = crate::scene::recording::RecordingScene::default();
+
+        // Never rendered → repaint needed; a render settles it.
+        assert!(view.needs_repaint());
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(!view.needs_repaint());
+
+        // A paint-only mutation still needs a repaint.
+        view.update_plot("a", move |p| {
+            p.update_geom(gid, |g: &mut PointGeom| {
+                g.set("fill", crate::color::Color::new([1.0, 0.0, 0.0, 1.0]))
+            })
+        });
+        assert!(view.needs_repaint());
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(!view.needs_repaint());
+
+        // So does a chrome mutation (which only bumps the wire
+        // generation) and a forced invalidation.
+        view.set_title("hello");
+        assert!(view.needs_repaint());
+        view.render(&mut scene, Size::new(400.0, 300.0), 96.0);
+        assert!(!view.needs_repaint());
+        view.invalidate_layout();
+        assert!(view.needs_repaint());
     }
 
     #[test]
