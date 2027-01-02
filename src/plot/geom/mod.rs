@@ -38,6 +38,7 @@ use crate::shape::ShapeRegistry;
 
 pub(crate) mod bspline_eval;
 pub(crate) mod catmull_rom_eval;
+pub mod density;
 pub mod ellipse;
 pub mod geometry;
 pub mod image;
@@ -64,6 +65,7 @@ pub mod text_fit;
 pub mod text_path;
 pub mod wedge;
 
+pub use density::DensityGeom;
 pub use ellipse::EllipseGeom;
 pub use geometry::GeometryGeom;
 pub use image::{ImageFit, ImageGeom};
@@ -832,9 +834,9 @@ mod tests {
     #[test]
     fn every_builtin_geom_has_a_distinct_kind_tag() {
         use crate::plot::geom::{
-            BSplineGeom, EllipseGeom, GeometryGeom, ImageGeom, LineGeom, PointGeom, PolygonGeom,
-            RectGeom, RibbonBSplineGeom, RibbonGeom, SegmentGeom, TextFitGeom, TextGeom,
-            TextPathGeom, WedgeGeom,
+            BSplineGeom, DensityGeom, EllipseGeom, GeometryGeom, ImageGeom, LineGeom, PointGeom,
+            PolygonGeom, RectGeom, RibbonBSplineGeom, RibbonGeom, SegmentGeom, TextFitGeom,
+            TextGeom, TextPathGeom, WedgeGeom,
         };
         use crate::scales::geometry::Geometry;
 
@@ -869,6 +871,7 @@ mod tests {
                 Geometry::Point((0.0, 0.0)),
                 Geometry::Point((1.0, 1.0)),
             ]),
+            built!(DensityGeom, "x" => xs(), "y" => ys()),
             built!(ImageGeom, "x" => xs(), "y" => ys(), "image" => text()),
             built!(TextGeom, "x" => xs(), "y" => ys(), "text" => text()),
             built!(TextFitGeom, "x" => xs(), "y" => ys(), "x2" => x2s(), "y2" => y2s(), "text" => text()),

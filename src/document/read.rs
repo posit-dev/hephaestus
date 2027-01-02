@@ -81,8 +81,8 @@ impl ReadContext {
 
     fn register_builtin_geoms(&mut self) {
         use crate::plot::geom::{
-            BSplineGeom, BuildableGeom, CatmullRomGeom, EllipseGeom, GeometryGeom, ImageGeom,
-            LineGeom, PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom,
+            BSplineGeom, BuildableGeom, CatmullRomGeom, DensityGeom, EllipseGeom, GeometryGeom,
+            ImageGeom, LineGeom, PointGeom, PolygonBSplineGeom, PolygonCatmullRomGeom, PolygonGeom,
             PolygonS9Geom, RectGeom, RibbonBSplineGeom, RibbonCatmullRomGeom, RibbonGeom,
             RibbonS9Geom, S9Geom, SegmentGeom, TextFitGeom, TextGeom, TextPathGeom, WedgeGeom,
         };
@@ -113,6 +113,7 @@ impl ReadContext {
             "bspline" => BSplineGeom,
             "s9" => S9Geom,
             "catmull-rom" => CatmullRomGeom,
+            "density" => DensityGeom,
             "segment" => SegmentGeom,
             "rect" => RectGeom,
             "ellipse" => EllipseGeom,
@@ -143,7 +144,7 @@ pub(crate) fn default_context() -> &'static ReadContext {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::plot::geom::Geom;
+    use crate::plot::geom::{DensityGeom, Geom};
 
     /// Every geom this crate ships has a factory registered under the
     /// exact tag its `Geom::kind` reports. The tag list in
@@ -198,6 +199,7 @@ mod tests {
                 Geometry::Point((0.0, 0.0)),
                 Geometry::Point((1.0, 1.0)),
             ]),
+            built!(DensityGeom, "x" => xs(), "y" => ys()),
             built!(ImageGeom, "x" => xs(), "y" => ys(), "image" => text()),
             built!(TextGeom, "x" => xs(), "y" => ys(), "text" => text()),
             built!(TextFitGeom, "x" => xs(), "y" => ys(), "x2" => x2s(), "y2" => y2s(), "text" => text()),
