@@ -470,9 +470,11 @@ impl Plot {
         self
     }
 
-    /// Install or clear the per-plot theme override.
+    /// Install or clear the per-plot theme override. Flips the plot's
+    /// dirty flag, since an override can change a chrome band's measure.
     pub fn set_theme_override(&mut self, part: Option<crate::plot::theme::ThemePart>) {
         self.theme_override = part;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Borrow the per-plot theme override, if any.
@@ -816,17 +818,22 @@ impl Plot {
     /// closure.
     pub fn set_shape_registry(&mut self, r: ShapeRegistry) {
         self.shapes = r;
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Mutably borrow the shape registry, to add or replace entries
-    /// without discarding the built-ins already in it.
+    /// without discarding the built-ins already in it. Flags the layout
+    /// dirty, since a replacement glyph can change a marker's extent.
     pub fn shape_registry_mut(&mut self) -> &mut ShapeRegistry {
+        self.mark_dirty(PlotDirty::Layout);
         &mut self.shapes
     }
 
     /// Mutably borrow the image registry, to add entries without
-    /// replacing the whole table.
+    /// replacing the whole table. Flags the layout dirty, since an
+    /// image in a label changes its measure.
     pub fn image_registry_mut(&mut self) -> &mut ImageRegistry {
+        self.mark_dirty(PlotDirty::Layout);
         std::sync::Arc::make_mut(&mut self.images)
     }
 
@@ -867,6 +874,7 @@ impl Plot {
     /// closure.
     pub fn set_image_registry(&mut self, r: ImageRegistry) {
         self.images = std::sync::Arc::new(r);
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     // ── Mutators ──
@@ -1619,6 +1627,7 @@ impl Plot {
     /// Remove the mutator set with [`Self::mutator`].
     pub fn clear_mutator(&mut self) {
         self.mutator = None;
+        self.mark_dirty(PlotDirty::Paint);
     }
 
     /// This plot's mutator behind its shared handle, for the draw
@@ -1642,13 +1651,18 @@ impl Plot {
             return false;
         }
         self.geom_mutators.insert(id, Box::new(mutator));
+        self.mark_dirty(PlotDirty::Paint);
         true
     }
 
     /// Remove the mutator set on `id` by [`Self::geom_mutator`].
     /// Returns `false` when the geom had none.
     pub fn clear_geom_mutator(&mut self, id: GeomId) -> bool {
-        self.geom_mutators.remove(&id).is_some()
+        let removed = self.geom_mutators.remove(&id).is_some();
+        if removed {
+            self.mark_dirty(PlotDirty::Paint);
+        }
+        removed
     }
 
     /// One-call panel draw: panel background + grid, then geoms.
@@ -1770,6 +1784,7 @@ impl Plot {
         let mut axis = axis;
         axis.set_id(id);
         self.axes.push(axis);
+        self.mark_dirty(PlotDirty::Layout);
         Ok(id)
     }
 
@@ -1819,10 +1834,52 @@ impl Plot {
         self.mark_dirty(PlotDirty::Layout);
     }
 
-    /// Remove all attached axes.
+    /// The title of the axis attached under `id`, whatever its
+    /// placement — [`Self::axis_title_at`]'s counterpart for
+    /// projections whose axes have no side (polar spokes and rings,
+    /// ternary rails).
+    pub fn axis_title_for(&self, id: crate::plot::chrome::axis::AxisId) -> Option<&str> {
+        self.axes
+            .iter()
+            .find(|axis| axis.id() == Some(id))
+            .and_then(|axis| axis.title_ref())
+    }
+
+    /// Replace the title of the axis attached under `id`, whatever its
+    /// placement — [`Self::set_axis_title`]'s counterpart for
+    /// projections whose axes have no side. No-op when `id` names no
+    /// axis on this plot; flips the plot's dirty flag otherwise.
+    pub fn set_axis_title_by_id(
+        &mut self,
+        id: crate::plot::chrome::axis::AxisId,
+        text: Option<String>,
+    ) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| axis.id() == Some(id)) {
+            axis.set_title(text);
+            self.mark_dirty(PlotDirty::Layout);
+        }
+    }
+
+    /// Set or clear the placeholder stand-in for the title of the axis
+    /// attached under `id` — [`Self::set_axis_title_placeholder`]'s
+    /// counterpart for sideless placements. Flips the plot's dirty
+    /// flag when an axis matches.
+    pub fn set_axis_title_placeholder_by_id(
+        &mut self,
+        id: crate::plot::chrome::axis::AxisId,
+        text: Option<String>,
+    ) {
+        if let Some(axis) = self.axes.iter_mut().find(|axis| axis.id() == Some(id)) {
+            axis.set_title_placeholder(text);
+            self.mark_dirty(PlotDirty::Layout);
+        }
+    }
+
+    /// Remove all attached axes. Flips the plot's dirty flag.
     pub fn clear_axes(&mut self) {
         self.axes.clear();
         self.grown_axes.clear();
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Attach a legend to this plot and return its id.
@@ -1864,9 +1921,10 @@ impl Plot {
         &self.legends
     }
 
-    /// Remove all attached legends.
+    /// Remove all attached legends. Flips the plot's dirty flag.
     pub fn clear_legends(&mut self) {
         self.legends.clear();
+        self.mark_dirty(PlotDirty::Layout);
     }
 
     /// Wire chrome cells into `patch` based on this plot's current
@@ -2340,7 +2398,9 @@ impl Plot {
             axes.push(TernaryBleedAxis {
                 channel,
                 labels,
-                title: axis.title_ref().map(str::to_string),
+                title: axis
+                    .title_or_placeholder()
+                    .map(|(title, _)| title.to_string()),
             });
         }
         if axes.is_empty() {
@@ -2527,7 +2587,7 @@ impl Plot {
                             axis.scale_name().and_then(|n| registry.get(n)),
                             channel,
                             dpi,
-                            axis.title_ref(),
+                            axis.title_or_placeholder().map(|(title, _)| title),
                             theme,
                             &self.images,
                         );

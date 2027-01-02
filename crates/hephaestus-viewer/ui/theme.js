@@ -1302,6 +1302,7 @@ function sameField(a, b) {
 function slotLabel(field) {
   const names = { title: 'Title', subtitle: 'Subtitle', caption: 'Caption' };
   if (field[0] === 'axis') return `Axis title (${field[1]})`;
+  if (field[0] === 'axis_ids') return 'Axis title';
   if (field[0] === 'legends') return 'Legend title';
   if (field[0] === 'tables') {
     if (field[2] === 'columns') return 'Column label';

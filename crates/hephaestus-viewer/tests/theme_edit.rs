@@ -1249,3 +1249,80 @@ fn a_click_on_a_table_activates_its_patch() {
         assert_eq!(theme.as_deref(), Some("table.title"));
     });
 }
+
+#[test]
+fn a_ternary_rail_title_is_editable_by_axis_id() {
+    big_stack(|| {
+        use hephaestus::composition::{beside, Patch};
+        use hephaestus::plot::chrome::axis::{Axis, AxisPlacement, TernaryChannel};
+        use hephaestus::plot::projection::{Projection, TernaryProjection};
+        use hephaestus::plot::{Plot, PlotComposition};
+        use hephaestus_viewer::render::doc::LabelEdits;
+
+        let layout = beside(Patch::new("t"), Patch::new("spare"));
+        let mut comp = PlotComposition::new(&layout);
+        let mut plot = Plot::new(&layout, "t").projection(Projection::Ternary(
+            TernaryProjection::new().channels("a", "b", "c"),
+        ));
+        let rail = plot
+            .add_axis(Axis::rail("a", AxisPlacement::Ternary(TernaryChannel::Apex)).title("apex"));
+        comp.attach_plot(plot);
+        let bytes = hephaestus::document::write_composition(
+            &comp,
+            &hephaestus::document::WriteOptions::new(),
+        )
+        .expect("the composition writes");
+        let path = unique_path("ternary-labels");
+        let mut doc = OpenDoc::open(TabId(3), path.clone(), bytes, false).expect("it reads");
+
+        // The drawn rail title is an editable slot — addressed by the
+        // axis's id, since no side names it.
+        record_frame(&mut doc, 800, 600, 96.0);
+        let slots = doc
+            .label_slots_css(Some("t"))
+            .expect("a fresh frame has slots");
+        let field = vec![
+            serde_json::json!("axis_ids"),
+            serde_json::json!(rail.raw().to_string()),
+        ];
+        let slot = slots
+            .labels
+            .iter()
+            .find(|slot| slot.field == field)
+            .expect("the rail title is a slot");
+        assert_eq!(slot.scope.as_deref(), Some("t"));
+        assert_eq!(slot.text.as_deref(), Some("apex"));
+        assert!(slot.rect.is_some());
+
+        // An edit written through the labels JSON lands on the rail and
+        // reads back.
+        let edits = LabelEdits::from_json(&serde_json::json!({
+            "axis_ids": { rail.raw().to_string(): "vertex" },
+        }))
+        .unwrap();
+        doc.set_labels_for(Some("t"), edits).unwrap();
+        let json = doc.labels_json_for(Some("t")).unwrap();
+        assert_eq!(json["axis_ids"][rail.raw().to_string()], "vertex");
+        let plot = doc.comp.plot("t").expect("the plot");
+        assert_eq!(plot.axis_title_for(rail), Some("vertex"));
+
+        // Clearing empties the slot again, and it stays listed — the
+        // sidebar's list is its only handle.
+        let edits = LabelEdits::from_json(&serde_json::json!({
+            "axis_ids": { rail.raw().to_string(): null },
+        }))
+        .unwrap();
+        doc.set_labels_for(Some("t"), edits).unwrap();
+        record_frame(&mut doc, 800, 600, 96.0);
+        let slots = doc.label_slots_css(Some("t")).unwrap();
+        let slot = slots
+            .labels
+            .iter()
+            .find(|slot| slot.field == field)
+            .expect("the emptied rail slot stays listed");
+        assert!(slot.placeholder);
+        assert_eq!(slot.text, None);
+
+        let _ = std::fs::remove_file(path);
+    });
+}
