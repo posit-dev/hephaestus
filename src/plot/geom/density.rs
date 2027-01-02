@@ -18,6 +18,9 @@
 //! Channels consumed:
 //!
 //! - `"x"`, `"y"` — position (required; data; numeric).
+//! - `"z"` — third spatial position (optional; numeric data). Read only
+//!   by projections that consume a third spatial channel (Ternary, as
+//!   its third barycentric weight); ignored elsewhere.
 //! - `"weight"` — per-row contribution to its bin (optional; numeric;
 //!   defaults to `1.0`, i.e. a count). A sum over a measure column turns
 //!   the image into a binned aggregate rather than a density.
@@ -112,6 +115,7 @@ const MAX_GRID_CELLS: u64 = 16 * 1024 * 1024;
 const CHANNELS: &[(&str, ExpectedOutput)] = &[
     ("x", ExpectedOutput::Numbers),
     ("y", ExpectedOutput::Numbers),
+    ("z", ExpectedOutput::Numbers),
     ("weight", ExpectedOutput::Numbers),
     ("fill", ExpectedOutput::Colors),
     ("value", ExpectedOutput::Strings),
@@ -307,6 +311,7 @@ impl Geom for DensityGeom {
 
         let x_scale_bound = ctx.scale_for("x");
         let y_scale_bound = ctx.scale_for("y");
+        let z_scale_bound = ctx.scale_for("z");
         let weight_scale = ctx.scale_for("weight");
         let fill_scale = ctx.scale_for("fill");
         let transform_scale = ctx.scale_for("transform");
@@ -348,6 +353,7 @@ impl Geom for DensityGeom {
             scales: [
                 x_scale_bound,
                 y_scale_bound,
+                z_scale_bound,
                 weight_scale,
                 fill_scale,
                 ctx.scale_for("value"),
@@ -455,6 +461,17 @@ impl DensityGeom {
         let mut bins = vec![0.0_f64; (grid_w * grid_h) as usize];
         let x_pos = PositionMap::new(x_scale);
         let y_pos = PositionMap::new(y_scale);
+        let z_scale = ctx.scale_for("z");
+        let z_pos = PositionMap::new(z_scale);
+        let z_ch = channels.get("z");
+        // The fast typed-slice path x and y take, for the one projection
+        // that reads a third channel; a constant "z" (or none) resolves
+        // per row through the generic helper instead.
+        let z_col = match z_ch {
+            Some(Channel::Data(DataColumn::F64(v))) => Some(NumColumn::Slice(v)),
+            Some(Channel::Data(c)) | Some(Channel::RawData(c)) => Some(NumColumn::Column(c)),
+            _ => None,
+        };
         let x_col = match x_col {
             DataColumn::F64(v) => NumColumn::Slice(v),
             other => NumColumn::Column(other),
@@ -466,10 +483,19 @@ impl DensityGeom {
         for i in 0..n {
             let x_frac = x_col.map(&x_pos, i);
             let y_frac = y_col.map(&y_pos, i);
-            if !x_frac.is_finite() || !y_frac.is_finite() {
+            // Ternary's third weight; 0.0 when `"z"` is unbound (the
+            // point lands on the a–b edge). Ignored by 2-channel
+            // projections.
+            let z_frac = match &z_col {
+                Some(c) => c.map(&z_pos, i),
+                None => resolve_number_channel_or(z_ch, z_scale, i, 0.0),
+            };
+            if !x_frac.is_finite() || !y_frac.is_finite() || !z_frac.is_finite() {
                 continue;
             }
-            let (px, py) = ctx.projection.project_to_panel_px(panel, &[x_frac, y_frac]);
+            let (px, py) = ctx
+                .projection
+                .project_to_panel_px(panel, &[x_frac, y_frac, z_frac]);
             let bx = ((px - panel.x0) / cell_w) as i64;
             let by = ((py - panel.y0) / cell_h) as i64;
             if bx < 0 || by < 0 || bx >= i64::from(grid_w) || by >= i64::from(grid_h) {
@@ -617,6 +643,46 @@ mod tests {
     fn pixel(w: u32, pixels: &[u8], x: u32, y: u32) -> [u8; 4] {
         let o = ((y * w + x) * 4) as usize;
         [pixels[o], pixels[o + 1], pixels[o + 2], pixels[o + 3]]
+    }
+
+    #[test]
+    fn ternary_projection_reads_the_z_channel() {
+        // One row at barycentric (1/3, 1/3, 1/3) — the centroid, safely
+        // interior: under Ternary the bin it lands in is the one the
+        // projection computes with all three slots, not the one a
+        // 2-slot call (z = 0) would give.
+        let geom = DensityGeom::builder()
+            .set("x", vec![1.0_f64])
+            .set("y", vec![1.0_f64])
+            .set("z", vec![1.0_f64])
+            .set("fill", blue())
+            .build();
+        let scales = DirectScaleResolver::new();
+        let shapes = shapes();
+        let panel = GeomRect::new(0.0, 0.0, 100.0, 100.0);
+        let projection = crate::plot::projection::Projection::ternary();
+        let mut scene = RecordingScene::default();
+        geom.draw(
+            &mut scene,
+            &GeomContext::with_projection(panel, 96.0, &shapes, &scales, &projection),
+        );
+        let (w, pixels) = scene
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::DrawImage { image, .. } => Some((image.width, image.data.as_ref().to_vec())),
+                _ => None,
+            })
+            .expect("an image op");
+        let bin_of = |channels: &[f64]| {
+            let (px, py) = projection.project_to_panel_px(panel, channels);
+            (px as u32, py as u32)
+        };
+        let (bx, by) = bin_of(&[1.0, 1.0, 1.0]);
+        let (bx2, by2) = bin_of(&[1.0, 1.0]);
+        assert_ne!((bx, by), (bx2, by2), "z must move the bin");
+        assert_eq!(pixel(w, &pixels, bx, by)[3], 255);
+        assert_eq!(pixel(w, &pixels, bx2, by2)[3], 0);
     }
 
     #[test]
